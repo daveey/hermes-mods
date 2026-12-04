@@ -4,23 +4,17 @@
  * - Full-page Unified Attention Inbox (`/attention`) combining Inbox proposals, social cards,
  *   Aurora human asks / card holds, and active `pr` social drafting sessions into one calm surface.
  *
+ * Auto-Vetter titlebar chip & history panel live in standalone `desktop-plugins/vetter/plugin.js`.
+ *
  * Each Inbox message is a real session (hidden from Recents) whose first message is
  * the proposal; see plugins/inbox/store.py. Data: GET /api/plugins/inbox/items
  * on EVERY gateway (`ctx.rest(path, { connectionId })`), read on load, after each
  * action, and when a gateway pushes `plugin.inbox.changed` {feed, seq} (a card was
  * posted, updated or archived there): only the connection whose /items answer
  * carried that `feed` is read again (coalesced; an unknown feed reads them all).
- * A 5-minute safety poll covers missed pushes and the hub replica; nothing is
- * read while the window is hidden, and one pass runs when it is shown again
- * (a push that arrived while hidden is kept for then).
- *
- * Offline gateways: open cards of a gateway whose live /items read failed (or
- * that this Desktop has no connection for) come from the routed gateway's
- * hub-sync replica (GET /api/plugins/hub-sync/inbox), greyed with "<gw> ·
- * synced Xm ago". Their resolve/task actions and Archive become hub owner
- * requests (POST /api/plugins/hub-sync/request {coll:'inbox', action:'act'|
- * 'archive', base_version}); the card stays, marked pending, until the owner
- * applies it. Prompt / Do it actions need the chat and are not offered there.
+ * A 5-minute safety poll covers missed pushes; nothing is read while the window
+ * is hidden, and one pass runs when it is shown again (a push that arrived while
+ * hidden is kept for then).
  */
 import {
   atom,
@@ -37,7 +31,7 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'inbox'
-// Safety net only: pushes (`plugin.inbox.changed`) drive refreshes. Was a 30 s poll of every gateway + the hub.
+// Safety net only: pushes (`plugin.inbox.changed`) drive refreshes.
 const POLL_MS = 5 * 60_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
@@ -68,20 +62,33 @@ export const CALM_SIDEBAR_ATTR = 'data-hermes-calm-sidebar'
 export const CALM_SIDEBAR_CSS =
   '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }'
 
+export const INBOX_STYLE_ATTR = 'data-hermes-inbox-style'
+export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
+export const INBOX_SELECTION_CSS = [
+  // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
+  // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
+  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}',
+  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}',
+  '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
+  '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
+  '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
+  '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
+].join('')
+
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 const firstLine = v => str(v).split('\n').map(s => s.trim()).find(Boolean) || ''
 const log = (...a) => console.info(`[${ID}]`, ...a)
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
-/** Mount or remove the Calm Sidebar `<style>` tag without touching JS observation atoms. */
-export function syncCalmSidebarStyle(enabled) {
+/** Mount or remove a `<style>` tag identified by `attr` / `datasetKey`. */
+export function syncStyleTag(attr, datasetKey, css, enabled) {
   if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.head) return null
   const head = document.head
-  const selector = `style[${CALM_SIDEBAR_ATTR}="true"]`
+  const selector = `style[${attr}="true"]`
   let existing = typeof head.querySelector === 'function' ? head.querySelector(selector) : null
   if (!existing && Array.isArray(head.children)) {
-    existing = head.children.find(n => n && (n.getAttribute?.(CALM_SIDEBAR_ATTR) === 'true' || n.dataset?.hermesCalmSidebar === 'true')) || null
+    existing = head.children.find(n => n && (n.getAttribute?.(attr) === 'true' || (datasetKey && n.dataset?.[datasetKey] === 'true'))) || null
   }
   if (!enabled) {
     if (existing) {
@@ -95,16 +102,22 @@ export function syncCalmSidebarStyle(enabled) {
     return null
   }
   if (existing) {
-    existing.textContent = CALM_SIDEBAR_CSS
+    existing.textContent = css
     return existing
   }
   const el = document.createElement('style')
-  el.setAttribute?.(CALM_SIDEBAR_ATTR, 'true')
-  if (el.dataset) el.dataset.hermesCalmSidebar = 'true'
-  el.textContent = CALM_SIDEBAR_CSS
+  el.setAttribute?.(attr, 'true')
+  if (el.dataset && datasetKey) el.dataset[datasetKey] = 'true'
+  el.textContent = css
   head.appendChild?.(el)
   return el
 }
+
+export const syncCalmSidebarStyle = enabled =>
+  syncStyleTag(CALM_SIDEBAR_ATTR, 'hermesCalmSidebar', CALM_SIDEBAR_CSS, enabled)
+
+export const syncInboxSelectionStyle = enabled =>
+  syncStyleTag(INBOX_STYLE_ATTR, 'hermesInboxStyle', INBOX_SELECTION_CSS, enabled)
 
 /** Run `tick` every `ms` while the window is visible, and `onShow` when it is shown again. Exported for tests. */
 export function pollWhileVisible(ctx, tick, ms, onShow = tick) {
@@ -144,21 +157,33 @@ export function posterShort(poster) {
   return str(poster).split('·')[0].trim()
 }
 
-/** Flatten per-gateway answers into one list: unread first, then newest, deduped across gateways. */
-export function mergeItems(answers) {
+function mergeByKey(answers, pickArray, mapEntry) {
   const seen = new Set()
   const out = []
-  for (const { gateway, profile, items } of answers || []) {
-    for (const item of Array.isArray(items) ? items : []) {
-      const sid = str(item && item.session_id).trim()
-      const itemKey = str(item && item.key).trim()
-      const key = itemKey || sid
-      if (!sid || seen.has(key)) continue
-      seen.add(key)
-      out.push({ ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' })
+  for (const ans of answers || []) {
+    const list = pickArray(ans)
+    for (const raw of Array.isArray(list) ? list : []) {
+      const mapped = mapEntry(raw, ans)
+      if (!mapped || !mapped.key || seen.has(mapped.key)) continue
+      seen.add(mapped.key)
+      out.push(mapped.value)
     }
   }
-  return out.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || Number(b.updated_at) - Number(a.updated_at))
+  return out
+}
+
+/** Flatten per-gateway answers into one list: unread first, then newest, deduped across gateways. */
+export function mergeItems(answers) {
+  return mergeByKey(
+    answers,
+    a => a?.items,
+    (item, { gateway, profile }) => {
+      const sid = str(item && item.session_id).trim()
+      const key = str(item && item.key).trim() || sid
+      if (!sid) return null
+      return { key, value: { ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' } }
+    }
+  ).sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || Number(b.updated_at) - Number(a.updated_at))
 }
 
 /** Global deduplication key for an Aurora ask or card hold across gateways. */
@@ -173,44 +198,47 @@ export function askDedupeKey(ask) {
 
 /** Flatten per-gateway Aurora asks, deduplicating globally by ask_id || card_id || requestId. */
 export function mergeAsks(answers) {
-  const seen = new Set()
-  const out = []
-  for (const { gateway, profile, asks } of answers || []) {
-    for (const ask of Array.isArray(asks) ? asks : []) {
-      if (!ask || typeof ask !== 'object') continue
-      const dedupe = askDedupeKey(ask) || `${gateway}:${str(ask.session_id)}`
-      if (!dedupe || seen.has(dedupe)) continue
-      seen.add(dedupe)
-      out.push({
-        ...ask,
-        gateway: ask.gateway || gateway || LOCAL,
-        profile: ask.profile || ask.owner?.profile || profile || 'default'
-      })
+  return mergeByKey(
+    answers,
+    a => a?.asks,
+    (ask, { gateway, profile }) => {
+      if (!ask || typeof ask !== 'object') return null
+      const baseKey = askDedupeKey(ask)
+      const sid = str(ask.session_id).trim()
+      const dedupe = baseKey || (sid ? `${gateway}:${sid}` : '')
+      if (!dedupe) return null
+      return {
+        key: dedupe,
+        value: {
+          ...ask,
+          gateway: ask.gateway || gateway || LOCAL,
+          profile: ask.profile || ask.owner?.profile || profile || 'default'
+        }
+      }
     }
-  }
-  return out
+  )
 }
 
 /** Flatten per-gateway active `pr` social sessions, deduped globally by session_id. */
 export function mergeSocialSessions(answers) {
-  const seen = new Set()
-  const out = []
-  for (const { gateway, profile, social_sessions: socialSessions } of answers || []) {
-    for (const s of Array.isArray(socialSessions) ? socialSessions : []) {
-      if (!s || typeof s !== 'object') continue
+  return mergeByKey(
+    answers,
+    a => a?.social_sessions,
+    (s, { gateway, profile }) => {
+      if (!s || typeof s !== 'object') return null
       const sid = str(s.session_id || s.id).trim()
-      const gw = s.gateway || gateway || LOCAL
-      if (!sid || seen.has(sid)) continue
-      seen.add(sid)
-      out.push({
-        ...s,
-        session_id: sid,
-        gateway: gw,
-        profile: s.profile || profile || 'default'
-      })
+      if (!sid) return null
+      return {
+        key: sid,
+        value: {
+          ...s,
+          session_id: sid,
+          gateway: s.gateway || gateway || LOCAL,
+          profile: s.profile || profile || 'default'
+        }
+      }
     }
-  }
-  return out
+  )
 }
 
 /** Owner route for an item on another gateway; null = the routed gateway. */
@@ -299,13 +327,11 @@ const ARCHIVE = { id: 'archive', label: 'Archive', icon: 'archive', kind: 'archi
 // Owner reports a card as noise: archive + mute its poster family + file a five-whys Kanban card.
 const JUNK = { id: 'junk', label: 'Junk (mute poster, file five-whys)', icon: 'trash', kind: 'junk' }
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(str(navigator.platform || navigator.userAgent))
-const LEGACY_DO_IT = { id: 'do_it', label: 'Do it', icon: 'play', style: 'primary', kind: 'accept' }
 
 /** The bar's buttons for an item: the type's actions (primary first), then Archive.
- *  Items from gateways without card types (no `actions`) get Do it / Archive. */
+ *  Items missing an `actions` array safely fall back to [Archive]. */
 export function barActions(item) {
-  const acts = Array.isArray(item && item.actions) ? item.actions.filter(a => a && a.id && a.id !== 'archive') : null
-  if (!acts) return [LEGACY_DO_IT, ARCHIVE]
+  const acts = Array.isArray(item && item.actions) ? item.actions.filter(a => a && a.id && a.id !== 'archive') : []
   const primary = acts.filter(a => a.style === 'primary')
   return [...primary, ...acts.filter(a => a.style !== 'primary'), ARCHIVE]
 }
@@ -340,6 +366,49 @@ export function actionKeyDigit(e) {
 const isEditable = el =>
   !!el && (!!el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(str(el.tagName)))
 
+// ComposerPrimitive.Root cancels left mousedown on non-interactive children (`preventDefault` + focus editor).
+// Stop propagation at composer-mounted frames so text inside them stays drag-selectable.
+export const keepTextSelectable = e => { e?.stopPropagation?.() }
+
+/** True when the user dragged a non-empty text selection inside `e.currentTarget` (suppress accidental click-toggle). */
+function hasSelectionWithin(e) {
+  if (!e || typeof window === 'undefined' || typeof window.getSelection !== 'function') return false
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !str(sel).trim()) return false
+  const root = e.currentTarget
+  if (!root || typeof root.contains !== 'function') return false
+  return Boolean((sel.anchorNode && root.contains(sel.anchorNode)) || (sel.focusNode && root.contains(sel.focusNode)))
+}
+
+/** Select all readable text inside `scope`. */
+export function selectElementText(scope) {
+  if (!scope || typeof window === 'undefined' || typeof window.getSelection !== 'function') return false
+  if (typeof document === 'undefined' || typeof document.createRange !== 'function') return false
+  const sel = window.getSelection()
+  if (!sel) return false
+  const range = document.createRange()
+  range.selectNodeContents(scope)
+  sel.removeAllRanges()
+  sel.addRange(range)
+  return true
+}
+
+/** Select all readable card text inside the active Attention Inbox stage or stream container. */
+export function selectAttentionStageText(pageEl) {
+  if (!pageEl || typeof pageEl.querySelector !== 'function') return false
+  const scope = pageEl.querySelector('[data-slot="attention-stage"] [data-slot="attention-card-detail"], [data-slot="attention-stream-view"]')
+    || pageEl.querySelector('[data-slot="attention-stage"]')
+  return selectElementText(scope)
+}
+
+/** Scope Mod+A (when not inside an editable input/textarea) to `e.currentTarget`. */
+export function onScopedSelectAllKeyDown(e) {
+  if (!e || e.defaultPrevented) return
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && str(e.key).toLowerCase() === 'a' && !isEditable(e.target)) {
+    if (selectElementText(e.currentTarget)) e.preventDefault()
+  }
+}
+
 const isInteractiveTarget = el => {
   if (isEditable(el)) return true
   if (!el) return false
@@ -367,7 +436,7 @@ export function keyTargetAllowed(e) {
   if (!e || e.defaultPrevented) return false
   const t = e.target
   const closest = sel => (t && typeof t.closest === 'function' ? t.closest(sel) : null)
-  if (closest('[role="dialog"], [role="alertdialog"], [data-terminal], [data-interactive-terminal], [data-slot="inbox-editor"]')) return false
+  if (closest('[role="dialog"], [role="alertdialog"], [data-terminal], [data-interactive-terminal], [data-slot="inbox-editor"], [data-slot="attention-inbox-page"]')) return false
   return !isEditable(t) || !!closest('[data-chat-surface]')
 }
 
@@ -586,7 +655,7 @@ function normalizeInboxEntry(item) {
           : posterShort(item.poster) || 'pr')
     : str(item.poster).trim() || gw
 
-  const primary = socialBarActions(item, {})[0] || barActions(item)[0] || LEGACY_DO_IT
+  const primary = socialBarActions(item, {})[0] || barActions(item)[0] || ARCHIVE
   const fallbackWhy =
     str(f.recommendation_why).trim() ||
     str(f.option_1_angle).trim() ||
@@ -596,9 +665,9 @@ function normalizeInboxEntry(item) {
     str(item.accept_prompt).trim() ||
     'Recommended action proposed by Hermes.'
   const recommended = ensureRecommended(item.recommended, {
-    id: primary.id || 'do_it',
-    choice_id: primary.id || 'do_it',
-    label: str(primary.label || item.prompt_label || 'Accept proposal').trim() || 'Accept proposal',
+    id: primary.id || 'archive',
+    choice_id: primary.id || 'archive',
+    label: str(primary.label || item.prompt_label || 'Archive').trim() || 'Archive',
     why: fallbackWhy
   })
 
@@ -615,9 +684,31 @@ function normalizeInboxEntry(item) {
             : 'Proposal'
   )
 
-  const situation = str(item.situation || f.summary || item.body || f.text || item.title || 'Hermes prepared an item for your review.').trim()
-  const tried = str(item.tried || f.grounding || (social ? 'Drafted grounded reply options from conversation context.' : 'Validated context before posting to your Inbox.')).trim()
-  const ifSkipped = str(item.if_skipped || item.ifSkipped || (social ? 'Nothing is published unless you approve.' : 'Remains in Inbox; no changes are applied.')).trim()
+  const isWeekly = isWeeklyDraftsItem(item)
+  const situation = str(
+    item.situation ||
+    f.summary ||
+    (isWeekly ? (item.title || `Weekly X drafts (${str(f.week || 'upcoming week')})`) : (item.body || f.text || item.title)) ||
+    'Hermes prepared an item for your review.'
+  ).trim()
+  const tried = str(
+    item.tried ||
+    f.grounding ||
+    (isWeekly
+      ? 'Drafted weekly X queue in QUEUE.md. Review each tweet below to approve, skip, or request changes.'
+      : social
+        ? 'Drafted grounded reply options from conversation context.'
+        : 'Validated context before posting to your Inbox.')
+  ).trim()
+  const ifSkipped = str(
+    item.if_skipped ||
+    item.ifSkipped ||
+    (isWeekly
+      ? 'Drafts stay unapproved [ ]; approved items still get per-slot review ~24h before posting.'
+      : social
+        ? 'Nothing is published unless you approve.'
+        : 'Remains in Inbox; no changes are applied.')
+  ).trim()
   const evidence = Array.isArray(item.evidence) ? item.evidence : parseSources(f.sources)
   const updatedAt = toUnixSec(item.updated_at ?? item.created_at)
   const createdAt = toUnixSec(item.created_at ?? item.updated_at)
@@ -654,48 +745,53 @@ function normalizeInboxEntry(item) {
 }
 
 const WORKING_SESSION_FOOTER_RE = /\n{1,3}\*\*Working session\*\*\s*\n\s*`?[a-zA-Z0-9_:-]+`?\s*$/i
-const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you)\.?$/i
+const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you|circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*|only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*|card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*|deadline\s+elapsed\s+\d+\/\d+\s+consecutive\s+times[^\n]*)\.?$/i
+const STANDALONE_MIXED_SHA_RE = /(?<![0-9A-Za-z_-])(?=[0-9a-fA-F]{16,40}(?![0-9A-Za-z_-]))(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])([0-9a-fA-F]{16,40})(?![0-9A-Za-z_-])/g
+const NOISY_RUN_PREFIX_RE = /(?:^|(?<=:\s))NOT\s+COMPLETE;\s*NO\s+HOST\s+RECOVERY\s+EXECUTED\.?\s*/gi
+const GENERIC_CB_PROMPT_RE = /^circuit\s+breaker\s+tripped:\s*card\s+reached\s+max\b[^\n]*\boverride\b[^\n]*$/i
 
-function cleanAskText(value) {
-  return str(value)
-    .replace(/\r\n/g, '\n')
-    .replace(WORKING_SESSION_FOOTER_RE, '')
-    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/^\s*Situation:\s*/i, '')
-    .trim()
+function shortenMixedHexShas(value) {
+  const s = str(value)
+  if (!s) return ''
+  return s
+    .split(/(https?:\/\/\S+)/gi)
+    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(STANDALONE_MIXED_SHA_RE, m => m.slice(0, 8))))
+    .join('')
 }
 
-function isBoilerplateAskText(value, title = '') {
-  const s = cleanAskText(value)
-  if (!s) return true
-  if (BOILERPLATE_ASK_RE.test(s)) return true
-  const t = cleanAskText(title)
-  return Boolean(t && s.toLowerCase() === t.toLowerCase())
+const cleanAskText = v =>
+  shortenMixedHexShas(
+    str(v).replace(/\r\n/g, '\n').replace(WORKING_SESSION_FOOTER_RE, '').replace(/\*\*([^*\n]+)\*\*/g, '$1').replace(/^\s*Situation:\s*/i, '').replace(NOISY_RUN_PREFIX_RE, '')
+  ).trim()
+
+const isExtensionChoiceItem = c => {
+  if (!c || typeof c !== 'object') return false
+  const act = str(c.action || c.choice_action).trim().toLowerCase()
+  if (act === 'retry' || act === 'raise_caps') return true
+  const cid = str(c.id || c.choice_id).trim().toLowerCase()
+  return ['retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps'].includes(cid) || /\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b/i.test(str(c.label || ''))
 }
 
-function splitTriedFromWhy(text) {
-  const raw = cleanAskText(text)
-  if (!raw) return { tried: '', rest: '' }
-  const match = raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
-  if (!match) return { tried: '', rest: raw }
-  const triedLine = str(match[1]).trim()
-  const after = str(match[2] || '').trim()
-  if (after) return { tried: triedLine, rest: after }
-  // Inline "Tried: X. Next sentence..." -> keep second part if distinct sentence exists after Evidence/Tried
-  return { tried: triedLine, rest: '' }
-}
-
-function summarizePeekAssistant(peekMessages) {
-  const msgs = Array.isArray(peekMessages) ? peekMessages : []
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i]
-    if (!m || str(m.role).toLowerCase() !== 'assistant') continue
-    const content = cleanAskText(m.content ?? m.text ?? '')
-    if (!content || content.startsWith('[tool_calls]')) continue
-    const firstPara = content.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || content
-    return firstPara.length > 260 ? `${firstPara.slice(0, 257).trimEnd()}…` : firstPara
-  }
+const defaultChoiceConsequence = (id, label, action) => {
+  const act = str(action).trim().toLowerCase(), cid = str(id).trim().toLowerCase(), lbl = str(label).trim().toLowerCase()
+  if (act === 'raise_caps' || (act === 'retry' && /extend\s+caps/.test(lbl)) || cid === 'extend' || cid === 'extend_caps') return 'Raises card caps and immediately queues a new worker run.'
+  if (act === 'retry' || cid === 'retry') return /extend\s+caps/.test(lbl) ? 'Raises card caps and immediately queues a new worker run.' : 'Clears the hold and immediately queues a fresh retry run.'
+  if (act === 'release' || cid === 'release' || cid === 'release_guidance') return 'Unblocks the card so you can steer scope or add guidance first.'
+  if (act === 'archive' || cid === 'archive') return 'Stops work and archives this card without running again.'
   return ''
+}
+
+const normalizeCompareLine = line => cleanAskText(line).replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+const isBoilerplateAsk = (v, title = '') => {
+  const s = cleanAskText(v)
+  return !s || BOILERPLATE_ASK_RE.test(s) || Boolean(title && s.toLowerCase() === cleanAskText(title).toLowerCase())
+}
+
+const splitTried = text => {
+  const raw = cleanAskText(text)
+  const m = raw && raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
+  return m ? { tried: str(m[1]).trim(), rest: str(m[2] || '').trim() } : { tried: '', rest: raw }
 }
 
 function normalizeAskEntry(ask) {
@@ -706,145 +802,217 @@ function normalizeAskEntry(ask) {
   const askId = rawAskId && !rawAskId.startsWith('card:') ? rawAskId : null
   const requestId = str(ask.requestId || ask.request_id || rawAskId || (cardId ? `card:${cardId}` : '') || ask.id || '').trim()
   const sessionId = str(ask.session_id || ask.owner?.storedSessionId || '').trim()
-
   const askKind = str(ask.ask_kind || ask.kind || '').trim().toLowerCase()
   const holdKind = str(ask.hold_kind || ask.hold?.kind || ask.reason_kind || '').trim().toLowerCase()
-  const interaction = str(ask.interaction || '').trim().toLowerCase()
-  const isHandsOn =
-    HANDSON_ASK_KINDS.has(askKind) ||
-    HANDSON_HOLD_KINDS.has(holdKind) ||
-    HANDSON_HOLD_KINDS.has(askKind) ||
-    interaction === 'physical' ||
-    interaction === 'credential'
-  const category = isHandsOn ? 'handson' : 'decisions'
-
-  const archetypeLabel = isHandsOn
-    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked'
-        ? 'Auth / Credential'
-        : holdKind === 'capability_tcc' || askKind === 'capability_tcc'
-          ? 'System Permission'
-          : 'Hands-On Step')
-    : askKind === 'pr_approval'
-      ? 'PR Approval'
-      : cardId && !askId
-        ? 'Card Hold'
-        : str(ask.type_label).trim() || 'Decision'
-
-  const lane = str(ask.lane || ask.repo || ask.board || ask.aliases?.[0]?.board || 'default').trim() || 'default'
-  const origin = cardId
-    ? `${lane} · ${cardId}`
-    : str(ask.session_title).trim() || sessionId || lane
-
-  const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
-  const impact = unblocksCount > 0
-    ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}`
-    : askKind === 'pr_approval'
-      ? 'Ready to merge'
-      : 'Waiting on you'
-
-  const title = cleanAskText(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision'))
-  const question = cleanAskText(ask.question || '')
   const peekMessages = Array.isArray(ask.peek_messages) ? ask.peek_messages : []
-  const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
-  const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
-  const choices = rawChoices
-    .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
-    .map(c => {
-      const id = str(c.id || c.choice_id).trim()
-      return {
-        id,
-        choice_id: id,
-        label: str(c.label || c.name || c.title || id).trim() || id,
-        consequence: str(c.consequence || c.description || '').trim(),
-        action: str(c.action || c.choice_action || '').trim(),
-        effect: str(c.effect || '').trim(),
-        recommended: Boolean(c.recommended || (recChoiceId && id === recChoiceId))
-      }
-    })
-
-  const rawWhyHuman = cleanAskText(ask.why_human || '')
-  const rawRecWhy = cleanAskText(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason || '')
-  const whyHumanSplit = splitTriedFromWhy(rawWhyHuman)
-  const recWhySplit = splitTriedFromWhy(rawRecWhy)
-  const situationRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
-  const situationSplit = splitTriedFromWhy(situationRaw)
-  const situation = situationSplit.rest || situationRaw
-
-  const explicitTried = cleanAskText(ask.tried || '')
-  const triedCandidate =
-    (!isBoilerplateAskText(explicitTried, title) ? explicitTried : '') ||
-    recWhySplit.tried ||
-    whyHumanSplit.tried ||
-    situationSplit.tried ||
-    summarizePeekAssistant(peekMessages)
-  const tried = !isBoilerplateAskText(triedCandidate, title) ? triedCandidate : ''
-
-  const concreteWhyCandidate =
-    (!isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : '') ||
-    (!isBoilerplateAskText(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
-    (!isBoilerplateAskText(whyHumanSplit.rest, title) ? whyHumanSplit.rest : '') ||
-    (!isBoilerplateAskText(question, title) ? firstLine(question) : '') ||
-    (!isBoilerplateAskText(situation, title) ? firstLine(situation) : '') ||
-    (tried ? firstLine(tried) : '')
-
-  const pickedChoice = choices.find(c => c.recommended) || choices[0] || null
-  let recommended
-  if (pickedChoice) {
-    const recOnlyReason = !isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : ''
-    const fallbackRec = {
-      id: pickedChoice.id,
-      choice_id: pickedChoice.id,
-      action: pickedChoice.action,
-      label: pickedChoice.label,
-      why: recOnlyReason || str(pickedChoice.consequence || '').trim() || concreteWhyCandidate || 'Recommended option to unblock waiting work.'
-    }
-    recommended = ensureRecommended(ask.recommendation, fallbackRec)
-    if (isBoilerplateAskText(recommended.why, title)) {
-      recommended = { ...recommended, why: fallbackRec.why }
-    }
-  } else if (isHandsOn) {
-    const rawLabel = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
-    const conciseLabel =
-      rawLabel && rawLabel.toLowerCase() !== title.toLowerCase() && rawLabel.length <= 64
-        ? rawLabel
-        : 'Mark step done & unblock'
-    recommended = {
-      id: str(ask.recommendation?.choice_id || ask.recommendation?.id || 'release').trim() || 'release',
-      choice_id: str(ask.recommendation?.choice_id || '').trim() || null,
-      action: 'release',
-      label: conciseLabel,
-      why: concreteWhyCandidate || 'Complete this hands-on step so the worker can resume.'
-    }
-  } else {
-    const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
-    const upCid = str(upRec.choice_id || '').trim() || null
-    const upLabel = cleanAskText(upRec.label || '')
-    const hasCustomLabel = Boolean(upCid || (upLabel && upLabel.toLowerCase() !== title.toLowerCase() && upLabel.length <= 64))
-    recommended = hasCustomLabel
-      ? {
-          id: str(upCid || upRec.id || 'approve').trim() || 'approve',
-          choice_id: upCid,
-          action: str(upRec.action || 'answer').trim() || 'answer',
-          label: upLabel || 'Approve & unblock',
-          why: concreteWhyCandidate || 'Unblocks the waiting worker so execution can resume.'
-        }
-      : {
-          id: 'open_nuance',
-          choice_id: null,
-          action: 'open_nuance',
-          label: 'Reply with guidance',
-          why: concreteWhyCandidate || 'Needs your short direction or override to unblock waiting work.'
-        }
-  }
-
-  const ifSkipped = cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
-  const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
-  const stepInstructions = str(ask.instructions || ask.context?.instructions || ask.action || '').trim()
   const workerSessionId = str(ask.worker_session_id || '').trim() || null
   const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
   const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
   const createdAt = toUnixSec(ask.created_at ?? ask.updated_at)
   const dedupe = askDedupeKey(ask) || `${gw}:${sessionId}`
+
+  // Prefer canonical server normalization from `plugins/inbox/dashboard/plugin_api.py`, with compact fallback for raw asks in tests.
+  if (ask.attention_normalized) {
+    const rec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
+    return {
+      uid: `ask:${dedupe}`,
+      kind: 'ask',
+      category: ask.category === 'handson' ? 'handson' : 'decisions',
+      archetypeLabel: str(ask.archetype_label || 'Decision'),
+      gateway: gw,
+      profile,
+      session_id: sessionId,
+      ask_id: askId,
+      card_id: cardId,
+      requestId,
+      ask_kind: askKind,
+      hold_kind: holdKind,
+      title: str(ask.title || (cardId ? `Card ${cardId}` : 'Needs your decision')),
+      question: str(ask.question || ''),
+      origin: str(ask.origin || cardId || sessionId || 'default'),
+      impact: str(ask.impact || 'Waiting on you'),
+      unblocksCount: Number(ask.unblocks_count) || 0,
+      choices: Array.isArray(ask.choices) ? ask.choices : [],
+      recommended: {
+        id: str(rec.id || rec.choice_id || 'approve'),
+        choice_id: rec.choice_id !== undefined ? rec.choice_id : str(rec.id || 'approve'),
+        ...(rec.action ? { action: str(rec.action) } : {}),
+        label: str(rec.label || 'Accept recommended'),
+        why: str(rec.why || 'Recommended action proposed by Hermes.')
+      },
+      isExtensionRecommended: Boolean(ask.is_extension_recommended),
+      whatChanges: str(ask.what_changes || ''),
+      whyExtendOverAlternatives: str(ask.why_extend_over_alternatives || ''),
+      command: str(ask.command || ''),
+      stepInstructions: str(ask.step_instructions || ''),
+      stepList: Array.isArray(ask.step_list) ? ask.step_list : [],
+      actionQuestion: str(ask.action_question || ''),
+      situation: str(ask.situation || ''),
+      tried: str(ask.tried || ''),
+      ifSkipped: str(ask.if_skipped || 'Card remains parked waiting on your input.'),
+      evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
+      workerSessionId,
+      peekSessionId,
+      peekMessages,
+      latestAssistantText: str(ask.latest_assistant_text || ''),
+      drafting: false,
+      unread: ask.unread !== false,
+      urgent: true,
+      updated_at: updatedAt,
+      created_at: createdAt,
+      raw: ask
+    }
+  }
+
+  const interaction = str(ask.interaction || '').trim().toLowerCase()
+  const isHandsOn = HANDSON_ASK_KINDS.has(askKind) || HANDSON_HOLD_KINDS.has(holdKind) || HANDSON_HOLD_KINDS.has(askKind) || interaction === 'physical' || interaction === 'credential'
+  const category = isHandsOn ? 'handson' : 'decisions'
+  const archetypeLabel = isHandsOn
+    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked' ? 'Auth / Credential' : holdKind === 'capability_tcc' || askKind === 'capability_tcc' ? 'System Permission' : 'Hands-On Step')
+    : askKind === 'pr_approval' ? 'PR Approval' : cardId && !askId ? 'Card Hold' : str(ask.type_label).trim() || 'Decision'
+  const lane = str(ask.lane || ask.repo || ask.board || ask.aliases?.[0]?.board || 'default').trim() || 'default'
+  const origin = cardId ? `${lane} · ${cardId}` : str(ask.session_title).trim() || sessionId || lane
+  const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
+  const impact = unblocksCount > 0 ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}` : askKind === 'pr_approval' ? 'Ready to merge' : 'Waiting on you'
+  const title = cleanAskText(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision'))
+  const question = cleanAskText(ask.question || '')
+  const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
+  const explicitRecChoiceId = str(ask.recommended_choice_id || '').trim()
+  const upRecChoiceId = str(ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
+  const hasExplicitChoiceFlag = rawChoices.some(c => c && typeof c === 'object' && c.recommended === true)
+  const rawWhatChanges = cleanAskText(ask.what_changes || ask.context?.what_changes || ask.recommendation?.what_changes || '')
+  const whatChanges = !isBoilerplateAsk(rawWhatChanges, title) ? rawWhatChanges : ''
+  const rawWhyExtend = cleanAskText(ask.why_extend_over_alternatives || ask.context?.why_extend_over_alternatives || ask.recommendation?.why_extend_over_alternatives || '')
+  const whyExtendOverAlternatives = !isBoilerplateAsk(rawWhyExtend, title) ? rawWhyExtend : ''
+  const whyS = splitTried(ask.why_human), recS = splitTried(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason)
+  const recOnlyReason = !isBoilerplateAsk(recS.rest, title) ? recS.rest : ''
+  const hasJustificationForExtend = Boolean(whatChanges || whyExtendOverAlternatives || recOnlyReason || explicitRecChoiceId || hasExplicitChoiceFlag)
+  const effectiveRecChoiceId = (() => {
+    if (explicitRecChoiceId) return explicitRecChoiceId
+    if (hasExplicitChoiceFlag || !upRecChoiceId) return ''
+    const upMatch = rawChoices.find(c => c && str(c.id || c.choice_id).trim() === upRecChoiceId)
+    if (upMatch && isExtensionChoiceItem(upMatch) && !hasJustificationForExtend) {
+      const rel = rawChoices.find(c => ['release', 'release_guidance'].includes(str(c?.id || c?.choice_id).trim().toLowerCase()) || str(c?.action || c?.choice_action).trim().toLowerCase() === 'release')
+      if (rel) return str(rel.id || rel.choice_id).trim()
+    }
+    return upRecChoiceId
+  })()
+
+  const choices = rawChoices
+    .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
+    .map(c => {
+      const id = str(c.id || c.choice_id).trim()
+      const label = str(c.label || c.name || c.title || id).trim() || id
+      const action = str(c.action || c.choice_action || '').trim()
+      const expCons = cleanAskText(c.consequence || c.description || c.explain || c.detail || '')
+      const consequence = expCons || defaultChoiceConsequence(id, label, action)
+      const rawReason = cleanAskText(c.reason || '')
+      return {
+        id,
+        choice_id: id,
+        label,
+        consequence,
+        hasExplicitConsequence: Boolean(expCons),
+        cost_estimate: str(c.cost_estimate || '').trim(),
+        reason: rawReason && rawReason.toLowerCase() !== consequence.toLowerCase() ? rawReason : '',
+        action,
+        effect: str(c.effect || '').trim(),
+        recommended: Boolean(c.recommended || (effectiveRecChoiceId && id === effectiveRecChoiceId))
+      }
+    })
+
+  const sitRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
+  const sitS = splitTried(sitRaw)
+  let situation = sitS.rest || sitRaw, extractedRunsTried = ''
+  const expTried = cleanAskText(ask.tried || '')
+  if (!expTried && situation.includes('\n')) {
+    const sitLines = situation.split('\n').map(l => l.trim()).filter(Boolean)
+    const runLines = sitLines.filter(l => /^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
+    const otherLines = sitLines.filter(l => !/^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
+    if (runLines.length > 0 && otherLines.length > 0) {
+      extractedRunsTried = runLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
+      situation = otherLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
+    }
+  }
+  const peekTried = (() => {
+    for (let i = peekMessages.length - 1; i >= 0; i--) {
+      const m = peekMessages[i]
+      if (!m || str(m.role).toLowerCase() !== 'assistant') continue
+      const txt = cleanAskText(m.content ?? m.text ?? '')
+      if (!txt || txt.startsWith('[tool_calls]')) continue
+      const p = txt.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || txt
+      return p.length > 260 ? `${p.slice(0, 257).trimEnd()}…` : p
+    }
+    return ''
+  })()
+  const triedCand = (!isBoilerplateAsk(expTried, title) ? expTried : '') || extractedRunsTried || recS.tried || whyS.tried || sitS.tried || peekTried
+  const tried = !isBoilerplateAsk(triedCand, title) ? triedCand : ''
+  const knownBriefLines = new Set([...situation.split('\n'), ...tried.split('\n')].map(normalizeCompareLine).filter(Boolean))
+  const dedupedQuestion = question
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => {
+      const norm = l ? normalizeCompareLine(l) : ''
+      if (!norm || knownBriefLines.has(norm)) return false
+      for (const known of knownBriefLines) if (known.length >= 24 && (known.includes(norm) || norm.includes(known))) return false
+      return true
+    })
+    .join('\n')
+    .trim()
+
+  const whyCand =
+    whyExtendOverAlternatives ||
+    recOnlyReason ||
+    (!isBoilerplateAsk(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
+    (!isBoilerplateAsk(whyS.rest, title) ? whyS.rest : '') ||
+    (!isBoilerplateAsk(dedupedQuestion, title) && !GENERIC_CB_PROMPT_RE.test(dedupedQuestion) ? firstLine(dedupedQuestion) : '') ||
+    (!isBoilerplateAsk(situation, title) ? firstLine(situation) : '') ||
+    (tried ? firstLine(tried) : '')
+
+  let pickedChoice = choices.find(c => c.recommended) || null
+  if (!pickedChoice && choices.length > 0) {
+    pickedChoice = (isExtensionChoiceItem(choices[0]) && !hasJustificationForExtend)
+      ? (choices.find(c => ['release', 'release_guidance'].includes(c.id.toLowerCase()) || c.action.toLowerCase() === 'release') || choices[0])
+      : choices[0]
+  }
+  let recommended
+  if (pickedChoice) {
+    const pickedIsExt = isExtensionChoiceItem(pickedChoice)
+    const fbWhy = pickedIsExt
+      ? (whyExtendOverAlternatives || recOnlyReason || (!hasJustificationForExtend ? 'No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting.' : str(pickedChoice.consequence).trim() || whyCand))
+      : ((!hasJustificationForExtend && choices.some(isExtensionChoiceItem) && !recOnlyReason) ? 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.' : (recOnlyReason || str(pickedChoice.consequence).trim() || whyCand || 'Recommended option to unblock waiting work.'))
+    const fb = { id: pickedChoice.id, choice_id: pickedChoice.id, action: pickedChoice.action, label: pickedChoice.label, why: fbWhy }
+    const useUp = ask.recommendation && typeof ask.recommendation === 'object' && (!effectiveRecChoiceId || str(ask.recommendation.choice_id || ask.recommendation.id || '').trim() === pickedChoice.id)
+    recommended = ensureRecommended(useUp ? ask.recommendation : null, fb)
+    if (isBoilerplateAsk(recommended.why, title)) recommended = { ...recommended, why: fb.why }
+    if (pickedIsExt && whyExtendOverAlternatives) recommended = { ...recommended, why: whyExtendOverAlternatives }
+  } else if (isHandsOn) {
+    const rl = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
+    recommended = {
+      id: str(ask.recommendation?.choice_id || ask.recommendation?.id || 'release').trim() || 'release',
+      choice_id: str(ask.recommendation?.choice_id || '').trim() || null,
+      action: 'release',
+      label: rl && rl.toLowerCase() !== title.toLowerCase() && rl.length <= 64 ? rl : 'Mark step done & unblock',
+      why: whyCand || 'Complete this hands-on step so the worker can resume.'
+    }
+  } else {
+    const up = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
+    const upCid = str(up.choice_id || '').trim() || null, upLbl = cleanAskText(up.label || '')
+    recommended = (upCid || (upLbl && upLbl.toLowerCase() !== title.toLowerCase() && upLbl.length <= 64))
+      ? { id: str(upCid || up.id || 'approve').trim() || 'approve', choice_id: upCid, action: str(up.action || 'answer').trim() || 'answer', label: upLbl || 'Approve & unblock', why: whyCand || 'Unblocks the waiting worker so execution can resume.' }
+      : { id: 'open_nuance', choice_id: null, action: 'open_nuance', label: 'Reply with guidance', why: whyCand || 'Needs your short direction or override to unblock waiting work.' }
+  }
+
+  const rawSteps = [ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(a => Array.isArray(a) && a.length > 0) || []
+  const expSteps = rawSteps.map(s => cleanAskText(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
+  const expInstr = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
+  const isGenericCbPrompt = choices.length >= 2 && GENERIC_CB_PROMPT_RE.test(dedupedQuestion)
+  const qDistinct = Boolean(dedupedQuestion && !isGenericCbPrompt && !isBoilerplateAsk(dedupedQuestion, title) && dedupedQuestion.toLowerCase() !== title.toLowerCase() && dedupedQuestion.toLowerCase() !== situation.toLowerCase() && !situation.toLowerCase().includes(dedupedQuestion.toLowerCase()))
+  const stepInstructions = expInstr || (expSteps.length ? expSteps.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') || (isHandsOn && dedupedQuestion ? dedupedQuestion : '')
+  const actionQuestion = !stepInstructions && qDistinct ? dedupedQuestion : ''
+  const isExtensionRecommended = Boolean(pickedChoice && isExtensionChoiceItem(pickedChoice) && str(recommended?.choice_id || recommended?.id || '').trim() === pickedChoice.id)
+  const numLines = !expSteps.length && (stepInstructions || actionQuestion) ? (stepInstructions || actionQuestion).split(/\r?\n/).map(l => l.trim()).filter(Boolean) : []
+  const stepList = expSteps.length ? expSteps : (numLines.length >= 2 && numLines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l)) ? numLines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean) : [])
 
   return {
     uid: `ask:${dedupe}`,
@@ -866,11 +1034,16 @@ function normalizeAskEntry(ask) {
     unblocksCount,
     choices,
     recommended,
-    command,
+    isExtensionRecommended,
+    whatChanges,
+    whyExtendOverAlternatives,
+    command: str(ask.command || ask.step_command || ask.context?.command || '').trim(),
     stepInstructions,
+    stepList,
+    actionQuestion,
     situation,
     tried,
-    ifSkipped,
+    ifSkipped: cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.'),
     evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
     workerSessionId,
     peekSessionId,
@@ -892,9 +1065,10 @@ function normalizeSocialSessionEntry(s) {
   const drafting = !!s.drafting
   const archetypeLabel = drafting ? 'Tweet Session · Drafting…' : 'Tweet Session'
   const recommended = ensureRecommended(s.recommended, {
-    id: 'riff',
-    choice_id: 'riff',
-    label: 'Review & steer draft inline',
+    id: 'discuss',
+    choice_id: 'discuss',
+    action: 'open_discuss',
+    label: 'Discuss & steer draft inline',
     why: 'Active social drafting session in your pr workspace.'
   })
   const origin = str(s.origin || (s.handle ? `pr · ${s.handle}` : '') || s.project || 'pr').trim()
@@ -990,51 +1164,9 @@ export function categoryCounts(attention) {
   return counts
 }
 
-// ── hub-sync replica (offline gateways) ─────────────────────────────────────
-
-const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
-const HUB_ACTION_KINDS = new Set(['resolve', 'task']) // prompt/accept need the chat on its own gateway
-
-function storedHubNames() {
-  try {
-    return JSON.parse((typeof localStorage !== 'undefined' && localStorage.getItem(HUB_NAMES_KEY)) || '{}') || {}
-  } catch {
-    return {}
-  }
-}
-
-export function isPending(item) {
-  return Array.isArray(item && item.pending) && item.pending.some(p => p && (p.state === 'local' || p.state === 'queued'))
-}
-
-export function syncedAgo(sec, nowMs = Date.now()) {
-  const a = ago(sec, nowMs)
-  return !a ? 'never synced' : a === 'now' ? 'synced just now' : `synced ${a} ago`
-}
-
-/** Replica rows -> inbox items. `liveNames`: hub names of gateways answered live
- *  (their own list is primary); `connFor(name)`: registry connection id or null. */
-export function hubInboxItems(rows, liveNames, connFor) {
-  const out = []
-  for (const r of Array.isArray(rows) ? rows : []) {
-    if (!r || r.local || !r.session_id || !r.gateway || liveNames.has(r.gateway)) continue
-    if (r.state !== 'open' && r.state !== 'queuing') continue
-    out.push({
-      ...r,
-      gateway: connFor(r.gateway) || `hub:${r.gateway}`,
-      profile: r.profile || 'default',
-      unread: false,
-      actions: (Array.isArray(r.actions) ? r.actions : []).filter(a => a && a.id && HUB_ACTION_KINDS.has(a.kind)),
-      hub: { gateway: r.gateway, key: r.key, version: r.version ?? null, synced_at: r.synced_at ?? null }
-    })
-  }
-  return out
-}
-
-/** Sidebar row meta: replica cards show their sync age (or pending). */
+/** Sidebar row meta. */
 export function rowMeta(item, nowMs = Date.now()) {
-  if (item && item.hub) return isPending(item) ? 'pending' : `${item.hub.gateway} · ${syncedAgo(item.hub.synced_at, nowMs)}`
-  return [ago(item.updated_at, nowMs), posterShort(item.poster)].filter(Boolean).join(' · ')
+  return [ago(item && item.updated_at, nowMs), posterShort(item && item.poster)].filter(Boolean).join(' · ')
 }
 
 // ── store ───────────────────────────────────────────────────────────────────
@@ -1064,6 +1196,63 @@ function hookAtom(a, afterSet) {
   return a
 }
 
+// ── Per-card vetting metadata helper ────────────────────────────────────────
+
+function finiteNum(v) {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+export function extractCardVettingInfo(entry, cachedRuns = null) {
+  const raw = entry?.raw && typeof entry.raw === 'object' ? entry.raw : {}
+  const ctx = raw.context && typeof raw.context === 'object' ? raw.context : {}
+  const vet = raw.vetting && typeof raw.vetting === 'object' ? raw.vetting : {}
+  const runs = Array.isArray(cachedRuns) ? cachedRuns : (Array.isArray(vet.runs) ? vet.runs : [])
+  const latestRun = runs[0] || null
+
+  const passes = finiteNum(
+    ctx.vetting_passes ?? vet.vetting_passes ?? raw.vetting_passes ??
+    ctx.pass_count ?? latestRun?.pass_number ?? latestRun?.vetting_passes
+  ) ?? (runs.length || 0)
+
+  const vettedBy = str(
+    ctx.vetted_by ?? vet.vetted_by ?? raw.vetted_by ?? latestRun?.vetted_by ?? ''
+  ).trim()
+
+  const escalationCategory = str(
+    ctx.escalation_category ?? vet.escalation_category ?? raw.escalation_category ?? latestRun?.escalation_category ?? ''
+  ).trim()
+
+  const whyNotDecided = str(
+    ctx.why_agent_could_not_decide ?? vet.why_agent_could_not_decide ?? raw.why_agent_could_not_decide ??
+    ctx.vetter_rationale ?? vet.rationale ?? latestRun?.rationale ?? latestRun?.why_agent_could_not_decide ?? ''
+  ).trim()
+
+  if (!passes && !vettedBy && !escalationCategory && !whyNotDecided) return null
+  return { passes, vettedBy, escalationCategory, whyNotDecided, runs }
+}
+
+export function discussTargetKey(entry) {
+  if (!entry || typeof entry !== 'object') return ''
+  if (entry.kind === 'ask') {
+    const cid = str(entry.card_id).trim()
+    if (cid) return `card:${cid}`
+    const aid = str(entry.ask_id || entry.requestId || entry.session_id).trim()
+    return aid ? `ask:${aid}` : ''
+  }
+  const sid = str(entry.session_id).trim()
+  if (!sid) return ''
+  if (entry.kind === 'social_session') return `social:${sid}`
+  return `inbox:${sid}`
+}
+
+export function discussScopeKey(entry) {
+  const tkey = discussTargetKey(entry)
+  if (!tkey) return ''
+  return `${str(entry.gateway || LOCAL)}:${str(entry.profile || 'default')}:${tkey}`
+}
+
 export function createStore(ctx) {
   const $items = atom([])
   const $asks = atom([])
@@ -1081,15 +1270,29 @@ export function createStore(ctx) {
   const $asksHealthy = atom({})
   const $undoQueue = atom([])
 
+  // Per-card inline discussion state
+  const $discussionsByGw = atom({}) // { [gateway]: { [targetKey]: sessionId } }
+  const $discussOpen = atom({}) // { [uid]: boolean }
+  const $discussThreads = atom({}) // { [scopeKey]: { sessionId, runtimeId, loaded, loading, running, streamingText, activeTool, error, messages } }
+  const $discussDrafts = atom({}) // { [uid]: string }
+  const $resolvedInDiscuss = atom({}) // { [uid]: entry }
+
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
   const $editing = atom(null)
   const $selected = atom({})
   const $cards = atom({})
 
+  // Per-card vetting badge cache
+  const $cardVettingCache = atom({})
+  const $cardVettingExpanded = atom({})
+
   const hiddenUndoUids = new Set()
+  const manualDismissUids = new Set()
   const undoTimers = new Map()
   const verifyTimers = new Map()
+  const discussPollTimers = new Map()
+  const sessionToDiscussScope = new Map() // sessionId or runtimeId -> { scopeKey, entry }
   const retainHolders = new Map()
   const localRiffs = new Map() // session_id -> { drafting, riff_count, last_riff_prompt, baseUpdatedAt }
 
@@ -1113,13 +1316,45 @@ export function createStore(ctx) {
     }
   }
 
+  let prevAttentionByUid = new Map()
+
   const syncAttention = () => {
     const items = ($items.get() || []).map(applyLocalRiff)
     const asks = $asks.get() || []
     const socialSessions = ($socialSessions.get() || []).map(applyLocalRiff)
-    const all = buildAttentionItems({ items, asks, socialSessions }).filter(e => !hiddenUndoUids.has(e.uid))
-    $attention.set(all)
+    const liveAll = buildAttentionItems({ items, asks, socialSessions }).filter(e => !hiddenUndoUids.has(e.uid))
+    const liveUids = new Set(liveAll.map(e => e.uid))
     const curSel = $selectedUid.get()
+
+    // Keep an active inline-discussed card pinned in place if the agent resolved it mid-conversation,
+    // until the user navigates to another item.
+    const curPinned = { ...($resolvedInDiscuss.get() || {}) }
+    let pinnedChanged = false
+    for (const uid of Object.keys(curPinned)) {
+      if (liveUids.has(uid) || uid !== curSel || manualDismissUids.has(uid)) {
+        delete curPinned[uid]
+        pinnedChanged = true
+      }
+    }
+    if (curSel && !liveUids.has(curSel) && !manualDismissUids.has(curSel) && !hiddenUndoUids.has(curSel) && !curPinned[curSel]) {
+      const prevEntry = prevAttentionByUid.get(curSel)
+      if (prevEntry) {
+        const sk = discussScopeKey(prevEntry)
+        const thread = sk ? $discussThreads.get()?.[sk] : null
+        const gwOk = prevEntry.kind !== 'ask' || $asksHealthy.get()?.[prevEntry.gateway || routedGateway()] === true
+        if (gwOk && thread && (thread.running || (Array.isArray(thread.messages) && thread.messages.length > 0))) {
+          curPinned[curSel] = { ...prevEntry, resolvedByAgent: true, impact: '✓ Resolved' }
+          pinnedChanged = true
+        }
+      }
+    }
+    if (pinnedChanged) $resolvedInDiscuss.set(curPinned)
+
+    const all = curSel && curPinned[curSel] && !liveUids.has(curSel)
+      ? [curPinned[curSel], ...liveAll]
+      : liveAll
+    prevAttentionByUid = new Map(liveAll.map(e => [e.uid, e]))
+    $attention.set(all)
     if (all.length && (!curSel || !all.some(e => e.uid === curSel))) {
       $selectedUid.set(all[0].uid)
     } else if (!all.length && curSel) {
@@ -1130,6 +1365,17 @@ export function createStore(ctx) {
   hookAtom($items, syncAttention)
   hookAtom($asks, syncAttention)
   hookAtom($socialSessions, syncAttention)
+  hookAtom($selectedUid, () => {
+    const curSel = $selectedUid.get()
+    const curPinned = $resolvedInDiscuss.get() || {}
+    const stale = Object.keys(curPinned).filter(uid => uid !== curSel)
+    if (stale.length) {
+      const next = { ...curPinned }
+      for (const uid of stale) delete next[uid]
+      $resolvedInDiscuss.set(next)
+      syncAttention()
+    }
+  })
 
   const advanceSelectionFrom = uid => {
     const cur = $attention.get()
@@ -1153,37 +1399,6 @@ export function createStore(ctx) {
     feeds.get(feed).add(gateway)
   }
 
-  const hubRest = (path, opts = {}) => {
-    if (ctx.hubRest) return ctx.hubRest(path, opts)
-    const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-    if (!api) return Promise.reject(new Error('Hermes desktop bridge unavailable'))
-    return api({ path: `/api/plugins/hub-sync${path}`, timeoutMs: 6000, ...opts })
-  }
-  const safeHub = path => Promise.resolve().then(() => hubRest(path)).catch(() => null)
-  const hubName = cid => (ctx.hubGatewayName ? ctx.hubGatewayName(cid) : storedHubNames()[cid]) || ''
-  const connForHub = name => {
-    const ids = new Set((host.state.gateways?.get?.() ?? []).map(g => g.id))
-    ids.add(routedGateway())
-    for (const id of ids) if (hubName(id) === name) return id
-    return null
-  }
-
-  const hubSend = async (item, action, args) => {
-    $busy.set(item.session_id)
-    try {
-      const body = { gateway: item.hub.gateway, coll: 'inbox', key: item.hub.key, action, ...(args ? { args } : {}), base_version: item.hub.version }
-      const r = await hubRest('/request', { method: 'POST', body })
-      const mark = { id: str(r && r.id), action, state: str(r && r.state) || 'local' }
-      $items.set($items.get().map(i => (i.hub && i.hub.key === item.hub.key && i.hub.gateway === item.hub.gateway ? { ...i, pending: [...(i.pending || []), mark] } : i)))
-      return true
-    } catch (e) {
-      host.notifyError?.(e, `Could not queue the change for ${item.hub.gateway}`)
-      return false
-    } finally {
-      $busy.set('')
-    }
-  }
-
   const restWithTimeout = (promise, ms = 8500) =>
     new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Inbox request timed out after ${ms}ms`)), ms)
@@ -1200,7 +1415,7 @@ export function createStore(ctx) {
     const curHealth = $asksHealthy.get()
     return {
       gateway,
-      items: cur.filter(i => !i.hub && i.gateway === gateway),
+      items: cur.filter(i => i.gateway === gateway),
       asks: curAsks.filter(x => x.gateway === gateway),
       asks_ok: !!curHealth[gateway],
       social_sessions: curSocial.filter(s => s.gateway === gateway),
@@ -1256,6 +1471,7 @@ export function createStore(ctx) {
               asks: Array.isArray(r && r.asks) ? r.asks : [],
               asks_ok: !!(r && r.asks_ok !== false),
               social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
+              discussions: r && typeof r.discussions === 'object' && r.discussions ? r.discussions : null,
               failed: false
             }
             if ((shownGen.get(gateway) || 0) <= pass) {
@@ -1272,7 +1488,7 @@ export function createStore(ctx) {
           })
       )
     )
-      .then(async answers => {
+      .then(answers => {
         const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
           if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway)
@@ -1280,20 +1496,20 @@ export function createStore(ctx) {
           return a
         })
         const nextHealth = { ...curHealth }
-        for (const a of answers) nextHealth[a.gateway] = !a.failed && a.asks_ok !== false
-        $asksHealthy.set(nextHealth)
-        const live = mergeItems(answers)
-        const hub = await safeHub('/inbox')
-        let extra = []
-        if (hub && hub.available !== false && Array.isArray(hub.items)) {
-          const liveNames = new Set(answers.filter(a => !a.failed).map(a => hubName(a.gateway)).filter(Boolean))
-          if (hub.gateway) liveNames.add(hub.gateway)
-          const seen = new Set(live.map(i => `${hubName(i.gateway) || i.gateway}:${i.session_id}`))
-          extra = hubInboxItems(hub.items, liveNames, connForHub).filter(i => !seen.has(`${i.hub.gateway}:${i.session_id}`))
+        const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
+        let discChanged = false
+        for (const a of answers) {
+          nextHealth[a.gateway] = !a.failed && a.asks_ok !== false
+          if (!a.failed && a.discussions) {
+            nextDiscByGw[a.gateway] = a.discussions
+            discChanged = true
+          }
         }
+        if (discChanged) $discussionsByGw.set(nextDiscByGw)
+        $asksHealthy.set(nextHealth)
         $asks.set(mergeAsks(answers))
         $socialSessions.set(mergeSocialSessions(answers))
-        $items.set(extra.length ? [...live, ...extra] : live)
+        $items.set(mergeItems(answers))
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .finally(() => {
@@ -1320,10 +1536,7 @@ export function createStore(ctx) {
         noteFeed(gateway, r.feed)
         if ((shownGen.get(gateway) || 0) > mine) return
         shownGen.set(gateway, mine)
-        const name = hubName(gateway)
-        const cur = $items.get()
-        const others = cur.filter(i => !i.hub && i.gateway !== gateway)
-        const hubRows = cur.filter(i => i.hub && !(name && i.hub.gateway === name) && i.gateway !== gateway)
+        const others = $items.get().filter(i => i.gateway !== gateway)
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
 
         const otherAsks = $asks.get().filter(a => a.gateway !== gateway)
@@ -1336,10 +1549,13 @@ export function createStore(ctx) {
           { gateway, profile: r.profile, social_sessions: Array.isArray(r.social_sessions) ? r.social_sessions : [] },
           ...otherSocial.map(s => ({ gateway: s.gateway, profile: s.profile, social_sessions: [s] }))
         ])
+        if (r.discussions && typeof r.discussions === 'object') {
+          $discussionsByGw.set({ ...($discussionsByGw.get() || {}), [gateway]: r.discussions })
+        }
         $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
         $asks.set(nextAsks)
         $socialSessions.set(nextSocial)
-        $items.set(hubRows.length ? [...live, ...hubRows] : live)
+        $items.set(live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .catch(() => refresh())
@@ -1377,7 +1593,7 @@ export function createStore(ctx) {
 
   const polledRead = new Set()
   const markRead = (item, { poll = false } = {}) => {
-    if (!item || !item.unread || item.hub) return
+    if (!item || !item.unread) return
     const key = `${item.gateway}:${item.profile || 'default'}:${item.session_id}:${item.updated_at ?? ''}`
     if (poll && polledRead.has(key)) return
     polledRead.add(key)
@@ -1389,10 +1605,6 @@ export function createStore(ctx) {
   }
 
   const open = item => {
-    if (item.hub && str(item.gateway).startsWith('hub:')) {
-      host.notify?.({ kind: 'info', message: `${item.hub.gateway} is not registered on this Desktop; acting on it through hub-sync.` })
-      return
-    }
     const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
     markRead(item)
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
@@ -1538,7 +1750,6 @@ export function createStore(ctx) {
   // Run one of the item's card-type actions. Returns false when cancelled.
   const act = async (item, action, input) => {
     if (action && action.kind === 'junk') {
-      if (item && item.hub) return hubSend(item, 'junk')
       $busy.set(item.session_id)
       $items.set($items.get().filter(i => i !== item))
       try {
@@ -1552,13 +1763,6 @@ export function createStore(ctx) {
         void refresh()
       }
     }
-    if (item && item.hub) {
-      if (!action || action.kind === 'archive') return hubSend(item, 'archive')
-      if (!HUB_ACTION_KINDS.has(action.kind)) return false
-      if (action.confirm && !confirmFn(str(action.confirm))) return false
-      return hubSend(item, 'act', input == null ? { action: action.id } : { action: action.id, input: str(input) })
-    }
-    if (action && action.kind === 'accept') return accept(item).then(() => true)
     const next = nextItemAfter($items.get(), item)
     const wasFocused = host.state.focusedStoredSessionId?.get?.() === item.session_id
     if (!action || action.kind === 'archive') {
@@ -1620,13 +1824,18 @@ export function createStore(ctx) {
   const decideAsk = async (entry, choice = null) => {
     if (!entry) return false
     const c = choice || entry.recommended || {}
-    if (c.action === 'open_nuance' && c.answerText == null && c.answer_text == null) {
-      openInlineInput(entry, 'nuance')
+    if ((c.action === 'open_nuance' || c.action === 'open_discuss') && c.answerText == null && c.answer_text == null) {
+      openDiscuss(entry)
       return true
     }
-    const choiceId = str(c.choice_id || (c.id === 'open_nuance' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
-    const rawAction = str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
-    const mappedAction = rawAction === 'open_nuance' ? 'answer' : rawAction
+    const explicitNuance = Boolean(c.isNuance)
+    const choiceId = explicitNuance
+      ? 'answer'
+      : str(c.choice_id || (c.id === 'open_nuance' || c.id === 'open_discuss' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
+    const rawAction = explicitNuance
+      ? 'answer'
+      : str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
+    const mappedAction = rawAction === 'open_nuance' || rawAction === 'open_discuss' ? 'answer' : rawAction
     const choiceAction = VALID_CHOICE_ACTIONS.has(mappedAction) ? mappedAction : undefined
     const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
     const session = str(entry.session_id || (entry.card_id ? `card:${entry.card_id}` : 'inbox'))
@@ -1747,19 +1956,14 @@ export function createStore(ctx) {
     return true
   }
 
-  /** Inline Riff with Hermes: keeps item right inside Attention Inbox marked `drafting: true`! */
+  /** Programmatic in-place draft revision (used by `discuss-dispatch --action __riff__`): keeps item inside Attention Inbox marked `drafting: true`. */
   const riffItem = async (entry, text) => {
     const trimmed = str(text).trim()
     if (!entry || !trimmed) return false
     const sid = entry.session_id
     if (!sid) return false
 
-    const curDraft = $nuanceDraft.get()
-    const savedDraft = curDraft && curDraft.uid === entry.uid
-      ? curDraft
-      : { uid: entry.uid, mode: entry.category === 'tweets' ? 'riff' : 'nuance', value: trimmed }
     $busy.set(sid)
-    if (curDraft && curDraft.uid === entry.uid) $nuanceDraft.set(null)
 
     const raw = entry.raw || { session_id: sid, gateway: entry.gateway, profile: entry.profile }
     const nextCount = (Number(raw.riff_count) || 0) + 1
@@ -1808,12 +2012,11 @@ export function createStore(ctx) {
           : i)))
       } else if (entry.kind === 'social_session') {
         $socialSessions.set($socialSessions.get().map(s => (s.session_id === sid && s.gateway === entry.gateway
-          ? { ...s, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.last_riff_prompt }
+          ? { ...s, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.riff_count ? raw.last_riff_prompt : undefined }
           : s)))
       }
       $selectedUid.set(entry.uid)
-      $nuanceDraft.set(savedDraft)
-      host.notifyError?.(e, 'Could not send riff to Hermes')
+      host.notifyError?.(e, 'Could not send revision to Hermes')
       return false
     } finally {
       $busy.set('')
@@ -1941,7 +2144,7 @@ export function createStore(ctx) {
       $nuanceDraft.set({ uid: entry.uid, mode: 'edit', value: initialVal, action: editAct })
       return
     }
-    $nuanceDraft.set({ uid: entry.uid, mode: mode || 'nuance', value: '' })
+    openDiscuss(entry)
   }
 
   const runAttentionAction = (entry, action) => {
@@ -1977,7 +2180,7 @@ export function createStore(ctx) {
     const item = itemFor(items, sessionId)
     if (!item) return false
     const next = nextItemAfter(items, item)
-    void (item.hub ? hubSend(item, 'archive') : archive(item))
+    void archive(item)
     if (isFocused) {
       if (next) open(next)
       else openNextSession?.()
@@ -2026,6 +2229,9 @@ export function createStore(ctx) {
 
   // ⌥1…⌥9 on the open card. Returns true when it ran something.
   const onKeyDown = e => {
+    if (e?.target && typeof e.target.closest === 'function' && e.target.closest('[data-slot="attention-inbox-page"]')) {
+      return false
+    }
     const d = optionKeyDigit(e)
     if (d && !e.defaultPrevented) {
       const it = itemFor($items.get(), host.state.focusedStoredSessionId?.get?.())
@@ -2053,6 +2259,668 @@ export function createStore(ctx) {
     return true
   }
 
+  // ── Per-card vetting badge actions ────────────────────────────────────────
+
+  const cardVettingInFlight = new Set()
+  const fetchCardVetting = async cardId => {
+    const cid = str(cardId).trim()
+    if (!cid || cardVettingInFlight.has(cid)) return null
+    cardVettingInFlight.add(cid)
+    const cur = $cardVettingCache.get() || {}
+    $cardVettingCache.set({ ...cur, [cid]: { ...(cur[cid] || {}), loading: true, error: null } })
+    try {
+      const res = await ctx.rest(`/vetting/history?card_id=${encodeURIComponent(cid)}&limit=10`, { timeoutMs: 8000 })
+      const runs = Array.isArray(res) ? res : (Array.isArray(res?.runs) ? res.runs : (Array.isArray(res?.items) ? res.items : []))
+      $cardVettingCache.set({ ...($cardVettingCache.get() || {}), [cid]: { loading: false, runs, error: null } })
+      return runs
+    } catch (e) {
+      $cardVettingCache.set({
+        ...($cardVettingCache.get() || {}),
+        [cid]: { loading: false, runs: [], error: str(e && e.message ? e.message : e) }
+      })
+      return null
+    } finally {
+      cardVettingInFlight.delete(cid)
+    }
+  }
+
+  const toggleCardVettingExpanded = uid => {
+    const key = str(uid).trim()
+    if (!key) return
+    const cur = $cardVettingExpanded.get() || {}
+    $cardVettingExpanded.set({ ...cur, [key]: !cur[key] })
+  }
+
+  // ── Per-card inline discussion actions & streaming ────────────────────────
+
+  const discussTurnControl = new Map() // scopeKey -> { seq: number, phase: 'idle' | 'preparing' | 'submitted', cancelled: boolean }
+  const consumedActionNonces = new Set()
+
+  const bumpDiscussSeq = (scopeKey, phase = 'idle') => {
+    const prev = discussTurnControl.get(scopeKey)?.seq || 0
+    const next = prev + 1
+    discussTurnControl.set(scopeKey, { seq: next, phase, cancelled: false })
+    return next
+  }
+
+  const isDiscussSeqCurrent = (scopeKey, expectedSeq) => {
+    const cur = discussTurnControl.get(scopeKey)
+    if (!cur) return expectedSeq === 0
+    return cur.seq === expectedSeq && !cur.cancelled
+  }
+
+  const knownDiscussSessionId = entry => {
+    if (!entry) return ''
+    const sk = discussScopeKey(entry)
+    const inThread = sk ? str($discussThreads.get()?.[sk]?.sessionId).trim() : ''
+    if (inThread) return inThread
+    const tkey = discussTargetKey(entry)
+    const gw = str(entry.gateway || LOCAL)
+    return tkey ? str($discussionsByGw.get()?.[gw]?.[tkey]).trim() : ''
+  }
+
+  const patchDiscussThread = (scopeKey, patch) => {
+    if (!scopeKey) return null
+    const all = $discussThreads.get() || {}
+    const prev = all[scopeKey] || {
+      sessionId: '',
+      runtimeId: '',
+      loaded: false,
+      loading: false,
+      running: false,
+      interrupting: false,
+      streamingText: '',
+      activeTool: null,
+      error: null,
+      totalAssistantCount: 0,
+      lastAssistantId: null,
+      messages: []
+    }
+    const next = { ...prev, ...(typeof patch === 'function' ? patch(prev) : patch) }
+    $discussThreads.set({ ...all, [scopeKey]: next })
+    return next
+  }
+
+  const stopDiscussPoll = scopeKey => {
+    const t = discussPollTimers.get(scopeKey)
+    if (t) {
+      clearInterval(t)
+      discussPollTimers.delete(scopeKey)
+    }
+  }
+
+  const buildDiscussContext = entry => {
+    const pKey = peekKeyFor(entry)
+    const peekMsgs = $peekCache.get()?.[pKey] || entry.peekMessages || []
+    const cachedVet = entry.card_id ? $cardVettingCache.get()?.[entry.card_id] : null
+    const vetInfo = extractCardVettingInfo(entry, cachedVet?.runs)
+    return {
+      kind: entry.kind,
+      category: entry.category,
+      archetype: entry.archetypeLabel,
+      origin: entry.origin,
+      impact: entry.impact,
+      title: entry.title,
+      ask_id: entry.ask_id || null,
+      card_id: entry.card_id || null,
+      inbox_session_id: entry.kind === 'inbox' ? entry.session_id : null,
+      session_id: entry.session_id || null,
+      worker_session_id: entry.workerSessionId || null,
+      peek_session_id: entry.peekSessionId || null,
+      cwd: entry.raw?.cwd || entry.raw?.session_cwd || null,
+      recommended: entry.recommended || null,
+      choices: Array.isArray(entry.choices) ? entry.choices : [],
+      actions: Array.isArray(entry.raw?.actions) ? entry.raw.actions : [],
+      step_instructions: entry.stepInstructions || '',
+      step_list: Array.isArray(entry.stepList) ? entry.stepList : [],
+      action_question: entry.actionQuestion || '',
+      command: entry.command || '',
+      situation: entry.situation || '',
+      tried: entry.tried || '',
+      if_skipped: entry.ifSkipped || '',
+      vetter: vetInfo
+        ? {
+            passes: vetInfo.passes,
+            vettedBy: vetInfo.vettedBy,
+            escalationCategory: vetInfo.escalationCategory,
+            whyNotDecided: vetInfo.whyNotDecided
+          }
+        : null,
+      peek_messages: Array.isArray(peekMsgs) ? peekMsgs.slice(-6) : []
+    }
+  }
+
+  const computeAssistantWatermark = (r, msgs) => {
+    const asstMsgs = (Array.isArray(msgs) ? msgs : []).filter(m => m && str(m.role).toLowerCase() === 'assistant')
+    const count = r && Number.isFinite(Number(r.assistant_count)) ? Number(r.assistant_count) : asstMsgs.length
+    const lastId = r && r.last_assistant_id != null
+      ? str(r.last_assistant_id)
+      : (asstMsgs.length && asstMsgs[asstMsgs.length - 1].id != null ? str(asstMsgs[asstMsgs.length - 1].id) : null)
+    return { count, lastId }
+  }
+
+  const consumePendingDiscussAction = async (entry, tkey, pendingAction) => {
+    if (!pendingAction || typeof pendingAction !== 'object') return
+    const nonce = str(pendingAction.nonce).trim()
+    const actId = str(pendingAction.action).trim()
+    if (!nonce || !actId || consumedActionNonces.has(nonce)) return
+    consumedActionNonces.add(nonce)
+    const p = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
+    let ack
+    try {
+      ack = await ctx.rest(`/discuss/ack-action${p}`, restOpts(entry, routedGateway(), {
+        method: 'POST',
+        timeoutMs: 8000,
+        body: { target_key: tkey, nonce }
+      }))
+    } catch {
+      consumedActionNonces.delete(nonce)
+      return
+    }
+    if (!ack || ack.cleared !== true) return
+    const liveEntry = ($attention.get() || []).find(e => e.uid === entry.uid) || entry
+    const inputVal = pendingAction.input != null ? str(pendingAction.input) : undefined
+    if (actId === '__riff__') {
+      if (str(inputVal || '').trim()) void riffItem(liveEntry, str(inputVal))
+      return
+    }
+    if (!liveEntry.raw) return
+    if (actId === 'do_it' && (!Array.isArray(liveEntry.raw.actions) || !liveEntry.raw.actions.some(a => a && a.id === 'do_it'))) {
+      void accept(liveEntry.raw)
+      return
+    }
+    const matched = barActions(liveEntry.raw).find(a => a && a.id === actId) || { id: actId, label: actId, kind: 'prompt' }
+    void act(liveEntry.raw, matched, inputVal)
+  }
+
+  const attachHydratedRunningDiscussion = (entry, scopeKey, sessionId, baselineAsstCount, baselineLastAsstId) => {
+    const seq = bumpDiscussSeq(scopeKey, 'submitted')
+    startDiscussPoll(entry, scopeKey, seq, baselineAsstCount, baselineLastAsstId)
+    const routed = routedGateway()
+    const route = routeFor(entry, routed, host.state.gateways?.get?.() ?? [])
+    const profile = entry.profile || 'default'
+    const primaryProfile = host.state.profile?.get?.() || 'default'
+    const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+    if (matchesPrimary && typeof host.request === 'function') {
+      void host.request('session.resume', { session_id: sessionId, profile, lazy: true, omit_messages: true }, 15000)
+        .then(attached => {
+          if (!isDiscussSeqCurrent(scopeKey, seq)) return
+          if (routedGateway() !== routed || (host.state.profile?.get?.() || 'default') !== primaryProfile) return
+          const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+          sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
+          patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
+        })
+        .catch(() => {})
+    } else if (route && typeof host.requestProfile === 'function') {
+      const rpcProfile = route.targetProfile || route.profile || profile
+      void host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 15000)
+        .then(attached => {
+          if (!isDiscussSeqCurrent(scopeKey, seq)) return
+          const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+          sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
+          patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
+        })
+        .catch(() => {})
+    }
+  }
+
+  const fetchDiscuss = async (entry, { silent = false, expectedSeq = null } = {}) => {
+    if (!entry) return null
+    const tkey = discussTargetKey(entry)
+    const sk = discussScopeKey(entry)
+    if (!tkey || !sk) return null
+    const reqSeq = expectedSeq != null ? expectedSeq : (discussTurnControl.get(sk)?.seq || 0)
+    if (!silent) patchDiscussThread(sk, { loading: true, error: null })
+    try {
+      const p = entry.profile && entry.profile !== 'default' ? `&profile=${encodeURIComponent(entry.profile)}` : ''
+      const r = await ctx.rest(`/discuss?target_key=${encodeURIComponent(tkey)}${p}`, restOpts(entry, routedGateway(), { timeoutMs: 8000 }))
+      if (r && r.pending_action) {
+        void consumePendingDiscussAction(entry, tkey, r.pending_action)
+      }
+      if (!isDiscussSeqCurrent(sk, reqSeq)) return null
+      if (r && r.found && r.session_id) {
+        const sid = str(r.session_id).trim()
+        sessionToDiscussScope.set(sid, { scopeKey: sk, entry })
+        const gw = str(entry.gateway || LOCAL)
+        const gwMap = $discussionsByGw.get()?.[gw] || {}
+        if (gwMap[tkey] !== sid) {
+          $discussionsByGw.set({ ...($discussionsByGw.get() || {}), [gw]: { ...gwMap, [tkey]: sid } })
+        }
+        const serverMsgs = Array.isArray(r.messages) ? r.messages : []
+        const wm = computeAssistantWatermark(r, serverMsgs)
+        let shouldAttachRunning = false
+        patchDiscussThread(sk, prev => {
+          const wasIdle = !prev.running
+          if (wasIdle && r.running && !discussPollTimers.has(sk)) {
+            shouldAttachRunning = true
+          }
+          return {
+            sessionId: sid,
+            loaded: true,
+            loading: false,
+            totalAssistantCount: wm.count,
+            lastAssistantId: wm.lastId,
+            messages: prev.running ? prev.messages : serverMsgs,
+            running: prev.running ? true : Boolean(r.running)
+          }
+        })
+        if (shouldAttachRunning) {
+          attachHydratedRunningDiscussion(entry, sk, sid, wm.count, wm.lastId)
+        }
+        return r
+      }
+      patchDiscussThread(sk, { loaded: true, loading: false })
+      return r
+    } catch (e) {
+      if (isDiscussSeqCurrent(sk, reqSeq) && !silent) {
+        patchDiscussThread(sk, { loading: false, error: str(e && e.message ? e.message : e) })
+      }
+      return null
+    }
+  }
+
+  const startDiscussPoll = (entry, scopeKey, expectedSeq, baselineAssistantCount, baselineLastAssistantId = null) => {
+    stopDiscussPoll(scopeKey)
+    let ticks = 0
+    const pollMs = Number(ctx.discussPollMs) > 0 ? Number(ctx.discussPollMs) : 2_000
+    const maxTicks = Number(ctx.discussMaxPolls) > 0 ? Number(ctx.discussMaxPolls) : 90
+    const step = async () => {
+      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) {
+        stopDiscussPoll(scopeKey)
+        return
+      }
+      const cur = $discussThreads.get()?.[scopeKey]
+      if (!cur || !cur.running) {
+        stopDiscussPoll(scopeKey)
+        return
+      }
+      ticks++
+      const r = await fetchDiscuss(entry, { silent: true, expectedSeq })
+      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return
+      if (r && r.found && Array.isArray(r.messages)) {
+        const wm = computeAssistantWatermark(r, r.messages)
+        const hasNewReply =
+          wm.count > baselineAssistantCount ||
+          (wm.lastId != null && wm.lastId !== baselineLastAssistantId)
+        if (!r.running && hasNewReply) {
+          stopDiscussPoll(scopeKey)
+          discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'idle', cancelled: false })
+          patchDiscussThread(scopeKey, {
+            messages: r.messages,
+            totalAssistantCount: wm.count,
+            lastAssistantId: wm.lastId,
+            running: false,
+            interrupting: false,
+            streamingText: '',
+            activeTool: null,
+            error: null
+          })
+          void refresh()
+          return
+        }
+      }
+      if (ticks >= maxTicks && (!r || !r.running)) {
+        stopDiscussPoll(scopeKey)
+        discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'idle', cancelled: false })
+        patchDiscussThread(scopeKey, { running: false, interrupting: false, activeTool: null })
+      }
+    }
+    const timer = setInterval(() => { void step() }, pollMs)
+    timer.unref?.()
+    discussPollTimers.set(scopeKey, timer)
+  }
+
+  const submitDiscussPrompt = async (entry, scopeKey, sessionId, promptText, expectedSeq) => {
+    const routed = routedGateway()
+    const route = routeFor(entry, routed, host.state.gateways?.get?.() ?? [])
+    const profile = entry.profile || 'default'
+    const primaryProfile = host.state.profile?.get?.() || 'default'
+    const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+
+    if (matchesPrimary && typeof host.request === 'function') {
+      const checkPrimary = () => {
+        if (routedGateway() !== routed || (host.state.profile?.get?.() || 'default') !== primaryProfile) {
+          throw new Error('Active gateway or profile changed before discussion prompt submission')
+        }
+      }
+      checkPrimary()
+      const attached = await host.request('session.resume', { session_id: sessionId, profile, lazy: true, omit_messages: true }, 30000)
+      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+      checkPrimary()
+      const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+      sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
+      patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
+      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+      discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
+      await host.request('prompt.submit', { session_id: runtimeSid, text: promptText, profile }, 30000)
+      return runtimeSid
+    }
+    if (route && typeof host.requestProfile === 'function') {
+      const rpcProfile = route.targetProfile || route.profile || profile
+      const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
+      let submitted = false
+      try {
+        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+        const attached = await host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
+        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+        const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+        sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
+        patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
+        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+        discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
+        await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: promptText, profile: rpcProfile }, 30000)
+        submitted = true
+        holdRetainUntilSettled(route, sessionId, rpcProfile, release)
+        return runtimeSid
+      } finally {
+        if (!submitted && typeof release === 'function') release()
+      }
+    }
+    if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+    const sent = host.composer?.submit?.(sessionId, promptText)
+    if (sent) {
+      discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
+      return sessionId
+    }
+    throw new Error('Gateway prompt submission unavailable on this connection')
+  }
+
+  const setDiscussDraft = (uid, value) => {
+    if (!uid) return
+    $discussDrafts.set({ ...($discussDrafts.get() || {}), [uid]: str(value) })
+  }
+
+  const focusDiscussInput = (rootEl, uid) => {
+    const scope = rootEl && typeof rootEl.querySelector === 'function'
+      ? rootEl
+      : (typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document : null)
+    if (!scope) return
+    const sel = uid
+      ? `[data-slot="attention-discuss-input"][data-uid="${String(uid).replace(/"/g, '\\"')}"]`
+      : '[data-slot="attention-discuss-input"]'
+    const input = scope.querySelector(sel) || (!uid && rootEl ? scope.querySelector('[data-slot="attention-discuss-input"]') : null)
+    input?.focus?.()
+  }
+
+  const openDiscuss = (entry, rootEl = null) => {
+    if (!entry) return
+    const curMap = $discussOpen.get() || {}
+    if (curMap[entry.uid] !== true) {
+      $discussOpen.set({ ...curMap, [entry.uid]: true })
+    }
+    if (knownDiscussSessionId(entry)) {
+      const sk = discussScopeKey(entry)
+      const curThread = sk ? $discussThreads.get()?.[sk] : null
+      if (!curThread || (!curThread.loaded && !curThread.loading)) {
+        void fetchDiscuss(entry)
+      }
+    }
+    focusDiscussInput(rootEl, entry.uid)
+    if (typeof setTimeout === 'function') {
+      const t = setTimeout(() => focusDiscussInput(rootEl, entry.uid), 0)
+      t?.unref?.()
+    }
+  }
+
+  const toggleDiscuss = entry => {
+    if (!entry) return
+    const curMap = $discussOpen.get() || {}
+    const hasExisting = Boolean(knownDiscussSessionId(entry))
+    const currentlyOpen = curMap[entry.uid] !== undefined ? Boolean(curMap[entry.uid]) : true
+    const next = !currentlyOpen
+    $discussOpen.set({ ...curMap, [entry.uid]: next })
+    if (next && hasExisting) {
+      const sk = discussScopeKey(entry)
+      const curThread = sk ? $discussThreads.get()?.[sk] : null
+      if (!curThread || (!curThread.loaded && !curThread.loading)) {
+        void fetchDiscuss(entry)
+      }
+    }
+  }
+
+  const sendDiscussMessage = async (entry, explicitText = null) => {
+    if (!entry) return false
+    const raw = explicitText != null ? str(explicitText) : str($discussDrafts.get()?.[entry.uid] || '')
+    const trimmed = raw.trim()
+    if (!trimmed) return false
+    const tkey = discussTargetKey(entry)
+    const sk = discussScopeKey(entry)
+    if (!tkey || !sk) return false
+
+    const turnSeq = bumpDiscussSeq(sk, 'preparing')
+    $discussOpen.set({ ...($discussOpen.get() || {}), [entry.uid]: true })
+    setDiscussDraft(entry.uid, '')
+
+    const curThread = $discussThreads.get()?.[sk]
+    const prevMsgs = Array.isArray(curThread?.messages) ? curThread.messages : []
+    const baselineAsstCount = curThread && Number.isFinite(Number(curThread.totalAssistantCount))
+      ? Number(curThread.totalAssistantCount)
+      : prevMsgs.filter(m => m && str(m.role).toLowerCase() === 'assistant').length
+    const baselineLastAsstId = curThread?.lastAssistantId ?? null
+    const userMsg = { role: 'user', content: trimmed, created_at: Math.floor(Date.now() / 1000), optimistic: true }
+    patchDiscussThread(sk, {
+      loaded: true,
+      running: true,
+      interrupting: false,
+      streamingText: '',
+      activeTool: null,
+      error: null,
+      messages: [...prevMsgs, userMsg]
+    })
+
+    try {
+      let sid = knownDiscussSessionId(entry)
+      let startAsstCount = baselineAsstCount
+      let startLastAsstId = baselineLastAsstId
+      if (!sid) {
+        const p = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
+        const ensured = await ctx.rest(`/discuss${p}`, restOpts(entry, routedGateway(), {
+          method: 'POST',
+          timeoutMs: 12000,
+          body: {
+            target_key: tkey,
+            title: entry.title,
+            context: buildDiscussContext(entry)
+          }
+        }))
+        if (!isDiscussSeqCurrent(sk, turnSeq)) return false
+        sid = str(ensured?.session_id).trim()
+        if (!sid) throw new Error('Could not create discussion session')
+        const gw = str(entry.gateway || LOCAL)
+        const gwMap = $discussionsByGw.get()?.[gw] || {}
+        $discussionsByGw.set({ ...($discussionsByGw.get() || {}), [gw]: { ...gwMap, [tkey]: sid } })
+        const ensuredMsgs = Array.isArray(ensured?.messages) ? ensured.messages : []
+        const wm = computeAssistantWatermark(ensured, ensuredMsgs)
+        startAsstCount = wm.count
+        startLastAsstId = wm.lastId
+        const initMsgs = ensuredMsgs.length ? [...ensuredMsgs, userMsg] : [...prevMsgs, userMsg]
+        patchDiscussThread(sk, {
+          sessionId: sid,
+          totalAssistantCount: wm.count,
+          lastAssistantId: wm.lastId,
+          messages: initMsgs
+        })
+      }
+      if (!isDiscussSeqCurrent(sk, turnSeq)) return false
+      sessionToDiscussScope.set(sid, { scopeKey: sk, entry })
+      const runtimeSid = await submitDiscussPrompt(entry, sk, sid, trimmed, turnSeq)
+      if (!runtimeSid || !isDiscussSeqCurrent(sk, turnSeq)) return false
+      startDiscussPoll(entry, sk, turnSeq, startAsstCount, startLastAsstId)
+      return true
+    } catch (e) {
+      if (!isDiscussSeqCurrent(sk, turnSeq)) return false
+      stopDiscussPoll(sk)
+      discussTurnControl.set(sk, { seq: turnSeq, phase: 'idle', cancelled: false })
+      setDiscussDraft(entry.uid, trimmed)
+      patchDiscussThread(sk, {
+        running: false,
+        interrupting: false,
+        streamingText: '',
+        activeTool: null,
+        error: str(e && e.message ? e.message : e),
+        messages: prevMsgs
+      })
+      host.notifyError?.(e, 'Could not send discussion message')
+      return false
+    }
+  }
+
+  const stopDiscussTurn = async entry => {
+    if (!entry) return false
+    const sk = discussScopeKey(entry)
+    if (!sk) return false
+    const cur = $discussThreads.get()?.[sk] || null
+    const ctrl = discussTurnControl.get(sk)
+
+    // If still awaiting session creation or session.resume before prompt.submit, cancel locally before submit fires!
+    if (ctrl && ctrl.phase === 'preparing') {
+      discussTurnControl.set(sk, { seq: ctrl.seq + 1, phase: 'idle', cancelled: true })
+      stopDiscussPoll(sk)
+      const pendingOpt = (cur?.messages || []).findLast?.(m => m && m.optimistic && m.role === 'user')
+        || [...(cur?.messages || [])].reverse().find(m => m && m.optimistic && m.role === 'user')
+      if (pendingOpt && !str($discussDrafts.get()?.[entry.uid] || '').trim()) {
+        setDiscussDraft(entry.uid, pendingOpt.content)
+      }
+      patchDiscussThread(sk, prev => ({
+        running: false,
+        interrupting: false,
+        streamingText: '',
+        activeTool: null,
+        error: null,
+        messages: (prev.messages || []).filter(m => !m.optimistic)
+      }))
+      return true
+    }
+
+    const targetSid = str(cur?.runtimeId || cur?.sessionId || knownDiscussSessionId(entry)).trim()
+    if (!targetSid) {
+      const err = new Error('No active discussion session to interrupt')
+      patchDiscussThread(sk, { error: err.message })
+      host.notifyError?.(err, 'Could not stop discussion turn')
+      return false
+    }
+
+    const routed = routedGateway()
+    const route = routeFor(entry, routed, host.state.gateways?.get?.() ?? [])
+    const profile = entry.profile || 'default'
+    const primaryProfile = host.state.profile?.get?.() || 'default'
+    const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+
+    patchDiscussThread(sk, { interrupting: true, error: null })
+    try {
+      if (matchesPrimary && typeof host.request === 'function') {
+        await host.request('session.interrupt', { session_id: targetSid, profile }, 10000)
+      } else if (route && typeof host.requestProfile === 'function') {
+        await host.requestProfile(route, 'session.interrupt', { session_id: targetSid, profile: route.targetProfile || route.profile || profile }, 10000)
+      } else {
+        throw new Error('Session interrupt unavailable on this connection')
+      }
+      discussTurnControl.set(sk, { seq: (ctrl?.seq || 0) + 1, phase: 'idle', cancelled: true })
+      stopDiscussPoll(sk)
+      patchDiscussThread(sk, prev => {
+        const partial = str(prev.streamingText).trim()
+        const cleanMsgs = (prev.messages || []).map(m => (m.optimistic ? { role: m.role, content: m.content, created_at: m.created_at } : m))
+        const msgs = partial
+          ? [...cleanMsgs, { role: 'assistant', content: `${partial} *(stopped)*`, created_at: Math.floor(Date.now() / 1000) }]
+          : cleanMsgs
+        return { running: false, interrupting: false, streamingText: '', activeTool: null, error: null, messages: msgs }
+      })
+      return true
+    } catch (e) {
+      // Keep running=true and poll alive so monitoring continues and Stop remains retryable!
+      patchDiscussThread(sk, {
+        interrupting: false,
+        error: str(e && e.message ? e.message : e)
+      })
+      host.notifyError?.(e, 'Could not stop discussion turn')
+      return false
+    }
+  }
+
+  const openDiscussSession = entry => {
+    const sid = knownDiscussSessionId(entry)
+    if (!sid) return
+    const route = routeFor(entry, routedGateway(), host.state.gateways?.get?.() ?? [])
+    void host.openSession?.(sid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open discussion chat'))
+  }
+
+  const dismissResolvedEntry = entry => {
+    if (!entry) return
+    manualDismissUids.add(entry.uid)
+    const cur = { ...($resolvedInDiscuss.get() || {}) }
+    delete cur[entry.uid]
+    $resolvedInDiscuss.set(cur)
+    advanceSelectionFrom(entry.uid)
+    syncAttention()
+  }
+
+  const onGatewayEvent = ev => {
+    if (!ev || typeof ev !== 'object') return
+    const evSid = str(ev.session_id || ev.payload?.session_id).trim()
+    if (!evSid) return
+    const hit = sessionToDiscussScope.get(evSid)
+    if (!hit) return
+    const { scopeKey, entry } = hit
+    const type = str(ev.type).trim()
+    const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {}
+
+    if (type === 'message.start') {
+      patchDiscussThread(scopeKey, { running: true, error: null })
+    } else if (type === 'message.delta') {
+      const chunk = str(p.text || p.delta || '')
+      if (!chunk) return
+      patchDiscussThread(scopeKey, prev => ({
+        running: true,
+        activeTool: null,
+        error: null,
+        streamingText: `${str(prev.streamingText || '')}${chunk}`
+      }))
+    } else if (type === 'message.interim') {
+      const interim = str(p.text || '')
+      patchDiscussThread(scopeKey, prev => {
+        const curTxt = str(prev.streamingText || '')
+        const base = !p.already_streamed && interim ? `${curTxt}${interim}` : curTxt
+        const sep = base && !base.endsWith('\n\n') ? `${base}\n\n` : base
+        return { running: true, streamingText: sep }
+      })
+    } else if (type === 'tool.start' || type === 'tool.generating') {
+      const toolName = str(p.name || p.tool || 'tool').trim()
+      patchDiscussThread(scopeKey, { running: true, activeTool: toolName })
+    } else if (type === 'tool.complete') {
+      patchDiscussThread(scopeKey, { activeTool: null })
+    } else if (type === 'message.complete') {
+      stopDiscussPoll(scopeKey)
+      const doneSeq = bumpDiscussSeq(scopeKey, 'idle')
+      const finalTxt = str(p.text || '').trim()
+      patchDiscussThread(scopeKey, prev => {
+        const reply = finalTxt || str(prev.streamingText || '').trim()
+        const cleanMsgs = (prev.messages || []).map(m => (m.optimistic ? { role: m.role, content: m.content, created_at: m.created_at } : m))
+        const nextMsgs = reply
+          ? [...cleanMsgs, { role: 'assistant', content: reply, created_at: Math.floor(Date.now() / 1000) }]
+          : cleanMsgs
+        return {
+          running: false,
+          interrupting: false,
+          streamingText: '',
+          activeTool: null,
+          totalAssistantCount: (Number(prev.totalAssistantCount) || 0) + (reply ? 1 : 0),
+          messages: nextMsgs
+        }
+      })
+      void fetchDiscuss(entry, { silent: true, expectedSeq: doneSeq })
+      void refresh()
+    } else if (type === 'turn.error' || type === 'session.error' || type === 'error') {
+      stopDiscussPoll(scopeKey)
+      bumpDiscussSeq(scopeKey, 'idle')
+      patchDiscussThread(scopeKey, {
+        running: false,
+        interrupting: false,
+        activeTool: null,
+        error: str(p.message || p.error || 'Agent turn failed')
+      })
+    }
+  }
+
   const dispose = () => {
     if (flushTimer) {
       clearTimeout(flushTimer)
@@ -2062,6 +2930,11 @@ export function createStore(ctx) {
     undoTimers.clear()
     for (const timer of verifyTimers.values()) clearInterval(timer)
     verifyTimers.clear()
+    for (const timer of discussPollTimers.values()) clearInterval(timer)
+    discussPollTimers.clear()
+    discussTurnControl.clear()
+    consumedActionNonces.clear()
+    sessionToDiscussScope.clear()
     for (const { timer, release } of [...retainHolders.values()]) {
       clearTimeout(timer)
       try { release() } catch {}
@@ -2085,6 +2958,11 @@ export function createStore(ctx) {
     $nuanceDraft,
     $verifying,
     $undoQueue,
+    $discussionsByGw,
+    $discussOpen,
+    $discussThreads,
+    $discussDrafts,
+    $resolvedInDiscuss,
     $open,
     $busy,
     $editing,
@@ -2094,6 +2972,7 @@ export function createStore(ctx) {
     refreshGateway,
     onChanged,
     onPanelChanged,
+    onGatewayEvent,
     onShow,
     open,
     openWorkingSession,
@@ -2114,6 +2993,15 @@ export function createStore(ctx) {
     togglePeek,
     fetchPeek,
     peekKeyFor,
+    knownDiscussSessionId,
+    fetchDiscuss,
+    openDiscuss,
+    toggleDiscuss,
+    setDiscussDraft,
+    sendDiscussMessage,
+    stopDiscussTurn,
+    openDiscussSession,
+    dismissResolvedEntry,
     openInlineInput,
     runAttentionAction,
     setLayout,
@@ -2125,6 +3013,10 @@ export function createStore(ctx) {
     select,
     cardItem,
     fetchCard,
+    $cardVettingCache,
+    $cardVettingExpanded,
+    fetchCardVetting,
+    toggleCardVettingExpanded,
     dispose
   }
   return store
@@ -2177,99 +3069,14 @@ export function RowActions({ store, item }) {
 }
 
 export function Section({ store }) {
-  const items = useValue(store.$items)
-  const asks = useValue(store.$asks)
-  const socialSessions = useValue(store.$socialSessions)
   const attention = useValue(store.$attention)
   const open = useValue(store.$open)
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
 
-  // Preserve exact legacy behavior when asks & socialSessions are empty, while keeping Open Attention Inbox reachable.
-  if (!asks.length && !socialSessions.length) {
-    if (!items.length) {
-      return jsx(SidebarSection, {
-        label: 'Inbox',
-        open,
-        onToggle: () => store.setOpen(!open),
-        children: [
-          jsx(
-            SidebarSectionRow,
-            {
-              label: 'Open Attention Inbox',
-              icon: 'inbox',
-              meta: '0 total',
-              tip: 'Open full-page Unified Attention Inbox (/attention)',
-              onSelect: () => host.navigate?.(ATTENTION_PATH)
-            },
-            'open-attention-inbox'
-          ),
-          jsx(
-            SidebarSectionRow,
-            {
-              label: 'Nothing to review',
-              muted: true,
-              tip: 'Hermes posts proposals of work here (inbox_post)',
-              onSelect: () => void store.refresh()
-            },
-            'inbox-empty'
-          )
-        ]
-      })
-    }
-    const unread = items.filter(i => i.unread).length
-    return jsx(SidebarSection, {
-      label: 'Inbox',
-      count: unread || items.length,
-      open,
-      onToggle: () => store.setOpen(!open),
-      hiddenCount: Math.max(0, items.length - visible),
-      loadMoreStep: STEP,
-      onLoadMore: () => setVisible(n => n + STEP),
-      children: items.slice(0, visible).map(item => {
-        const who = posterShort(item.poster)
-        return jsx(
-          SidebarSectionRow,
-          {
-            label: item.title || 'Untitled proposal',
-            tip: [item.title, item.poster && `from ${item.poster}`, item.hub && `on ${item.hub.gateway} (offline) · ${syncedAgo(item.hub.synced_at)} · actions go through hub-sync`].filter(Boolean).join(' — '),
-            accentColor: item.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
-            strong: !!item.unread,
-            muted: !!item.hub,
-            icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
-            active: focused === item.session_id,
-            meta: item.hub ? rowMeta(item) : [ago(item.updated_at), who].filter(Boolean).join(' · '),
-            actions: jsx(RowActions, { store, item }),
-            onSelect: () => store.open(item)
-          },
-          `${item.gateway}:${item.session_id}`
-        )
-      })
-    })
-  }
-
   const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
-  return jsx(SidebarSection, {
-    label: 'Inbox',
-    count: urgentCount,
-    open,
-    onToggle: () => store.setOpen(!open),
-    hiddenCount: Math.max(0, attention.length - visible),
-    loadMoreStep: STEP,
-    onLoadMore: () => setVisible(n => n + STEP),
-    children: [
-      jsx(
-        SidebarSectionRow,
-        {
-          label: 'Open Attention Inbox',
-          icon: 'inbox',
-          meta: `${attention.length} total`,
-          tip: 'Open full-page Unified Attention Inbox (/attention)',
-          onSelect: () => host.navigate?.(ATTENTION_PATH)
-        },
-        'open-attention-inbox'
-      ),
-      ...attention.slice(0, visible).map(entry => {
+  const rows = attention.length
+    ? attention.slice(0, visible).map(entry => {
         if (entry.kind === 'inbox' && entry.category !== 'tweets') {
           const item = entry.raw
           const who = posterShort(item.poster)
@@ -2280,9 +3087,8 @@ export function Section({ store }) {
               tip: [entry.title, entry.origin && `from ${entry.origin}`].filter(Boolean).join(' — '),
               accentColor: entry.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
               strong: !!entry.unread,
-              muted: !!item.hub,
               active: focused === item.session_id,
-              meta: item.hub ? rowMeta(item) : [ago(entry.updated_at), who].filter(Boolean).join(' · '),
+              meta: [ago(entry.updated_at), who].filter(Boolean).join(' · '),
               actions: jsx(RowActions, { store, item }),
               onSelect: () => store.openInAttention(entry.uid)
             },
@@ -2304,6 +3110,40 @@ export function Section({ store }) {
           entry.uid
         )
       })
+    : [
+        jsx(
+          SidebarSectionRow,
+          {
+            label: 'Nothing to review',
+            muted: true,
+            tip: 'Hermes posts asks, social drafts, and proposals here',
+            onSelect: () => void store.refresh()
+          },
+          'inbox-empty'
+        )
+      ]
+
+  return jsx(SidebarSection, {
+    label: 'Inbox',
+    ...(urgentCount > 0 ? { count: urgentCount } : {}),
+    open,
+    onToggle: () => store.setOpen(!open),
+    hiddenCount: Math.max(0, attention.length - visible),
+    loadMoreStep: STEP,
+    onLoadMore: () => setVisible(n => n + STEP),
+    children: [
+      jsx(
+        SidebarSectionRow,
+        {
+          label: 'Open Attention Inbox',
+          icon: 'inbox',
+          meta: `${attention.length} total`,
+          tip: 'Open full-page Unified Attention Inbox (/attention)',
+          onSelect: () => host.navigate?.(ATTENTION_PATH)
+        },
+        'open-attention-inbox'
+      ),
+      ...rows
     ]
   })
 }
@@ -2313,6 +3153,17 @@ const BTN =
 
 const ACCENT = { background: 'var(--accent)', color: 'var(--accent-foreground, white)', borderColor: 'var(--accent)' }
 const DANGER = { color: 'var(--destructive, #e5484d)', borderColor: 'var(--destructive, #e5484d)' }
+const WRAP_BTN_STYLE = {
+  height: 'auto',
+  minHeight: 24,
+  maxWidth: '100%',
+  flexShrink: 1,
+  whiteSpace: 'normal',
+  textAlign: 'left',
+  lineHeight: 1.3,
+  padding: '3px 9px',
+  overflowWrap: 'anywhere'
+}
 
 function ActionButton({ action, disabled, title, hint, onClick }) {
   return jsxs('button', {
@@ -2332,7 +3183,7 @@ function ActionButton({ action, disabled, title, hint, onClick }) {
   })
 }
 
-export const hintAria = h => h.replace('⌥', 'Alt+').replace('⌘⇧', 'Meta+Shift+').replace('Ctrl+', 'Control+')
+export const hintAria = h => h.replace('⌥', 'Alt+').replace('⌘⇧', 'Meta+Shift+').replace('Ctrl+', 'Control+').replace('⏎', 'Enter')
 
 /** Inline editor for an action with `input` (controlled; Bar owns the text). */
 export function Editor({ item, action, value, disabled, onChange, onSave, onCancel }) {
@@ -2375,6 +3226,11 @@ export function Editor({ item, action, value, disabled, onChange, onSave, onCanc
       })
   return jsxs('div', {
     'data-slot': 'inbox-editor',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onMouseDown: keepTextSelectable,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
     className: 'flex w-full flex-col gap-1 px-2 pb-1.5 pt-1 text-[0.75rem]',
     children: [
       jsx('span', { className: 'text-(--ui-text-tertiary)', children: `${action.label}${item.type_label ? ` · ${item.type_label}` : ''}` }),
@@ -2430,6 +3286,11 @@ export function Bar({ store }) {
   const label = item.type_label && item.type !== 'default' ? item.type_label : 'Inbox proposal'
   return jsxs('div', {
     'data-slot': 'inbox-bar',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onMouseDown: keepTextSelectable,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
     className: 'flex w-full flex-wrap items-center gap-2 px-2 pb-1.5 pt-1 text-[0.75rem]',
     children: [
       jsx('span', { className: 'codicon codicon-inbox', style: { color: 'var(--accent)' }, 'aria-hidden': true }),
@@ -2442,7 +3303,7 @@ export function Bar({ store }) {
         jsx(ActionButton, {
           action,
           disabled,
-          title: action.kind === 'accept' || action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
+          title: action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
           hint: keyHint(item, action, IS_MAC, selected),
           onClick: () => run(action)
         }, action.id)
@@ -2460,7 +3321,7 @@ const C = {
   target: '#f0b429'
 }
 const SC = {
-  card: { maxWidth: 680, margin: '4px 0 8px', fontSize: '0.875rem', lineHeight: 1.45 },
+  card: { maxWidth: 680, margin: '4px 0 8px', fontSize: '0.875rem', lineHeight: 1.45, userSelect: 'text', WebkitUserSelect: 'text' },
   head: { display: 'flex', gap: 6, alignItems: 'baseline', fontSize: '0.75rem', color: C.muted, marginBottom: 8 },
   kind: { color: 'var(--foreground)', fontWeight: 600 },
   summary: { margin: '0 0 10px' },
@@ -2481,7 +3342,7 @@ const SC = {
   bh: { display: 'flex', gap: 8, alignItems: 'center', fontSize: '0.6875rem', color: C.muted, marginBottom: 2 },
   link: { marginLeft: 'auto', color: C.muted, textDecoration: 'none' },
   sec: { margin: '14px 0 6px', fontSize: '0.6875rem', letterSpacing: '0.07em', textTransform: 'uppercase', color: C.muted },
-  opt: on => ({ display: 'flex', width: '100%', gap: 10, alignItems: 'flex-start', textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${on ? C.accent : C.border}`, background: on ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent', borderRadius: 10, padding: '8px 12px', cursor: 'pointer', marginBottom: 6 }),
+  opt: on => ({ display: 'flex', width: '100%', gap: 10, alignItems: 'flex-start', textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${on ? C.accent : C.border}`, background: on ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent', borderRadius: 10, padding: '8px 12px', cursor: 'pointer', marginBottom: 6, userSelect: 'text', WebkitUserSelect: 'text' }),
   num: on => ({ flex: 'none', width: 20, height: 20, borderRadius: '50%', display: 'grid', placeItems: 'center', fontSize: '0.6875rem', border: `1px solid ${on ? C.accent : C.muted}`, background: on ? C.accent : 'transparent', color: on ? 'var(--accent-foreground, white)' : C.muted }),
   angle: on => ({ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: on ? C.accent : C.muted }),
   count: { flex: 'none', fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
@@ -2564,7 +3425,10 @@ export function SocialCardView({ item, selected, onSelect, maxChars }) {
                 'data-option': String(o.n),
                 'aria-pressed': on ? 'true' : 'false',
                 style: SC.opt(on),
-                onClick: () => onSelect && onSelect(o.n),
+                onClick: e => {
+                  if (hasSelectionWithin(e)) return
+                  onSelect && onSelect(o.n)
+                },
                 children: [
                   jsx('span', { style: SC.num(on), children: String(o.n) }),
                   jsxs('span', { style: { flex: 1 }, children: [o.angle ? jsx('span', { style: SC.angle(on), children: o.angle }) : null, jsx('span', { children: o.text })] }),
@@ -2596,7 +3460,14 @@ export function SocialCardView({ item, selected, onSelect, maxChars }) {
         })
       : null
   ]
-  return jsx('div', { 'data-slot': 'social-card', style: SC.card, children })
+  return jsx('div', {
+    'data-slot': 'social-card',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { ...SC.card, outline: 'none' },
+    children
+  })
 }
 
 export function SocialCard({ store, attrs, sessionId }) {
@@ -2668,7 +3539,7 @@ const AI_STYLES = {
   }),
   splitWrap: {
     display: 'grid',
-    gridTemplateColumns: '340px minmax(0, 1fr)',
+    gridTemplateColumns: 'clamp(230px, 32%, 340px) minmax(0, 1fr)',
     flex: 1,
     minHeight: 0,
     overflow: 'hidden'
@@ -2704,7 +3575,10 @@ const AI_STYLES = {
     background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
     display: 'flex',
     flexDirection: 'column',
-    gap: 12
+    gap: 12,
+    overflowWrap: 'anywhere',
+    userSelect: 'text',
+    WebkitUserSelect: 'text'
   },
   recommended: {
     padding: '10px 12px',
@@ -2723,6 +3597,10 @@ const AI_STYLES = {
     borderRadius: 10,
     border: `1px solid ${C.border}`,
     background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+  },
+  briefCol: {
+    minWidth: 0,
+    overflowWrap: 'anywhere'
   },
   briefLabel: {
     fontSize: '0.6875rem',
@@ -2750,7 +3628,525 @@ function parseTweetPreviewPosts(entry) {
   return single ? [single] : []
 }
 
-export function AttentionQueueRow({ entry, active, onSelect }) {
+export function isWeeklyDraftsItem(item) {
+  if (!item || typeof item !== 'object') return false
+  const t = str(item.type).trim().toLowerCase()
+  if (t === 'x-weekly-drafts') return true
+  const f = item.fields || {}
+  return Boolean(f.drafts)
+}
+
+function splitThreadParts(text) {
+  const lines = str(text).replace(/\r\n/g, '\n').split('\n')
+  const parts = []
+  let cur = null
+  for (const line of lines) {
+    const m = line.match(/^\s*(\d+\/(?:\d+)?)\s+(.*)$/)
+    if (m) {
+      if (cur !== null) parts.push(cur.trim())
+      cur = `${m[1]} ${m[2]}`
+    } else if (cur !== null) {
+      cur += (line ? `\n${line}` : '\n')
+    }
+  }
+  if (cur !== null) parts.push(cur.trim())
+  return parts.length >= 2 ? parts : []
+}
+
+export function parseWeeklyDrafts(entry, peekMessages = []) {
+  const raw = entry?.raw || {}
+  const f = raw.fields || {}
+
+  // 1. Structured JSON `fields.drafts` (future cards)
+  if (f.drafts) {
+    let parsed = null
+    if (Array.isArray(f.drafts)) parsed = f.drafts
+    else {
+      try {
+        const j = JSON.parse(str(f.drafts))
+        if (Array.isArray(j)) parsed = j
+      } catch {}
+    }
+    if (parsed && parsed.length) {
+      const drafts = parsed
+        .map((d, idx) => {
+          if (!d || typeof d !== 'object') return null
+          const id = str(d.id || `#${idx + 1}`).trim()
+          const text = str(d.text || '').trim()
+          if (!text) return null
+          const metaParts = [str(d.slot).trim(), str(d.topic).trim()].filter(Boolean)
+          const meta = str(d.meta || d.header || metaParts.join(' · ')).trim()
+          const parts = splitThreadParts(text)
+          const isThread = Boolean(d.isThread || d.thread || /\bthread\b/i.test(meta) || parts.length >= 2)
+          const hasWarning = Boolean(d.warn || d.hasWarning || meta.includes('⚠') || text.includes('⚠'))
+          return { index: idx + 1, id, meta, text, isThread, parts, hasWarning }
+        })
+        .filter(Boolean)
+      if (drafts.length) return { intro: str(f.intro || '').trim(), notes: str(f.notes || '').trim(), drafts }
+    }
+  }
+
+  // 2. Numbered markdown body (existing & text-based x-weekly-drafts cards)
+  const msgs = Array.isArray(peekMessages) && peekMessages.length ? peekMessages : (entry?.peekMessages || [])
+  let fromPeek = ''
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m && str(m.role).toLowerCase() === 'assistant' && str(m.content || m.text).trim()) {
+      fromPeek = str(m.content || m.text).trim()
+      break
+    }
+  }
+  const source = str(raw.body || fromPeek || entry?.latestAssistantText || '').replace(/\r\n/g, '\n').trim()
+  if (!source) return { intro: '', notes: '', drafts: [] }
+
+  // Strip trailing card actions footer `_X weekly drafts from ..._`
+  const cleaned = source
+    .replace(/\n+_[^\n]*Actions:\s*\*\*[\s\S]*$/i, '')
+    .replace(/^\*\*[^*\n]+\*\*\s*\n+/, '')
+    .trim()
+
+  const lines = cleaned.split('\n')
+  const introLines = []
+  const notesLines = []
+  const rawItems = []
+  let cur = null
+  let inNotes = false
+
+  let prevBlank = true
+  let structuredHeaders = false
+
+  for (const line of lines) {
+    if (/^Notes:\s*/i.test(line)) {
+      inNotes = true
+      notesLines.push(line)
+      continue
+    }
+    if (inNotes) {
+      notesLines.push(line)
+      continue
+    }
+    const itemMatch = line.match(/^(\d+)\.\s+(.+?)\s*$/)
+    if (itemMatch) {
+      const hdrCandidate = itemMatch[2].replace(/\*\*/g, '').trim()
+      const looksLikeQueueHeader = /^[A-Za-z]{1,6}-[A-Za-z0-9]+\b/.test(hdrCandidate) || hdrCandidate.includes('·')
+      const isNewDraft = !cur || prevBlank || (structuredHeaders ? looksLikeQueueHeader : false)
+      if (isNewDraft) {
+        if (!cur && looksLikeQueueHeader) structuredHeaders = true
+        if (cur) rawItems.push(cur)
+        cur = { index: Number(itemMatch[1]), header: hdrCandidate, bodyLines: [] }
+        prevBlank = false
+        continue
+      }
+    }
+    if (cur) cur.bodyLines.push(line)
+    else introLines.push(line)
+    prevBlank = !line.trim()
+  }
+  if (cur) rawItems.push(cur)
+
+  const drafts = rawItems
+    .map(it => {
+      const hdr = it.header
+      const idMatch = hdr.match(/^([A-Za-z]{1,6}-?[A-Za-z0-9]+)\s*(?:[·—–:-]\s*(.*))?$/)
+      const id = idMatch ? idMatch[1].trim() : `#${it.index}`
+      const meta = idMatch ? str(idMatch[2] || '').trim() : hdr
+      const text = it.bodyLines.join('\n').trim()
+      const parts = splitThreadParts(text)
+      const isThread = /\bthread\b/i.test(hdr) || parts.length >= 2
+      const hasWarning = hdr.includes('⚠') || text.includes('⚠')
+      return { index: it.index, id, meta, text, isThread, parts, hasWarning }
+    })
+    .filter(d => d.text || d.meta)
+
+  return {
+    intro: introLines.join('\n').trim(),
+    notes: notesLines.join('\n').trim(),
+    drafts
+  }
+}
+
+export function buildWeeklyDecisionsInput(drafts, decisions, week) {
+  const approveIds = []
+  const killIds = []
+  const changeItems = []
+  const undecidedIds = []
+
+  for (const d of drafts) {
+    const dec = decisions?.[d.id]
+    if (dec?.choice === 'yes') approveIds.push(d.id)
+    else if (dec?.choice === 'no') killIds.push(d.id)
+    else if (dec?.choice === 'change') changeItems.push({ id: d.id, note: str(dec.note).trim() })
+    else undecidedIds.push(d.id)
+  }
+
+  const lines = []
+  if (approveIds.length) lines.push(`APPROVE (mark [x]): ${approveIds.join(', ')}`)
+  if (killIds.length) lines.push(`KILL (mark [-]): ${killIds.join(', ')}`)
+  if (changeItems.length) {
+    lines.push('CHANGE (revise text, keep [ ]):')
+    for (const c of changeItems) lines.push(`- ${c.id}: ${c.note}`)
+  }
+  if (undecidedIds.length) lines.push(`UNDECIDED (leave [ ] untouched): ${undecidedIds.join(', ')}`)
+
+  const wk = str(week || '').trim()
+  const keyLabel = wk ? `x-weekly-drafts:${wk}` : 'this weekly drafts card'
+  if (changeItems.length === 0 && undecidedIds.length === 0) {
+    lines.push(`All drafts are now decided — update QUEUE.md and do NOT re-post ${keyLabel}.`)
+  } else {
+    lines.push(`Re-post ${keyLabel} with only the remaining [ ] or revised drafts.`)
+  }
+  return lines.join('\n')
+}
+
+export function resolveWeeklyBatchSubmit(entry, drafts, decisions) {
+  const actions = Array.isArray(entry?.raw?.actions) ? entry.raw.actions : []
+  let yes = 0
+  let no = 0
+  let change = 0
+  let undecided = 0
+  let anyWarningApproved = false
+  const missingChangeNotes = []
+
+  for (const d of drafts) {
+    const dec = decisions?.[d.id]
+    if (dec?.choice === 'yes') {
+      yes++
+      if (d.hasWarning) anyWarningApproved = true
+    } else if (dec?.choice === 'no') {
+      no++
+    } else if (dec?.choice === 'change') {
+      change++
+      if (!str(dec.note).trim()) missingChangeNotes.push(d.id)
+    } else {
+      undecided++
+    }
+  }
+
+  const counts = { yes, no, change, undecided, total: drafts.length }
+  const decidedCount = yes + no + change
+  if (decidedCount === 0) {
+    return { action: null, input: null, label: 'Select Yes / No / Change above', counts, missingChangeNotes }
+  }
+
+  const approveAllAct = actions.find(a => a && a.id === 'approve_all')
+  const skipAllAct = actions.find(a => a && a.id === 'skip_all')
+  const applyAct = actions.find(a => a && a.id === 'apply_decisions')
+  const editAct = actions.find(a => a && a.id === 'edit')
+
+  // Fast path: every draft is non-⚠ and marked Yes -> use approve_all task
+  if (yes === drafts.length && no === 0 && change === 0 && !anyWarningApproved && approveAllAct) {
+    return { action: approveAllAct, input: null, label: `Approve All (${yes})`, counts, missingChangeNotes }
+  }
+  // Fast path: every draft is marked No -> use skip_all task
+  if (no === drafts.length && yes === 0 && change === 0 && skipAllAct) {
+    return { action: skipAllAct, input: null, label: `Skip All (${no})`, counts, missingChangeNotes }
+  }
+
+  const targetAction = applyAct || editAct || null
+  const week = str(entry?.raw?.fields?.week || '')
+  const input = buildWeeklyDecisionsInput(drafts, decisions, week)
+
+  const summaryParts = []
+  if (yes) summaryParts.push(`${yes} Yes`)
+  if (no) summaryParts.push(`${no} No`)
+  if (change) summaryParts.push(`${change} Change`)
+  const label = `Apply Decisions (${summaryParts.join(', ')})`
+
+  return { action: targetAction, input, label, counts, missingChangeNotes }
+}
+
+const WEEKLY_CHOICES = [
+  { id: 'yes', label: '✓ Yes', short: 'Yes', color: '#22c55e', tint: 5 },
+  { id: 'no', label: '✕ No', short: 'No', color: '#ef4444', tint: 4 },
+  { id: 'change', label: '✎ Change', short: 'Change', color: '#f59e0b', tint: 5 }
+]
+const WEEKLY_CHOICE_MAP = Object.fromEntries(WEEKLY_CHOICES.map(c => [c.id, c]))
+
+function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disabled, primary, secondaryActions }) {
+  const [decisions, setDecisions] = useState({})
+  const [autoPeekedUid, setAutoPeekedUid] = useState('')
+
+  useEffect(() => {
+    setDecisions({})
+  }, [entry.uid, entry.updated_at])
+
+  const { intro, notes, drafts } = parseWeeklyDrafts(entry, peekMessages)
+
+  useEffect(() => {
+    if (drafts.length === 0 && !isPeekLoading && autoPeekedUid !== entry.uid) {
+      setAutoPeekedUid(entry.uid)
+      void store.fetchPeek(entry)
+    }
+  }, [entry.uid, drafts.length, isPeekLoading, autoPeekedUid])
+
+  const setChoice = (draftId, choice) => {
+    setDecisions(prev => {
+      const cur = prev[draftId]
+      if (cur && cur.choice === choice) {
+        const next = { ...prev }
+        delete next[draftId]
+        return next
+      }
+      return { ...prev, [draftId]: { choice, note: cur?.note || '' } }
+    })
+  }
+
+  const setChangeNote = (draftId, note) =>
+    setDecisions(prev => ({ ...prev, [draftId]: { choice: 'change', note } }))
+
+  const markAll = choice => {
+    const next = {}
+    for (const d of drafts) {
+      if (choice === 'yes' && d.hasWarning) continue
+      next[d.id] = { choice, note: '' }
+    }
+    setDecisions(next)
+  }
+
+  const plan = resolveWeeklyBatchSubmit(entry, drafts, decisions)
+  const { counts, missingChangeNotes } = plan
+  const decidedCount = counts.yes + counts.no + counts.change
+  const hasSelection = decidedCount > 0
+  const canSubmitSelection = !disabled && !!plan.action && hasSelection && missingChangeNotes.length === 0
+
+  const renderUnifiedBar = () =>
+    jsxs('div', {
+      'data-slot': 'weekly-submit-bar',
+      style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, paddingTop: 4 },
+      children: [
+        hasSelection
+          ? jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'weekly-submit',
+              style: canSubmitSelection ? ACCENT : undefined,
+              disabled: !canSubmitSelection,
+              onClick: () => {
+                if (canSubmitSelection && plan.action) void store.act(entry.raw, plan.action, plan.input)
+              },
+              children: plan.label
+            })
+          : primary
+            ? jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'publish-primary',
+                style: ACCENT,
+                disabled,
+                onClick: () => store.runAttentionAction(entry, primary),
+                children: `${primary.label} (⏎)`
+              })
+            : null,
+        ...(secondaryActions || []).map(actItem =>
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': `tweet-${actItem.id}`,
+            disabled,
+            onClick: () => store.runAttentionAction(entry, actItem),
+            children: actItem.label
+          }, actItem.id)
+        ),
+        jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-action': 'junk-item',
+          disabled,
+          onClick: () => void store.act(entry.raw, JUNK),
+          children: 'Junk (Mute Poster)'
+        }),
+        jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-action': 'archive-item',
+          disabled,
+          onClick: () => void store.act(entry.raw, ARCHIVE),
+          children: 'Archive (⌘⇧A)'
+        }),
+        missingChangeNotes.length > 0
+          ? jsx('span', {
+              'data-slot': 'weekly-change-warning',
+              style: { fontSize: '0.75rem', color: '#f59e0b' },
+              children: `Add a change note for ${missingChangeNotes.join(', ')} to submit.`
+            })
+          : null
+      ]
+    })
+
+  if (drafts.length === 0) {
+    return jsxs('div', {
+      'data-slot': 'weekly-drafts-batch',
+      style: { display: 'flex', flexDirection: 'column', gap: 10 },
+      children: [
+        jsx('div', {
+          'data-slot': 'weekly-drafts-empty',
+          style: { padding: '12px 14px', borderRadius: 10, border: `1px solid ${C.border}`, fontSize: '0.8125rem', color: C.muted },
+          children: isPeekLoading
+            ? 'Loading weekly drafts…'
+            : 'No individual drafts found in this card yet. Click Peek Session or Open Working Session to inspect.'
+        }),
+        renderUnifiedBar()
+      ]
+    })
+  }
+
+  return jsxs('div', {
+    'data-slot': 'weekly-drafts-batch',
+    style: { display: 'flex', flexDirection: 'column', gap: 10 },
+    children: [
+      intro ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: intro }) : null,
+      jsxs('div', {
+        'data-slot': 'weekly-drafts-toolbar',
+        style: {
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 8,
+          padding: '8px 12px',
+          borderRadius: 10,
+          border: `1px solid ${C.border}`,
+          background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+          fontSize: '0.75rem'
+        },
+        children: [
+          jsx('span', { style: { fontWeight: 600 }, children: `${counts.total} drafts` }),
+          ...WEEKLY_CHOICES.map(c =>
+            counts[c.id] ? jsx('span', { style: { color: c.color, fontWeight: 600 }, children: `· ${counts[c.id]} ${c.short}` }, c.id) : null
+          ),
+          counts.undecided ? jsx('span', { style: { color: C.muted }, children: `· ${counts.undecided} undecided` }) : null,
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+            children: [
+              jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-yes', disabled, onClick: () => markAll('yes'), children: 'All Yes' }),
+              jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-no', disabled, onClick: () => markAll('no'), children: 'All No' }),
+              hasSelection
+                ? jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-clear', disabled, onClick: () => setDecisions({}), children: 'Clear' })
+                : null
+            ]
+          })
+        ]
+      }),
+      jsxs('div', {
+        'data-slot': 'weekly-drafts-list',
+        style: { display: 'flex', flexDirection: 'column', gap: 8 },
+        children: drafts.map(d => {
+          const dec = decisions[d.id] || null
+          const choice = dec?.choice || null
+          const meta = WEEKLY_CHOICE_MAP[choice] || null
+          const border = meta ? meta.color : C.border
+          return jsxs('div', {
+            'data-slot': 'weekly-draft-row',
+            'data-draft-id': d.id,
+            'data-choice': choice || 'undecided',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid ${border}`,
+              borderLeft: `3px solid ${border}`,
+              background: meta ? `color-mix(in srgb, ${meta.color} ${meta.tint}%, transparent)` : 'transparent',
+              opacity: choice === 'no' ? 0.72 : 1
+            },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+                children: [
+                  jsx('span', {
+                    style: {
+                      fontFamily: 'monospace',
+                      fontWeight: 700,
+                      fontSize: '0.75rem',
+                      padding: '1px 6px',
+                      borderRadius: 5,
+                      background: 'color-mix(in srgb, var(--foreground) 8%, transparent)'
+                    },
+                    children: d.id
+                  }),
+                  d.meta ? jsx('span', { style: { fontSize: '0.75rem', color: C.muted }, children: d.meta }) : null,
+                  d.isThread
+                    ? jsx('span', {
+                        style: { fontSize: '0.65rem', fontWeight: 600, padding: '1px 5px', borderRadius: 4, border: `1px solid ${C.border}`, color: C.muted },
+                        children: `${d.parts.length || 'Multi'}-part thread`
+                      })
+                    : jsx('span', {
+                        style: { fontSize: '0.6875rem', color: charCount(d.text) > 280 ? '#ef4444' : C.muted, fontVariantNumeric: 'tabular-nums' },
+                        children: counterText(d.text, 280)
+                      }),
+                  d.hasWarning
+                    ? jsx('span', { style: { fontSize: '0.6875rem', fontWeight: 700, color: '#f59e0b' }, children: '⚠ review carefully' })
+                    : null,
+                  jsxs('div', {
+                    style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 },
+                    children: WEEKLY_CHOICES.map(c => {
+                      const active = choice === c.id
+                      return jsx('button', {
+                        type: 'button',
+                        'data-action': `draft-${c.id}`,
+                        'aria-pressed': active ? 'true' : 'false',
+                        style: {
+                          padding: '3px 9px',
+                          borderRadius: 6,
+                          border: `1px solid ${active ? c.color : C.border}`,
+                          background: active ? `color-mix(in srgb, ${c.color} 16%, transparent)` : 'transparent',
+                          color: active ? c.color : C.muted,
+                          fontSize: '0.72rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer'
+                        },
+                        disabled,
+                        onClick: () => setChoice(d.id, c.id),
+                        children: c.label
+                      }, c.id)
+                    })
+                  })
+                ]
+              }),
+              d.parts && d.parts.length >= 2
+                ? jsxs('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.8125rem', lineHeight: 1.45 },
+                    children: d.parts.map((part, pIdx) =>
+                      jsxs('div', {
+                        style: {
+                          whiteSpace: 'pre-wrap',
+                          paddingBottom: pIdx < d.parts.length - 1 ? 6 : 0,
+                          borderBottom: pIdx < d.parts.length - 1 ? `1px dashed ${C.border}` : 0
+                        },
+                        children: [
+                          jsx('div', { children: part }),
+                          jsx('div', {
+                            style: { fontSize: '0.6875rem', color: charCount(part) > 280 ? '#ef4444' : C.muted, marginTop: 2, fontVariantNumeric: 'tabular-nums' },
+                            children: counterText(part, 280)
+                          })
+                        ]
+                      }, pIdx)
+                    )
+                  })
+                : jsx('div', { style: { whiteSpace: 'pre-wrap', fontSize: '0.8125rem', lineHeight: 1.45 }, children: d.text }),
+              choice === 'change'
+                ? jsx('input', {
+                    type: 'text',
+                    autoFocus: true,
+                    'data-slot': 'weekly-change-input',
+                    'data-draft-id': d.id,
+                    value: str(dec?.note || ''),
+                    placeholder: `What should change in ${d.id}? (e.g. shorter, drop second sentence, or paste new wording)`,
+                    className: 'h-7 w-full rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
+                    onChange: e => setChangeNote(d.id, e.target.value)
+                  })
+                : null
+            ]
+          }, d.id)
+        })
+      }),
+      notes ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted, whiteSpace: 'pre-wrap' }, children: notes }) : null,
+      renderUnifiedBar()
+    ]
+  })
+}
+
+export function AttentionQueueRow({ entry, active, discussStatus = null, onSelect }) {
   const color = CAT_ACCENT[entry.category] || C.accent
   return jsxs('button', {
     type: 'button',
@@ -2777,9 +4173,20 @@ export function AttentionQueueRow({ entry, active, onSelect }) {
         style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.6875rem', color: C.muted },
         children: [
           jsx('span', {
-            style: { color, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em' },
-            children: entry.archetypeLabel
+            style: { color: entry.resolvedByAgent ? '#22c55e' : color, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em' },
+            children: entry.resolvedByAgent ? `${entry.archetypeLabel} · Resolved` : entry.archetypeLabel
           }),
+          discussStatus
+            ? jsx('span', {
+                'data-slot': 'attention-queue-discuss-pill',
+                style: {
+                  color: discussStatus === 'running' ? C.accent : C.muted,
+                  fontWeight: discussStatus === 'running' ? 600 : 500,
+                  fontSize: '0.65rem'
+                },
+                children: discussStatus === 'running' ? '· Thinking…' : '· Discussed'
+              })
+            : null,
           jsx('span', { style: { marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }, children: ago(entry.updated_at || entry.created_at) })
         ]
       }),
@@ -2807,7 +4214,300 @@ export function AttentionQueueRow({ entry, active, onSelect }) {
   })
 }
 
-export function AttentionCardDetail({ store, entry }) {
+function DiscussMarkdown({ content }) {
+  const txt = str(content)
+  const Md = sdk.Streamdown
+  if (Md && (typeof Md === 'function' || typeof Md === 'object')) {
+    return jsx('div', {
+      'data-slot': 'attention-discuss-markdown',
+      style: { fontSize: '0.8125rem', lineHeight: 1.5, overflowWrap: 'anywhere' },
+      children: jsx(Md, { children: txt })
+    })
+  }
+  return jsx('div', {
+    'data-slot': 'attention-discuss-markdown',
+    style: { whiteSpace: 'pre-wrap', fontSize: '0.8125rem', lineHeight: 1.5, overflowWrap: 'anywhere' },
+    children: txt
+  })
+}
+
+export function AttentionDiscussSection({ store, entry }) {
+  const discussionsByGw = useValue(store.$discussionsByGw)
+  const discussOpenMap = useValue(store.$discussOpen)
+  const discussThreadsMap = useValue(store.$discussThreads)
+  const discussDraftsMap = useValue(store.$discussDrafts)
+
+  if (!entry) return null
+  const tkey = discussTargetKey(entry)
+  const sk = discussScopeKey(entry)
+  const gw = str(entry.gateway || LOCAL)
+  const thread = (sk && discussThreadsMap[sk]) || null
+  const knownSid = str(thread?.sessionId || discussionsByGw?.[gw]?.[tkey] || '').trim()
+  const isOpen = discussOpenMap[entry.uid] !== undefined ? Boolean(discussOpenMap[entry.uid]) : true
+  const draftValue = str(discussDraftsMap[entry.uid] || '')
+  const messages = Array.isArray(thread?.messages) ? thread.messages : []
+  const running = Boolean(thread?.running)
+  const streamingText = str(thread?.streamingText || '')
+  const activeTool = str(thread?.activeTool || '').trim()
+  const errorText = str(thread?.error || '').trim()
+
+  useEffect(() => {
+    if (!isOpen || !knownSid) return
+    if (!thread || (!thread.loaded && !thread.loading)) {
+      void store.fetchDiscuss(entry)
+    }
+  }, [entry.uid, knownSid, isOpen])
+
+  const draftLines = draftValue.includes('\n') ? Math.min(5, draftValue.split('\n').length) : 1
+
+  return jsxs('section', {
+    'data-slot': 'attention-discuss',
+    'data-uid': entry.uid,
+    'data-running': running ? 'true' : 'false',
+    style: {
+      marginTop: 2,
+      padding: '10px 12px',
+      borderRadius: 10,
+      border: `1px solid ${running ? C.accent : C.border}`,
+      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 8
+    },
+    children: [
+      jsxs('div', {
+        'data-slot': 'attention-discuss-header',
+        'data-ui-chrome': 'true',
+        style: {
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 8,
+          fontSize: '0.75rem',
+          color: C.muted,
+          userSelect: 'none',
+          WebkitUserSelect: 'none'
+        },
+        children: [
+          jsx('strong', {
+            style: { color: 'var(--foreground)', fontSize: '0.75rem', fontWeight: 650 },
+            children: 'Discuss with Hermes'
+          }),
+          messages.length > 0
+            ? jsx('span', {
+                'data-slot': 'attention-discuss-count',
+                style: {
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  border: `1px solid ${C.border}`,
+                  fontSize: '0.6875rem',
+                  fontVariantNumeric: 'tabular-nums'
+                },
+                children: `${messages.length} msg${messages.length === 1 ? '' : 's'}`
+              })
+            : jsx('span', {
+                style: { fontSize: '0.6875rem' },
+                children:
+                  entry.category === 'tweets'
+                    ? '· Revise drafts in-place, check context, or tell Hermes what to post'
+                    : entry.category === 'proposals'
+                      ? '· Discuss this proposal, revise in-place, or tell Hermes what to run'
+                      : '· Talk through trade-offs, inspect PRs/logs, or tell Hermes what to decide'
+              }),
+          running
+            ? jsx('span', {
+                'data-slot': 'attention-discuss-status',
+                style: { color: C.accent, fontWeight: 600, fontSize: '0.6875rem' },
+                children: activeTool ? `· Running ${activeTool}…` : '· Thinking…'
+              })
+            : null,
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+            children: [
+              knownSid
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'open-discuss-chat',
+                    style: { padding: '2px 7px', fontSize: '0.6875rem' },
+                    onClick: () => store.openDiscussSession(entry),
+                    children: 'Open in Chat ↗'
+                  })
+                : null,
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'toggle-discuss',
+                'aria-expanded': isOpen ? 'true' : 'false',
+                'aria-keyshortcuts': 'd r',
+                style: { padding: '2px 7px', fontSize: '0.6875rem' },
+                onClick: () => store.toggleDiscuss(entry),
+                children: isOpen ? 'Hide' : 'Discuss (d / r)'
+              })
+            ]
+          })
+        ]
+      }),
+
+      isOpen
+        ? jsxs('div', {
+            'data-slot': 'attention-discuss-body',
+            style: { display: 'flex', flexDirection: 'column', gap: 8 },
+            children: [
+              thread?.loading && !messages.length
+                ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'Loading discussion…' })
+                : null,
+
+              messages.length > 0 || running
+                ? jsxs('div', {
+                    'data-slot': 'attention-discuss-messages',
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      maxHeight: 340,
+                      overflowY: 'auto',
+                      paddingRight: 2
+                    },
+                    children: [
+                      ...messages.map((msg, idx) => {
+                        const isUser = str(msg.role).toLowerCase() === 'user'
+                        return jsxs('div', {
+                          'data-slot': 'attention-discuss-message',
+                          'data-role': isUser ? 'user' : 'assistant',
+                          style: {
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: `1px solid ${isUser ? 'color-mix(in srgb, var(--accent) 42%, var(--border))' : C.border}`,
+                            background: isUser
+                              ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
+                              : 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 3
+                          },
+                          children: [
+                            jsx('div', {
+                              style: {
+                                fontWeight: 650,
+                                fontSize: '0.6875rem',
+                                color: isUser ? C.accent : C.muted,
+                                textTransform: 'uppercase',
+                                letterSpacing: '0.03em'
+                              },
+                              children: isUser ? 'You' : 'Hermes'
+                            }),
+                            isUser
+                              ? jsx('div', {
+                                  style: { whiteSpace: 'pre-wrap', fontSize: '0.8125rem', lineHeight: 1.45, overflowWrap: 'anywhere' },
+                                  children: str(msg.content)
+                                })
+                              : jsx(DiscussMarkdown, { content: msg.content })
+                          ]
+                        }, idx)
+                      }),
+                      running
+                        ? jsxs('div', {
+                            'data-slot': 'attention-discuss-stream',
+                            style: {
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              border: `1px dashed ${C.accent}`,
+                              background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 4
+                            },
+                            children: [
+                              jsxs('div', {
+                                style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.6875rem', fontWeight: 650, color: C.accent, textTransform: 'uppercase', letterSpacing: '0.03em' },
+                                children: [
+                                  jsx('span', { children: 'Hermes' }),
+                                  jsx('span', {
+                                    'data-slot': 'attention-discuss-tool-pill',
+                                    style: { fontWeight: 500, textTransform: 'none', letterSpacing: 'normal', color: C.muted },
+                                    children: activeTool ? `· running ${activeTool}…` : '· thinking…'
+                                  })
+                                ]
+                              }),
+                              streamingText
+                                ? jsx(DiscussMarkdown, { content: streamingText })
+                                : null
+                            ]
+                          })
+                        : null
+                    ]
+                  })
+                : null,
+
+              errorText
+                ? jsx('div', {
+                    'data-slot': 'attention-discuss-error',
+                    style: { padding: '6px 9px', borderRadius: 6, border: '1px solid #ef4444', color: '#ef4444', fontSize: '0.75rem' },
+                    children: errorText
+                  })
+                : null,
+
+              jsxs('div', {
+                'data-slot': 'attention-discuss-composer',
+                style: { display: 'flex', alignItems: 'flex-end', gap: 8 },
+                children: [
+                  jsx('textarea', {
+                    rows: draftLines,
+                    'data-slot': 'attention-discuss-input',
+                    'data-uid': entry.uid,
+                    value: draftValue,
+                    placeholder:
+                      entry.category === 'tweets'
+                        ? 'Ask Hermes to revise this draft, check context, or post… (d / r)'
+                        : entry.category === 'proposals'
+                          ? 'Discuss this proposal, ask for changes, or tell Hermes what to run… (d / r)'
+                          : 'Ask about this decision, inspect PRs/logs, or tell Hermes what to decide… (d / r)',
+                    className: 'min-h-8 min-w-0 flex-1 resize-y rounded-md border border-(--border) bg-transparent px-2.5 py-1.5 text-[0.8125rem] leading-snug outline-none focus:border-(--accent)',
+                    onChange: e => store.setDiscussDraft(entry.uid, e.target.value),
+                    onKeyDown: e => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.currentTarget?.blur?.()
+                        const page = e.currentTarget?.closest?.('[data-slot="attention-inbox-page"]')
+                        page?.focus?.()
+                      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                        e.preventDefault()
+                        if (str(draftValue).trim() && !running) {
+                          void store.sendDiscussMessage(entry)
+                        }
+                      }
+                    }
+                  }),
+                  running
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'stop-discuss',
+                        disabled: Boolean(thread?.interrupting),
+                        onClick: () => void store.stopDiscussTurn(entry),
+                        children: thread?.interrupting ? 'Stopping…' : 'Stop'
+                      })
+                    : null,
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'send-discuss',
+                    style: ACCENT,
+                    disabled: running || !str(draftValue).trim(),
+                    onClick: () => void store.sendDiscussMessage(entry),
+                    children: 'Send'
+                  })
+                ]
+              })
+            ]
+          })
+        : null
+    ]
+  })
+}
+
+export function AttentionCardDetail({ store, entry, isActive = true }) {
   const busy = useValue(store.$busy)
   const selected = useValue(store.$selected)
   const peekOpenMap = useValue(store.$peekOpen)
@@ -2817,7 +4517,7 @@ export function AttentionCardDetail({ store, entry }) {
   const verifyingMap = useValue(store.$verifying)
 
   if (!entry) return null
-  const disabled = busy === entry.uid || busy === entry.session_id
+  const disabled = Boolean(entry.resolvedByAgent) || busy === entry.uid || busy === entry.session_id
   const isPeekOpen = !!peekOpenMap[entry.uid]
   const peekKey = store.peekKeyFor(entry)
   const peekMessages = peekCacheMap[peekKey] || entry.peekMessages || []
@@ -2829,49 +4529,221 @@ export function AttentionCardDetail({ store, entry }) {
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
-    const choiceButtons = entry.choices && entry.choices.length >= 2
+    const useChoiceCards =
+      Array.isArray(entry.choices) &&
+      (entry.choices.length >= 2 ||
+        (entry.choices.length === 1 &&
+          (charCount(entry.choices[0].label) > 48 || Boolean(entry.choices[0].hasExplicitConsequence))))
+
+    const shortcutsActive = Boolean(isActive && !entry.resolvedByAgent)
+    const choiceButtons = useChoiceCards
       ? jsxs('div', {
           'data-slot': 'attention-ask-choices',
           style: { display: 'flex', flexDirection: 'column', gap: 8 },
-          children: entry.choices.map(choice => {
-            const isRec = choice.recommended || choice.id === entry.recommended?.choice_id
-            return jsxs('div', {
-              'data-slot': 'attention-ask-choice',
+          children: [
+            jsxs('div', {
+              'data-slot': 'attention-ask-choices-header',
+              'data-ui-chrome': 'true',
               style: {
                 display: 'flex',
+                flexWrap: 'wrap',
                 alignItems: 'center',
-                gap: 10,
-                padding: '8px 12px',
-                borderRadius: 10,
-                border: `1px solid ${isRec ? C.accent : C.border}`,
-                background: isRec ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'transparent'
+                gap: 8,
+                userSelect: 'none',
+                WebkitUserSelect: 'none'
               },
               children: [
-                jsxs('div', {
-                  style: { flex: 1, minWidth: 0 },
-                  children: [
-                    jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 },
-                      children: [
-                        jsx('span', { children: choice.label }),
-                        isRec ? jsx('span', { style: { fontSize: '0.6875rem', color: C.accent }, children: '(Recommended)' }) : null
-                      ]
-                    }),
-                    choice.consequence ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: choice.consequence }) : null
-                  ]
+                jsx('span', {
+                  style: { ...AI_STYLES.briefLabel, marginBottom: 0 },
+                  children: entry.choices.length === 1 ? 'Option' : `Options (${entry.choices.length})`
                 }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': `decide-${choice.id}`,
-                  style: isRec ? ACCENT : undefined,
-                  disabled,
-                  onClick: () => void store.decideAsk(entry, choice),
-                  children: choice.label
-                })
+                shortcutsActive
+                  ? jsx('span', {
+                      style: { marginLeft: 'auto', fontSize: '0.6875rem', color: C.muted },
+                      children:
+                        entry.category === 'handson'
+                          ? (entry.choices.length >= 2
+                              ? `${IS_MAC ? '⌥' : 'Alt+'}1–${Math.min(entry.choices.length, 9)} choose`
+                              : `${IS_MAC ? '⌥' : 'Alt+'}1 choose`)
+                          : entry.choices.length >= 2
+                            ? `⏎ recommended · ${IS_MAC ? '⌥' : 'Alt+'}1–${Math.min(entry.choices.length, 9)} choose`
+                            : '⏎ choose'
+                    })
+                  : null
               ]
-            }, choice.id)
-          })
+            }),
+            ...entry.choices.map((choice, idx) => {
+              const isRec = Boolean(choice.recommended || choice.id === entry.recommended?.choice_id)
+              const recUsesEnter = isRec && entry.category !== 'handson'
+              const shortcutHint = !shortcutsActive
+                ? ''
+                : recUsesEnter
+                  ? '⏎'
+                  : idx < 9
+                    ? (IS_MAC ? `⌥${idx + 1}` : `Alt+${idx + 1}`)
+                    : ''
+              const showChoiceReason =
+                Boolean(choice.reason) &&
+                choice.reason.toLowerCase() !== str(entry.recommended?.why).toLowerCase()
+
+              return jsxs('div', {
+                'data-slot': 'attention-ask-choice',
+                'data-choice-id': choice.id,
+                'data-recommended': isRec ? 'true' : undefined,
+                style: {
+                  display: 'grid',
+                  gridTemplateColumns: '22px minmax(0, 1fr) auto',
+                  columnGap: 12,
+                  alignItems: 'start',
+                  padding: '11px 14px',
+                  borderRadius: 10,
+                  border: `1px solid ${isRec ? `color-mix(in srgb, var(--accent) 55%, ${C.border})` : C.border}`,
+                  borderLeft: isRec ? `3px solid ${C.accent}` : `1px solid ${C.border}`,
+                  background: isRec
+                    ? 'color-mix(in srgb, var(--accent) 7%, transparent)'
+                    : 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+                },
+                children: [
+                  jsx('span', {
+                    'data-slot': 'attention-choice-index',
+                    'data-ui-chrome': 'true',
+                    'aria-hidden': 'true',
+                    style: {
+                      width: 22,
+                      height: 22,
+                      marginTop: 1,
+                      borderRadius: 999,
+                      display: 'grid',
+                      placeItems: 'center',
+                      fontSize: '0.6875rem',
+                      fontWeight: isRec ? 700 : 600,
+                      fontVariantNumeric: 'tabular-nums',
+                      border: `1px solid ${isRec ? C.accent : C.border}`,
+                      background: isRec ? C.accent : 'color-mix(in srgb, var(--foreground) 7%, transparent)',
+                      color: isRec ? 'var(--accent-foreground, white)' : C.muted,
+                      userSelect: 'none',
+                      WebkitUserSelect: 'none'
+                    },
+                    children: String(idx + 1)
+                  }),
+                  jsxs('div', {
+                    style: { minWidth: 0, overflowWrap: 'anywhere' },
+                    children: [
+                      jsxs('div', {
+                        'data-slot': 'attention-choice-label',
+                        style: {
+                          fontWeight: 600,
+                          fontSize: '0.84375rem',
+                          lineHeight: 1.4,
+                          color: 'var(--foreground)',
+                          overflowWrap: 'anywhere'
+                        },
+                        children: [
+                          jsx('span', { style: { marginRight: isRec || choice.cost_estimate ? 6 : 0 }, children: choice.label }),
+                          isRec
+                            ? jsx('span', {
+                                'data-ui-chrome': 'true',
+                                style: {
+                                  display: 'inline-block',
+                                  verticalAlign: 'baseline',
+                                  marginRight: choice.cost_estimate ? 6 : 0,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.6875rem',
+                                  fontWeight: 600,
+                                  lineHeight: 1.35,
+                                  whiteSpace: 'nowrap',
+                                  color: C.accent,
+                                  border: `1px solid color-mix(in srgb, var(--accent) 45%, ${C.border})`,
+                                  background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                                  userSelect: 'none',
+                                  WebkitUserSelect: 'none'
+                                },
+                                children: 'Recommended'
+                              })
+                            : null,
+                          choice.cost_estimate
+                            ? jsx('span', {
+                                'data-slot': 'attention-choice-cost',
+                                style: {
+                                  display: 'inline-block',
+                                  verticalAlign: 'baseline',
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  fontSize: '0.6875rem',
+                                  fontWeight: 500,
+                                  lineHeight: 1.35,
+                                  whiteSpace: 'nowrap',
+                                  color: C.muted,
+                                  border: `1px solid ${C.border}`
+                                },
+                                children: choice.cost_estimate
+                              })
+                            : null
+                        ]
+                      }),
+                      choice.consequence
+                        ? jsx('div', {
+                            'data-slot': 'attention-choice-consequence',
+                            style: {
+                              marginTop: 4,
+                              fontSize: '0.78125rem',
+                              lineHeight: 1.45,
+                              color: C.muted,
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'anywhere'
+                            },
+                            children: choice.consequence
+                          })
+                        : null,
+                      showChoiceReason
+                        ? jsx('div', {
+                            'data-slot': 'attention-choice-reason',
+                            style: {
+                              marginTop: 3,
+                              fontSize: '0.75rem',
+                              lineHeight: 1.4,
+                              color: C.accent,
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'anywhere'
+                            },
+                            children: `Why: ${choice.reason}`
+                          })
+                        : null
+                    ]
+                  }),
+                  jsxs('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-slot': 'attention-choice-cta',
+                    'data-action': `decide-${choice.id}`,
+                    'aria-label': `Choose option ${idx + 1}: ${choice.label}`,
+                    'aria-keyshortcuts': shortcutHint ? hintAria(shortcutHint) : undefined,
+                    title: choice.label,
+                    style: isRec
+                      ? { ...ACCENT, height: 26, padding: '0 10px', fontWeight: 600, alignSelf: 'start' }
+                      : { height: 26, padding: '0 10px', fontWeight: 500, alignSelf: 'start' },
+                    disabled,
+                    onClick: () => void store.decideAsk(entry, choice),
+                    children: [
+                      'Choose',
+                      shortcutHint
+                        ? jsx('kbd', {
+                            style: {
+                              marginLeft: 3,
+                              fontFamily: 'inherit',
+                              fontSize: '0.6875rem',
+                              opacity: isRec ? 0.9 : 0.65
+                            },
+                            children: shortcutHint
+                          })
+                        : null
+                    ]
+                  })
+                ]
+              }, choice.id)
+            })
+          ]
         })
       : null
 
@@ -2880,7 +4752,6 @@ export function AttentionCardDetail({ store, entry }) {
           'data-slot': 'attention-handson-box',
           style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
           children: [
-            entry.stepInstructions ? jsx('div', { style: { fontSize: '0.8125rem' }, children: entry.stepInstructions }) : null,
             entry.command
               ? jsxs('div', {
                   style: { display: 'flex', alignItems: 'center', gap: 8 },
@@ -2935,14 +4806,6 @@ export function AttentionCardDetail({ store, entry }) {
                   disabled,
                   onClick: () => void store.unblockAskNow(entry),
                   children: 'Done → Unblock Now'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'reply-nuance',
-                  disabled,
-                  onClick: () => store.openInlineInput(entry, 'nuance'),
-                  children: 'Reply with Nuance… (r)'
                 })
               ]
             })
@@ -2950,37 +4813,24 @@ export function AttentionCardDetail({ store, entry }) {
         })
       : null
 
-    const singleDecisionBar = entry.category !== 'handson'
+    const singleDecisionBar = entry.category !== 'handson' && !useChoiceCards
       ? (() => {
-          const isOpenNuance = entry.recommended?.action === 'open_nuance'
-          const showPrimaryBtn = !entry.choices || entry.choices.length < 2
+          const isOpenDiscuss = entry.recommended?.action === 'open_nuance' || entry.recommended?.action === 'open_discuss'
           return jsxs('div', {
             style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
             children: [
-              showPrimaryBtn
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': isOpenNuance ? 'reply-nuance' : 'decide-recommended',
-                    style: ACCENT,
-                    disabled,
-                    onClick: () => {
-                      if (isOpenNuance) store.openInlineInput(entry, 'nuance')
-                      else void store.decideAsk(entry, entry.recommended)
-                    },
-                    children: `${entry.recommended.label} (⏎)`
-                  })
-                : null,
-              !isOpenNuance
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'reply-nuance',
-                    disabled,
-                    onClick: () => store.openInlineInput(entry, 'nuance'),
-                    children: 'Reply with Nuance… (r)'
-                  })
-                : null
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': isOpenDiscuss ? 'focus-discuss' : 'decide-recommended',
+                style: { ...WRAP_BTN_STYLE, ...ACCENT },
+                disabled,
+                onClick: e => {
+                  if (isOpenDiscuss) store.openDiscuss(entry, e?.currentTarget?.closest?.('[data-slot="attention-inbox-page"]'))
+                  else void store.decideAsk(entry, entry.recommended)
+                },
+                children: `${entry.recommended.label} (⏎)`
+              })
             ]
           })
         })()
@@ -2992,68 +4842,18 @@ export function AttentionCardDetail({ store, entry }) {
       children: [
         choiceButtons,
         handsOnBox,
-        singleDecisionBar,
-        draft && draft.mode === 'nuance'
-          ? jsxs('div', {
-              'data-slot': 'attention-nuance-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
-              children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-nuance-input',
-                  value: draft.value,
-                  placeholder: 'Add nuance or custom instruction to unblock…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      const rec = entry.recommended || {}
-                      void store.decideAsk(entry, {
-                        id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
-                        action: rec.action === 'open_nuance' ? 'answer' : rec.action,
-                        answerText: str(draft.value).trim()
-                      })
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-nuance',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => {
-                    const rec = entry.recommended || {}
-                    void store.decideAsk(entry, {
-                      id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
-                      action: rec.action === 'open_nuance' ? 'answer' : rec.action,
-                      answerText: str(draft.value).trim()
-                    })
-                  },
-                  children: 'Send & Unblock'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
-              ]
-            })
-          : null
+        singleDecisionBar
       ]
     })
   } else if (entry.category === 'tweets') {
-    const hasThread = entry.raw && Boolean(parseThread(entry.raw))
-    const previewPosts = hasThread ? [] : parseTweetPreviewPosts(entry)
+    const isWeeklyBatch = entry.kind === 'inbox' && isWeeklyDraftsItem(entry.raw)
+    const hasThread = !isWeeklyBatch && entry.raw && Boolean(parseThread(entry.raw))
+    const previewPosts = isWeeklyBatch || hasThread ? [] : parseTweetPreviewPosts(entry)
     const tweetBar = entry.kind === 'inbox' ? socialBarActions(entry.raw, selected) : []
     const primary = entry.kind === 'inbox' ? recommendedInboxAction(entry, selected) : null
-    const secondaryTweetActions = tweetBar.filter(a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive' && a.id !== 'edit')
+    const secondaryTweetActions = tweetBar.filter(
+      a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive' && a.id !== 'edit' && (!isWeeklyBatch || a.id !== 'apply_decisions')
+    )
     const editMax =
       (draft?.action?.input?.max) ||
       (entry.raw?.field_specs?.text?.max) ||
@@ -3079,27 +4879,37 @@ export function AttentionCardDetail({ store, entry }) {
               children: `Prior riff: “${entry.lastRiffPrompt}”`
             })
           : null,
-        hasThread
-          ? jsx(SocialCardView, {
-              item: entry.raw,
-              selected,
-              onSelect: n => store.select(entry.session_id, n)
+        isWeeklyBatch
+          ? jsx(WeeklyDraftsBatchView, {
+              store,
+              entry,
+              peekMessages,
+              isPeekLoading,
+              disabled,
+              primary,
+              secondaryActions: secondaryTweetActions
             })
-          : previewPosts.length
-            ? jsxs('div', {
-                'data-slot': 'attention-tweet-preview',
-                style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
-                children: previewPosts.map((postText, idx) =>
-                  jsxs('div', {
-                    style: { whiteSpace: 'pre-wrap', paddingBottom: idx < previewPosts.length - 1 ? 8 : 0, borderBottom: idx < previewPosts.length - 1 ? `1px dashed ${C.border}` : 0 },
-                    children: [
-                      previewPosts.length > 1 ? jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, marginBottom: 2 }, children: `Post ${idx + 1}/${previewPosts.length} · ${counterText(postText, editMax)}` }) : null,
-                      jsx('div', { children: postText })
-                    ]
-                  }, idx)
-                )
+          : hasThread
+            ? jsx(SocialCardView, {
+                item: entry.raw,
+                selected,
+                onSelect: n => store.select(entry.session_id, n)
               })
-            : null,
+            : previewPosts.length
+              ? jsxs('div', {
+                  'data-slot': 'attention-tweet-preview',
+                  style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
+                  children: previewPosts.map((postText, idx) =>
+                    jsxs('div', {
+                      style: { whiteSpace: 'pre-wrap', paddingBottom: idx < previewPosts.length - 1 ? 8 : 0, borderBottom: idx < previewPosts.length - 1 ? `1px dashed ${C.border}` : 0 },
+                      children: [
+                        previewPosts.length > 1 ? jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, marginBottom: 2 }, children: `Post ${idx + 1}/${previewPosts.length} · ${counterText(postText, editMax)}` }) : null,
+                        jsx('div', { children: postText })
+                      ]
+                    }, idx)
+                  )
+                })
+              : null,
         draft && draft.mode === 'edit'
           ? jsxs('div', {
               'data-slot': 'attention-tweet-editor',
@@ -3164,118 +4974,71 @@ export function AttentionCardDetail({ store, entry }) {
               ]
             })
           : null,
-        draft && draft.mode === 'riff'
+        !isWeeklyBatch && (primary || secondaryTweetActions.length > 0 || entry.kind === 'inbox')
           ? jsxs('div', {
-              'data-slot': 'attention-riff-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
               children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-riff-input',
-                  value: draft.value,
-                  placeholder: 'Steer Hermes inline (e.g. shorter, punchier, reference benchmark)…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      void store.riffItem(entry, draft.value)
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-riff',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.riffItem(entry, draft.value),
-                  children: 'Send Riff'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
+                primary
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'publish-primary',
+                      style: { ...WRAP_BTN_STYLE, ...ACCENT },
+                      disabled,
+                      onClick: () => store.runAttentionAction(entry, primary),
+                      children: `${primary.label} (⏎)`
+                    })
+                  : null,
+                ...secondaryTweetActions.map(actItem =>
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': `tweet-${actItem.id}`,
+                    style: WRAP_BTN_STYLE,
+                    disabled,
+                    onClick: () => store.runAttentionAction(entry, actItem),
+                    children: actItem.label
+                  }, actItem.id)
+                ),
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'edit-tweet',
+                      disabled,
+                      onClick: () => store.openInlineInput(entry, 'edit'),
+                      children: 'Edit & Post (e)'
+                    })
+                  : null,
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'junk-item',
+                      disabled,
+                      onClick: () => void store.act(entry.raw, JUNK),
+                      children: 'Junk (Mute Poster)'
+                    })
+                  : null,
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'archive-item',
+                      disabled,
+                      onClick: () => void store.act(entry.raw, ARCHIVE),
+                      children: 'Archive (⌘⇧A)'
+                    })
+                  : null
               ]
             })
-          : null,
-        jsxs('div', {
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-          children: [
-            primary
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'publish-primary',
-                  style: ACCENT,
-                  disabled,
-                  onClick: () => store.runAttentionAction(entry, primary),
-                  children: `${primary.label} (⏎)`
-                })
-              : null,
-            ...secondaryTweetActions.map(actItem =>
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': `tweet-${actItem.id}`,
-                disabled,
-                onClick: () => store.runAttentionAction(entry, actItem),
-                children: actItem.label
-              }, actItem.id)
-            ),
-            entry.kind === 'inbox'
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'edit-tweet',
-                  disabled,
-                  onClick: () => store.openInlineInput(entry, 'edit'),
-                  children: 'Edit & Post (e)'
-                })
-              : null,
-            jsx('button', {
-              type: 'button',
-              className: BTN,
-              'data-action': 'riff-tweet',
-              style: entry.kind === 'social_session' ? ACCENT : undefined,
-              disabled,
-              onClick: () => store.openInlineInput(entry, 'riff'),
-              children: 'Riff with Hermes (r)'
-            }),
-            entry.kind === 'inbox'
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'junk-item',
-                  disabled,
-                  onClick: () => void store.act(entry.raw, JUNK),
-                  children: 'Junk (Mute Poster)'
-                })
-              : null,
-            entry.kind === 'inbox'
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'archive-item',
-                  disabled,
-                  onClick: () => void store.act(entry.raw, ARCHIVE),
-                  children: 'Archive (⌘⇧A)'
-                })
-              : null
-          ]
-        })
+          : null
       ]
     })
   } else {
     // Proposals
-    const actions = entry.raw ? barActions(entry.raw) : [LEGACY_DO_IT, ARCHIVE]
-    const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || LEGACY_DO_IT
+    const actions = entry.raw ? barActions(entry.raw) : [ARCHIVE]
+    const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || ARCHIVE
     const others = actions.filter(a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive')
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
     const propEditMax = draft?.action?.input?.max || 4000
@@ -3353,47 +5116,6 @@ export function AttentionCardDetail({ store, entry }) {
               ]
             })
           : null,
-        draft && draft.mode === 'nuance'
-          ? jsxs('div', {
-              'data-slot': 'attention-nuance-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
-              children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-nuance-input',
-                  value: draft.value,
-                  placeholder: 'Steer Hermes inline on this proposal…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      void store.riffItem(entry, draft.value)
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-proposal-riff',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.riffItem(entry, draft.value),
-                  children: 'Send Riff'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
-              ]
-            })
-          : null,
         jsxs('div', {
           style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
           children: [
@@ -3401,7 +5123,7 @@ export function AttentionCardDetail({ store, entry }) {
               type: 'button',
               className: BTN,
               'data-action': 'accept-proposal',
-              style: ACCENT,
+              style: { ...WRAP_BTN_STYLE, ...ACCENT },
               disabled,
               onClick: () => store.runAttentionAction(entry, primary),
               children: `${primary.label || 'Accept Recommended'} (⏎)`
@@ -3411,19 +5133,12 @@ export function AttentionCardDetail({ store, entry }) {
                 type: 'button',
                 className: BTN,
                 'data-action': `proposal-${actItem.id}`,
+                style: WRAP_BTN_STYLE,
                 disabled,
                 onClick: () => store.runAttentionAction(entry, actItem),
                 children: actItem.label
               }, actItem.id)
             ),
-            jsx('button', {
-              type: 'button',
-              className: BTN,
-              'data-action': 'riff-proposal',
-              disabled,
-              onClick: () => store.openInlineInput(entry, 'nuance'),
-              children: 'Riff with Hermes (r)'
-            }),
             jsx('button', {
               type: 'button',
               className: BTN,
@@ -3448,8 +5163,15 @@ export function AttentionCardDetail({ store, entry }) {
 
   return jsxs('article', {
     'data-slot': 'attention-card-detail',
+    'data-selectable-text': 'true',
     'data-uid': entry.uid,
     'data-category': entry.category,
+    onClick: e => {
+      if (hasSelectionWithin(e) || isInteractiveTarget(e?.target)) return
+      if (store.$layout?.get?.() === 'stream' && store.$selectedUid?.get?.() !== entry.uid) {
+        store.$selectedUid.set(entry.uid)
+      }
+    },
     style: AI_STYLES.card,
     children: [
       // 1. Header
@@ -3479,7 +5201,7 @@ export function AttentionCardDetail({ store, entry }) {
             children: entry.impact
           }),
           jsxs('div', {
-            style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
             children: [
               jsx('button', {
                 type: 'button',
@@ -3507,51 +5229,204 @@ export function AttentionCardDetail({ store, entry }) {
         children: entry.title
       }),
 
+      // Per-card Auto-Vetter badge (if card was previously auto-vetted or escalated by Vetter)
+      jsx(CardVettingBadge, { store, entry }),
+
+      // Resolved-in-discussion banner (keeps thread readable until stepping to next item)
+      entry.resolvedByAgent
+        ? jsxs('div', {
+            'data-slot': 'attention-resolved-banner',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              padding: '9px 12px',
+              borderRadius: 10,
+              border: '1px solid #22c55e',
+              background: 'color-mix(in srgb, #22c55e 10%, transparent)',
+              fontSize: '0.8125rem'
+            },
+            children: [
+              jsx('span', {
+                style: { fontWeight: 650, color: '#22c55e', flex: 1 },
+                children: '✓ Resolved in discussion — review Hermes’s confirmation below or continue to the next item.'
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'dismiss-resolved-entry',
+                style: ACCENT,
+                onClick: () => store.dismissResolvedEntry(entry),
+                children: 'Next item (⏎)'
+              })
+            ]
+          })
+        : null,
+
       // 2. ★ Recommended Callout
       jsxs('div', {
         'data-slot': 'attention-recommended',
         style: AI_STYLES.recommended,
         children: [
           jsxs('div', {
-            style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
+            style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
             children: [
-              jsx('span', { style: { color: C.accent }, children: `★ Recommended: ${entry.recommended.label}` }),
+              jsx('span', {
+                style: { flex: 1, minWidth: 0, lineHeight: 1.4, overflowWrap: 'anywhere', color: C.accent },
+                children: `★ Recommended: ${entry.recommended.label}`
+              }),
               jsx('kbd', {
-                style: { marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
+                style: { flexShrink: 0, marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
                 children: '⏎'
               })
             ]
           }),
           jsx('div', {
-            style: { fontSize: '0.75rem', color: C.muted },
-            children: `Why: ${entry.recommended.why}`
-          })
+            'data-slot': 'attention-recommended-why',
+            style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted, overflowWrap: 'anywhere' },
+            children:
+              entry.isExtensionRecommended || entry.whyExtendOverAlternatives
+                ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || entry.recommended.why}`
+                : `Why: ${entry.recommended.why}`
+          }),
+          entry.whatChanges || entry.isExtensionRecommended
+            ? jsxs('div', {
+                'data-slot': 'attention-what-changes',
+                style: {
+                  marginTop: 4,
+                  paddingTop: 6,
+                  borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
+                  fontSize: '0.78125rem',
+                  lineHeight: 1.45,
+                  overflowWrap: 'anywhere',
+                  color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
+                },
+                children: [
+                  jsx('strong', {
+                    style: { fontWeight: 650 },
+                    children: 'What’s different this time: '
+                  }),
+                  jsx('span', {
+                    children:
+                      entry.whatChanges ||
+                      'Not specified — restarting without new guidance may repeat the previous run.'
+                  })
+                ]
+              })
+            : null
         ]
       }),
+
+      // 2b. What You Need To Do (explicit steps, hands-on instructions, or actionable question)
+      (Array.isArray(entry.stepList) && entry.stepList.length > 0) || entry.stepInstructions || entry.actionQuestion
+        ? jsxs('section', {
+            'data-slot': 'attention-user-steps',
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid color-mix(in srgb, ${entry.category === 'handson' ? '#f59e0b' : 'var(--accent)'} 38%, ${C.border})`,
+              background: `color-mix(in srgb, ${entry.category === 'handson' ? '#f59e0b' : 'var(--accent)'} 7%, transparent)`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              fontSize: '0.8125rem',
+              lineHeight: 1.45,
+              overflowWrap: 'anywhere'
+            },
+            children: [
+              jsx('div', {
+                style: {
+                  ...AI_STYLES.briefLabel,
+                  color: entry.category === 'handson' ? '#f59e0b' : C.accent,
+                  marginBottom: 0
+                },
+                children: entry.category === 'handson' || entry.stepInstructions ? 'What You Need To Do' : 'What’s Needed'
+              }),
+              Array.isArray(entry.stepList) && entry.stepList.length > 0
+                ? jsx('ol', {
+                    'data-slot': 'attention-user-steps-list',
+                    style: {
+                      margin: 0,
+                      paddingLeft: 18,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      listStyleType: 'decimal'
+                    },
+                    children: entry.stepList.map((stepText, idx) =>
+                      jsx('li', { style: { whiteSpace: 'pre-wrap' }, children: stepText }, idx)
+                    )
+                  })
+                : jsx('div', {
+                    'data-slot': 'attention-user-steps-text',
+                    style: { whiteSpace: 'pre-wrap' },
+                    children: entry.stepInstructions || entry.actionQuestion
+                  })
+            ]
+          })
+        : null,
 
       // 3. Context Brief
       jsxs('section', {
         'data-slot': 'attention-brief',
-        style: AI_STYLES.brief,
+        style: {
+          ...AI_STYLES.brief,
+          gridTemplateColumns: entry.tried ? 'minmax(0, 1.2fr) minmax(0, 1fr)' : 'minmax(0, 1fr)',
+          gap: 12,
+          fontSize: '0.8125rem',
+          lineHeight: 1.48
+        },
         children: [
           jsxs('div', {
+            style: AI_STYLES.briefCol,
             children: [
               jsx('div', { style: AI_STYLES.briefLabel, children: 'Situation' }),
-              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.situation })
+              jsx('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 4, whiteSpace: 'pre-wrap' },
+                children: str(entry.situation).includes('\n')
+                  ? str(entry.situation)
+                      .split('\n')
+                      .map(l => l.trim())
+                      .filter(Boolean)
+                      .map((line, i) => jsx('div', { children: line.startsWith('•') || line.startsWith('-') ? line : `• ${line}` }, i))
+                  : entry.situation
+              })
             ]
           }),
           entry.tried
             ? jsxs('div', {
+                style: AI_STYLES.briefCol,
                 children: [
                   jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
-                  jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
+                  jsx('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: 4, whiteSpace: 'pre-wrap' },
+                    children: str(entry.tried).includes('\n')
+                      ? str(entry.tried)
+                          .split('\n')
+                          .map(l => l.trim())
+                          .filter(Boolean)
+                          .map((line, i) => jsx('div', { children: line.startsWith('•') || line.startsWith('-') ? line : `• ${line}` }, i))
+                      : entry.tried
+                  })
                 ]
               })
             : null,
           jsxs('div', {
+            style: {
+              ...AI_STYLES.briefCol,
+              gridColumn: '1 / -1',
+              paddingTop: 8,
+              borderTop: `1px solid ${C.border}`,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'baseline',
+              gap: 6,
+              fontSize: '0.75rem',
+              color: C.muted
+            },
             children: [
-              jsx('div', { style: AI_STYLES.briefLabel, children: 'If skipped' }),
-              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
+              jsx('span', { style: { ...AI_STYLES.briefLabel, marginBottom: 0 }, children: 'If skipped:' }),
+              jsx('span', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
             ]
           })
         ]
@@ -3559,6 +5434,9 @@ export function AttentionCardDetail({ store, entry }) {
 
       // 4. Inline Interactive Body & Actions
       interactiveBody,
+
+      // 4b. Inline Discussion Session (per-card hidden chat with Hermes)
+      jsx(AttentionDiscussSection, { store, entry }),
 
       // 5. Inline Peek Drawer
       isPeekOpen
@@ -3673,13 +5551,44 @@ export function AttentionInboxPage({ store }) {
   const layout = useValue(store.$layout)
   const calmSidebar = useValue(store.$calmSidebar)
   const selected = useValue(store.$selected)
+  const discussionsByGw = useValue(store.$discussionsByGw)
+  const discussThreadsMap = useValue(store.$discussThreads)
 
   const counts = categoryCounts(attention)
   const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
   const activeEntry = filtered.find(e => e.uid === selectedUid) || filtered[0] || null
 
+  const queueDiscussStatus = entry => {
+    const sk = discussScopeKey(entry)
+    const thread = sk ? discussThreadsMap?.[sk] : null
+    if (thread?.running) return 'running'
+    const tkey = discussTargetKey(entry)
+    const gw = str(entry.gateway || LOCAL)
+    if ((thread?.messages && thread.messages.length > 0) || discussionsByGw?.[gw]?.[tkey]) return 'discussed'
+    return null
+  }
+
   const onPageKeyDown = e => {
-    if (!e || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
+    if (!e || e.defaultPrevented) return
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && str(e.key).toLowerCase() === 'a' && !isEditable(e.target)) {
+      if (selectAttentionStageText(e.currentTarget)) e.preventDefault()
+      return
+    }
+    const altChoiceDigit = actionKeyDigit(e)
+    if (altChoiceDigit && !isEditable(e.target) && keyCharAllowed(e, altChoiceDigit)) {
+      if (activeEntry && !activeEntry.resolvedByAgent && activeEntry.kind === 'ask' && Array.isArray(activeEntry.choices)) {
+        const picked = activeEntry.choices[altChoiceDigit - 1]
+        if (picked) {
+          e.preventDefault()
+          const curBusy = store.$busy.get()
+          if (curBusy !== activeEntry.uid && curBusy !== activeEntry.session_id) {
+            void store.decideAsk(activeEntry, picked)
+          }
+          return
+        }
+      }
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return
     if (isInteractiveTarget(e.target)) return
     if (!filtered.length) return
     const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
@@ -3691,17 +5600,21 @@ export function AttentionInboxPage({ store }) {
       e.preventDefault()
       const prev = filtered[Math.max(0, idx - 1)]
       if (prev) store.$selectedUid.set(prev.uid)
+    } else if ((e.key === 'd' || e.key === 'r') && activeEntry) {
+      e.preventDefault()
+      store.openDiscuss(activeEntry, e.currentTarget)
     } else if (e.key === 'p' && activeEntry) {
       e.preventDefault()
       store.togglePeek(activeEntry)
-    } else if (e.key === 'r' && activeEntry) {
-      e.preventDefault()
-      store.openInlineInput(activeEntry, activeEntry.category === 'tweets' ? 'riff' : 'nuance')
-    } else if (e.key === 'e' && activeEntry && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
+    } else if (e.key === 'e' && activeEntry && !activeEntry.resolvedByAgent && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox' && !isWeeklyDraftsItem(activeEntry.raw)) {
       e.preventDefault()
       store.openInlineInput(activeEntry, 'edit')
     } else if (e.key === 'Enter' && activeEntry) {
       e.preventDefault()
+      if (activeEntry.resolvedByAgent) {
+        store.dismissResolvedEntry(activeEntry)
+        return
+      }
       if (activeEntry.kind === 'ask') {
         if (activeEntry.category === 'handson') void store.startVerifyAsk(activeEntry)
         else void store.decideAsk(activeEntry, activeEntry.recommended)
@@ -3709,7 +5622,7 @@ export function AttentionInboxPage({ store }) {
         const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'social_session') {
-        store.openInlineInput(activeEntry, 'riff')
+        store.openDiscuss(activeEntry, e.currentTarget)
       } else if (activeEntry.raw) {
         const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
@@ -3847,7 +5760,13 @@ export function AttentionInboxPage({ store }) {
           ? jsx('div', {
               'data-slot': 'attention-stream-view',
               style: AI_STYLES.streamWrap,
-              children: filtered.map(entry => jsx(AttentionCardDetail, { store, entry }, entry.uid))
+              children: filtered.map(entry =>
+                jsx(
+                  AttentionCardDetail,
+                  { store, entry, isActive: Boolean(activeEntry && activeEntry.uid === entry.uid) },
+                  entry.uid
+                )
+              )
             })
           : jsxs('div', {
               'data-slot': 'attention-split-view',
@@ -3862,6 +5781,7 @@ export function AttentionInboxPage({ store }) {
                       {
                         entry,
                         active: Boolean(activeEntry && activeEntry.uid === entry.uid),
+                        discussStatus: queueDiscussStatus(entry),
                         onSelect: () => store.$selectedUid.set(entry.uid)
                       },
                       entry.uid
@@ -3871,13 +5791,126 @@ export function AttentionInboxPage({ store }) {
                 jsx('div', {
                   'data-slot': 'attention-stage',
                   style: AI_STYLES.stageCol,
-                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry }) : null
+                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
                 })
               ]
             }),
 
       // Bottom-Right Undo Toast
       jsx(AttentionUndoToast, { store })
+    ]
+  })
+}
+
+// ── Per-Card Vetting Badge ──────────────────────────────────────────────────
+
+const VET_TONE_COLOR = {
+  green: '#22c55e',
+  blue: '#3b82f6',
+  purple: '#a855f7',
+  amber: '#f59e0b',
+  red: '#ef4444',
+  muted: 'var(--ui-text-secondary, #71717a)'
+}
+
+function vetBadgeStyle(tone) {
+  const color = VET_TONE_COLOR[tone] || VET_TONE_COLOR.muted
+  return {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    padding: '1px 7px',
+    borderRadius: 999,
+    border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
+    background: `color-mix(in srgb, ${color} 10%, transparent)`,
+    color,
+    fontSize: '0.6875rem',
+    fontWeight: 600,
+    lineHeight: 1.3,
+    whiteSpace: 'nowrap'
+  }
+}
+
+export function CardVettingBadge({ store, entry }) {
+  const cacheMap = useValue(store.$cardVettingCache)
+  const expandedMap = useValue(store.$cardVettingExpanded)
+  const cardId = entry?.card_id || null
+  const cached = cardId ? cacheMap[cardId] : null
+  const inlineInfo = extractCardVettingInfo(entry, null)
+
+  useEffect(() => {
+    if (!cardId || cached || (inlineInfo && inlineInfo.whyNotDecided)) return
+    void store.fetchCardVetting(cardId)
+  }, [cardId])
+
+  const info = extractCardVettingInfo(entry, cached?.runs)
+  if (!info) return null
+
+  const expanded = Boolean(expandedMap[entry.uid])
+  const passLabel = info.passes >= 1 ? `Auto-vetted ${info.passes}×` : 'Auto-vetted'
+  const passTone = info.passes >= 2 ? 'amber' : 'blue'
+
+  return jsxs('div', {
+    'data-slot': 'card-vetting-badge',
+    'data-card-id': cardId || undefined,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 6,
+      padding: '8px 10px',
+      borderRadius: 8,
+      border: `1px solid ${C.border}`,
+      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+      fontSize: '0.75rem'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+        children: [
+          jsx('span', {
+            'data-slot': 'card-vetting-passes',
+            style: vetBadgeStyle(passTone),
+            children: passLabel
+          }),
+          info.escalationCategory
+            ? jsx('span', {
+                'data-slot': 'card-vetting-category',
+                style: vetBadgeStyle('amber'),
+                children: info.escalationCategory.replace(/_/g, ' ')
+              })
+            : null,
+          info.vettedBy
+            ? jsx('span', {
+                style: { fontSize: '0.6875rem', color: C.muted },
+                children: `by ${info.vettedBy}`
+              })
+            : null,
+          info.whyNotDecided
+            ? jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'toggle-card-vetting-rationale',
+                'aria-expanded': expanded ? 'true' : 'false',
+                style: { marginLeft: 'auto', fontSize: '0.6875rem', padding: '1px 7px' },
+                onClick: () => store.toggleCardVettingExpanded(entry.uid),
+                children: expanded ? 'Hide Vetter rationale' : 'Vetter rationale ▾'
+              })
+            : null
+        ]
+      }),
+      expanded && info.whyNotDecided
+        ? jsx('div', {
+            'data-slot': 'card-vetting-rationale',
+            style: {
+              paddingTop: 4,
+              borderTop: `1px dashed ${C.border}`,
+              color: C.muted,
+              whiteSpace: 'pre-wrap',
+              lineHeight: 1.4
+            },
+            children: info.whyNotDecided
+          })
+        : null
     ]
   })
 }
@@ -3891,28 +5924,40 @@ export default {
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
     syncCalmSidebarStyle(store.$calmSidebar.get())
     ctx.onDispose?.(() => syncCalmSidebarStyle(false))
+    syncInboxSelectionStyle(true)
+    ctx.onDispose?.(() => syncInboxSelectionStyle(false))
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
-    const canSubPanel = typeof subscribe === 'function' && (typeof window !== 'undefined' || typeof host?.onEvent === 'function' || !ctx.hubRest)
-    const offPanel = canSubPanel ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
+    const offPanel = typeof subscribe === 'function' ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
+    const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
+    if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
     pollWhileVisible(ctx, () => void store.refresh(), POLL_MS, () => void store.onShow())
     // Focusing a message (from any door) marks it read.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // ⌥1…⌥9: card actions. Capture phase, so the composer never types ¡™£ for them.
+    // ⌥1…⌥9: card actions (capture phase) + cross-plugin recall refresh (`hermes-inbox-refresh` from `vetter`).
     if (typeof window !== 'undefined' && window.addEventListener) {
       if (window.__inboxKeyDown) window.removeEventListener('keydown', window.__inboxKeyDown, true)
       window.__inboxKeyDown = store.onKeyDown
       window.addEventListener('keydown', store.onKeyDown, true)
+      if (window.__inboxRefresh) window.removeEventListener(INBOX_REFRESH_EVENT, window.__inboxRefresh)
+      const onInboxRefresh = ev => {
+        if (ev && ev.__alreadyRefreshed) return
+        void store.refresh()
+      }
+      window.__inboxRefresh = onInboxRefresh
+      window.addEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
       ctx.onDispose?.(() => {
         window.removeEventListener('keydown', store.onKeyDown, true)
         if (window.__inboxKeyDown === store.onKeyDown) window.__inboxKeyDown = null
+        window.removeEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
+        if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })

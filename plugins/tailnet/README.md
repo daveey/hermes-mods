@@ -35,7 +35,7 @@ All four fields are required; unknown fields and unsupported versions are reject
 
 ## Protected targets
 
-The runner imports sibling `mac-heavy-guard/guard.py` by file path and uses `commands`/`check_argv` for whole-suite, container-build, release-build and whole-repository-install patterns. It does **not** call `check_shell`, honor its opt-outs, or follow gateway-local script files as though they were remote scripts. Missing/broken classifier code fails closed for protected exec jobs. The sibling plugin's behavior is unchanged.
+The runner loads `heavy_classifier.py` by file path and uses `commands`/`check_argv` for whole-suite, container-build, release-build and whole-repository-install patterns. It does **not** honor local opt-outs or follow gateway-local script files as though they were remote scripts. Missing/broken classifier code fails closed for protected exec jobs.
 
 Additional tailnet restrictions:
 
@@ -52,8 +52,6 @@ The policy is per destination, not per tool: the plugin also registers a `pre_to
 - `ssh` to a protected machine: the remote command goes through the same classifier as `tailnet_exec`. A heredoc body read by the remote login shell or by `bash -s`/`sh` is classified with it. An interactive session (no command), a remote shell reading a script from unknown stdin (`cat x | ssh host bash -s`, `ssh host < x`), an `-s` subsystem, or text that cannot be lexed is refused (fail closed). Forwarding-only (`-N`, `-W`), `-G` and `-V` are allowed.
 - `scp`/`sftp`/`rsync` with a protected end: refused; use bounded `tailnet_copy`.
 - Refusals read `tailnet workload policy: <reason>; <routing_message>`, the runner's wording. A malformed policy refuses any command that names one of these tools.
-
-`plugins/mac-heavy-guard` still skips `ssh` (it guards the local machine); this hook is the remote half.
 
 Ordinary read/cleanup commands remain available, including `hostname`, `df`, `du`, `rm`, `xcodebuild -version/-list/-show*`, `xcodebuild clean`, and `simctl list/delete/shutdown`. Targeted pytest files and `docker ps` remain available. Heavy actions in a compound command still cause refusal; `bash -lc`, `env`, and common wrappers are inspected. Malformed quoted shell payloads fail closed.
 

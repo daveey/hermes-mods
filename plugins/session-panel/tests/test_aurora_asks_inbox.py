@@ -134,3 +134,153 @@ def test_normalize_choice_binding_drops_unsupported_actions():
     assert aa.normalize_choice_binding("opt_1", "decide") == ("opt_1", None)
     assert aa.normalize_choice_binding("opt_1", "release") == ("opt_1", "release")
     assert aa.normalize_choice_binding("__aurora_release__", "answer") == (None, "release")
+
+
+def test_panel_recommendation_filters_boilerplate_and_never_echoes_title():
+    aa = _load_aurora_asks()
+    decision_panel = aa.to_panel_request(
+        {
+            "id": "ask_open_1",
+            "card_id": "c_open_1",
+            "ask_kind": "decision",
+            "title": "Resolve deployment overlap",
+            "question": "Resolve deployment overlap",
+            "why_human": "Hold (human_decision) requires human action.",
+            "choices": [],
+            "recommendation": {
+                "choice_id": None,
+                "label": "Resolve deployment overlap",
+                "why": "Required human step to unblock waiting work.",
+                "action": "answer",
+            },
+        }
+    )
+    assert decision_panel["recommendation"] == {
+        "choice_id": None,
+        "label": "Reply with guidance",
+        "why": "Needs your short direction or override to unblock waiting work.",
+        "action": "open_nuance",
+    }
+
+    handson_panel = aa.to_panel_request(
+        {
+            "id": "ask_handson_1",
+            "card_id": "c_handson_1",
+            "ask_kind": "physical_step",
+            "title": "Enable Screen Recording",
+            "why_human": "macOS TCC requires System Settings toggle.",
+            "choices": [],
+        }
+    )
+    assert handson_panel["recommendation"] == {
+        "choice_id": None,
+        "label": "Mark step done & unblock",
+        "why": "macOS TCC requires System Settings toggle.",
+        "action": "release",
+    }
+
+
+def test_list_open_asks_skips_owning_session_only_holds_even_with_stale_human_block_kind():
+    aa = _load_aurora_asks()
+    client = aa.AuroraAsksClient(base_url="http://127.0.0.1:19999", api_token="tok")
+
+    def fake_req(method, path, *, query=None, body=None):
+        assert method == "GET"
+        if path == "/v1/asks":
+            raise aa.AuroraAsksError(404, "Not found")
+        assert path == "/v1/state"
+        return {
+            "cursor": 10,
+            "sessions": [],
+            "open_cards": [
+                {
+                    "id": "c_vetter_only",
+                    "owning_session_id": "project_inbox_general",
+                    "status": "blocked",
+                    "block_kind": "human",
+                    "red": True,
+                    "title": "Internal Repo Manager question",
+                    "blocking_question": "Repo Manager question: internal routing",
+                    "holds": [
+                        {
+                            "id": "h1",
+                            "kind": "human_decision",
+                            "state": "active",
+                            "clear_authority": "owning_session",
+                        }
+                    ],
+                },
+                {
+                    "id": "c_human_hold",
+                    "owning_session_id": "s_human",
+                    "status": "blocked",
+                    "block_kind": "human",
+                    "red": True,
+                    "title": "Approve production deploy",
+                    "blocking_question": "Approve production deploy?",
+                    "holds": [
+                        {
+                            "id": "h2",
+                            "kind": "human_decision",
+                            "state": "active",
+                            "clear_authority": "human",
+                        }
+                    ],
+                },
+            ],
+        }
+
+    client._request = fake_req  # type: ignore[method-assign]
+    asks = client.list_open_asks()
+    assert [a["requestId"] for a in asks] == ["card:c_human_hold"]
+
+
+def test_extension_rationale_propagation_and_unvetted_retry_guard():
+    aa = _load_aurora_asks()
+
+    # 1. Unvetted circuit-breaker ask without extension rationale prefers 'release' and filters CB boilerplate
+    unvetted = aa.to_panel_request(
+        {
+            "id": "ask_cb_unvetted",
+            "card_id": "t_2dfefe",
+            "ask_kind": "decision",
+            "title": "CP-1 recovery implementation",
+            "question": "Circuit breaker tripped: card reached max comments (25/25).",
+            "why_human": "Circuit breaker tripped (max_comments_exceeded). Only you can extend caps/retry, release with guidance, or archive.",
+            "choices": [
+                {"id": "retry", "label": "Approve & extend caps (retry)", "choice_action": "retry"},
+                {"id": "release", "label": "Release with guidance", "choice_action": "release"},
+                {"id": "archive", "label": "Archive", "choice_action": "archive"},
+            ],
+        }
+    )
+    assert unvetted["recommendation"]["choice_id"] == "release"
+    assert "Circuit breaker tripped" not in unvetted["recommendation"]["why"]
+
+    # 2. Justified extension ask preserves what_changes and why_extend_over_alternatives
+    justified = aa.to_panel_request(
+        {
+            "id": "ask_cb_justified",
+            "card_id": "t_5134",
+            "ask_kind": "decision",
+            "title": "Cron Aurora cutover",
+            "question": "Extend max_runs 10 -> 20?",
+            "why_human": "Only a human actor can extend caps or clear a max_runs circuit-breaker hold.",
+            "recommended_choice_id": "retry",
+            "context": {
+                "what_changes": "Next run addresses the P2 review comment on commit a0254dde.",
+                "why_extend_over_alternatives": "Finishes PR #5134 in 1 pass on its existing branch instead of re-cloning.",
+            },
+            "choices": [
+                {"id": "retry", "label": "Approve & extend caps (retry)", "choice_action": "retry", "recommended": True},
+                {"id": "release", "label": "Release with guidance", "choice_action": "release"},
+            ],
+        }
+    )
+    assert justified["what_changes"] == "Next run addresses the P2 review comment on commit a0254dde."
+    assert justified["why_extend_over_alternatives"].startswith("Finishes PR #5134")
+    assert justified["recommendation"]["choice_id"] == "retry"
+    assert justified["recommendation"]["why"].startswith("Finishes PR #5134")
+    assert justified["recommendation"]["what_changes"].startswith("Next run addresses")
+
+

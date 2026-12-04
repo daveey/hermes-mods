@@ -218,7 +218,6 @@ test('the 30 s poll marks the focused chat read once per activity stamp, not eve
   globalThis.window = { hermesDesktop: { api: async req => { calls.push(req); throw new Error('409: session_busy') } } }
   let stamp = 100
   const ctx = fakeCtx(() => ({ items: [{ session_id: 's5', unread: true, updated_at: stamp }] }))
-  ctx.hubRest = async () => null
   const store = m.createStore(ctx)
   await store.refresh()
   await store.refresh()
@@ -330,10 +329,10 @@ function find(node, pred, out = []) {
   return out
 }
 
-test('barActions: type actions with primary first and Archive last; api<3 items keep Do it / Archive', () => {
+test('barActions: type actions with primary first and Archive last; missing actions safely fall back to Archive', () => {
   const ids = m.barActions({ actions: [{ id: 'skip', kind: 'resolve' }, { id: 'ok', kind: 'resolve', style: 'primary' }] }).map(a => a.id)
   assert.deepEqual(ids, ['ok', 'skip', 'archive'])
-  assert.deepEqual(m.barActions({ session_id: 'old' }).map(a => [a.id, a.kind]), [['do_it', 'accept'], ['archive', 'archive']])
+  assert.deepEqual(m.barActions({ session_id: 'old' }).map(a => [a.id, a.kind]), [['archive', 'archive']])
   assert.deepEqual(m.barActions({ actions: [{ id: 'archive', kind: 'resolve' }] }).map(a => a.id), ['archive'])
 })
 
@@ -347,14 +346,13 @@ test('Bar renders the focused card type actions in order', () => {
   assert.match(JSON.stringify(find(tree, n => n.type === 'span' && typeof n.props.children === 'string')), /X post from cron · x/)
 })
 
-test('Bar on an api<3 item renders exactly Do it / Archive', () => {
+test('Bar on an item with missing actions safely renders only Archive', () => {
   host.state.focusedStoredSessionId = { get: () => 'old1', listen: () => () => {} }
   const store = m.createStore(fakeCtx(() => ({ items: [] })))
   store.$items.set([{ session_id: 'old1', gateway: 'local', accept_prompt: 'go' }])
   const tree = m.Bar({ store })
   const btns = find(tree, n => n.props && n.props.action)
-  assert.deepEqual(btns.map(n => n.props.action.label), ['Do it', 'Archive'])
-  assert.equal(btns[0].props.title, 'go')
+  assert.deepEqual(btns.map(n => n.props.action.label), ['Archive'])
 })
 
 test('Bar: an input action opens the editor prefilled from its field; Save runs act with the text', async () => {
@@ -615,7 +613,7 @@ test('keyTargetAllowed: composer and non-editables yes; other editables, dialogs
 
 test('keyActions / keyHint: bar order minus Archive; Archive keeps ⌘⇧A', () => {
   assert.deepEqual(m.keyActions(XPOST).map(a => a.id), ['approve', 'edit', 'skip', 'rewrite'])
-  assert.deepEqual(m.keyActions({ session_id: 'old' }).map(a => a.id), ['do_it'])
+  assert.deepEqual(m.keyActions({ session_id: 'old' }).map(a => a.id), [])
   const acts = m.barActions(XPOST)
   assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, true)), ['⌥1', '⌥2', '⌥3', '⌥4', '⌘⇧A'])
   assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, false)), ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4', 'Ctrl+Shift+A'])
@@ -726,15 +724,15 @@ test('action keys need the card bar on screen (not on Settings with the card sti
   assert.equal(ctx.calls.length, 1)  // only the key with the bar on screen ran
 })
 
-test('a reload without onDispose (older core) replaces the keydown listener instead of stacking it', () => {
+test('a reload without onDispose (older core) replaces window listeners instead of stacking them', () => {
   const live = new Set()
-  globalThis.window = { addEventListener: (t, fn) => live.add(fn), removeEventListener: (t, fn) => live.delete(fn) }
+  globalThis.window = { addEventListener: (_t, fn) => live.add(fn), removeEventListener: (_t, fn) => live.delete(fn) }
   try {
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
     const ctx = { storage: { get: (k, f) => f, set() {} }, rest: async () => ({ items: [] }), setInterval() {}, register() {} }
     m.default.register(ctx)
     m.default.register(ctx)
-    assert.equal(live.size, 1)
+    assert.equal(live.size, 2)
   } finally {
     delete globalThis.window
   }
@@ -762,7 +760,7 @@ test('a card closed after the user moved to another chat does not navigate', asy
   assert.deepEqual(opened, [])
 })
 
-test('register installs the keydown listener in capture phase and removes it on dispose', () => {
+test('register installs keydown (capture) and hermes-inbox-refresh listeners and removes both on dispose', () => {
   const added = []
   const removed = []
   const disposers = []
@@ -771,11 +769,12 @@ test('register installs the keydown listener in capture phase and removes it on 
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
     m.default.register({ storage: { get: (k, f) => f, set() {} }, rest: async () => ({ items: [] }), setInterval() {},
       register() {}, onDispose: fn => disposers.push(fn) })
-    assert.equal(added.length, 1)
+    assert.equal(added.length, 2)
     assert.equal(added[0][0], 'keydown')
     assert.equal(added[0][2], true)
+    assert.equal(added[1][0], m.INBOX_REFRESH_EVENT)
     disposers.forEach(fn => fn())
-    assert.deepEqual(removed, [added[0]])
+    assert.deepEqual(removed, added)
   } finally {
     delete globalThis.window
   }
@@ -838,104 +837,6 @@ test('sidebar row Archive goes through act (steps when the row is the open chat)
   assert.deepEqual(stepped, ['n2'])
 })
 
-// ── hermes-hub replica (hub-sync plugin): other gateways' open cards ─────────
-
-const HUB_ROW = {
-  gateway: 'nas', key: 'default/h1', version: 7, local: false, stale: false, synced_at: 100,
-  session_id: 'h1', title: 'Remote card', state: 'open', profile: 'default', poster: 'cron', updated_at: 50,
-  actions: [{ id: 'approve', label: 'Approve', kind: 'resolve', style: 'primary' }, { id: 'go', label: 'Go', kind: 'prompt' }],
-  pending: []
-}
-
-test('hubInboxItems: only open cards of gateways not live, prompt actions dropped, routed by hub name', () => {
-  const rows = [
-    HUB_ROW,
-    { ...HUB_ROW, gateway: 'mini', key: 'default/m1', session_id: 'm1' },
-    { ...HUB_ROW, gateway: 'nas', key: 'default/c1', session_id: 'c1', state: 'resolved' },
-    { ...HUB_ROW, gateway: 'laptop', key: 'default/l1', session_id: 'l1', local: true }
-  ]
-  const out = m.hubInboxItems(rows, new Set(['mini']), name => (name === 'nas' ? 'conn-nas' : null))
-  assert.deepEqual(out.map(i => i.session_id), ['h1'])
-  assert.equal(out[0].gateway, 'conn-nas')
-  assert.deepEqual(out[0].hub, { gateway: 'nas', key: 'default/h1', version: 7, synced_at: 100 })
-  assert.deepEqual(out[0].actions.map(a => a.id), ['approve'])
-  assert.equal(m.hubInboxItems([{ ...HUB_ROW }], new Set(), () => null)[0].gateway, 'hub:nas')
-  assert.deepEqual(m.hubInboxItems(null, new Set(), () => null), [])
-})
-
-test('refresh adds replica cards only for gateways whose live read failed', async () => {
-  host.activeConnectionId = () => 'local'
-  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }, { id: 'conn-mini', kind: 'ssh' }, { id: 'conn-nas', kind: 'ssh' }] }
-  host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
-  const names = { local: 'laptop', 'conn-mini': 'mini', 'conn-nas': 'nas' }
-  const hubCalls = []
-  const ctx = fakeCtx((path, opts) =>
-    opts.connectionId === 'conn-nas' ? new Error('timed out') : { profile: 'default', items: [{ session_id: `live-${opts.connectionId || 'local'}`, updated_at: 1 }] })
-  ctx.hubRest = async (path, opts = {}) => {
-    hubCalls.push([path, opts])
-    return { available: true, gateway: 'laptop', items: [HUB_ROW, { ...HUB_ROW, gateway: 'mini', key: 'default/m1', session_id: 'm1' }] }
-  }
-  ctx.hubGatewayName = cid => names[cid]
-  const store = m.createStore(ctx)
-  await store.refresh()
-  assert.equal(hubCalls[0][0], '/inbox')
-  const ids = store.$items.get().map(i => `${i.gateway}:${i.session_id}`).sort()
-  assert.deepEqual(ids, ['conn-mini:live-conn-mini', 'conn-nas:h1', 'local:live-local'])
-})
-
-test('refresh without hub-sync (unavailable / error) keeps the live list', async () => {
-  host.activeConnectionId = () => 'local'
-  host.state.gateways = { get: () => [] }
-  const ctx = fakeCtx(() => ({ items: [{ session_id: 'a', updated_at: 1 }] }))
-  ctx.hubRest = async () => { throw new Error('404') }
-  const store = m.createStore(ctx)
-  await store.refresh()
-  assert.deepEqual(store.$items.get().map(i => i.session_id), ['a'])
-})
-
-test('replica card: resolve and archive become hub requests with base_version and leave a pending marker', async () => {
-  host.activeConnectionId = () => 'local'
-  host.state.gateways = { get: () => [] }
-  host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
-  const ctx = fakeCtx(() => ({ items: [] }))
-  const hubCalls = []
-  ctx.hubRest = async (path, opts = {}) => {
-    hubCalls.push([path, opts])
-    return path === '/request' ? { id: 'hr-1', state: 'local', queued_locally: true } : { available: true, items: [] }
-  }
-  const store = m.createStore(ctx)
-  const [item] = m.hubInboxItems([HUB_ROW], new Set(), () => 'conn-nas')
-  store.$items.set([item])
-  assert.equal(await store.act(item, item.actions[0]), true)
-  assert.deepEqual(hubCalls[0], ['/request', { method: 'POST', body: { gateway: 'nas', coll: 'inbox', key: 'default/h1', action: 'act', args: { action: 'approve' }, base_version: 7 } }])
-  assert.equal(ctx.calls.length, 0)  // nothing sent to the unreachable gateway
-  assert.equal(m.isPending(store.$items.get()[0]), true)
-  hubCalls.length = 0
-  await store.act(store.$items.get()[0], { id: 'archive', kind: 'archive' })
-  assert.deepEqual(hubCalls[0][1].body, { gateway: 'nas', coll: 'inbox', key: 'default/h1', action: 'archive', base_version: 7 })
-  hubCalls.length = 0
-  await store.act(item, { id: 'note', kind: 'resolve', input: true }, 'hi')
-  assert.deepEqual(hubCalls[0][1].body.args, { action: 'note', input: 'hi' })
-})
-
-test('replica card row: greyed with the synced hint, pending shown once requested', () => {
-  const [item] = m.hubInboxItems([HUB_ROW], new Set(), () => 'conn-nas')
-  assert.match(m.rowMeta(item, 100_000 + 300_000), /synced 5m ago/)
-  assert.equal(m.rowMeta({ ...item, pending: [{ state: 'local' }] }), 'pending')
+test('rowMeta formats age and poster shorthand', () => {
   assert.equal(m.rowMeta({ updated_at: 0, poster: 'cron' }), 'cron')
-})
-
-test('archiveHotkey on a replica card queues a hub archive, never the unreachable gateway', async () => {
-  host.activeConnectionId = () => 'local'
-  host.state.gateways = { get: () => [] }
-  const ctx = fakeCtx(() => ({ items: [] }))
-  const hubCalls = []
-  ctx.hubRest = async (path, opts = {}) => (hubCalls.push([path, opts]), { id: 'hr-2', state: 'queued' })
-  const store = m.createStore(ctx)
-  const [item] = m.hubInboxItems([HUB_ROW], new Set(), () => 'conn-nas')
-  store.$items.set([item])
-  assert.equal(store.archiveHotkey({ sessionId: 'h1', isFocused: false }), true)
-  await new Promise(r => setTimeout(r, 0))
-  assert.equal(hubCalls[0][1].body.action, 'archive')
-  assert.equal(ctx.calls.length, 0)
 })

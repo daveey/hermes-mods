@@ -37,7 +37,7 @@ it (outcome `moved_on`).
      both). If `kanban_create` answers with a queued acknowledgment, that is not a card: outcome `queued` with its
      request id; keep that request identity, never retry it undeclared or replace it on an error, timeout or upgrade.
 3. A decision only a person can make: a blocked card with a valid `human_request` (action, why_human,
-   interaction, scope, evidence), only after the try-to-unblock skill shows no agent can decide it. It counts as a
+   interaction, scope, evidence), only when it meets one of the 5 human-only categories in `auto-vetter`. It counts as a
    card.
 4. A finding whose rule misfired: no card, outcome `false_positive` with one line on why (the skill's "Adding a
    pattern or example" fixes the rule).

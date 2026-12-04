@@ -79,9 +79,7 @@ A new guard also belongs in private `home/plugins-every-host.txt`; export must n
    Update the tables in `README.md`.
 8. Other machines pick it up on their next `hermes-sync` pass (≤10 min).
 
-- Core patches (`core/patches/NNNN-*.patch`) ship with their feature doc in the same commit: a new or extended
-  `core/<feature>.md` and the patch number in its `core/README.md` row. The pre-commit hook
-  (`core/check_coverage.py`) refuses a commit that leaves any patch without a row.
+- Historical `core/` fork patches and mirror specs (`0001`–`7018`) are archived in git history (see `core/README.md`).
 - A feature doc may only claim what its tests prove. Each Behavior bullet that names an entry path (terminal,
   execute_code, tool, REST, Desktop...) needs a test for that path listed under `## Tests`. Don't widen a claim
   ("terminal or execute_code") without adding the test for the new path; mark an untested path "untested".

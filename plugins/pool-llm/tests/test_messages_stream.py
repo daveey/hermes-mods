@@ -184,7 +184,7 @@ def test_nonstream_unchanged(endpoint, monkeypatch):
     assert not endpoint.calls
 
 
-@pytest.mark.parametrize('path', ['/v1/responses', '/v1/chat/completions'])
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/embeddings'])
 def test_other_stream_routes_rejected(endpoint, path):
     r = endpoint.request(path)
     assert r.status == 400

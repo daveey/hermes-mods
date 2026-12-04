@@ -89,8 +89,10 @@ def _wal_db_without_sidecars(tmp):
 
 
 def _load(rel, name):
+    import sys
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -123,9 +125,8 @@ class SqliteRoGuard(unittest.TestCase):
                 pass
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            for rel in ("plugins/open-asks/core.py", "plugins/follow-through/core.py",
-                        "plugins/coach/origin_authority.py",
-                        "plugins/skill-outcomes/outcomes.py"):
+            for rel in ("plugins/kanban-honest-done/acceptance.py",
+                        "plugins/session-rotate/core.py"):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
                 self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
                 c = helper(db, timeout=1)
@@ -136,34 +137,92 @@ class SqliteRoGuard(unittest.TestCase):
                 finally:
                     c.close()
 
-    def test_kanban_readers_open_a_board_whose_wal_sidecars_are_gone(self):
-        """The coach's origin-chat lookup (a hub worker's spend approval) and the wait-chain guard read kanban.db.
-        A bare ro open there raised 'unable to open database file' whenever the board's -wal/-shm were gone."""
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "kanban.db"
-            c = sqlite3.connect(db)
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("create table kanban_notify_subs (task_id, platform, chat_id, delivery_metadata)")
-            c.execute("insert into kanban_notify_subs values ('t_1', 'hub', 'macbook/default/s1', ?)",
-                      ('{"reason": "origin"}',))
-            c.execute("create table tasks (id)")
-            c.execute("insert into tasks values ('t_1')")
-            c.commit()
-            c.close()
-            for suffix in ("-wal", "-shm"):
-                Path(str(db) + suffix).unlink(missing_ok=True)
-            if _plain_ro_opens(db):
-                self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            oa = _load("plugins/coach/origin_authority.py", "_ro_guard_entry_origin_authority")
-            self.assertEqual(oa.card_origins("t_1", db), [("macbook", "default", "s1")])
-
     def test_helper_never_creates_a_missing_db(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "nope.db"
-            helper = _load("plugins/open-asks/core.py", "_ro_guard_missing")._ro_connect
+            helper = _load("plugins/kanban-honest-done/acceptance.py", "_ro_guard_missing")._ro_connect
             with self.assertRaises(sqlite3.OperationalError):
                 helper(missing, timeout=1)
             self.assertFalse(missing.exists())
+
+    def test_shared_sqlite_ro_helper(self):
+        mod = _load("plugins/sqlite_ro.py", "_ro_guard_sqlite_ro")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _wal_db_without_sidecars(tmp)
+            special = Path(tmp) / "board ?#%.db"
+            c0 = sqlite3.connect(special)
+            c0.execute("create table t(x)")
+            c0.execute("insert into t values (7)")
+            c0.commit()
+            c0.close()
+
+            for target, expected in ((db, [(42,)]), (special, [(7,)])):
+                c = mod.ro_connect(target, timeout=1, check_same_thread=False)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), expected)
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("insert into t values (1)")
+                finally:
+                    c.close()
+
+            missing = Path(tmp) / "missing ?#%.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                mod.ro_connect(missing, timeout=1)
+            self.assertFalse(missing.exists())
+
+            # Failed mode=ro probe closes ro handle before falling back to mode=rw + query_only.
+            real_connect = sqlite3.connect
+            failed_ro = mock.Mock()
+            failed_ro.execute.side_effect = sqlite3.OperationalError("missing WAL sidecar")
+
+            def fake_connect(target, *args, **kwargs):
+                if str(target).endswith("?" + NEEDLE):
+                    return failed_ro
+                failed_ro.close.assert_called_once_with()
+                return real_connect(target, *args, **kwargs)
+
+            with mock.patch.object(mod.sqlite3, "connect", side_effect=fake_connect):
+                c = mod.ro_connect(special, timeout=1)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), [(7,)])
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                finally:
+                    c.close()
+
+            # Failed PRAGMA query_only=ON closes fallback handle and propagates.
+            bad_rw = mock.Mock()
+            bad_rw.execute.side_effect = sqlite3.OperationalError("cannot set query_only")
+            with mock.patch.object(mod.sqlite3, "connect", side_effect=[
+                sqlite3.OperationalError("ro failed"), bad_rw
+            ]):
+                with self.assertRaises(sqlite3.OperationalError):
+                    mod.ro_connect(special, timeout=1)
+            bad_rw.close.assert_called_once_with()
+
+    def test_refactored_plugins_enforce_ro_and_query_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _wal_db_without_sidecars(tmp)
+            for rel in (
+                "plugins/core-update/blockers.py",
+                "plugins/core-update/summary.py",
+                "plugins/user-terminal/__init__.py",
+                "plugins/session-mentions/relay_files.py",
+                "plugins/session-rotate/core.py",
+                "plugins/kanban-honest-done/acceptance.py",
+                "plugins/chrome-recycle-guard/chrome_recycle.py",
+            ):
+                mod = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3])
+                helper = mod.__dict__.get("_ro_connect")
+                self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
+                c = helper(db)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), [(42,)])
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("insert into t values (1)")
+                finally:
+                    c.close()
 
 
 if __name__ == "__main__":

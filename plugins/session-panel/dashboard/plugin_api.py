@@ -21,6 +21,7 @@ import copy
 import itertools
 from contextlib import contextmanager
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -142,11 +143,6 @@ def _aurora_asks_module():
         _AURORA_ASKS_CACHE[key] = (stamp, mod)
         return mod
 
-
-def panel_reconcile(home=None, session=None, lineage=None):
-    """Zero-LLM no-op: Aurora CP owns asks directly."""
-    del home, session, lineage
-    return []
 
 PLUGIN_ID = 'session-panel'
 TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
@@ -1578,6 +1574,34 @@ class CoreReaders:
                 cursor[key] = rows[-1]['id']
         return changed, cursor
 
+    def _aurora_lineage_for(self, session: str) -> Optional[list[str]]:
+        if self._explicit_home() is not None:
+            return None
+        try:
+            from hermes_cli import aurora_sessions as _as
+        except ImportError:
+            return None
+        if not _as.is_aurora_primary_enabled():
+            return None
+        row = None
+        if hasattr(self, '_aurora_sessions_lock') and hasattr(self, '_aurora_sessions_cache'):
+            rows = self._aurora_session_rows([session], include_lineage=True)
+            row = (rows or {}).get(session)
+        if row is None:
+            row = _as.get_session(session)
+        if not isinstance(row, dict):
+            return [session]
+        lids = row.get('_lineage_ids')
+        if isinstance(lids, list) and lids:
+            return list(dict.fromkeys([session, *(str(x) for x in lids if x)]))[:50]
+        out = [session]
+        cur = row.get('parent_session_id')
+        while cur and cur not in out and len(out) < 50:
+            out.append(str(cur))
+            parent_row = _as.get_session(str(cur))
+            cur = parent_row.get('parent_session_id') if isinstance(parent_row, dict) else None
+        return out
+
     def lineage(self, session: str) -> list[str]:
         scope = getattr(self._local, 'batch', None)
         if scope is not None and session in scope['lineages']:
@@ -1585,6 +1609,9 @@ class CoreReaders:
             if isinstance(result, Exception):
                 raise result
             return list(result)
+        aurora_lineage = self._aurora_lineage_for(session)
+        if aurora_lineage is not None:
+            return aurora_lineage
         c = self.conn(self.state_db())
         out, cur = [], session
         while c is not None and cur and cur not in out and len(out) < 50:
@@ -1620,6 +1647,10 @@ class CoreReaders:
             scope['stamp'] = stamp
         self._local.batch = scope
         try:
+            try:
+                self._aurora_session_rows(sessions, include_lineage=True)
+            except Exception:
+                pass
             for s in sessions:
                 try:
                     scope['lineages'][s] = self.lineage(s)
@@ -1682,13 +1713,35 @@ class CoreReaders:
         base_url, token = cfg
         status_set = set(statuses)
         include_terminal = bool(status_set & {'done', 'archived', 'cancelled'})
+        unique_ids = [str(sid) for sid in ids if sid]
+        if not unique_ids:
+            return []
+        cards_by_sid = None
+        if not include_terminal:
+            now_m = time.monotonic()
+            cached = getattr(self, '_aurora_open_cards_cache', None)
+            if cached is not None and cached[0] == base_url and (now_m - cached[1]) < 3.0:
+                open_cards = cached[2]
+            else:
+                open_cards = list(cp['list_cards'](base_url, token, include_terminal=False, limit=500, timeout=5.0))
+                self._aurora_open_cards_cache = (base_url, now_m, open_cards)
+            if len(open_cards) < 500:
+                sid_set = set(unique_ids)
+                cards_by_sid = {sid: [] for sid in unique_ids}
+                for card in open_cards:
+                    osid = str(card.get('owning_session_id') or '')
+                    if osid in sid_set:
+                        cards_by_sid[osid].append(card)
         out = []
         seen = set()
-        for sid in ids:
-            if not sid:
-                continue
-            for card in cp['list_cards'](base_url, token, owning_session_id=str(sid),
-                                         include_terminal=include_terminal, limit=200, timeout=5.0):
+        for sid in unique_ids:
+            card_iter = (
+                cards_by_sid[sid]
+                if cards_by_sid is not None
+                else cp['list_cards'](base_url, token, owning_session_id=sid,
+                                      include_terminal=include_terminal, limit=200, timeout=5.0)
+            )
+            for card in card_iter:
                 cid = str(card.get('id') or '')
                 if not cid or cid in seen:
                     continue
@@ -1699,7 +1752,7 @@ class CoreReaders:
                 row = dict(card)
                 row.setdefault('board', board)
                 row.setdefault('key', f'{board}/{cid}')
-                row.setdefault('session_id', str(sid))
+                row.setdefault('session_id', sid)
                 row.setdefault('via', 'owner')
                 out.append(row)
         return out
@@ -1724,6 +1777,9 @@ class CoreReaders:
                 try:
                     return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
                 except Exception:
+                    if primary:
+                        log.error('session-panel aurora_cp _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
+                        raise
                     log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
                     return []
         except ImportError:
@@ -1731,6 +1787,9 @@ class CoreReaders:
                 try:
                     return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
                 except Exception:
+                    if primary:
+                        log.error('session-panel aurora_cp _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
+                        raise
                     log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
                     return []
         except Exception:
@@ -2106,8 +2165,28 @@ class CoreReaders:
         return None
 
     def user_step_requests(self, session, lineage):
-        """Presentation never runs producer reconciliation or initializes stores."""
-        return self._user_step_requests(session, lineage, reconcile=False)
+        """Read canonical ask/decision requests for one session without reconciling."""
+        if self._explicit_home() is not None:
+            ident = self._home_identity()
+            if not ident.get('install_id'):
+                self._refuse('user_steps')
+            return []
+        scope = getattr(self._local, 'batch', None)
+        if scope is not None and scope['lineages'].get(session) == lineage:
+            if 'request_capture' not in scope:
+                groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
+                try:
+                    scope['request_capture'] = self._aurora_requests_many(groups)
+                except Exception as exc:
+                    # Share failure as failure for this pass, never as empty rows;
+                    # the next source-admitted pass gets a fresh capture attempt.
+                    scope['request_capture'] = exc
+            captured = scope['request_capture']
+            value = captured if isinstance(captured, Exception) else captured.get(session, [])
+            if isinstance(value, Exception):
+                raise value
+            return copy.deepcopy(value)
+        return self._aurora_requests_for_session(session, lineage)
 
     # The feed admits the producer per chat (inputs that moved), not for every chat on any source write.
     reconcile_scoped = True
@@ -2119,10 +2198,6 @@ class CoreReaders:
         return self._stamps_of(self.board_paths() + [self.state_db()] + self.external_paths())
 
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
-
-    def panel_reconcile(self, home=None, session=None, lineage=None):
-        """Zero-LLM no-op: Aurora CP owns asks directly."""
-        return panel_reconcile(home if home is not None else self.state_db().parent, session, lineage)
 
     def reconcile_sources(self, sessions, deadline=None):
         """Zero-LLM no-op under Aurora asks; explicit-home mode preserves typed scope refusal."""
@@ -2150,7 +2225,7 @@ class CoreReaders:
                 return {}
         return {}
 
-    def _aurora_session_rows(self, session_ids):
+    def _aurora_session_rows(self, session_ids, *, include_lineage: bool = False):
         """Read only watched sessions; a bounded 3s cache coalesces stamps and decisions.
 
         Failure propagates to the feed's retry fence rather than becoming deletion.
@@ -2173,6 +2248,9 @@ class CoreReaders:
                 cached = self._aurora_sessions_cache.get(sid)
                 if cached is not None and now - cached[0] < 3.0:
                     row = cached[1]
+                    if include_lineage and isinstance(row, dict) and '_lineage_ids' not in row:
+                        missing_ids.append(sid)
+                        continue
                     self._aurora_sessions_cache.move_to_end(sid)
                     if row is not None:
                         rows[sid] = copy.deepcopy(row)
@@ -2181,7 +2259,17 @@ class CoreReaders:
             if missing_ids:
                 batch_fn = getattr(_as, 'get_sessions_batch', None)
                 if callable(batch_fn):
-                    fetched = batch_fn(missing_ids)
+                    kwargs = {}
+                    if include_lineage:
+                        try:
+                            sig = inspect.signature(batch_fn)
+                            if 'include_lineage' in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            ):
+                                kwargs['include_lineage'] = True
+                        except (TypeError, ValueError):
+                            pass
+                    fetched = batch_fn(missing_ids, **kwargs)
                     if not isinstance(fetched, dict):
                         raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
                     fetched_at = time.monotonic()
@@ -2226,7 +2314,7 @@ class CoreReaders:
             if row is None:
                 return {'outcome_json': {}, 'requests': []}
             return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
-                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
+                    'requests': self.user_step_requests(session, lineage)}
         aurora_outcomes = self._aurora_session_outcomes([session])
         if aurora_outcomes is not None:
             outcome = aurora_outcomes.get(session, {})
@@ -2242,7 +2330,7 @@ class CoreReaders:
                     raise RuntimeError('session outcome unavailable')
                 outcome = {}
         return {'outcome_json': outcome,
-                'requests': self._user_step_requests(session, lineage, reconcile=False)}
+                'requests': self.user_step_requests(session, lineage)}
 
     def decision_inputs_many(self, lineages):
         """One materialized capture for admitted chats; no connection crosses sources.
@@ -2301,30 +2389,6 @@ class CoreReaders:
                     'outcome_json': outcomes.get(session, {}), 'requests': copy.deepcopy(value)}
         return result
 
-    def _user_step_requests(self, session, lineage, *, reconcile=False):
-        del reconcile
-        if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            return []
-        scope = getattr(self._local, 'batch', None)
-        if scope is not None and scope['lineages'].get(session) == lineage:
-            if 'request_capture' not in scope:
-                groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
-                try:
-                    scope['request_capture'] = self._aurora_requests_many(groups)
-                except Exception as exc:
-                    # Share failure as failure for this pass, never as empty rows;
-                    # the next source-admitted pass gets a fresh capture attempt.
-                    scope['request_capture'] = exc
-            captured = scope['request_capture']
-            value = captured if isinstance(captured, Exception) else captured.get(session, [])
-            if isinstance(value, Exception):
-                raise value
-            return copy.deepcopy(value)
-        return self._aurora_requests_for_session(session, lineage)
-
     @staticmethod
     def _panel_input_module():
         path = Path(__file__).resolve().parents[1] / 'inputs.py'
@@ -2369,6 +2433,23 @@ class CoreReaders:
     def _core_lineages(self, lineages):
         """session -> the ids refresh_outcome reads processes for: core's compression lineage of the chat's tip
         (ancestors and descendants), which the panel lineage (parent ancestors) does not always cover."""
+        if self._explicit_home() is None:
+            try:
+                from hermes_cli import aurora_sessions as _as
+                aurora_enabled = bool(_as.is_aurora_primary_enabled())
+            except ImportError:
+                aurora_enabled = False
+            if aurora_enabled:
+                rows = self._aurora_session_rows(list(lineages), include_lineage=True) or {}
+                out = {}
+                for session, ids in lineages.items():
+                    row = rows.get(session)
+                    lids = row.get('_lineage_ids') if isinstance(row, dict) else None
+                    if isinstance(lids, list) and lids:
+                        out[session] = list(dict.fromkeys([session, *(str(x) for x in lids if x)]))
+                    else:
+                        out[session] = list(dict.fromkeys([session, *(str(x) for x in (ids or ()) if x)]))
+                return out
         try:
             import hermes_state_outcome as so
         except ImportError:
@@ -2389,11 +2470,44 @@ class CoreReaders:
         self.require_scope('panel_runtime_inputs')
         if self._explicit_home() is not None:
             self._refuse('panel_runtime_inputs')
+        home = self.state_db().parent
+        profile = home.name if home.parent.name == 'profiles' else 'default'
+        try:
+            from hermes_cli import aurora_sessions as _as
+            aurora_enabled = bool(_as.is_aurora_primary_enabled())
+        except ImportError:
+            _as = None
+            aurora_enabled = False
+        if aurora_enabled and _as is not None:
+            self._panel_input_module().invalidate_process_cache()
+            try:
+                row = _as.get_session(session, profile_name=profile)
+            except TypeError:
+                row = _as.get_session(session)
+            if row is None:
+                return {'outcome_json': {}, 'processes': []}
+            processes = self._panel_input_module().process_inputs(session, lineage, profile)
+            refresh_fn = getattr(_as, 'refresh_session_outcome', None)
+            if callable(refresh_fn):
+                try:
+                    refreshed = refresh_fn(session, trigger='reap', profile_name=profile)
+                except TypeError:
+                    refreshed = refresh_fn(session, trigger='reap')
+                if refreshed is None:
+                    return {'outcome_json': {}, 'processes': []}
+                outcome = (
+                    refreshed.get('outcome')
+                    if isinstance(refreshed, dict) and 'outcome' in refreshed
+                    else (refreshed if isinstance(refreshed, dict) else {})
+                )
+            else:
+                outcome = self._parse_outcome_dict(
+                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                )
+            return {'outcome_json': outcome if isinstance(outcome, dict) else {}, 'processes': processes}
         try:
             from hermes_state_outcome import refresh_outcome
         except ImportError:
-            home = self.state_db().parent
-            profile = home.name if home.parent.name == 'profiles' else 'default'
             return {'outcome_json': {},
                     'processes': self._panel_input_module().process_inputs(session, lineage, profile)}
         from hermes_state import SessionDB
@@ -2404,8 +2518,6 @@ class CoreReaders:
             if db.get_session(session) is None:
                 return {'outcome_json': {}, 'processes': []}
             outcome = refresh_outcome(session, 'reap', db=db)
-        home = self.state_db().parent
-        profile = home.name if home.parent.name == 'profiles' else 'default'
         return {'outcome_json': outcome,
                 'processes': self._panel_input_module().process_inputs(session, lineage, profile)}
 
@@ -2434,12 +2546,13 @@ class CoreReaders:
             statuses = self._DEFAULT_LISTED_STATUSES + ('done', 'archived')
         ids = list(ids)[:50]
         tasks = _calm(self._session_tasks(ids, statuses))
-        tasks = self._with_run_stats(tasks)
         if self._explicit_home() is not None:
+            tasks = self._with_run_stats(tasks)
             history = self._origin_rows()
             return _load_feed().with_terminal_history(tasks, history, ids)
         if self._aurora_kanban_active():
             return tasks
+        tasks = self._with_run_stats(tasks)
         # The terminal origin-history reader resolves the ambient origin ledger.
         self.require_scope('origin_history')
         reader = getattr(ksa, 'remote_links_and_origin_rows', None)
@@ -2508,6 +2621,28 @@ class CoreReaders:
             cards[key] = value
         return copy.deepcopy(cards[key])
 
+    _MAX_CARD_COMMENTS = 10
+
+    @classmethod
+    def _trim_card_detail(cls, rec):
+        """Bound unused comment history on hydrated card details so high-churn cards do not bloat feed bundles."""
+        if not isinstance(rec, dict):
+            return rec
+        detail = rec.get('detail')
+        if not isinstance(detail, dict):
+            return rec
+        cap = cls._MAX_CARD_COMMENTS
+        comments = detail.get('comments')
+        if isinstance(comments, list) and len(comments) > cap:
+            detail = {**detail, 'comments': comments[-cap:]}
+            rec = {**rec, 'detail': detail}
+        task_d = detail.get('task')
+        if isinstance(task_d, dict) and isinstance(task_d.get('comments'), list) and len(task_d['comments']) > cap:
+            task_d = {**task_d, 'comments': task_d['comments'][-cap:]}
+            detail = {**detail, 'task': task_d}
+            rec = {**rec, 'detail': detail}
+        return rec
+
     def _aurora_cp_card_detail(self, card_id: str, board: str):
         """Fetch slim `{detail, board}` directly from Aurora Control Plane HTTP API when aurora_kanban lacks panel helpers."""
         import urllib.error
@@ -2544,6 +2679,10 @@ class CoreReaders:
         ]
         runs = list(resp.get('runs') or task_d.get('runs') or []) if isinstance(resp, dict) else list(task_d.get('runs') or [])
         comments = list(resp.get('comments') or task_d.get('comments') or []) if isinstance(resp, dict) else list(task_d.get('comments') or [])
+        if len(comments) > self._MAX_CARD_COMMENTS:
+            comments = comments[-self._MAX_CARD_COMMENTS:]
+        if isinstance(task_d.get('comments'), list) and len(task_d['comments']) > self._MAX_CARD_COMMENTS:
+            task_d['comments'] = task_d['comments'][-self._MAX_CARD_COMMENTS:]
         events = list(resp.get('events') or task_d.get('events') or []) if isinstance(resp, dict) else list(task_d.get('events') or [])
         detail = {
             'task': task_d,
@@ -2574,13 +2713,16 @@ class CoreReaders:
                 if active:
                     detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
                     if callable(detail_fn):
-                        return detail_fn(card_id, board=board or 'default')
+                        return self._trim_card_detail(detail_fn(card_id, board=board or 'default'))
                     return self._aurora_cp_card_detail(card_id, board or 'default')
             except ImportError:
                 if primary or self._env_aurora_kanban():
                     try:
                         return self._aurora_cp_card_detail(card_id, board or 'default')
                     except Exception:
+                        if primary:
+                            log.error('session-panel aurora_cp _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
+                            raise
                         log.debug('session-panel aurora_cp _card failed for %s', card_id, exc_info=True)
                         return None
             except Exception:
@@ -4806,7 +4948,7 @@ def _try_materialize_takeover_worktree(
     wip_branch: Optional[str] = None,
     timeout_s: float = 25.0,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Materialize ~/code/_card_wt/<card_id> via hermes_repo_init.py takeover, returning (worktree_path, error)."""
+    """Materialize ~/code/_card_wt/<card_id> via plugins/session-panel/takeover.py, returning (worktree_path, error)."""
     import signal as _sig
     import subprocess as _sp
 
@@ -4817,13 +4959,13 @@ def _try_materialize_takeover_worktree(
         return None, f'Checkout not found: {cand_repo}'
 
     candidates = (
-        Path(__file__).resolve().parents[3] / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
-        Path.home() / 'code' / 'hermes-mods' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
-        Path.home() / '.hermes' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
+        Path(__file__).resolve().parents[1] / 'takeover.py',
+        Path.home() / 'code' / 'hermes-mods' / 'plugins' / 'session-panel' / 'takeover.py',
+        Path.home() / '.hermes' / 'plugins' / 'session-panel' / 'takeover.py',
     )
     script = next((p for p in candidates if p.is_file()), None)
     if script is None:
-        return None, 'hermes_repo_init.py not installed on gateway host'
+        return None, 'plugins/session-panel/takeover.py not installed on gateway host'
 
     cmd = [sys.executable, str(script), 'takeover', '--card-id', card_id, '--repo', str(cand_repo), '--json']
     if wip_branch and str(wip_branch).strip():

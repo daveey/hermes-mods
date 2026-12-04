@@ -354,6 +354,13 @@ def test_router_status_clears_after_compaction_drop_and_records_rotation(tmp_pat
     ).json()
     assert rot == {"ok": True, "ref": "@session:work/s2"}
 
+    metrics = json.loads((home / "session-rotate" / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["handoffs_prestaged_total"] == 1
+    assert metrics["rotations_total"] == 1
+    assert metrics["rotation_tokens_saved_total"] == 160_000
+    assert metrics["sessions_affected"] == 1
+    assert metrics["session_hits_max"] == 2
+
     note = hooks["pre_llm_call"](session_id="s1", user_message="status?", is_first_turn=False)
     assert note is not None and "@session:work/s2" in note["context"]
     assert hooks["pre_llm_call"](session_id="s1", user_message="again", is_first_turn=False) is None

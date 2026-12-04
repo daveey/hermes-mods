@@ -10,11 +10,11 @@ triggers:
     - "this card has 20 runs and 90 comments, clean it up"
     - "what can we learn from this card, and stop it happening again"
     - "how will we avoid this failure mode in the future"
-  not_for: "many red cards at once (use kanban-red-sweep); one failed run with a clear error (use five-whys)"
+  not_for: "vetting worker blocks or human escalations (use auto-vetter); one failed run with a clear error (use five-whys)"
 metadata:
   hermes:
     tags: [kanban, churn, context, cleanup, postmortem, card-design]
-    related_skills: [five-whys, kanban-red-sweep, kanban-orchestrator]
+    related_skills: [five-whys, auto-vetter, kanban-orchestrator]
 ---
 
 # Kanban card churn: measure it, clean the card, fix what made it
@@ -100,6 +100,7 @@ four of these at once.
 | Append-only state files | checkpoint and evidence logs in the hundreds of KB | freeze them; small overwritten state file | size cap written in the state file header |
 | Two cards hold the same state | integrator and slice both track the gates | name one owner of the gate table | one table, one owner |
 | Wait on a dead home | wake check never passes; producer homed on a held worker | decouple: do the step here or fix forward | body rule: never wait on a card homed on one worker |
+| Wrong-OS placement | the suite is `#[cfg(target_os = "linux")]` (or `"macos"`) but `required_capabilities` names no OS, so it ran on the other OS: tests compile out or fail to build, every run "fails to verify" (one review card burned 42+ runs on a macOS mini) | add the OS label to the existing set (`--runs-on` replaces it): `hermes kanban move <id> --runs-on <current labels>,linux --status ready --reason "cfg(target_os) suite"`; never block for it | the control plane adds `linux`/`macos` on create when title/body name one `cfg(target_os = ...)`; spell the gate in the body of implementation and `sdlc-review` cards |
 | Pinned to a gone machine | `runs_on` names `machine:<w>` and `<w>` is not in the worker registry (autoscaled away); dispatcher notes "nothing is watching" | `hermes kanban move <id> --pool --reason ...`, then park it on its real producer | never pin a card to one machine for state: state goes in an attachment |
 | Host-local state file | the card moved hosts and its `STATE.md`, checkpoints and prepared tests stayed on the old disk (scratch workspaces are per host) | rebuild it from the newest run comment, attach it to the card | state file is a card attachment, re-attached at run end |
 | Resurrecting a failed run | days spent making a sealed or poisoned run pass | keep it as failed evidence; start a fresh run | body rule: fix forward, fresh run |

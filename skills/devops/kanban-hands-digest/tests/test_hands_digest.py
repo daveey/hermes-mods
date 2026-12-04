@@ -246,3 +246,124 @@ def test_cli_json_and_checks_only_silent(home, capsys):
     assert len(data["items"]) == 7  # 6 card items + 1 shared install step
     assert hd.main(["--config", str(cfgp), "--home", str(home), "--checks-only"]) == 0
     assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------- Aurora graph health
+
+@pytest.fixture(autouse=True)
+def _no_live_control_plane(monkeypatch):
+    for key in ("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_TOKEN",
+                "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+
+
+UNHEALTHY = {
+    "healthy": False, "open_asks": 0, "blocked_cards": 69,
+    "issues": [{"code": "stranded_blocked_cards", "count": 2}, {"code": "high_run_cards", "count": 1}],
+    "stranded_blocked": [{"card_id": "t_a", "owner_kind": "project_inbox", "block_kind": "dependency", "title": "A"}],
+    "unwatched_asks": [], "dependency_bottlenecks": [],
+    "high_run_cards": [{"card_id": "t_b", "status": "running", "run_count": 42,
+                        "required_capabilities": ["git"], "title": "B"}],
+}
+
+
+def test_zero_open_asks_is_not_reported_healthy():
+    text = hd.render_graph_health(UNHEALTHY)
+    assert "NOT HEALTHY" in text and "0 open asks" in text
+    assert "t_a [project_inbox/dependency]" in text
+    assert "t_b running 42 runs" in text
+
+
+def test_graph_health_unreachable_is_unknown_not_ok():
+    text = hd.render_graph_health({"error": "HTTP 404 from x/v1/health/graph"})
+    assert "UNKNOWN" in text and "Zero asks does not mean nothing is stuck" in text
+    assert "OK" not in text.split("UNKNOWN")[0]
+
+
+def test_fetch_graph_health_sends_bearer_and_parses():
+    seen = {}
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"healthy": True}).encode()
+
+    def opener(req, timeout):
+        seen["url"], seen["auth"] = req.full_url, req.get_header("Authorization")
+        return Resp()
+
+    assert hd.fetch_graph_health("http://cp:8780", "tok", opener=opener) == {"healthy": True}
+    assert seen == {"url": "http://cp:8780/v1/health/graph", "auth": "Bearer tok"}
+    assert hd.fetch_graph_health("http://127.0.0.1:1", "", timeout=0.5).get("error")
+
+
+def test_main_appends_graph_health_when_cp_configured(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://cp:8780")
+    monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: UNHEALTHY)
+    home = tmp_path / "home"
+    (home / "kanban").mkdir(parents=True)
+    assert hd.main(["--home", str(home), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["graph_health"]["blocked_cards"] == 69
+    assert hd.main(["--home", str(home), "--no-graph-health", "--json"]) == 0
+    assert "graph_health" not in json.loads(capsys.readouterr().out)
+
+
+def test_graph_health_odd_replies_render_unknown_not_blank():
+    assert "UNKNOWN" in hd.render_graph_health({})
+    assert "UNKNOWN" in hd.render_graph_health(None)
+    assert "UNKNOWN" in hd.render_graph_health(["not", "a", "dict"])
+    sparse = {"healthy": False, "issues": [{"code": "high_run_cards", "count": 1}], "high_run_cards": [{}]}
+    assert "? ? ? runs" in hd.render_graph_health(sparse)
+
+
+def test_fetch_graph_health_non_dict_and_incomplete_read():
+    import http.client
+
+    class Resp:
+        def __init__(self, body=None, exc=None):
+            self.body, self.exc = body, exc
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            if self.exc:
+                raise self.exc
+            return self.body
+
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(b"[1]"))
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(b"{}"))
+    inc = http.client.IncompleteRead(b"")
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(exc=inc))
+
+
+def test_graph_health_fits_max_chars_budget(tmp_path, monkeypatch, capsys):
+    big = dict(UNHEALTHY)
+    big["stranded_blocked"] = [{"card_id": f"t_{i}", "owner_kind": "project_inbox", "block_kind": "dependency",
+                                "title": "x" * 300} for i in range(40)]
+    big["issues"] = [{"code": "stranded_blocked_cards", "count": 40}, {"code": "high_run_cards", "count": 1}]
+    assert len(hd.render_graph_health(big, max_chars=600)) <= 600
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://cp:8780")
+    monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: big)
+    home = tmp_path / "home"
+    (home / "kanban").mkdir(parents=True)
+    assert hd.main(["--home", str(home), "--max-chars", "1500"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Board health: NOT HEALTHY") and len(out) <= 1500
+
+
+def test_empty_digest_and_healthy_board_stays_silent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://cp:8780")
+    monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: {"healthy": True, "issues": []})
+    home = tmp_path / "home"
+    (home / "kanban").mkdir(parents=True)
+    assert hd.main(["--home", str(home)]) == 0
+    assert capsys.readouterr().out == ""

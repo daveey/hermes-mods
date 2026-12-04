@@ -45,6 +45,8 @@ _relative = _load_panel_part('_panel_relative_text', 'relative_text.py')
 relative = _relative.relative
 _hierarchy = _load_panel_part('_panel_hierarchy', 'hierarchy.py')
 _actionability = _load_panel_part('_panel_actionability', 'actionability.py')
+_ownership = _load_panel_part('_panel_ownership', 'ownership.py')
+_failure_rows = _load_panel_part('_panel_failure_rows', 'failure_rows.py')
 _control_asks = _load_panel_part('_panel_control_asks', 'control_asks.py')
 
 SECTIONS = ('needs_you', 'stuck', 'running', 'waiting', 'ready', 'done')
@@ -1049,10 +1051,16 @@ def owned_card(row, bundle):
     detail = obj(rec.get('detail'))
     task = obj(detail.get('task'))
     owner = detail.get('owner')
-    gateway = (task.get('home_gateway') or task.get('gateway') or
-               (owner if isinstance(owner, str) else None) or
+    owner_gw = owner if isinstance(owner, str) else None
+    gateway = (task.get('home_gateway') or task.get('gateway') or owner_gw or
+               rec.get('gateway') or
                (bundle.get('gateway') if own_store(detail) else None))
     aliases = {bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])} - {None, ''}
+    actual_gw = row.get('gateway')
+    if actual_gw:
+        for candidate_gw in (task.get('home_gateway'), task.get('gateway'), owner_gw, rec.get('gateway')):
+            if candidate_gw and candidate_gw != actual_gw and not (actual_gw in aliases and candidate_gw in aliases):
+                return {}
     coordinates = {'gateway': gateway, 'board': task.get('board') or rec.get('board'),
                    'profile': task.get('profile') or rec.get('profile') or bundle.get('profile')}
     for field, value in coordinates.items():
@@ -2064,7 +2072,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     requests = list(requests if requests is not None else bundle.get('requests') or [])
     used, seen = set(), set()
     # The serving gateway's own names (board name + install owner id). Only these are equated, never a foreign one.
-    same_gateway = frozenset(g for g in [bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])] if g) if bundle.get('gateway') else frozenset()
+    same_gateway = _ownership.gateway_aliases(bundle)
     def live_request(row):
         return any(r.get('state') in ('open', 'needs_context') and not r.get('resolution')
                    and any(_matches(row, a, same_gateway) for a in _aliases(r)) for r in requests)
@@ -2468,7 +2476,16 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                                'gateway': row['gateway'], 'profile': row['profile']}})
             v.update(evidence_state=ev.get('state'), detail='rented machine' if kind == 'machine' else ev.get('state', 'unknown').replace('_', ' ') + (f' ({ev["unknown_reason"].replace("_", " ")})' if ev.get('unknown_reason') else ''))
             sections['running' if ev.get('state') == 'running' else 'waiting'].append(v)
+    outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
+    status = published_status(outcome)
+    status_ident = obj(status.get('identity')) if status else {}
+    extracted_failures = _failure_rows.extract(
+        status, bundle, same_gateway,
+        matches_status_identity=_ownership.matches_status_identity,
+    )
+    failed_cards = extracted_failures['cards']
     done_seen = set()
+    surfaced_failed_cards = set()
     for row in sorted(bundle.get('done') or [], key=lambda r: number(r.get('completed_at')), reverse=True):
         if row.get('status') not in ('done', 'archived') or row.get('unfinished') or row.get('stale') or row.get('partial_source_unknown'):
             continue
@@ -2481,6 +2498,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
         meta = done_meta(row)
         finished = seconds(row.get('completed_at'))
         done_age = (relative(finished, 'ago') if wire else ago(finished, now)) if finished > 0 else ''
+        clipped = ''
         if meta:
             v['detail'] = ' · '.join(p for p in [done_age, meta['detail']] if p)
             v['details'] = [*meta['details'], *([result] if result else [])]
@@ -2489,8 +2507,35 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             v['detail'] = ' · '.join(p for p in [done_age, clipped] if p)
         if done_age:
             v['details'].insert(0, f'completed {pacific(finished)}')
-        sections['done'].append(v)
+        cid = str(row.get('id') or '')
+        if cid in failed_cards and _ownership.matches_owner(row, status_ident, same_gateway):
+            fstate = failed_cards[cid]
+            v['reason'] = 'unsuccessful_outcome'
+            v['completion_outcome'] = fstate
+            # Put done_age last so wire=True relative-token stripping leaves no double separator.
+            tail = meta['detail'] if meta else clipped
+            v['detail'] = ' · '.join(p for p in [f'completed · {fstate}', tail, done_age] if p)
+            v['details'].insert(0, f'Unresolved completion outcome: {fstate}')
+            sections['stuck'].append(v)
+            surfaced_failed_cards.add(cid)
+        else:
+            sections['done'].append(v)
         diagnostic_rows[k] = row
+    _failure_rows.project_missing(
+        extracted_failures,
+        status=status,
+        bundle=bundle,
+        same_gateway=same_gateway,
+        sections=sections,
+        rows_by_key=rows_by_key,
+        seen=seen,
+        surfaced_cards=surfaced_failed_cards,
+        owned_card=owned_card,
+        matches_owner=_ownership.matches_owner,
+        row_view=row_view,
+        diagnostic_rows=diagnostic_rows,
+        terminal=TERMINAL,
+    )
     aged_keys = set()
     for section, views in sections.items():
         if section != 'needs_you':
@@ -2569,15 +2614,15 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
             source_row = {**obj(detail.get('task')), **view}
         view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
-    outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
-    status = published_status(outcome)
-    sections['needs_you'].extend(_control_asks.project(status, bundle, requests, now=now))
+    sections['needs_you'].extend(_control_asks.project(
+        status, bundle, requests, now=now,
+        matches_status_identity=_ownership.matches_status_identity,
+    ))
     counts = {s: len(sections[s]) for s in SECTIONS}
     pips = [pip for s in SECTIONS for pip in section_pips(s, sections[s])]
     # Every waiting row waits on CI or a deploy: the header dot paints light blue (live authority only).
     delivery = counts['waiting'] > 0 and all(v.get('wait_kind') for v in sections['waiting'])
     wait_kind = 'agent' if any(v.get('wait_kind') == 'agent' for v in sections['waiting']) else next((v.get('wait_kind') for v in sections['waiting']), None)
-    status = published_status(outcome)
     # Presentation fallback only: legacy outcome.kind is never a status envelope.
     # An unavailable outcome does not make otherwise readable panel rows unknown.
     row_errors = [e for e in bundle.get('input_errors') or [] if e != 'session outcome unavailable']

@@ -147,24 +147,3 @@ test('renderModel renders DEFERRED badge, waiting tally, and Undefer button for 
   assert.equal(actions[0].action.kind, 'operator_undefer')
   assert.equal(actions[0].action.target.id, 't_def1')
 })
-
-test('renderModel renders LANE PAUSED banner when pausedLanes or model.paused_lanes is non-empty', async () => {
-  const now = 1_800_000_000
-  const { model } = makeModel([timerRow('t_short', { now, dueInSeconds: 600 })])
-
-  await paint(P.renderModel(model, { now }))
-  assert.equal(document.querySelector('[data-lane-paused-banner]'), null)
-
-  await paint(P.renderModel(model, { now, pausedLanes: ['hermes', 'infra'] }))
-  const banner = document.querySelector('[data-lane-paused-banner]')
-  assert.ok(banner, 'LANE PAUSED banner renders when pausedLanes is passed')
-  assert.equal(banner.getAttribute('data-lane-paused-banner'), 'hermes,infra')
-  assert.match(banner.textContent, /Lanes paused/i)
-  assert.match(banner.textContent, /hermes, infra/)
-
-  await paint(P.renderModel({ ...model, paused_lanes: ['work'] }, { now }))
-  const singleBanner = document.querySelector('[data-lane-paused-banner]')
-  assert.ok(singleBanner)
-  assert.match(singleBanner.textContent, /Lane paused/i)
-  assert.match(singleBanner.textContent, /work/)
-})

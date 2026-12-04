@@ -146,6 +146,10 @@ test('buildAttentionItems: merges Inbox cards, deduplicated Aurora asks, and pr 
     assert.ok(entry.recommended && entry.recommended.why.length > 0, `missing why on ${entry.uid}`)
   }
 
+  const proposal = merged.find(e => e.session_id === 'prop-1')
+  assert.equal(proposal.recommended.id, 'archive')
+  assert.equal(proposal.recommended.label, 'Archive')
+
   const decision = merged.find(e => e.card_id === 'c_123')
   assert.equal(decision.impact, 'Unblocks 3 cards')
   assert.equal(decision.workerSessionId, 'card_sess_c_123')
@@ -636,7 +640,7 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
   await sleep(30)
   assert.equal(notifications.some(n => /Verified & unblocked/.test(n.message || '')), true, 'authoritative empty read completes verify')
 
-  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot & draft!
+  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot!
   let currentGw = 'local'
   host.activeConnectionId = () => currentGw
   host.composer = { submit: () => false }
@@ -653,15 +657,16 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
     { session_id: 'soc-fail-1', gateway: 'local', profile: 'default', title: 'Draft thread', drafting: false, riff_count: 0, updated_at: 500 }
   ])
   const socEntry = store.$attention.get().find(e => e.session_id === 'soc-fail-1')
+  store.$discussOpen.set({ [socEntry.uid]: false })
   store.openInlineInput(socEntry, 'riff')
-  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Keep this unsent riff' })
+  assert.equal(store.$discussOpen.get()[socEntry.uid], true, 'non-edit openInlineInput routes straight to inline Discuss')
+  assert.notEqual(store.$nuanceDraft.get()?.uid, socEntry.uid, 'no separate riff draft box is created for social_session')
   const riffOk = await store.riffItem(socEntry, 'Keep this unsent riff')
   assert.equal(riffOk, false)
   assert.deepEqual(primaryRpcMethods, ['session.resume'], 'must abort before prompt.submit if active gateway switched')
   const restoredSoc = store.$socialSessions.get().find(s => s.session_id === 'soc-fail-1')
   assert.equal(restoredSoc.drafting, false, 'social_session drafting restored on failure')
   assert.equal(restoredSoc.riff_count, 0, 'social_session riff_count restored on failure')
-  assert.equal(store.$nuanceDraft.get()?.value, 'Keep this unsent riff', 'unsent riff text restored on failure')
 
   store.dispose()
 })
@@ -716,7 +721,7 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   assert.doesNotMatch(entry.situation, /\*\*PR5101\*\*/)
   assert.match(entry.tried, /Verified PR #5107 restored lanes/, 'extracts concise peek assistant summary instead of boilerplate')
 
-  // Clicking Reply with guidance (or pressing Enter) opens inline nuance input instead of submitting card title!
+  // Clicking Reply with guidance (or pressing Enter) opens inline Discuss instead of submitting card title!
   host.activeConnectionId = () => 'hermes-hub'
   host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
   const decideBodies = []
@@ -727,10 +732,12 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
       return {}
     }
   })
+  store.$discussOpen.set({ [entry.uid]: false })
   const openOk = await store.decideAsk(entry, entry.recommended)
   assert.equal(openOk, true)
-  assert.equal(decideBodies.length, 0, 'open_nuance must open inline input rather than posting card title as answer')
-  assert.equal(store.$nuanceDraft.get()?.uid, entry.uid)
+  assert.equal(decideBodies.length, 0, 'open_nuance must open inline Discuss rather than posting card title as answer')
+  assert.equal(store.$discussOpen.get()[entry.uid], true, 'open_nuance opens inline Discuss section')
+  assert.equal(store.$nuanceDraft.get(), null, 'no legacy nuance draft box is opened')
 
   const submitOk = await store.decideAsk(entry, { id: 'answer', action: 'answer', answerText: 'Supersede PR5101 cleanly' })
   assert.equal(submitOk, true)
@@ -808,5 +815,1496 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   releaseHung?.({ items: [] })
   progStore.dispose()
 
+  // Unified Section renders Open Attention Inbox + proposal row actions even when asks & socialSessions are empty
+  store.$asks.set([])
+  store.$socialSessions.set([])
+  store.$items.set([
+    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 }
+  ])
+  const propSec = render(m.Section({ store }))
+  const propOpenRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
+  assert.ok(propOpenRow, 'Open Attention Inbox row must render when only proposal items exist')
+  const propRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Proposal only item')[0]
+  assert.ok(propRow && propRow.props?.actions, 'Proposal row still exposes inline RowActions')
+
+  // mergeAsks drops malformed empty ask objects lacking identifiers and session_id
+  assert.equal(m.mergeAsks([{ gateway: 'hub', profile: 'default', asks: [{}, { ask_id: 'a-valid', title: 'Valid' }] }]).length, 1)
+
+  // Unified Discuss UX: no legacy Reply with Nuance / Riff buttons or boxes render on any card type, 'r' & 'd' focus Discuss, and Edit & Post stays intact
+  const nuanceCalls = []
+  const nStore = m.createStore({
+    rest: (path, opts = {}) => {
+      if (path === '/decide') nuanceCalls.push(opts.body)
+      return Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] })
+    }
+  })
+  nStore.$asks.set([
+    {
+      ask_id: 'ask-nuance-override',
+      session_id: 'sess-nuance',
+      title: 'Pick rollout lane',
+      ask_kind: 'decision',
+      recommended_choice_id: 'canary',
+      choices: [
+        { id: 'canary', label: 'Canary 10%', choice_action: 'release', recommended: true },
+        { id: 'full', label: 'Full 100%', choice_action: 'release' }
+      ]
+    },
+    {
+      ask_id: 'ask-handson-clean',
+      session_id: 'sess-handson',
+      title: 'Add secret token',
+      ask_kind: 'physical_step',
+      command: 'echo ok'
+    }
+  ])
+  nStore.$items.set([
+    {
+      session_id: 'tw-edit-kept',
+      key: 'tw-edit-kept',
+      type: 'x-post',
+      title: 'Single tweet draft',
+      fields: { text: 'Ship inline discuss' },
+      actions: [
+        { id: 'approve', label: 'Post', kind: 'resolve', style: 'primary' },
+        { id: 'edit', label: 'Edit', kind: 'resolve', input: { field: 'text', multiline: true, max: 280 } }
+      ],
+      updated_at: 210
+    },
+    {
+      session_id: 'prop-clean',
+      key: 'prop-clean',
+      type: 'proposal',
+      title: 'Cleanup proposal',
+      body: 'Remove redundant boxes',
+      updated_at: 205
+    }
+  ])
+  nStore.$socialSessions.set([
+    { session_id: 'soc-clean', title: 'Active PR draft thread', updated_at: 200 }
+  ])
+  for (const cardEntry of nStore.$attention.get()) {
+    const tree = render(m.AttentionCardDetail({ store: nStore, entry: cardEntry }))
+    assert.equal(
+      all(tree, n => n?.props && ['reply-nuance', 'riff-tweet', 'riff-proposal', 'submit-nuance', 'submit-riff', 'submit-proposal-riff'].includes(n.props['data-action'])).length,
+      0,
+      `no legacy nuance/riff buttons on ${cardEntry.category} (${cardEntry.kind})`
+    )
+    assert.equal(
+      all(tree, n => n?.props && ['attention-nuance-box', 'attention-riff-box'].includes(n.props['data-slot'])).length,
+      0,
+      `no legacy nuance/riff boxes on ${cardEntry.category} (${cardEntry.kind})`
+    )
+    assert.equal(
+      all(tree, n => n?.props?.['data-slot'] === 'attention-discuss').length,
+      1,
+      `inline Discuss section renders on ${cardEntry.category} (${cardEntry.kind})`
+    )
+  }
+
+  // Edit & Post (e) remains available on inbox tweet cards
+  const twKeep = nStore.$attention.get().find(e => e.session_id === 'tw-edit-kept')
+  const twTree = render(m.AttentionCardDetail({ store: nStore, entry: twKeep }))
+  const editBtn = all(twTree, n => n?.type === 'button' && n.props?.['data-action'] === 'edit-tweet')[0]
+  assert.ok(editBtn, 'Edit & Post (e) button remains rendered on inbox tweet card')
+  editBtn.props.onClick()
+  assert.equal(nStore.$nuanceDraft.get()?.mode, 'edit')
+  const twTreeEditing = render(m.AttentionCardDetail({ store: nStore, entry: twKeep }))
+  assert.equal(all(twTreeEditing, n => n?.props?.['data-slot'] === 'attention-tweet-editor').length, 1, 'inline tweet editor renders for Edit & Post')
+  nStore.$nuanceDraft.set(null)
+
+  // Both 'r' and 'd' shortcuts (and Enter on social_session) open & focus the active card's Discuss input
+  const focusCalls = []
+  const fakeInput = { focus: () => focusCalls.push('focused') }
+  const fakePageEl = { querySelector: sel => (sel.includes('attention-discuss-input') ? fakeInput : null) }
+  const pageTree = render(m.AttentionInboxPage({ store: nStore }))
+  const activeAsk = nStore.$attention.get()[0]
+  nStore.$discussOpen.set({ [activeAsk.uid]: false })
+  let preventedR = false
+  pageTree.props.onKeyDown({
+    key: 'r',
+    target: { tagName: 'DIV' },
+    currentTarget: fakePageEl,
+    preventDefault: () => { preventedR = true }
+  })
+  assert.equal(preventedR, true)
+  assert.equal(nStore.$discussOpen.get()[activeAsk.uid], true, "'r' shortcut expands collapsed Discuss section")
+  assert.ok(focusCalls.length >= 1, "'r' shortcut focuses Discuss textarea")
+
+  const socCard = nStore.$attention.get().find(e => e.kind === 'social_session')
+  nStore.$selectedUid.set(socCard.uid)
+  nStore.$discussOpen.set({ [socCard.uid]: false })
+  const pageTreeSoc = render(m.AttentionInboxPage({ store: nStore }))
+  const prevFocusCount = focusCalls.length
+  pageTreeSoc.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'DIV' },
+    currentTarget: fakePageEl,
+    preventDefault: () => {}
+  })
+  assert.equal(nStore.$discussOpen.get()[socCard.uid], true, 'Enter on social_session opens inline Discuss')
+  assert.ok(focusCalls.length > prevFocusCount, 'Enter on social_session focuses Discuss textarea')
+
+  // Programmatic isNuance answerText on decideAsk still never inherits recommended choice_id or release action
+  const choiceAsk = nStore.$attention.get().find(e => e.ask_id === 'ask-nuance-override')
+  await nStore.decideAsk(choiceAsk, { id: 'answer', action: 'answer', isNuance: true, answerText: 'Use canary at 5% only' })
+  assert.equal(nuanceCalls.length, 1)
+  assert.equal(nuanceCalls[0].choice_id, 'answer')
+  assert.equal(nuanceCalls[0].choice_action, undefined)
+  assert.equal(nuanceCalls[0].answer_text, 'Use canary at 5% only')
+  nStore.dispose()
+
   store.dispose()
+})
+
+test('user-step instructions render prominently as numbered steps or actionable question', () => {
+  const s = m.createStore({ rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] }) })
+  s.$asks.set([
+    {
+      ask_id: 'ask-steps-array',
+      card_id: 'c_steps_arr',
+      session_id: 'sess-steps-1',
+      ask_kind: 'physical_step',
+      title: 'Unlock login Keychain on mini',
+      situation: 'Keychain is locked.',
+      context: {
+        steps: [
+          'Open Screen Sharing to my-mac.example.local.',
+          'Select "login" in Keychain Access and click Unlock.',
+          'Enter your Mac password in the macOS dialog and click Done here.'
+        ]
+      }
+    },
+    {
+      ask_id: 'ask-steps-question-fallback',
+      card_id: 'c_steps_q',
+      session_id: 'sess-steps-2',
+      ask_kind: 'physical_step',
+      title: 'Record Ring probe phrases',
+      situation: 'PR #1418 landed; 0/3 holds verified.',
+      question: '1. Hold the Ring button and say "Probe blue notebook".\n2. Repeat for the other two phrases.\n3. Click Done and reply with approximate times.'
+    },
+    {
+      ask_id: 'ask-decision-action-question',
+      card_id: 'c_dec_q',
+      session_id: 'sess-steps-3',
+      ask_kind: 'decision',
+      title: 'Wedding album verification',
+      situation: 'PR #1341 is installed; no matching request seen yet.',
+      question: 'Open Baby Bear on your iPhone, ask for both wedding album share links, then click Request sent.',
+      choices: [
+        { id: 'sent', label: 'Request sent', choice_action: 'release', recommended: true },
+        { id: 'later', label: 'Not sent yet', choice_action: 'keep_parked' }
+      ]
+    },
+    {
+      ask_id: 'ask-empty-steps-fallthrough',
+      card_id: 'c_steps_empty',
+      session_id: 'sess-steps-4',
+      ask_kind: 'physical_step',
+      title: 'Reconnect USB hub on desk',
+      situation: 'Device disconnected after sleep.',
+      steps: [],
+      context: {
+        steps: [
+          'Unplug the USB-C cable from the hub.',
+          'Plug it back in and wait for the green LED.'
+        ]
+      }
+    },
+    {
+      ask_id: 'ask-decision-numbered-question',
+      card_id: 'c_dec_num',
+      session_id: 'sess-steps-5',
+      ask_kind: 'decision',
+      title: 'Confirm staging smoke test',
+      situation: 'Build #402 is live on staging.example.local.',
+      question: '1. Open staging.example.local in Safari.\n2. Trigger one checkout flow.\n3. Click Verified to promote to production.',
+      choices: [
+        { id: 'verified', label: 'Verified', choice_action: 'release', recommended: true },
+        { id: 'hold', label: 'Hold', choice_action: 'keep_parked' }
+      ]
+    },
+    {
+      ask_id: 'ask-decision-dup-situation',
+      card_id: 'c_dec_dup_sit',
+      session_id: 'sess-steps-6',
+      ask_kind: 'decision',
+      title: 'Merge release PR #912',
+      situation: 'Approve release PR #912 to deploy to staging?',
+      question: 'Approve release PR #912 to deploy to staging?',
+      choices: [
+        { id: 'approve', label: 'Approve', choice_action: 'release', recommended: true }
+      ]
+    },
+    {
+      ask_id: 'ask-decision-dup-title',
+      card_id: 'c_dec_dup_title',
+      session_id: 'sess-steps-7',
+      ask_kind: 'decision',
+      title: 'Rotate staging API token now?',
+      situation: 'Current staging token expires in 2 days.',
+      question: 'Rotate staging API token now?',
+      choices: [
+        { id: 'rotate', label: 'Rotate now', choice_action: 'release', recommended: true }
+      ]
+    }
+  ])
+
+  const entries = s.$attention.get()
+
+  // 1. Structured context.steps renders as an <ol>
+  const e1 = entries.find(e => e.ask_id === 'ask-steps-array')
+  assert.equal(e1.stepList.length, 3)
+  const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
+  const ol1 = all(t1, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol1, 'structured context.steps renders as numbered <ol>')
+  assert.equal(all(ol1, n => n.type === 'li').length, 3)
+
+  // 2. physical_step with numbered ask.question (no context.instructions) falls back & parses into <ol>
+  const e2 = entries.find(e => e.ask_id === 'ask-steps-question-fallback')
+  assert.equal(e2.stepList.length, 3)
+  const t2 = render(m.AttentionCardDetail({ store: s, entry: e2 }))
+  const ol2 = all(t2, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol2, 'numbered physical_step ask.question parses into <ol>')
+  assert.equal(all(ol2, n => n.type === 'li').length, 3)
+
+  // 3. decision ask with distinct actionable question surfaces it in attention-user-steps
+  const e3 = entries.find(e => e.ask_id === 'ask-decision-action-question')
+  assert.ok(e3.actionQuestion.includes('Open Baby Bear on your iPhone'))
+  const t3 = render(m.AttentionCardDetail({ store: s, entry: e3 }))
+  const stepsText3 = all(t3, n => n.props?.['data-slot'] === 'attention-user-steps-text')[0]
+  assert.ok(stepsText3, 'decision ask with distinct actionable question renders attention-user-steps')
+  assert.ok(String(stepsText3.props?.children || '').includes('Open Baby Bear on your iPhone'))
+
+  // 4. Empty ask.steps: [] falls through to populated ask.context.steps
+  const e4 = entries.find(e => e.ask_id === 'ask-empty-steps-fallthrough')
+  assert.deepEqual(e4.stepList, [
+    'Unplug the USB-C cable from the hub.',
+    'Plug it back in and wait for the green LED.'
+  ])
+  const t4 = render(m.AttentionCardDetail({ store: s, entry: e4 }))
+  const ol4 = all(t4, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol4, 'empty ask.steps falls through to context.steps <ol>')
+  assert.equal(all(ol4, n => n.type === 'li').length, 2)
+
+  // 5. Multi-line numbered decision ask.question parses into <ol>
+  const e5 = entries.find(e => e.ask_id === 'ask-decision-numbered-question')
+  assert.equal(e5.stepList.length, 3)
+  const t5 = render(m.AttentionCardDetail({ store: s, entry: e5 }))
+  const ol5 = all(t5, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol5, 'multi-line numbered decision ask.question renders as <ol>')
+  assert.equal(all(ol5, n => n.type === 'li').length, 3)
+
+  // 6. Negative: decision ask whose question duplicates situation or title does NOT render attention-user-steps
+  const e6 = entries.find(e => e.ask_id === 'ask-decision-dup-situation')
+  assert.equal(e6.actionQuestion, '')
+  assert.equal(e6.stepList.length, 0)
+  const t6 = render(m.AttentionCardDetail({ store: s, entry: e6 }))
+  assert.equal(
+    all(t6, n => n.props?.['data-slot'] === 'attention-user-steps').length,
+    0,
+    'decision ask duplicating situation does not render attention-user-steps'
+  )
+
+  const e7 = entries.find(e => e.ask_id === 'ask-decision-dup-title')
+  assert.equal(e7.actionQuestion, '')
+  assert.equal(e7.stepList.length, 0)
+  const t7 = render(m.AttentionCardDetail({ store: s, entry: e7 }))
+  assert.equal(
+    all(t7, n => n.props?.['data-slot'] === 'attention-user-steps').length,
+    0,
+    'decision ask duplicating title does not render attention-user-steps'
+  )
+
+  s.dispose()
+})
+
+test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/Change per tweet, fast paths, and legacy edit fallback', async () => {
+  const weeklyBody = [
+    '**X drafts for week of Dec 7**',
+    '',
+    'All [ ] drafts, text-only, slots PST.',
+    '',
+    '1. Q-37 · Mon Dec 7 9am · alignment (original)',
+    'An alignment check tells us about an agent in a particular context.',
+    '',
+    '2. Q-38 · Tue Dec 8 9am · multi-agent RL (original) ⚠',
+    'Internal benchmark detail that needs review before posting.',
+    '',
+    '3. Q-T6 · Thread · Sun Dec 13 3pm · alignment (original)',
+    '1/ Local relationships between agents can produce a larger collective.',
+    '2/ The alignment question then repeats at the next scale.',
+    '3/ Compare agents learning through local interactions vs centrally scripted.',
+    '',
+    'Notes: 1 ⚠ item; all other sources are public.',
+    '',
+    '_X weekly drafts from x-post. Actions: **Approve all**, **Skip week**, **Edit / kill…**, **Archive**._'
+  ].join('\n')
+
+  const legacyItem = {
+    session_id: 'wk-2026-w50',
+    gateway: 'local',
+    type: 'x-weekly-drafts',
+    type_label: 'X weekly drafts',
+    poster: 'x-post',
+    title: 'X drafts for week of Dec 7',
+    body: weeklyBody,
+    fields: { week: '2026-W50' },
+    actions: [
+      { id: 'approve_all', label: 'Approve all', kind: 'task', style: 'primary' },
+      { id: 'skip_all', label: 'Skip week', kind: 'task' },
+      { id: 'edit', label: 'Edit / kill…', kind: 'prompt', input: { placeholder: 'changes' } }
+    ],
+    recommended: { id: 'approve_all', label: 'Approve all', why: 'Weekly batch review.' },
+    updated_at: 500
+  }
+
+  const entry = m.buildAttentionItems({ items: [legacyItem] })[0]
+  assert.equal(entry.category, 'tweets')
+  assert.ok(!/Drafted grounded reply options/.test(entry.tried), 'weekly batch should not show reply-draft boilerplate')
+
+  // 1. Parser extracts all 3 items (including thread parts and warning flag)
+  const parsed = m.parseWeeklyDrafts(entry)
+  assert.equal(parsed.drafts.length, 3)
+  assert.equal(parsed.drafts[0].id, 'Q-37')
+  assert.equal(parsed.drafts[0].hasWarning, false)
+  assert.equal(parsed.drafts[1].id, 'Q-38')
+  assert.equal(parsed.drafts[1].hasWarning, true)
+  assert.equal(parsed.drafts[2].id, 'Q-T6')
+  assert.equal(parsed.drafts[2].isThread, true)
+  assert.equal(parsed.drafts[2].parts.length, 3)
+  assert.ok(parsed.notes.includes('1 ⚠ item'))
+
+  // 2. Structured fields.drafts JSON also parses cleanly
+  const structuredParsed = m.parseWeeklyDrafts({
+    raw: {
+      type: 'x-weekly-drafts',
+      fields: {
+        week: '2026-W51',
+        drafts: JSON.stringify([{ id: 'Q-50', slot: 'Mon 9am', topic: 'alignment', text: 'Structured draft text.' }])
+      }
+    }
+  })
+  assert.equal(structuredParsed.drafts.length, 1)
+  assert.equal(structuredParsed.drafts[0].id, 'Q-50')
+
+  // 3. resolveWeeklyBatchSubmit: mixed Yes/No/Change on legacy card uses `edit`, flags missing change note
+  const missingPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'change', note: '   ' }
+  })
+  assert.deepEqual(missingPlan.missingChangeNotes, ['Q-T6'])
+
+  const mixedPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'change', note: 'Tighten part 3' }
+  })
+  assert.equal(mixedPlan.action.id, 'edit')
+  assert.equal(mixedPlan.missingChangeNotes.length, 0)
+  assert.ok(mixedPlan.input.includes('APPROVE (mark [x]): Q-37'))
+  assert.ok(mixedPlan.input.includes('KILL (mark [-]): Q-38'))
+  assert.ok(mixedPlan.input.includes('- Q-T6: Tighten part 3'))
+
+  // 4. Card with `apply_decisions` prefers `apply_decisions` (task action) over `edit`
+  const modernEntry = {
+    ...entry,
+    raw: {
+      ...legacyItem,
+      actions: [
+        ...legacyItem.actions,
+        { id: 'apply_decisions', label: 'Apply decisions', kind: 'task', input: { multiline: true } }
+      ]
+    }
+  }
+  const modernPlan = m.resolveWeeklyBatchSubmit(modernEntry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(modernPlan.action.id, 'apply_decisions')
+  assert.ok(modernPlan.input.includes('do NOT re-post x-weekly-drafts:2026-W50'))
+
+  // 5. Fast paths: all non-⚠ Yes -> approve_all; all No -> skip_all
+  const noWarnDrafts = parsed.drafts.filter(d => !d.hasWarning)
+  const allYesPlan = m.resolveWeeklyBatchSubmit(entry, noWarnDrafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(allYesPlan.action.id, 'approve_all')
+  assert.equal(allYesPlan.input, null)
+
+  const allNoPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'no', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'no', note: '' }
+  })
+  assert.equal(allNoPlan.action.id, 'skip_all')
+  assert.equal(allNoPlan.input, null)
+
+  // 5b. Marking a ⚠ draft Yes must NOT use approve_all fast path (approve_all skips ⚠ items!)
+  const warnApprovedPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'yes', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(warnApprovedPlan.action.id, 'edit')
+  assert.ok(warnApprovedPlan.input.includes('Q-38'))
+
+  // 5c. Aurora-primary fallback (no raw.body, parsed from peekMessages) + 1/3 thread format + inline numbered list preserved
+  const peekOnlyEntry = {
+    raw: { type: 'x-weekly-drafts', fields: { week: '2026-W52' } }
+  }
+  const peekParsed = m.parseWeeklyDrafts(peekOnlyEntry, [
+    {
+      role: 'assistant',
+      content: [
+        '1. Q-60 · Mon 9am · alignment',
+        'Two reasons:',
+        '1. Local incentives matter.',
+        '2. Scaling changes them.',
+        '',
+        '2. Q-T7 · Thread · Tue 3pm · RL',
+        '1/3 First post in fraction thread.',
+        '2/3 Second post in fraction thread.',
+        '3/3 Third post in fraction thread.'
+      ].join('\n')
+    }
+  ])
+  assert.equal(peekParsed.drafts.length, 2, 'inline numbered list inside tweet must not split into extra drafts')
+  assert.equal(peekParsed.drafts[0].id, 'Q-60')
+  assert.ok(peekParsed.drafts[0].text.includes('1. Local incentives matter.'))
+  assert.equal(peekParsed.drafts[1].parts.length, 3)
+  assert.equal(peekParsed.drafts[1].parts[0], '1/3 First post in fraction thread.')
+
+  // 6. AttentionCardDetail renders WeeklyDraftsBatchView with all 3 draft rows and hides bogus Edit & Post (e)
+  const wStore = m.createStore({
+    rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] })
+  })
+  wStore.$items.set([legacyItem])
+  const detailTree = render(m.AttentionCardDetail({ store: wStore, entry }))
+  const draftRows = all(detailTree, n => n && n.props?.['data-slot'] === 'weekly-draft-row')
+  assert.equal(draftRows.length, 3, 'all 3 weekly drafts must render inline in Attention Inbox')
+  const editPostBtn = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'edit-tweet')
+  assert.equal(editPostBtn.length, 0, 'single-tweet Edit & Post button must not render on weekly batch')
+  const primaryBtns = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'publish-primary')
+  assert.equal(primaryBtns.length, 1, 'unified bar shows Approve all once when no per-tweet selection is active')
+  const skipBtns = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'tweet-skip_all')
+  assert.equal(skipBtns.length, 1, 'Skip week renders once in the unified bottom bar')
+  const submitBtn = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'weekly-submit')
+  assert.equal(submitBtn.length, 0, 'weekly-submit replaces Approve all only once a selection is made')
+  wStore.dispose()
+})
+
+test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selection and scope Mod+A to each surface', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  host.state.focusedStoredSessionId = { get: () => 'prop-sel-1' }
+
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/items') {
+        return {
+          ok: true,
+          items: [{ session_id: 'prop-sel-1', title: 'Proposal bar item', accept_prompt: 'do it', actions: [{ id: 'edit', label: 'Edit', kind: 'resolve', input: { field: 'text' } }] }],
+          asks: [
+            {
+              ask_id: 'ask-token',
+              card_id: 'c_101',
+              session_id: 'sess-acme',
+              lane: 'default',
+              ask_kind: 'decision',
+              title: 'acme-sdk baseline: supported Python env',
+              situation: 'Acme PR #3 (head 1111111111111111111111111111111111111111) adds pinned setup.',
+              tried: 'Worker rechecked repo secrets, reran CI, and read the logs.',
+              if_skipped: 'Card remains parked waiting on your input.',
+              user_steps: [
+                'Open https://example.com/settings/tokens/new.',
+                'Set secret ACME_READ_TOKEN and click Release.'
+              ],
+              choices: [
+                { id: 'release', label: 'I added ACME_READ_TOKEN - Release', consequence: 'Agent re-runs PR #3 CI', recommended: true },
+                { id: 'drop', label: 'Drop this card', consequence: 'PR #3 stays unmerged' }
+              ]
+            }
+          ],
+          asks_ok: true,
+          social_sessions: []
+        }
+      }
+      return { ok: true }
+    }
+  })
+  await store.refresh()
+  store.$selectedUid.set('ask:ask-token')
+
+  // 1. AttentionCardDetail opts into Hermes Desktop's selectable-text contract + brief column wrap
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const card = slot(pageTree, 'attention-card-detail')[0]
+  assert.ok(card, 'attention-card-detail renders')
+  assert.equal(card.props['data-selectable-text'], 'true')
+  assert.equal(card.props.style.userSelect, 'text')
+  assert.equal(card.props.style.WebkitUserSelect, 'text')
+  const brief = slot(card, 'attention-brief')[0]
+  for (const col of brief.props.children.filter(Boolean)) {
+    assert.equal(col.props.style.minWidth, 0)
+    assert.equal(col.props.style.overflowWrap, 'anywhere')
+  }
+
+  // 2. SocialCardView, Bar, and Editor also opt into selectable text
+  const socialTree = render(m.SocialCardView({
+    item: {
+      type: 'x-reply-draft',
+      fields: {
+        thread: JSON.stringify([{ author: '@bob', text: 'Thread post', target: true }]),
+        option_1: 'Option one text',
+        option_2: 'Option two text'
+      },
+      actions: [
+        { id: 'post', label: 'Post 1', kind: 'prompt' },
+        { id: 'post_2', label: 'Post 2', kind: 'prompt' }
+      ]
+    }
+  }))
+  assert.equal(socialTree.props['data-selectable-text'], 'true')
+  assert.equal(socialTree.props.style.userSelect, 'text')
+
+  const barTree = render(m.Bar({ store }))
+  assert.equal(barTree.props['data-selectable-text'], 'true')
+  assert.equal(barTree.props.style.userSelect, 'text')
+  let stopped = 0
+  barTree.props.onMouseDown({ stopPropagation: () => { stopped++ } })
+  assert.equal(stopped, 1, 'Bar stops mousedown propagation so ComposerPrimitive.Root does not cancel text selection')
+
+  const editorTree = render(m.Editor({
+    item: { session_id: 'prop-sel-1', type_label: 'Draft' },
+    action: { id: 'edit', label: 'Edit', input: { max: 280 } },
+    value: 'hello',
+    disabled: false,
+    onChange: () => {},
+    onSave: () => {},
+    onCancel: () => {}
+  }))
+  assert.equal(editorTree.props['data-selectable-text'], 'true')
+  assert.equal(editorTree.props.style.userSelect, 'text')
+
+  // 3. Injected style sheet covers selectable slots (including attention-discuss) while keeping buttons/kbd non-selectable
+  const fakeHead = { children: [], querySelector: () => null, appendChild(el) { this.children.push(el) } }
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  try {
+    const selectedNodes = []
+    const stageCardNode = { id: 'stage-card' }
+    globalThis.document = {
+      head: fakeHead,
+      createElement: tag => ({ tag, dataset: {}, setAttribute(k, v) { this[k] = v }, remove() {} }),
+      createRange: () => ({
+        node: null,
+        selectNodeContents(n) { this.node = n }
+      })
+    }
+    globalThis.window = {
+      getSelection: () => ({
+        removeAllRanges() {},
+        addRange(r) { selectedNodes.push(r.node) }
+      })
+    }
+    const styleEl = m.syncInboxSelectionStyle(true)
+    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\].*\[data-slot="attention-discuss"\].*user-select:text/)
+    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\] button:not\(\[data-slot="social-option"\]\).*user-select:none/)
+    assert.equal(m.syncInboxSelectionStyle(false), null)
+
+    // 4. Mod+A on non-editable page target selects only the Attention Inbox stage card
+    let prevented = false
+    pageTree.props.onKeyDown({
+      key: 'a',
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'DIV' },
+      currentTarget: {
+        querySelector: sel => sel.includes('attention-card-detail') ? stageCardNode : null
+      },
+      preventDefault: () => { prevented = true }
+    })
+    assert.equal(prevented, true, 'Mod+A prevents global window select-all when Attention Inbox handles it')
+    assert.deepEqual(selectedNodes, [stageCardNode])
+
+    // 5. Independently mounted surfaces (Bar, SocialCardView, Editor) also scope Mod+A to themselves
+    for (const [label, surfaceNode] of [
+      ['bar', barTree],
+      ['social', socialTree],
+      ['editor', editorTree]
+    ]) {
+      const mountEl = { id: `mount-${label}` }
+      let surfPrevented = false
+      surfaceNode.props.onKeyDown({
+        key: 'a',
+        metaKey: true,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: { tagName: 'SPAN' },
+        currentTarget: mountEl,
+        preventDefault: () => { surfPrevented = true }
+      })
+      assert.equal(surfPrevented, true, `${label} scopes Mod+A on non-editable text`)
+      assert.equal(selectedNodes.at(-1), mountEl)
+    }
+
+    // Mod+A inside an <input> must NOT be hijacked by page or surface handlers
+    const countBefore = selectedNodes.length
+    for (const tree of [pageTree, barTree, editorTree]) {
+      let inputPrevented = false
+      tree.props.onKeyDown({
+        key: 'a',
+        metaKey: true,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: { tagName: 'INPUT' },
+        currentTarget: { id: 'any', querySelector: () => stageCardNode },
+        preventDefault: () => { inputPrevented = true }
+      })
+      assert.equal(inputPrevented, false, 'Mod+A inside <input> leaves native input select-all intact')
+    }
+    assert.equal(selectedNodes.length, countBefore)
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+    store.dispose()
+  }
+})
+
+test('Per-card Vetting Badge in AttentionCardDetail renders inline context and expandable rationale, or fetches by card_id', async () => {
+  const calls = []
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      calls.push([path, opts])
+      if (path.startsWith('/vetting/history')) {
+        return {
+          items: [
+            {
+              run_id: 'run-2',
+              card_id: 'c_102',
+              pass_number: 1,
+              vetted_by: 'auto-vetter',
+              escalation_category: 'spend_approval',
+              rationale: 'Production credential rotation requires explicit human approval.'
+            }
+          ]
+        }
+      }
+      return { items: [], asks: [], social_sessions: [] }
+    }
+  })
+
+  // Case A: ask with inline context vetting metadata
+  const askWithContext = {
+    ask_id: 'ask-vet-1',
+    card_id: 'c_102',
+    session_id: 'local-def',
+    title: 'Rotate prod billing key',
+    question: 'Approve rotating live billing key now?',
+    context: {
+      vetting_passes: 2,
+      vetted_by: 'auto-vetter',
+      escalation_category: 'spend_approval',
+      why_agent_could_not_decide: 'Production credential rotation exceeds autonomous authority.'
+    }
+  }
+  const [entry] = m.buildAttentionItems({ asks: [askWithContext] })
+  let tree = render(m.AttentionCardDetail({ store, entry }))
+  assert.equal(slot(tree, 'card-vetting-badge').length, 1)
+  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 2×')
+  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
+  assert.equal(slot(tree, 'card-vetting-rationale').length, 0)
+
+  // Toggle rationale open
+  all(tree, n => n.props && n.props['data-action'] === 'toggle-card-vetting-rationale')[0].props.onClick()
+  tree = render(m.AttentionCardDetail({ store, entry }))
+  assert.equal(slot(tree, 'card-vetting-rationale').length, 1)
+  assert.match(text(slot(tree, 'card-vetting-rationale')[0]), /Production credential rotation exceeds autonomous authority\./)
+
+  // Case B: ask without inline context -> fetched via /vetting/history?card_id=c_102
+  const askNoContext = {
+    ask_id: 'ask-vet-2',
+    card_id: 'c_102',
+    session_id: 'local-def',
+    title: 'Rotate prod billing key'
+  }
+  const [entry2] = m.buildAttentionItems({ asks: [askNoContext] })
+  await store.fetchCardVetting('c_102')
+  assert.ok(calls.some(([p]) => p === '/vetting/history?card_id=c_102&limit=10'))
+  tree = render(m.AttentionCardDetail({ store, entry: entry2 }))
+  assert.equal(slot(tree, 'card-vetting-badge').length, 1)
+  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 1×')
+  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
+  store.dispose()
+})
+
+test('Inline Discussion Session: lazy hidden session creation, live streaming + tool status, Stop interrupt, and resolved-in-place hold', async () => {
+  const rpcCalls = []
+  const restCalls = []
+  let asksState = [
+    {
+      ask_id: 'ask-mbp-44',
+      card_id: 't_7df9443f66f94ab9',
+      session_id: 'sess-owner-mbp',
+      worker_session_id: 'worker-mbp-44',
+      gateway: 'local',
+      lane: 'default',
+      ask_kind: 'decision',
+      title: 'MBP enrollment-only recording rollout after daemon PR44',
+      situation: 'Pass 4 of MBP rollout; PR #56 has no natural-idle retirement proof.',
+      tried: 'Inspected live rollout and prior vetter runs.',
+      if_skipped: 'Card remains parked waiting on your input.',
+      unblocks_count: 1,
+      recommended_choice_id: 'park',
+      choices: [
+        { id: 'park', label: 'Park rollout; require executable safe route', consequence: 'Keep deployment NO-GO', action: 'defer', recommended: true },
+        { id: 'archive', label: 'Archive this rollout', consequence: 'Stop rollout', action: 'archive' }
+      ],
+      created_at: 200
+    },
+    {
+      ask_id: 'ask-next-2',
+      card_id: 't_next_card',
+      session_id: 'sess-next',
+      gateway: 'local',
+      lane: 'babybear',
+      ask_kind: 'decision',
+      title: 'BB-212 drop-in part 4: hub audio call bridge',
+      situation: 'Ready for merge decision.',
+      created_at: 190
+    }
+  ]
+  let persistedDiscussMsgs = []
+
+  const prevReq = host.request
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  host.state.profile = { get: () => 'default' }
+  host.request = async (method, params) => {
+    rpcCalls.push({ method, params })
+    if (method === 'session.resume') return { session_id: 'rt-disc-99' }
+    if (method === 'prompt.submit') return { status: 'queued' }
+    if (method === 'session.interrupt') return { ok: true }
+    return {}
+  }
+
+  const store = m.createStore({
+    storage: { get: (_k, f) => f, set() {} },
+    discussPollMs: 5000,
+    rest: async (path, opts = {}) => {
+      restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
+      if (path === '/items') {
+        return {
+          items: [],
+          asks: asksState,
+          asks_ok: true,
+          social_sessions: [],
+          discussions: persistedDiscussMsgs.length ? { 'card:t_7df9443f66f94ab9': 'disc-sess-99' } : {},
+          profile: 'default',
+          feed: 'feed-local'
+        }
+      }
+      if (path.startsWith('/discuss') && opts.method === 'POST') {
+        return {
+          ok: true,
+          created: true,
+          target_key: opts.body.target_key,
+          session_id: 'disc-sess-99',
+          running: false,
+          messages: []
+        }
+      }
+      if (path.startsWith('/discuss?')) {
+        return {
+          ok: true,
+          found: true,
+          target_key: 'card:t_7df9443f66f94ab9',
+          session_id: 'disc-sess-99',
+          running: false,
+          messages: persistedDiscussMsgs
+        }
+      }
+      return { ok: true }
+    }
+  })
+
+  try {
+    await store.refresh()
+    const active = store.$attention.get()[0]
+    assert.equal(active.card_id, 't_7df9443f66f94ab9')
+    assert.equal(m.discussTargetKey(active), 'card:t_7df9443f66f94ab9')
+
+    // 1. Inline discuss section renders by default with zero backend /discuss calls before user sends a message
+    let pageTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(pageTree, 'attention-discuss').length, 1)
+    assert.equal(slot(pageTree, 'attention-discuss-input').length, 1)
+    assert.equal(restCalls.filter(c => c.path.startsWith('/discuss')).length, 0)
+
+    // 2. User types a question and sends: lazily creates hidden session + resumes + submits prompt
+    store.setDiscussDraft(active.uid, 'Did PR #56 add a natural retirement test?')
+    const ok = await store.sendDiscussMessage(active)
+    assert.equal(ok, true)
+    assert.equal(store.$discussDrafts.get()[active.uid], '')
+
+    const postCall = restCalls.find(c => c.path === '/discuss' && c.method === 'POST')
+    assert.ok(postCall, 'POST /discuss called on first message')
+    assert.equal(postCall.body.target_key, 'card:t_7df9443f66f94ab9')
+    assert.equal(postCall.body.context.card_id, 't_7df9443f66f94ab9')
+    assert.equal(postCall.body.context.choices.length, 2)
+
+    assert.deepEqual(
+      rpcCalls.map(c => ({ method: c.method, sid: c.params.session_id })),
+      [
+        { method: 'session.resume', sid: 'disc-sess-99' },
+        { method: 'prompt.submit', sid: 'rt-disc-99' }
+      ]
+    )
+
+    // 3. Live tool.start + message.delta stream into inline card UI & queue pill
+    store.onGatewayEvent({ type: 'tool.start', session_id: 'rt-disc-99', payload: { name: 'terminal' } })
+    pageTree = render(m.AttentionInboxPage({ store }))
+    assert.match(text(slot(pageTree, 'attention-discuss-status')[0]), /Running terminal/)
+    assert.match(text(slot(pageTree, 'attention-queue-discuss-pill')[0]), /Thinking/)
+
+    store.onGatewayEvent({ type: 'tool.complete', session_id: 'rt-disc-99', payload: { name: 'terminal' } })
+    store.onGatewayEvent({ type: 'message.delta', session_id: 'rt-disc-99', payload: { text: 'PR #56 only covers ' } })
+    store.onGatewayEvent({ type: 'message.delta', session_id: 'rt-disc-99', payload: { text: 'enrollment; no retirement test.' } })
+    pageTree = render(m.AttentionInboxPage({ store }))
+    assert.match(text(slot(pageTree, 'attention-discuss-stream')[0]), /PR #56 only covers enrollment; no retirement test\./)
+
+    persistedDiscussMsgs = [
+      { role: 'user', content: 'Did PR #56 add a natural retirement test?', created_at: 201 },
+      { role: 'assistant', content: 'PR #56 only covers enrollment; no retirement test.', created_at: 202 }
+    ]
+    store.onGatewayEvent({ type: 'message.complete', session_id: 'rt-disc-99', payload: { text: 'PR #56 only covers enrollment; no retirement test.' } })
+    await sleep(20)
+    pageTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(pageTree, 'attention-discuss-message').length, 2)
+    assert.match(text(slot(pageTree, 'attention-queue-discuss-pill')[0]), /Discussed/)
+
+    // 4. User tells Hermes to resolve ("Go with Park rollout"), Hermes runs CLI so ask disappears on refresh;
+    //    card stays pinned with ✓ Resolved banner so user can read confirmation until pressing Enter!
+    await store.sendDiscussMessage(active, 'Okay, park the rollout.')
+    // Test Stop interrupt mid-turn first, then complete a resolving turn
+    await store.stopDiscussTurn(active)
+    assert.equal(rpcCalls.at(-1).method, 'session.interrupt')
+    assert.equal(rpcCalls.at(-1).params.session_id, 'rt-disc-99')
+
+    await store.sendDiscussMessage(active, 'Park it now.')
+    asksState = asksState.filter(a => a.card_id !== 't_7df9443f66f94ab9')
+    persistedDiscussMsgs = [
+      ...persistedDiscussMsgs,
+      { role: 'user', content: 'Park it now.', created_at: 203 },
+      { role: 'assistant', content: 'Done — parked rollout (`t_7df9443f66f94ab9`).', created_at: 204 }
+    ]
+    store.onGatewayEvent({ type: 'message.complete', session_id: 'rt-disc-99', payload: { text: 'Done — parked rollout (`t_7df9443f66f94ab9`).' } })
+    await sleep(30)
+
+    // Still selected and readable with ✓ Resolved banner!
+    assert.equal(store.$selectedUid.get(), active.uid)
+    pageTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(pageTree, 'attention-resolved-banner').length, 1)
+    assert.match(text(slot(pageTree, 'attention-discuss')[0]), /Done — parked rollout/)
+
+    // Pressing Enter advances to next item and clears the resolved pin
+    pageTree.props.onKeyDown({
+      key: 'Enter',
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'DIV' },
+      currentTarget: { querySelector: () => null },
+      preventDefault: () => {}
+    })
+    assert.equal(store.$attention.get().length, 1)
+    assert.equal(store.$attention.get()[0].card_id, 't_next_card')
+  } finally {
+    host.request = prevReq
+    store.dispose()
+  }
+})
+
+test('Inline Discussion vet guards: pre-submit Stop cancellation, failed interrupt retryability, hydrated running poll, >40-msg watermark, and discuss-dispatch', async () => {
+  const prevReq = host.request
+  const prevErr = host.notifyError
+  const errors = []
+  const rpcCalls = []
+  const ackedNonces = []
+  const actedItems = []
+  let resumeGate = null
+  let interruptShouldFail = false
+  let serverRunning = true
+  let serverAssistantCount = 25
+  let serverLastAssistantId = 'msg-50'
+  let pendingAction = null
+
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  host.state.profile = { get: () => 'default' }
+  host.notifyError = (_e, msg) => errors.push(msg)
+  host.request = async (method, params) => {
+    rpcCalls.push({ method, params })
+    if (method === 'session.resume') {
+      if (resumeGate) await resumeGate
+      return { session_id: 'rt-vet-1' }
+    }
+    if (method === 'prompt.submit') return { status: 'queued' }
+    if (method === 'session.interrupt') {
+      if (interruptShouldFail) throw new Error('gateway timeout')
+      return { ok: true }
+    }
+    return {}
+  }
+
+  const store = m.createStore({
+    storage: { get: (_k, f) => f, set() {} },
+    discussPollMs: 25,
+    rest: async (path, opts = {}) => {
+      if (path === '/items') {
+        return {
+          items: [
+            {
+              session_id: 'prop-vet',
+              gateway: 'local',
+              title: 'Run cleanup job',
+              accept_prompt: 'cleanup --all',
+              actions: [{ id: 'do_it', label: 'Do it', kind: 'prompt', style: 'primary', prompt: 'cleanup --all' }],
+              updated_at: 300
+            }
+          ],
+          asks: [],
+          asks_ok: true,
+          social_sessions: [],
+          discussions: { 'inbox:prop-vet': 'disc-vet-1' },
+          profile: 'default',
+          feed: 'feed-local'
+        }
+      }
+      if (path.startsWith('/discuss?')) {
+        return {
+          ok: true,
+          found: true,
+          target_key: 'inbox:prop-vet',
+          session_id: 'disc-vet-1',
+          running: serverRunning,
+          assistant_count: serverAssistantCount,
+          last_assistant_id: serverLastAssistantId,
+          pending_action: pendingAction,
+          messages: Array.from({ length: 40 }, (_, i) => ({
+            id: `m-${i + 11}`,
+            role: i % 2 === 0 ? 'user' : 'assistant',
+            content: `Turn ${i + 11}`
+          }))
+        }
+      }
+      if (path.startsWith('/discuss/ack-action')) {
+        ackedNonces.push(opts.body.nonce)
+        pendingAction = null
+        return { ok: true, cleared: true }
+      }
+      if (path.includes('/items/prop-vet/act')) {
+        actedItems.push(opts.body)
+        return { session_id: 'prop-vet', kind: 'prompt', prompt: 'cleanup --all' }
+      }
+      return { ok: true }
+    }
+  })
+
+  try {
+    await store.refresh()
+    const entry = store.$attention.get()[0]
+
+    // 1. Hydrating a running discussion attaches runtime session & completes via >40-msg watermark
+    await store.fetchDiscuss(entry)
+    await sleep(15)
+    const sk = m.discussScopeKey(entry)
+    assert.equal(store.$discussThreads.get()[sk].running, true)
+    assert.equal(store.$discussThreads.get()[sk].runtimeId, 'rt-vet-1')
+
+    serverRunning = false
+    serverAssistantCount = 26
+    serverLastAssistantId = 'msg-52'
+    pendingAction = { nonce: 'n-1', action: 'do_it', input: null }
+    await sleep(60)
+    assert.equal(store.$discussThreads.get()[sk].running, false)
+    assert.deepEqual(ackedNonces, ['n-1'])
+    assert.equal(actedItems[0].action, 'do_it')
+
+    // 2. Pressing Stop while session.resume is in flight cancels before prompt.submit and restores draft
+    await store.refresh()
+    const entry2 = store.$attention.get()[0] || entry
+    rpcCalls.length = 0
+    let releaseResume
+    resumeGate = new Promise(r => { releaseResume = r })
+    const sendPromise = store.sendDiscussMessage(entry2, 'Wait before sending')
+    await sleep(5)
+    const stoppedEarly = await store.stopDiscussTurn(entry2)
+    assert.equal(stoppedEarly, true)
+    assert.equal(store.$discussDrafts.get()[entry2.uid], 'Wait before sending')
+    releaseResume()
+    const sendResult = await sendPromise
+    assert.equal(sendResult, false)
+    assert.equal(rpcCalls.some(c => c.method === 'prompt.submit'), false, 'prompt.submit must not fire after pre-submit Stop')
+
+    // 3. Failed session.interrupt surfaces error and keeps running=true so Stop stays retryable
+    resumeGate = null
+    await store.sendDiscussMessage(entry2, 'Now run turn')
+    interruptShouldFail = true
+    const failedStop = await store.stopDiscussTurn(entry2)
+    assert.equal(failedStop, false)
+    assert.equal(store.$discussThreads.get()[sk].running, true)
+    assert.match(store.$discussThreads.get()[sk].error, /gateway timeout/)
+    assert.ok(errors.includes('Could not stop discussion turn'))
+
+    interruptShouldFail = false
+    const retriedStop = await store.stopDiscussTurn(entry2)
+    assert.equal(retriedStop, true)
+    assert.equal(store.$discussThreads.get()[sk].running, false)
+  } finally {
+    host.request = prevReq
+    host.notifyError = prevErr
+    store.dispose()
+  }
+})
+
+test('extension rationale & circuit-breaker readability: deduplicates digest, shortens mixed hex SHAs, prevents blind retry, and surfaces What’s different + Why extend vs alternatives', () => {
+  const s = m.createStore({ rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] }) })
+  s.$asks.set([
+    // 1. Exact reproduction of t_2dfefe2b45614180 unvetted circuit-breaker ask from screenshot
+    {
+      ask_id: 'ask_286ea824e4fd4533',
+      card_id: 't_2dfefe2b45614180',
+      session_id: '20261203_085040_edec6c',
+      ask_kind: 'decision',
+      title: 'CP-1 recovery implementation: reviewed explicit old-generation adapter and pre-mutation startup gate',
+      question:
+        'Circuit breaker tripped: card reached max comments (25/25). Review thread for agent spiral and override (retry/raise_caps to extend comments), release, or archive.\n' +
+        '• Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
+        '• Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
+        '• Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
+      situation:
+        'Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
+        'Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
+        'Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
+      tried: null,
+      why_human: 'Circuit breaker tripped (max_comments_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry' },
+        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    },
+    // 2. Properly justified extension ask with what_changes + why_extend_over_alternatives
+    {
+      ask_id: 'ask_justified_ext',
+      card_id: 't_ext_ok',
+      session_id: 'sess-ext-ok',
+      ask_kind: 'decision',
+      title: 'SQLite→Aurora B1: cron/executions.db',
+      question: 'Extend max_runs 10 → 20 on t_ext_ok ($2.10 spent) to finish PR #5134?',
+      situation: 'PR #5134 has green CI and 1 remaining P2 review note on f440f65f2b548639c100f47fba99857844f8804f.',
+      tried: '10/10 runs ($2.10) landed CP PR #86 and resolved all P1 findings.',
+      why_human: 'Only a human actor can extend caps or clear a max_runs circuit-breaker hold.',
+      recommended_choice_id: 'retry',
+      what_changes: 'Next run addresses the single remaining P2 alias-precedence note from review t_9670d380.',
+      why_extend_over_alternatives: 'Extending max_runs 10 → 20 finishes PR #5134 in one pass on its verified worktree rather than re-cloning on a new card or stranding CP PR #86.',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
+        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    },
+    // 3. Legacy ask explicitly forcing recommended_choice_id='retry' WITHOUT what_changes -> warns user
+    {
+      ask_id: 'ask_legacy_forced_ext',
+      card_id: 't_ext_legacy',
+      session_id: 'sess-ext-legacy',
+      ask_kind: 'decision',
+      title: 'Legacy forced retry card',
+      situation: 'Worker hit max_runs 6/6.',
+      tried: '6 runs failed.',
+      why_human: 'Circuit breaker tripped (max_runs_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
+      recommended_choice_id: 'retry',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    }
+  ])
+
+  const entries = s.$attention.get()
+
+  // Verify #1 (unvetted screenshot reproduction)
+  const e1 = entries.find(e => e.ask_id === 'ask_286ea824e4fd4533')
+  assert.equal(e1.recommended.choice_id, 'release', 'unvetted cap trip without extension rationale recommends Release with guidance, never blind retry')
+  assert.doesNotMatch(e1.recommended.why, /Circuit breaker tripped/i)
+  assert.equal(e1.actionQuestion, '', 'duplicate digest + generic CB prompt suppressed from What’s Needed')
+  assert.match(e1.tried, /^Runs 6\/10/, 'Runs history moved cleanly into What Hermes Already Tried')
+  assert.doesNotMatch(e1.situation, /^Runs 6\/10/, 'Situation no longer repeats Runs 6/10')
+  assert.doesNotMatch(e1.situation, /f440f65f2b548639c100f47fba99857844f8804f/, '40-char mixed SHA shortened')
+  assert.match(e1.situation, /f440f65f\/base b60b49eb/, '8-char readable SHAs preserved')
+  assert.doesNotMatch(e1.situation, /NOT COMPLETE; NO HOST RECOVERY EXECUTED/i, 'scream-caps status boilerplate stripped')
+  assert.ok(e1.choices.every(c => c.consequence.length > 10), 'every choice has a helpful consequence subtitle')
+
+  const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
+  assert.equal(slot(t1, 'attention-user-steps').length, 0, 'duplicate What’s Needed section omitted')
+
+  // Verify #2 (justified extension ask)
+  const e2 = entries.find(e => e.ask_id === 'ask_justified_ext')
+  assert.equal(e2.recommended.choice_id, 'retry')
+  assert.equal(e2.isExtensionRecommended, true)
+  const t2 = render(m.AttentionCardDetail({ store: s, entry: e2 }))
+  const recText2 = text(slot(t2, 'attention-recommended')[0])
+  assert.match(recText2, /Why extend vs alternatives: Extending max_runs 10 → 20/)
+  assert.match(recText2, /What’s different this time: Next run addresses the single remaining P2/)
+
+  // Verify #3 (legacy forced retry without what_changes surfaces explicit warning)
+  const e3 = entries.find(e => e.ask_id === 'ask_legacy_forced_ext')
+  const t3 = render(m.AttentionCardDetail({ store: s, entry: e3 }))
+  const whatNode3 = slot(t3, 'attention-what-changes')[0]
+  assert.ok(whatNode3, 'warning slot rendered when extension lacks whatChanges')
+  assert.match(text(whatNode3), /What’s different this time: Not specified/)
+
+  s.dispose()
+})
+
+test('long decision choices render full-width numbered option cards with compact Choose CTAs, Alt+1..9 shortcuts, and wrap-safe action buttons', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+
+  const decideBodies = []
+  const longLabel1 = 'Single-transaction trigger install + UUID-only census (accept brief writer lock, init-time only)'
+  const longLabel2 = 'BEFORE UPDATE/DELETE preimage-capture triggers on all tables holding nested JSON, then batched census'
+
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      if (path === '/items') {
+        return {
+          ok: true,
+          items: [
+            {
+              session_id: 'prop-long-btn',
+              title: 'Long proposal button label',
+              actions: [
+                { id: 'long_primary', label: 'Apply staged schema cutover across both writer shards after canary warm-up', style: 'primary', kind: 'resolve' },
+                { id: 'long_secondary', label: 'Keep dual-write shadow verification enabled for another 24 hours', kind: 'resolve' }
+              ]
+            }
+          ],
+          asks: [
+            {
+              ask_id: 'ask-long-multi',
+              card_id: 't_long_multi',
+              session_id: 'sess-long',
+              ask_kind: 'decision',
+              title: 'Factory prerequisite: immutable former-child census',
+              recommended_choice_id: 'single_txn',
+              choices: [
+                {
+                  id: 'single_txn',
+                  label: longLabel1,
+                  explain: 'Closes the erase interleaving by construction (no gap between trigger install and snapshot).',
+                  cost_estimate: '$0 · reversible',
+                  recommended: true
+                },
+                {
+                  id: 'preimage_batched',
+                  label: longLabel2,
+                  detail: 'Short locks but larger schema surface and more code.',
+                  reason: 'Fallback if init lock contention exceeds budget.'
+                }
+              ],
+              created_at: 600
+            },
+            {
+              ask_id: 'ask-long-single',
+              card_id: 't_long_single',
+              session_id: 'sess-single',
+              ask_kind: 'decision',
+              title: 'Single verbose choice ask',
+              choices: [
+                {
+                  id: 'verbose_only',
+                  label: 'Promote canary snapshot with strict foreign-key verification enabled across all partitions',
+                  consequence: 'Runs 90s online check before flipping traffic.',
+                  recommended: true
+                }
+              ],
+              created_at: 590
+            }
+          ],
+          asks_ok: true,
+          social_sessions: []
+        }
+      }
+      if (path === '/decide') {
+        decideBodies.push(opts.body)
+        return { ok: true }
+      }
+      return { ok: true }
+    }
+  })
+
+  await store.refresh()
+  const multiEntry = store.$attention.get().find(e => e.ask_id === 'ask-long-multi')
+  assert.ok(multiEntry)
+  assert.equal(multiEntry.choices[0].consequence, 'Closes the erase interleaving by construction (no gap between trigger install and snapshot).')
+  assert.equal(multiEntry.choices[0].cost_estimate, '$0 · reversible')
+  assert.equal(multiEntry.choices[1].consequence, 'Short locks but larger schema surface and more code.')
+  assert.equal(multiEntry.choices[1].reason, 'Fallback if init lock contention exceeds budget.')
+
+  // 1. Multi-choice card renders structured grid option cards with compact Choose CTAs (never repeating long choice.label)
+  const multiCard = render(m.AttentionCardDetail({ store, entry: multiEntry }))
+  const choiceCards = slot(multiCard, 'attention-ask-choice')
+  assert.equal(choiceCards.length, 2)
+  assert.equal(choiceCards[0].props.style.display, 'grid')
+  assert.equal(choiceCards[0].props.style.gridTemplateColumns, '22px minmax(0, 1fr) auto')
+
+  const indices = slot(multiCard, 'attention-choice-index').map(text)
+  assert.deepEqual(indices, ['1', '2'])
+  assert.equal(text(slot(multiCard, 'attention-choice-cost')[0]), '$0 · reversible')
+  assert.match(text(slot(multiCard, 'attention-choice-reason')[0]), /Fallback if init lock contention/)
+
+  const cta1 = all(multiCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-single_txn')[0]
+  const cta2 = all(multiCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-preimage_batched')[0]
+  assert.ok(cta1 && cta2)
+  assert.match(text(cta1), /^Choose⏎$/)
+  assert.doesNotMatch(text(cta1), /Single-transaction/, 'CTA button must stay compact and never duplicate choice.label')
+  assert.doesNotMatch(text(cta2), /BEFORE UPDATE/, 'CTA button must stay compact and never duplicate choice.label')
+  assert.equal(cta1.props['aria-keyshortcuts'], 'Enter')
+  assert.equal(cta2.props['aria-keyshortcuts'], 'Alt+2')
+
+  // Recommended inline badge uses whiteSpace: nowrap so it never wraps mid-word
+  const recBadge = all(choiceCards[0], n => n.props?.['data-ui-chrome'] === 'true' && text(n) === 'Recommended')[0]
+  assert.ok(recBadge, 'Recommended pill renders inside recommended choice')
+  assert.equal(recBadge.props.style.whiteSpace, 'nowrap')
+
+  // 2. Single verbose choice (>48 chars / has consequence) also uses structured option card and avoids duplicate primary button
+  const singleEntry = store.$attention.get().find(e => e.ask_id === 'ask-long-single')
+  const singleCard = render(m.AttentionCardDetail({ store, entry: singleEntry }))
+  assert.equal(slot(singleCard, 'attention-ask-choice').length, 1)
+  assert.equal(
+    all(singleCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-recommended').length,
+    0,
+    'single verbose choice rendered as option card must not duplicate decide-recommended button'
+  )
+
+  // 3. Long Proposal primary & secondary buttons allow wrapping inside card bounds
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-long-btn')
+  const propCard = render(m.AttentionCardDetail({ store, entry: propEntry }))
+  const propAcceptBtn = all(propCard, n => n.type === 'button' && n.props?.['data-action'] === 'accept-proposal')[0]
+  const propSecBtn = all(propCard, n => n.type === 'button' && n.props?.['data-action'] === 'proposal-long_secondary')[0]
+  assert.equal(propAcceptBtn.props.style.whiteSpace, 'normal')
+  assert.equal(propAcceptBtn.props.style.maxWidth, '100%')
+  assert.equal(propSecBtn.props.style.whiteSpace, 'normal')
+
+  // 4. Page-level ⌥2 / Alt+2 shortcut picks the second option directly (and ignores editable inputs)
+  store.$selectedUid.set(multiEntry.uid)
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const pageEl = slot(pageTree, 'attention-inbox-page')[0]
+
+  let inputPrevented = false
+  pageEl.props.onKeyDown({
+    code: 'Digit2',
+    key: '2',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: { tagName: 'INPUT' },
+    preventDefault: () => { inputPrevented = true }
+  })
+  assert.equal(inputPrevented, false, 'Alt+2 inside editable input must not trigger choice')
+  assert.equal(decideBodies.length, 0)
+
+  let choicePrevented = false
+  pageEl.props.onKeyDown({
+    code: 'Digit2',
+    key: '™',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: { tagName: 'DIV' },
+    preventDefault: () => { choicePrevented = true }
+  })
+  await sleep(15)
+  assert.equal(choicePrevented, true, '⌥2 triggers choice 2 on active ask card')
+  assert.equal(decideBodies.length, 1)
+  assert.equal(decideBodies[0].choice_id, 'preimage_batched')
+
+  // 5. Hands-on asks with choices advertise Alt+1 (not Enter, which runs startVerifyAsk) and stream Choose clicks do not clobber selectedUid
+  store.$asks.set([
+    {
+      ask_id: 'ask-handson-choices',
+      session_id: 'sess-ho',
+      ask_kind: 'physical_step',
+      title: 'Unlock device and choose follow-up',
+      recommended_choice_id: 'ho_1',
+      choices: [
+        { id: 'ho_1', label: 'Unlocked — resume verification run immediately', recommended: true },
+        { id: 'ho_2', label: 'Device unavailable — park until tomorrow' }
+      ],
+      created_at: 700
+    },
+    {
+      ask_id: 'ask-stream-2',
+      session_id: 'sess-s2',
+      ask_kind: 'decision',
+      title: 'Second stream decision',
+      choices: [
+        { id: 's2_a', label: 'Option A', recommended: true },
+        { id: 's2_b', label: 'Option B' }
+      ],
+      created_at: 690
+    }
+  ])
+  const hoEntry = store.$attention.get().find(e => e.ask_id === 'ask-handson-choices')
+  const hoCard = render(m.AttentionCardDetail({ store, entry: hoEntry }))
+  const hoCta1 = all(hoCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-ho_1')[0]
+  assert.equal(hoCta1.props['aria-keyshortcuts'], 'Alt+1', 'handson choice uses Alt+1 rather than Enter')
+  assert.doesNotMatch(text(hoCta1), /⏎/)
+
+  store.setLayout('stream')
+  const s2Entry = store.$attention.get().find(e => e.ask_id === 'ask-stream-2')
+  store.$selectedUid.set(s2Entry.uid)
+  hoCard.props.onClick({
+    target: { tagName: 'BUTTON', closest: sel => (sel.includes('button') ? {} : null) }
+  })
+  assert.equal(store.$selectedUid.get(), s2Entry.uid, 'interactive button click bubbling to stream card must not overwrite selectedUid')
+
+  // 6. Window capture-phase store.onKeyDown ignores targets inside AttentionInboxPage even when focusedStoredSessionId points to a background composer item
+  host.state.focusedStoredSessionId = { get: () => 'prop-long-btn' }
+  let capturePrevented = false
+  const insideAttentionTarget = {
+    tagName: 'DIV',
+    closest: sel => (sel.includes('attention-inbox-page') ? {} : null)
+  }
+  assert.equal(m.keyTargetAllowed({ defaultPrevented: false, target: insideAttentionTarget }), false)
+  const claimedByCapture = store.onKeyDown({
+    code: 'Digit1',
+    key: '¡',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: insideAttentionTarget,
+    preventDefault: () => { capturePrevented = true }
+  })
+  assert.equal(claimedByCapture, false, 'capture-phase store.onKeyDown must not hijack Alt+1 inside AttentionInboxPage')
+  assert.equal(capturePrevented, false)
+
+  // Resolved-in-place cards hide Choose shortcut badges while Enter means Next item
+  const resolvedCard = render(m.AttentionCardDetail({ store, entry: { ...multiEntry, resolvedByAgent: true }, isActive: true }))
+  const resolvedCta1 = all(resolvedCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-single_txn')[0]
+  assert.equal(resolvedCta1.props['aria-keyshortcuts'], undefined)
+  assert.equal(text(resolvedCta1), 'Choose')
+
+  store.dispose()
+})
+
+test('server-normalized asks (attention_normalized: true) and hermes-inbox-refresh cross-plugin event', async () => {
+  const [entry] = m.buildAttentionItems({
+    asks: [
+      {
+        attention_normalized: true,
+        ask_id: 'ask-srv-1',
+        card_id: 'c_srv_1',
+        session_id: 'sess-srv-1',
+        gateway: 'local',
+        category: 'handson',
+        archetype_label: 'Auth / Credential',
+        origin: 'acme-api · c_srv_1',
+        impact: 'Unblocks 2 cards',
+        unblocks_count: 2,
+        title: 'Re-authenticate Acme CLI',
+        question: 'Run acme auth login.',
+        choices: [],
+        recommendation: {
+          id: 'release',
+          choice_id: null,
+          action: 'release',
+          label: 'Mark step done & unblock',
+          why: 'Re-auth restores CLI token.'
+        },
+        command: 'acme auth login',
+        step_instructions: '1. Run acme auth login\n2. Click Done',
+        step_list: ['Run acme auth login', 'Click Done'],
+        action_question: '',
+        situation: 'Token expired.',
+        tried: 'Verified 401 from API.',
+        if_skipped: 'Card remains parked waiting on your input.',
+        created_at: 500
+      }
+    ]
+  })
+  assert.equal(entry.category, 'handson')
+  assert.equal(entry.archetypeLabel, 'Auth / Credential')
+  assert.equal(entry.origin, 'acme-api · c_srv_1')
+  assert.equal(entry.unblocksCount, 2)
+  assert.equal(entry.command, 'acme auth login')
+  assert.deepEqual(entry.stepList, ['Run acme auth login', 'Click Done'])
+  assert.equal(entry.recommended.action, 'release')
+  assert.equal(entry.recommended.why, 'Re-auth restores CLI token.')
+
+  const listeners = new Map()
+  const disposers = []
+  let refreshes = 0
+  const prevWin = globalThis.window
+  globalThis.window = {
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    removeEventListener: ev => listeners.delete(ev)
+  }
+  try {
+    host.activeConnectionId = () => 'local'
+    host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+    host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
+    m.default.register({
+      storage: { get: (_k, f) => f, set() {} },
+      rest: async path => {
+        if (path === '/items') refreshes++
+        return { items: [], asks: [], asks_ok: true, social_sessions: [] }
+      },
+      setInterval() {},
+      register() {},
+      onDispose: fn => disposers.push(fn)
+    })
+    await sleep(10)
+    const before = refreshes
+    const refreshHandler = listeners.get(m.INBOX_REFRESH_EVENT)
+    assert.equal(typeof refreshHandler, 'function')
+    refreshHandler({ __alreadyRefreshed: true })
+    await sleep(10)
+    assert.equal(refreshes, before, '__alreadyRefreshed skips duplicate refresh')
+    refreshHandler({})
+    await sleep(10)
+    assert.equal(refreshes, before + 1, 'standalone hermes-inbox-refresh triggers store.refresh()')
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+  }
 })

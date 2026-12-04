@@ -1,5 +1,7 @@
 # Keyboard shortcuts
 
+> **Note:** Legacy `core/*.md` and `core/patches/*.patch` links below refer to the archived fork-patch mirror preserved in git history (`3be1f95b9`, see [core/README.md](core/README.md)).
+
 Every Hermes Desktop shortcut that these mods add or change, where it comes from, and how an agent
 can add it to a stock Hermes. On Windows/Linux read ⌘ as Ctrl (`mod` in the keybind registry).
 All of them show up in **Settings → Keybinds** and can be rebound there.

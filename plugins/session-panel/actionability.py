@@ -6,6 +6,17 @@ import math
 def present(view, row, record, *, now, terminal, serving, human_dependency=None):
     """Only append diagnostic fields; owner-qualified row coordinates stay authoritative."""
     if row.get('status') in terminal:
+        if view.get('reason') == 'unsuccessful_outcome':
+            outcome = view.get('completion_outcome') or 'failed'
+            view['actionability'] = {
+                'version': 1,
+                'task_id': row.get('id'),
+                'action': 'resolve_failed_outcome',
+                'evidence_state': 'known',
+                'instruction': f'Review {outcome} completion outcome and either reopen/remediate or mark completion_outcome_resolved',
+            }
+            view['details'].append(f'Actionability: resolve_failed_outcome — {outcome} completion outcome is unresolved')
+            return
         view['actionability'] = {'version': 1, 'task_id': row.get('id'), 'action': 'no_open_action',
                                  'evidence_state': 'not_applicable'}
         view['details'].append('Actionability: n/a — terminal task has no open action')

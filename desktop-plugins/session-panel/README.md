@@ -62,7 +62,7 @@ An unknown outcome locks all options and offers **Check status**, retaining the
 same key across reloads. Confirmed decisions remain locked against old cached
 models. Choices requiring free text, withdrawal and delivery Check status/Retry
 remain available in user-steps' compact companion queue without duplicate tiles.
-Open card uses the existing owner-qualified session-tasks connection mapping.
+Open card uses the owner-qualified hub gateway connection mapping.
 
 ## One session-status frame
 

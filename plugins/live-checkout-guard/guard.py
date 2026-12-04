@@ -481,8 +481,7 @@ def _unmask_quoted(toks: list[str]) -> list[str]:
 
 
 # ---- heredoc bodies, comments, partial lexing ----------------------------------------------------------------
-# Byte-identical in live-checkout-guard, mac-heavy-guard, busy-tree-guard, sqlite-live-guard, service-owner-guard,
-# evidence-clobber-guard and coach/agent_rules.py (each plugin loads standalone). Change every copy together.
+# Byte-identical in live-checkout-guard and tailnet/heavy_classifier.py (each plugin loads standalone). Change every copy together.
 
 # Readers known to read a heredoc body only as data. A body is data only when every command that reads it is one
 # of these; any other reader, or one this can't name (`su -`, `sudo -s`, `source /dev/stdin`, `"$SHELL"`, `eval`,

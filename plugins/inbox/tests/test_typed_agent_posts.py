@@ -11,8 +11,52 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parents[1]
-COACH_TYPES = HERE.parents[1] / "skills" / "productivity" / "hermes-coach" / "inbox-types"
 ASK = {"interaction": "approval", "why_human": "Only David can approve", "action": "Approve the thing"}
+LEGACY_COACH_TYPES = {
+    "engine-budget.yaml": """name: engine-budget
+label: Engine budget
+fields:
+  day: {required: true}
+actions:
+  - id: raise
+    label: Raise cap…
+    icon: arrow-up
+    style: primary
+    kind: task
+    input: {placeholder: New total cap in USD for today (a number), max: 8}
+    prompt: "Raise today's total cap to {{input}} USD for day {{day}}."
+  - id: leave
+    label: Leave paused
+    icon: close
+    kind: resolve
+""",
+    "coach-improvement.yaml": """name: coach-improvement
+label: Coach improvement
+fields:
+  id: {required: true}
+actions:
+  - id: review
+    label: Review
+    icon: search
+    style: primary
+    kind: prompt
+    prompt: "{{accept_prompt}}"
+  - {id: keep, label: Keep, icon: check, kind: resolve, row: true}
+""",
+    "selfheal.yaml": """name: selfheal
+label: Self-heal proposal
+fields:
+  fp: {required: true}
+actions:
+  - id: do_it
+    label: Do it
+    icon: play
+    style: primary
+    kind: resolve
+    confirm: Start the fix card for this defect now?
+  - {id: not_now, label: Not now, icon: clock, kind: resolve}
+""",
+}
 # Stand-ins for the private x-presence types: same names, resolve actions, minimal fields.
 SOCIAL = {
     "x-post": {"name": "x-post", "fields": {"id": {"required": True}},
@@ -39,8 +83,8 @@ def env(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     types = tmp_path / "inbox" / "types"
     types.mkdir(parents=True)
-    for f in COACH_TYPES.glob("*.yaml"):
-        (types / f.name).write_text(f.read_text())
+    for fname, body in LEGACY_COACH_TYPES.items():
+        (types / fname).write_text(body)
     for name, spec in SOCIAL.items():
         (types / f"{name}.yaml").write_text(json.dumps(spec))
     plugin = load("_tap_plugin", "__init__.py")

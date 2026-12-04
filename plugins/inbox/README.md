@@ -306,7 +306,7 @@ Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db`
 ## Desktop half & Unified Attention Inbox (`/attention`)
 
 `desktop-plugins/inbox/plugin.js`:
-- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `riff` / `edit` / `peek` (`worker_session_id`), a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
+- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `edit` / `peek` (`worker_session_id`), per-card inline **Discuss with Hermes** (`d` / `r`) replacing standalone nuance/riff boxes, a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
 - Registers a `SIDEBAR_SECTIONS_AREA` section (order 5, ahead of Kanban's Blocked at 10).
 - Reads `/items` on every gateway (`ctx.rest(…, {connectionId})`) on load, after each action, and when a gateway
   pushes `plugin.inbox.changed` {feed, seq}. Each `/items` answer carries `feed` (the gateway process, hostname:pid);
@@ -345,6 +345,10 @@ Messages posted from a named profile (`<root>/profiles/<p>`) live in that profil
 `state.db`. The gateway's root dashboard is the only one Desktop asks, so `GET /items` also lists every
 profile that has an inbox and tags each item with `profile`; accept / archive / get take `?profile=<p>`,
 and the Desktop half opens such items with an owner route for that profile.
+
+## Inline Discussion Sessions (`GET /discuss`, `POST /discuss`)
+
+Every Attention Inbox item embeds an inline **Discuss with Hermes** section (`desktop-plugins/inbox/plugin.js`, `d` shortcut). Sending the first message calls `POST /api/plugins/inbox/discuss`, which lazily creates a hidden `desktop` session recorded in `inbox.db`'s `discussions` table (`target_key` → `session_id`), pre-seeded with the card's brief, choices/actions, Vetter rationale, recent worker peek messages, and exact `hermes inbox decide` / `hermes inbox card-action` / `hermes inbox act` / `hermes inbox archive` CLI commands. Because discussion sessions live in `discussions` rather than `items`, user turns keep the session hidden from Recents and do not auto-accept open Inbox items (`on_user_turn` returns `False`). Subsequent visits hydrate persisted messages via `GET /api/plugins/inbox/discuss` (filtering out the seed brief), stream live gateway events (`message.delta`, `tool.start`, `message.complete`), and hold cards resolved mid-discussion in place with a `✓ Resolved` banner until the user steps to the next item. Tests: `tests/test_attention_inbox.py`, `desktop-plugins/inbox/test/attention-inbox.test.mjs`.
 
 ## Data
 

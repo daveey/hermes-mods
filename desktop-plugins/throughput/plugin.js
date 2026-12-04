@@ -1861,7 +1861,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
 
   const tokenGroupingToggle = h(Seg, { label: 'Token grouping', value: view.by || 'gateway', options: GROUPS, onPick: set('by') })
 
-  return h('div', { className: 'hermes-tp' },
+  return h('div', { className: 'hermes-tp', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-tp-top' },
       h('div', { className: 'hermes-tp-titlewrap' },
         h('h2', null, 'Efficiency & Throughput'),
@@ -2301,6 +2301,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
         h(ChipMenu, { throttle: throttleQuery.data || null, failed: throttleQuery.isError && !throttleQuery.data, busy: limitBusy, error: throttleError || burstError, onLimit, onBurst, onEndBurst, openPanel: () => { setActiveTab('controls'); setOpen(true) } }))),
     h(PopoverContent, {
       ref: panelRef,
+      'data-selectable-text': 'true',
       // Keep focus on the titlebar trigger; portal autofocus otherwise bubbles into its Tooltip.
       onOpenAutoFocus: (e) => e.preventDefault(),
       side: inTitlebar ? 'bottom' : 'top', align: 'end', sticky: 'always', 'aria-label': 'Throughput', className: 'hermes-tp-popover',
@@ -2313,7 +2314,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onKeyDown: (e) => { if (e.key !== 'Escape') e.stopPropagation() },
       // Close on an outside click (or Escape, or the chip), never because focus or the pointer moved away.
       onFocusOutside: (e) => e.preventDefault(),
-      style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto' }
+      style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
     }, frame
       ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
@@ -2510,8 +2511,9 @@ export function SessionValuePill({ ctx, sessionId }) {
       h(PopoverContent, {
         side: 'top', align: 'start', sticky: 'always',
         className: 'hermes-tp-svpop', 'data-slot': 'session-value-popover',
+        'data-selectable-text': 'true',
         onFocusOutside: (e) => e.preventDefault(),
-        style: { width: 'min(340px, calc(100vw - 24px))' }
+        style: { width: 'min(340px, calc(100vw - 24px))', userSelect: 'text', WebkitUserSelect: 'text' }
       },
         h('div', { className: 'hermes-tp-svhead' },
           h('strong', null, activeCard ? activeCard.title : 'Session value'),

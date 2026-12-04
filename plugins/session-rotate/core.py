@@ -9,9 +9,11 @@ adopt open Kanban cards, and archive the bloated parent session.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -90,6 +92,89 @@ def handoffs_dir(home: Optional[Path] = None) -> Path:
     return store_dir(home) / "handoffs"
 
 
+def metrics_path(home: Optional[Path] = None) -> Path:
+    return store_dir(home) / "metrics.json"
+
+
+def _load_metrics(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_LOG = logging.getLogger("session_rotate.core")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _record_rotate_metrics(
+    home: Optional[Path] = None,
+    *,
+    prestage_sid: str = "",
+    rotate_sid: str = "",
+    saved_tokens: int = 0,
+) -> None:
+    """Update durable low-overhead telemetry rollup in ~/.hermes/session-rotate/metrics.json (best-effort)."""
+    try:
+        path = metrics_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(".metrics.lock")
+        saved = max(0, _safe_int(saved_tokens))
+        with _LEDGER_LOCK:
+            with lock_path.open("a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    m = _load_metrics(path)
+                    m["handoffs_prestaged_total"] = _safe_int(m.get("handoffs_prestaged_total")) + (1 if prestage_sid else 0)
+                    m["rotations_total"] = _safe_int(m.get("rotations_total")) + (1 if rotate_sid else 0)
+                    m["rotation_tokens_saved_total"] = _safe_int(m.get("rotation_tokens_saved_total")) + saved
+                    raw_per = m.get("per_session")
+                    per: dict[str, dict[str, Any]] = (
+                        {str(k): dict(v) for k, v in raw_per.items() if isinstance(v, dict)}
+                        if isinstance(raw_per, dict)
+                        else {}
+                    )
+                    sid = prestage_sid or rotate_sid
+                    if sid:
+                        entry = per.get(sid) if isinstance(per.get(sid), dict) else {}
+                        entry["hits"] = _safe_int(entry.get("hits")) + 1
+                        if rotate_sid:
+                            entry["rotations"] = _safe_int(entry.get("rotations")) + 1
+                            entry["tokens_saved"] = _safe_int(entry.get("tokens_saved")) + saved
+                        if prestage_sid:
+                            entry["prestaged"] = _safe_int(entry.get("prestaged")) + 1
+                        entry["at"] = int(time.time())
+                        per[sid] = entry
+                        evicted_hits = _safe_int(m.get("evicted_sessions_count"))
+                        if len(per) > 500:
+                            oldest = sorted(per.items(), key=lambda kv: _safe_int(kv[1].get("at") if isinstance(kv[1], dict) else 0))
+                            for k, old_v in oldest[: len(per) - 500]:
+                                per.pop(k, None)
+                                if isinstance(old_v, dict) and _safe_int(old_v.get("hits")) > 0:
+                                    evicted_hits += 1
+                        m["evicted_sessions_count"] = evicted_hits
+                    hits_list = [_safe_int(v.get("hits")) for v in per.values() if isinstance(v, dict) and _safe_int(v.get("hits")) > 0]
+                    m["per_session"] = per
+                    m["sessions_affected"] = len(hits_list) + _safe_int(m.get("evicted_sessions_count"))
+                    m["session_hits_max"] = max(hits_list) if hits_list else 0
+                    m["session_hits_avg"] = round(sum(hits_list) / len(hits_list), 2) if hits_list else 0.0
+                    m["updated_at"] = int(time.time())
+                    _atomic_write_text(path, json.dumps(m, indent=2, ensure_ascii=False) + "\n")
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception as exc:
+        _LOG.debug("session-rotate metrics write failed (non-fatal): %s", exc)
+
+
 def ledger_path(home: Optional[Path] = None) -> Path:
     return store_dir(home) / "rotated.json"
 
@@ -129,17 +214,39 @@ def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
                 pass
 
 
-def _ro_connect(path: Path, timeout: int = 10) -> sqlite3.Connection:
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
-        c.execute("select 1 from sqlite_master limit 1")
-        return c
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
-        c.execute("PRAGMA query_only=ON")
-        return c
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+def _ro_connect(path: Path, timeout: int = 10) -> sqlite3.Connection:
+    """Read-only open via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 def _db(path: Optional[Path] = None) -> sqlite3.Connection:
@@ -1329,6 +1436,7 @@ def stage_handoff(
     meta_path, md_path = handoff_paths(session_id, home=home)
     _atomic_write_text(md_path, brief + "\n")
     _atomic_write_text(meta_path, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+    _record_rotate_metrics(home, prestage_sid=session_id)
     return record
 
 
@@ -1353,12 +1461,18 @@ def record_rotated(
     profile: str = "default",
     title: str = "",
     home: Optional[Path] = None,
+    saved_tokens: int = 0,
 ) -> str:
     prof = (profile or "default").strip() or "default"
     ref = f"@session:{prof}/{child_session_id}"
+    eff_saved = max(0, _safe_int(saved_tokens))
+    if eff_saved <= 0:
+        staged = read_staged_handoff(parent_id, home=home)
+        eff_saved = max(0, _safe_int((staged or {}).get("prompt_tokens")))
     path = ledger_path(home)
     with _LEDGER_LOCK:
         data = _load_ledger(path)
+        already_recorded = isinstance(data.get(parent_id), dict)
         data[parent_id] = {
             "child_session_id": child_session_id,
             "ref": ref,
@@ -1367,10 +1481,12 @@ def record_rotated(
             "delivered": False,
         }
         if len(data) > ROTATED_KEEP:
-            oldest = sorted(data.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
+            oldest = sorted(data.items(), key=lambda kv: _safe_int(kv[1].get("at") if isinstance(kv[1], dict) else 0))
             for k, _ in oldest[: len(data) - ROTATED_KEEP]:
                 data.pop(k, None)
         _save_ledger(path, data)
+    if not already_recorded:
+        _record_rotate_metrics(home, rotate_sid=parent_id, saved_tokens=eff_saved)
     return ref
 
 

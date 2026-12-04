@@ -11,11 +11,11 @@ triggers:
     - "this card says waiting but nothing is running it"
     - "here's another broken session, add it"
     - "the panel says overdue / no wake published / no reviewer running"
-  not_for: "a red-card sweep of everything waiting on the user (kanban-red-sweep); one card with many runs (kanban-card-churn)"
+  not_for: "vetting worker blocks or human escalations (use auto-vetter); one card with many runs (kanban-card-churn)"
 metadata:
   hermes:
     tags: [kanban, sessions, stuck, repair, scheduled, wake, dispatcher, notices]
-    related_skills: [session-progress, kanban-red-sweep, kanban-card-churn, try-to-unblock, generate-unblock-card, hermes-workers, five-whys]
+    related_skills: [session-progress, auto-vetter, kanban-card-churn, hermes-workers, five-whys]
 ---
 
 # Broken sessions: the catalog
@@ -92,7 +92,7 @@ Rules for every fix:
   `self_work={version:1, repository:'hermes-mods', area:'session-repair', kind:'sweep'}` only when the
   `kanban_create` schema exposes it. A queued acknowledgment is not a card: keep its request identity (outcome
   `queued`), never retry it undeclared or replace it.
-- A human-only step is a blocked card with a valid `human_request`, only after try-to-unblock. It counts as a card.
+- A human-only step is a blocked card with a valid `human_request`, only after `auto-vetter`. It counts as a card.
 - The cron hands at most 5 card findings per run (20 per 24 h, counting every card the turn reports) and 20 safe
   fixes per run; the turn's `session-repair-result` block decides what is marked seen: `fixed`, `card`, `queued`,
   `commented`, `moved_on`, `false_positive` and `deferred` with a `reason` are seen for 24 h; `over_budget` comes back
@@ -175,7 +175,7 @@ The reason is the current episode's newest park event's (core
   and abandoned claims do not count): that chat was woken for exactly this.
 
 **Fix card** (area card): `invalid_human_request`: re-file the ask validly (action, why_human, interaction, scope,
-evidence) or clear the block if no person is needed (try-to-unblock). `no_reason`: ask the owning chat; unblock or
+evidence) or clear the block if no person is needed (`auto-vetter`). `no_reason`: ask the owning chat; unblock or
 block again with a typed kind and reason. `agent_owned_stalled`: an agent clears the block. **Done when:** the card
 is unblocked, or blocked on a valid ask.
 

@@ -158,3 +158,72 @@ def test_http_get_and_resource_helpers():
     assert all(auth == "Bearer test-secret-token" for _, _, auth in seen)
     assert seen[0][1] == {"limit": ["25"], "status": ["done"], "include_terminal": ["true"]}
     assert seen[2][1] == {"order": ["last_activity"], "limit": ["10"], "sources": ["desktop,tui"]}
+
+
+def test_value_scorer_aurora_primary_enables_aurora_config(tmp_path, monkeypatch):
+    from throughput_under_test import value_scorer
+
+    for k in (
+        "HERMES_AURORA_PRIMARY",
+        "HERMES_AURORA_KANBAN",
+        "HERMES_AURORA_THROUGHPUT",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_CONTROL_PLANE_URL",
+        "HERMES_AURORA_VALUE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    (tmp_path / "aurora-cp.env").write_text(
+        "HERMES_AURORA_PRIMARY=1\n"
+        "HERMES_CONTROL_PLANE_TOKEN=primary-tok\n"
+        "HERMES_CONTROL_PLANE_URL=http://127.0.0.1:9876/\n",
+        encoding="utf-8",
+    )
+    assert value_scorer.aurora_config(tmp_path) == ("http://127.0.0.1:9876", "primary-tok")
+
+    (tmp_path / "aurora-cp.env").unlink()
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "env-tok")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:9877")
+    assert value_scorer.aurora_config(tmp_path) == ("http://127.0.0.1:9877", "env-tok")
+
+
+def test_request_json_etag_304_roundtrip():
+    import io
+    from urllib.error import HTTPError
+
+    mod = _load_aurora_cp()
+    seen_headers = []
+
+    class _Resp:
+        def __init__(self, body, etag):
+            self._body = body
+            self.headers = {"ETag": etag}
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=5.0):
+        inm = req.headers.get("If-none-match") or req.headers.get("If-None-Match")
+        seen_headers.append(inm)
+        if inm == '"etag-w1"':
+            raise HTTPError(req.full_url, 304, "Not Modified", {"ETag": '"etag-w1"'}, io.BytesIO(b""))
+        return _Resp(b'{"workers":[{"worker_id":"w1"}]}', '"etag-w1"')
+
+    mod["urlopen"] = fake_urlopen
+    r1 = mod["get"]("http://127.0.0.1:19999", "tok-etag", "/v1/workers")
+    assert r1 == {"workers": [{"worker_id": "w1"}]}
+    r1["workers"].append({"worker_id": "mutated"})
+
+    r2 = mod["get"]("http://127.0.0.1:19999", "tok-etag", "/v1/workers")
+    assert r2 == {"workers": [{"worker_id": "w1"}]}
+    assert seen_headers == [None, '"etag-w1"']

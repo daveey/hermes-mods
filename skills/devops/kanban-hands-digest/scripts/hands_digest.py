@@ -572,6 +572,93 @@ def to_json(digest):
     return json.dumps({"now": digest["now"], "items": items}, default=conv, indent=1)
 
 
+# ---------------------------------------------------------------- Aurora graph health
+# An empty ask list is not a healthy board. The control plane's /v1/health/graph reports the
+# stuck states asks hide: blocked cards nothing will release, asks on chats nobody reads,
+# cards looping through runs, and unfinished cards holding up long dependency chains.
+
+GRAPH_HEALTH_LABELS = {
+    "needs_you_inbox_hidden": "Needs-you inbox owns blocked work but is archived/hidden",
+    "stranded_blocked_cards": "Blocked with no hold, wait, open dependency or ask",
+    "asks_on_unwatched_chats": "Open asks on archived/idle chats",
+    "high_run_cards": "Cards looping (high run count, still live)",
+    "dependency_bottlenecks": "Unfinished cards holding up dependents",
+}
+
+
+def cp_endpoint(env=None) -> tuple[str, str]:
+    env = os.environ if env is None else env
+    url = (env.get("HERMES_AURORA_CP_URL") or env.get("HERMES_CONTROL_PLANE_URL") or "").strip().rstrip("/")
+    token = ""
+    for key in ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
+        token = (env.get(key) or "").strip()
+        if token:
+            break
+    return url, token
+
+
+def fetch_graph_health(url: str, token: str = "", timeout: float = 15.0, opener=None) -> dict:
+    """GET <cp>/v1/health/graph. Returns the report, or {"error": ...}; never raises."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{url}/v1/health/graph", headers={"Accept": "application/json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=timeout) as resp:
+            report = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # 404 = control plane predates the endpoint; say so instead of implying health.
+        return {"error": f"HTTP {e.code} from {url}/v1/health/graph"}
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    if not isinstance(report, dict) or "healthy" not in report:
+        return {"error": f"unexpected reply from {url}/v1/health/graph"}
+    return report
+
+
+def render_graph_health(report: dict | None, per_issue: int = 5, max_chars: int | None = None) -> str:
+    """Board-health section. Anything but an explicit healthy/unhealthy report is UNKNOWN."""
+    if not isinstance(report, dict) or report.get("error") or "healthy" not in report:
+        why = report.get("error") if isinstance(report, dict) and report.get("error") else "no report"
+        return f"\nBoard health: UNKNOWN ({why}). Zero asks does not mean nothing is stuck.\n"
+    g = lambda d, k, default="?": d.get(k, default) if isinstance(d, dict) else default  # noqa: E731
+    if report.get("healthy"):
+        return (f"\nBoard health: OK ({g(report, 'blocked_cards', 0)} blocked, "
+                f"{g(report, 'open_asks', 0)} open asks, none stranded or looping).\n")
+    head = (f"\nBoard health: NOT HEALTHY ({g(report, 'blocked_cards', 0)} blocked, "
+            f"{g(report, 'open_asks', 0)} open asks)")
+    lists = {
+        "stranded_blocked_cards": [
+            f"{g(c, 'card_id')} [{g(c, 'owner_kind')}/{g(c, 'block_kind')}] {g(c, 'title', '')}"
+            for c in report.get("stranded_blocked") or []],
+        "asks_on_unwatched_chats": [
+            f"{g(a, 'card_id')} on {g(a, 'session_id')} ({g(a, 'owner_kind')})"
+            for a in report.get("unwatched_asks") or []],
+        "high_run_cards": [
+            f"{g(c, 'card_id')} {g(c, 'status')} {g(c, 'run_count')} runs "
+            f"caps={g(c, 'required_capabilities')} {g(c, 'title', '')}"
+            for c in report.get("high_run_cards") or []],
+        "dependency_bottlenecks": [
+            f"{g(c, 'card_id')} {g(c, 'status')} holds {g(c, 'blocked_dependents')} {g(c, 'title', '')}"
+            for c in report.get("dependency_bottlenecks") or []],
+    }
+    issues = [i for i in report.get("issues") or [] if isinstance(i, dict)]
+    # Shrink detail (items per issue, then line width) until the section fits its budget.
+    for n, width in ((per_issue, 160), (3, 120), (2, 90), (1, 70), (0, 0)):
+        out = [head]
+        for issue in issues:
+            code = issue.get("code", "")
+            out.append(f"- {GRAPH_HEALTH_LABELS.get(code, code)}: {issue.get('count')}")
+            out.extend(f"    {line[:width]}" for line in lists.get(code, [])[:n])
+        text = "\n".join(out) + "\n"
+        if not max_chars or len(text) <= max_chars:
+            break
+    return text
+
+
 # ---------------------------------------------------------------- main
 
 def collect(cfg, home: Path | None = None) -> list[dict]:
@@ -599,6 +686,8 @@ def main(argv=None):
     ap.add_argument("--full", action="store_true", help="retain complete actions (no chat-post shortening)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--max-chars", type=int, default=None, help="shrink item text until the digest fits")
+    ap.add_argument("--no-graph-health", action="store_true",
+                    help="skip the Aurora /v1/health/graph section (on when HERMES_AURORA_CP_URL is set)")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     if a.full:
@@ -614,7 +703,26 @@ def main(argv=None):
             print(f"Auto-check {verb} {e['card']}: `{e['check']}` passed ({e['line']})"
                   + ("" if e["unblocked"] else f" — {e['out']}"))
         return 0
-    print(to_json(digest) if a.json else render(digest, cfg, a.max_chars), end="")
+    health = None
+    cp_url, cp_token = cp_endpoint()
+    if cp_url and not a.no_graph_health:
+        health = fetch_graph_health(cp_url, cp_token)
+    if a.json:
+        out = json.loads(to_json(digest))
+        if health is not None:
+            out["graph_health"] = health
+        print(json.dumps(out, indent=1), end="")
+    else:
+        # The health section counts against --max-chars (Slack posts cap ~3.5k); it gets up
+        # to a third of the budget and the digest gets the rest.
+        section = ""
+        if health is not None:
+            section = render_graph_health(health, max_chars=a.max_chars // 3 if a.max_chars else None)
+        budget = max(200, a.max_chars - len(section)) if a.max_chars else None
+        body = render(digest, cfg, budget)
+        if not body and health is not None and health.get("healthy") is True:
+            section = ""  # nothing blocked and a verified-healthy board: stay silent, as before
+        print((body + section) if body else section.lstrip("\n"), end="")
     return 0
 
 

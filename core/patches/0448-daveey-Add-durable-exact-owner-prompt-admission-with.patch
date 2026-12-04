@@ -1,9 +1,0 @@
-From 957b76cb381d3ee09c9e42ef0fe071a7fbb4097e Mon Sep 17 00:00:00 2001
-From: daveey <daveey@users.noreply.github.com>
-Date: Tue, 27 Oct 2026 01:36:23 +0000
-Subject: [PATCH] [daveey] Add durable exact-owner prompt admission with safe
- cancellation
-
--- 
-2.55.0
-

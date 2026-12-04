@@ -238,16 +238,16 @@ def test_cheap_decision_inputs_match_outcome_normalization_without_board_reads(a
         c.execute('INSERT INTO sessions VALUES (?,?)', ('S1', raw))
     r = api.CoreReaders(state_db=path)
     calls = []
-    def canonical(session, lineage, *, reconcile):
-        calls.append((session, lineage, reconcile))
+    def canonical(session, lineage):
+        calls.append((session, lineage))
         return []
-    monkeypatch.setattr(r, '_user_step_requests', canonical)
+    monkeypatch.setattr(r, 'user_step_requests', canonical)
     assert r.decision_inputs('S1', ['S1']) == {'outcome_json': expected, 'requests': []}
-    assert calls == [('S1', ['S1'], False)]
+    assert calls == [('S1', ['S1'])]
     # A deleted recent chat is a known absent row, not an unavailable database.
     # Without its own stored row no request owner can be established.
     assert r.decision_inputs('foreign', ['foreign']) == {'outcome_json': {}, 'requests': []}
-    assert calls == [('S1', ['S1'], False)], 'never infer an owner for the deleted session'
+    assert calls == [('S1', ['S1'])], 'never infer an owner for the deleted session'
     r.release()
 
 
@@ -259,7 +259,7 @@ def test_absent_recent_session_refreshes_without_poisoning_freshness(api, tmp_pa
     r = api.CoreReaders(state_db=path)
     def forbidden(*a, **kw):
         raise AssertionError('absent stored row cannot establish a request owner')
-    monkeypatch.setattr(r, '_user_step_requests', forbidden)
+    monkeypatch.setattr(r, 'user_step_requests', forbidden)
     f, readers, pushed, clock = make()
     readers.panel_inputs = lambda *a: {'outcome_json': {'kind': 'done'}, 'requests': []}
     f.changes(['S1'])
@@ -277,7 +277,7 @@ def test_absent_recent_session_does_not_fail_refresh(api, tmp_path):
     db = SessionDB(db_path=tmp_path / 'state.db')
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     try:
-        assert r._user_step_requests('deleted-recent', ['deleted-recent'], reconcile=False) == []
+        assert r.user_step_requests('deleted-recent', ['deleted-recent']) == []
         f, readers, pushed, clock = make()
         f.changes(['deleted-recent'])
         assert f.refresh_decisions(readers=r) == 1
@@ -360,7 +360,7 @@ def test_unavailable_decision_sources_raise_instead_of_vouching(api, tmp_path, m
         c.execute('INSERT INTO sessions VALUES (?,?)', ('S1', '{}'))
     def broken(*args, **kwargs):
         raise RuntimeError('canonical request store unreadable')
-    monkeypatch.setattr(r, '_user_step_requests', broken)
+    monkeypatch.setattr(r, 'user_step_requests', broken)
     with pytest.raises(RuntimeError, match='canonical request store unreadable'):
         r.decision_inputs('S1', ['S1'])
     with sqlite3.connect(path) as c:

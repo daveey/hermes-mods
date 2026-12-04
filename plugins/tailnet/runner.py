@@ -167,10 +167,8 @@ def bounded_cp(args):
 
 
 def workload_reason(command):
-    # Sibling classifier plugins/mac-heavy-guard/guard.py: naming its path here makes
-    # scripts/ci-plugin-suites run this suite when that guard changes.
     try:
-        path = Path(__file__).resolve().parent.parent / "mac-heavy-guard" / "guard.py"
+        path = Path(__file__).resolve().parent / "heavy_classifier.py"
         spec = importlib.util.spec_from_file_location("tailnet_heavy_classifier", path)
         if spec is None or spec.loader is None:
             raise ImportError("missing classifier loader")

@@ -8,5 +8,5 @@ should_load:
   source: generated
 near_miss:
 - ask: I'm starting a movie, silence your voice and notifications so you don't interrupt
-  instead: quiet-mode
+  instead: null
 reviewed: false

@@ -188,17 +188,20 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
     assert registered[0][1](next_call=lambda request: ("sent", request), request={"m": 1}) == ("sent", {"m": 1})
-    assert [name for name, _ in hooks] == ["kanban_start_gate", "pre_auxiliary_call"]
-    assert hooks[0][1](task_id="t_1", lane="ready", assignee="default", board=None) is None  # off: the card starts
-    assert hooks[1][1].hermes_hook_timeout == T.AUX_HOOK_TIMEOUT_S  # core reads the budget off the callback
-    assert hooks[1][1](aux_task="title_generation", provider="p", model="m") is None  # off: returns at once
+    # kanban_start_gate is registered only on a core that still advertises it (upstream core dropped it)
+    start_gate = ["kanban_start_gate"] if plugin._hook_supported("kanban_start_gate") else []
+    assert [name for name, _ in hooks] == start_gate + ["pre_auxiliary_call"]
+    if start_gate:
+        assert hooks[0][1](task_id="t_1", lane="ready", assignee="default", board=None) is None  # off: card starts
+    assert hooks[-1][1].hermes_hook_timeout == T.AUX_HOOK_TIMEOUT_S  # core reads the budget off the callback
+    assert hooks[-1][1](aux_task="title_generation", provider="p", model="m") is None  # off: returns at once
     monkeypatch.setattr(sampler, "eligible_process", lambda *a, **k: True)  # a gateway / serve / dashboard process
     monkeypatch.setattr(sampler, "start", lambda *a, **k: False)
     registered.clear(), hooks.clear()
     plugin.register(SimpleNamespace(register_middleware=lambda kind, fn: registered.append((kind, fn)),
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
-    assert [name for name, _ in hooks] == ["kanban_start_gate"]  # the dispatcher lives here; no auxiliary hold in
+    assert [name for name, _ in hooks] == start_gate  # the dispatcher lives here; no auxiliary hold in
     # a server process (never block its event loop)
 
     def refuse(name, fn):
@@ -700,3 +703,13 @@ def test_auxiliary_calls_wait_up_to_the_hook_budget_and_the_admission_judge_neve
     gate, clock = _gate(tmp_path, db)
     gate.aux_hold()
     assert clock.sleeps == []  # off: no wait
+
+
+def test_published_respects_aurora_primary_from_env_file(tmp_path, monkeypatch):
+    from throughput_under_test import sampler
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.setattr(sampler, "hermes_root", lambda: tmp_path)
+    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 40, "cap_per_s": 500.0, "set_at": NOW - 5}}, 5)})
+    assert "hub" in T.published(hub)
+    (tmp_path / "aurora-cp.env").write_text("export HERMES_AURORA_PRIMARY=1\n", encoding="utf-8")
+    assert T.published(hub) == {}

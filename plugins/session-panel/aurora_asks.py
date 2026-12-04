@@ -13,6 +13,7 @@ from collections import OrderedDict
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -63,8 +64,7 @@ DEFAULT_CP_URL = 'http://127.0.0.1:8780'
 DEFAULT_TIMEOUT_S = 5.0
 MISSING_SESSION_TTL_S = 45.0
 MISSING_SESSION_MAX = 512
-_TRUE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_ENV_FILE_CACHE = _aurora_guard()['_ENV_FILE_CACHE']
 _MISSING_SESSION_LOCK = threading.Lock()
 _MISSING_SESSION_CACHE: 'OrderedDict[tuple[str, str], float]' = OrderedDict()
 _VALID_EFFECTS = frozenset({'approve', 'answer', 'revise', 'decline'})
@@ -158,33 +158,6 @@ def _hermes_home(home: Optional[Path] = None, env: Optional[Mapping[str, str]] =
     return Path.home() / '.hermes'
 
 
-def _read_env_file_cached(env_path: Path) -> dict[str, str]:
-    key = str(env_path)
-    try:
-        st = env_path.stat()
-    except OSError:
-        _ENV_FILE_CACHE.pop(key, None)
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        for raw_line in env_path.read_text(encoding='utf-8-sig').splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            k, v = line.split('=', 1)
-            k = k.strip()
-            v = v.strip().strip('\'"')
-            if k:
-                parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
-
-
 def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime), including parent home for named profiles."""
     h = _hermes_home(home, env)
@@ -198,7 +171,7 @@ def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str
     for env_path in reversed(candidates):
         if pytest_blocked and not guard['env_files_allowed_under_pytest'](env_path.parent, filenames=('aurora-cp.env',)):
             continue
-        merged.update(_read_env_file_cached(env_path))
+        merged.update(guard['read_env_file_cached'](env_path))
     return merged
 
 
@@ -228,15 +201,16 @@ def is_aurora_primary(
     home: Optional[Path] = None,
 ) -> bool:
     """Return True when ``HERMES_AURORA_PRIMARY=1`` selects Aurora as primary."""
+    truthy = _aurora_guard()['TRUTHY']
     src = os.environ if env is None else env
     raw = src.get('HERMES_AURORA_PRIMARY')
     if raw is not None and str(raw).strip() != '':
-        return str(raw).strip().lower() in _TRUE_VALUES
+        return str(raw).strip().lower() in truthy
     if env is not None:
         return False
     file_env = _load_aurora_env_file(home=home)
     raw_file = str(file_env.get('HERMES_AURORA_PRIMARY') or '').strip().lower()
-    return raw_file in _TRUE_VALUES
+    return raw_file in truthy
 
 
 def is_aurora_cp_configured(
@@ -250,7 +224,7 @@ def is_aurora_cp_configured(
     url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home)
     if url:
         return True
-    tok = _env_lookup(('HERMES_CONTROL_PLANE_TOKEN', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'), env=env, home=home)
+    tok = _env_lookup(_aurora_guard()['TOKEN_KEYS'], env=env, home=home)
     return bool(tok)
 
 
@@ -269,7 +243,7 @@ def control_plane_url(
     home: Optional[Path] = None,
 ) -> str:
     """Resolve Aurora Control Plane base URL."""
-    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home) or DEFAULT_CP_URL
+    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home) or _aurora_guard()['DEFAULT_CP_URL']
     return url.rstrip('/')
 
 
@@ -279,23 +253,8 @@ def control_plane_token(
     home: Optional[Path] = None,
 ) -> Optional[str]:
     """Resolve optional Bearer token for Aurora Control Plane calls."""
-    tok = _env_lookup(
-        ('HERMES_CONTROL_PLANE_TOKEN', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'),
-        env=env,
-        home=home,
-    )
+    tok = _env_lookup(_aurora_guard()['TOKEN_KEYS'], env=env, home=home)
     return tok or None
-
-
-def user_steps_disabled(
-    *,
-    home: Optional[Path] = None,
-    plugins_root: Optional[Path] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> bool:
-    """Return True: legacy ``user-steps`` plugin has been retired in favor of Aurora CP."""
-    del home, plugins_root, env
-    return True
 
 
 _STRUCTURAL_ASK_KINDS = frozenset({
@@ -417,6 +376,8 @@ def _synthesize_structured_scope_markdown(
     situation: str = '',
     tried: str = '',
     why_human: str = '',
+    what_changes: str = '',
+    why_extend_over_alternatives: str = '',
     if_skipped: str = '',
     worker_session_id: str = '',
     wip_branch: str = '',
@@ -443,6 +404,8 @@ def _synthesize_structured_scope_markdown(
         situation=situation,
         tried=tried,
         why_human=why_human,
+        what_changes=what_changes,
+        why_extend_over_alternatives=why_extend_over_alternatives,
         if_skipped=if_skipped,
         worker_session_id=worker_session_id,
         wip_branch=wip_branch,
@@ -496,10 +459,22 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
     for cid, card in cards_by_id.items():
         if cid in seen_card_ids:
             continue
-        is_red = bool(card.get('red')) or (
-            str(card.get('status') or '').lower() == 'blocked'
-            and str(card.get('block_kind') or '').lower() in ('human', 'needs_input')
-        )
+        holds = card.get('holds')
+        active_holds = [
+            h for h in holds
+            if isinstance(h, Mapping) and str(h.get('state') or 'active').strip().lower() == 'active'
+        ] if isinstance(holds, list) else []
+        if active_holds:
+            has_human_hold = any(
+                str(h.get('clear_authority') or '').strip().lower() == 'human'
+                for h in active_holds
+            )
+            is_red = str(card.get('status') or '').strip().lower() == 'blocked' and has_human_hold
+        else:
+            is_red = bool(card.get('red')) or (
+                str(card.get('status') or '').strip().lower() == 'blocked'
+                and str(card.get('block_kind') or '').strip().lower() in ('human', 'needs_input')
+            )
         if not is_red:
             continue
         question = (
@@ -529,6 +504,8 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
             'if_skipped',
             'recommended_choice_id',
             'recommendation_reason',
+            'what_changes',
+            'why_extend_over_alternatives',
             'unblock_effect',
             'archive_effect',
         ):
@@ -583,6 +560,42 @@ def _normalize_peek_messages(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+_PANEL_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"hold\s*\([^)]+\)\s*requires human action"
+    r"|required human step to unblock waiting work"
+    r"|complete this hands-on step so the worker can resume"
+    r"|needs your short direction or override to unblock waiting work"
+    r"|recommended (?:default action|option) to unblock waiting work"
+    r"|card\s+\S+\s+requires human action"
+    r"|circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*"
+    r"|only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*"
+    r"|card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*"
+    r"|deadline\s+elapsed\s+\d+/\d+\s+consecutive\s+times[^\n]*"
+    r")\.?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_panel_ask_text(val: Any, *, title: str = '') -> str:
+    s = str(val or '').strip()
+    if not s or _PANEL_BOILERPLATE_RE.match(s):
+        return ''
+    if title and s.lower() == title.strip().lower():
+        return ''
+    return s
+
+
+def _is_extension_choice_dict(ch: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(ch, Mapping):
+        return False
+    act = str(ch.get('choice_action') or ch.get('action') or '').strip().lower()
+    if act in ('retry', 'raise_caps'):
+        return True
+    cid = str(ch.get('id') or ch.get('value') or '').strip().lower()
+    return cid in ('retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps')
+
+
 def _derive_panel_recommendation(
     ask: Mapping[str, Any],
     *,
@@ -594,10 +607,23 @@ def _derive_panel_recommendation(
     title: str,
     question: str,
 ) -> dict[str, Any]:
+    what_changes = _clean_panel_ask_text(
+        structural_fields.get('what_changes')
+        or (raw_ctx.get('what_changes') if isinstance(raw_ctx, Mapping) else ''),
+        title=title,
+    )
+    why_extend = _clean_panel_ask_text(
+        structural_fields.get('why_extend_over_alternatives')
+        or (raw_ctx.get('why_extend_over_alternatives') if isinstance(raw_ctx, Mapping) else ''),
+        title=title,
+    )
+
     existing = ask.get('recommendation')
     if isinstance(existing, Mapping):
-        ex_label = str(existing.get('label') or '').strip()
-        ex_why = str(existing.get('why') or '').strip()
+        ex_label = _clean_panel_ask_text(existing.get('label'), title=title)
+        ex_why = _clean_panel_ask_text(existing.get('why'), title=title)
+        ex_what = _clean_panel_ask_text(existing.get('what_changes'), title=title) or what_changes
+        ex_why_ext = _clean_panel_ask_text(existing.get('why_extend_over_alternatives'), title=title) or why_extend
         if ex_label and ex_why:
             ex_cid = str(existing.get('choice_id') or '').strip() or None
             ex_act = str(existing.get('action') or '').strip()
@@ -607,22 +633,28 @@ def _derive_panel_recommendation(
                     ex_act = str((hit or {}).get('choice_action') or (hit or {}).get('action') or 'decide')
                 else:
                     ex_act = 'release' if card_id else 'answer'
-            return {
+            rec_dict: dict[str, Any] = {
                 'choice_id': ex_cid,
                 'label': ex_label,
-                'why': ex_why,
+                'why': ex_why_ext if (ex_why_ext and ex_act in ('retry', 'raise_caps')) else ex_why,
                 'action': ex_act,
             }
+            if ex_what:
+                rec_dict['what_changes'] = ex_what
+            if ex_why_ext:
+                rec_dict['why_extend_over_alternatives'] = ex_why_ext
+            return rec_dict
 
     ctx_reason = (
         str(raw_ctx.get('recommendation_reason') or raw_ctx.get('reason') or '').strip()
         if isinstance(raw_ctx, Mapping)
         else ''
     )
-    eff_reason = recommendation_reason or ctx_reason or None
-    unblock_effect = str(structural_fields.get('unblock_effect') or '').strip()
-    why_human = str(structural_fields.get('why_human') or '').strip()
-    situation = str(structural_fields.get('situation') or '').strip()
+    eff_reason = _clean_panel_ask_text(recommendation_reason or ctx_reason, title=title)
+    unblock_effect = _clean_panel_ask_text(structural_fields.get('unblock_effect'), title=title)
+    why_human = _clean_panel_ask_text(structural_fields.get('why_human'), title=title)
+    situation = _clean_panel_ask_text(structural_fields.get('situation'), title=title)
+    clean_question = _clean_panel_ask_text(question, title=title)
 
     if choices:
         rec_cid = str(
@@ -641,37 +673,77 @@ def _derive_panel_recommendation(
         if picked is None:
             picked = next((c for c in choices if '(recommended)' in c['label'].lower()), None)
         if picked is None:
-            picked = choices[0]
+            if (
+                _is_extension_choice_dict(choices[0])
+                and not why_extend
+                and not what_changes
+                and not eff_reason
+            ):
+                release_alt = next(
+                    (
+                        c for c in choices
+                        if c['id'].lower() in ('release', 'release_guidance')
+                        or str(c.get('choice_action') or c.get('action') or '').lower() == 'release'
+                    ),
+                    None,
+                )
+                if release_alt is not None:
+                    picked = release_alt
+                    if not eff_reason:
+                        eff_reason = 'No change since the last run was recorded — release with guidance rather than restarting unchanged.'
+            if picked is None:
+                picked = choices[0]
 
+        is_ext = _is_extension_choice_dict(picked)
         why = (
-            eff_reason
-            or picked.get('reason')
-            or picked.get('consequence')
-            or picked.get('explain')
+            (why_extend if is_ext else '')
+            or eff_reason
+            or why_extend
+            or _clean_panel_ask_text(picked.get('reason'), title=title)
+            or _clean_panel_ask_text(picked.get('consequence'), title=title)
+            or _clean_panel_ask_text(picked.get('explain'), title=title)
             or unblock_effect
             or why_human
             or situation
-            or question
-            or title
+            or clean_question
             or 'Recommended option to unblock waiting work.'
         )
         act = str(picked.get('choice_action') or picked.get('action') or 'decide').strip() or 'decide'
-        return {
+        out_rec: dict[str, Any] = {
             'choice_id': picked['id'],
             'label': picked['label'],
             'why': str(why).strip(),
             'action': act,
         }
+        if what_changes:
+            out_rec['what_changes'] = what_changes
+        if why_extend:
+            out_rec['why_extend_over_alternatives'] = why_extend
+        return out_rec
 
-    label = unblock_effect or title or 'Complete step & unblock'
-    why = eff_reason or why_human or situation or 'Required human step to unblock waiting work.'
     ask_kind_norm = str(structural_fields.get('ask_kind') or '').strip().lower()
-    act = 'answer' if ask_kind_norm == 'free_text' else ('release' if card_id else 'answer')
+    is_handson = ask_kind_norm in ('physical_step', 'user_terminal')
+    concise_unblock = unblock_effect if unblock_effect and len(unblock_effect) <= 64 else ''
+    clean_why = eff_reason or why_human or situation or clean_question
+    if is_handson:
+        return {
+            'choice_id': None,
+            'label': concise_unblock or 'Mark step done & unblock',
+            'why': clean_why or 'Complete this hands-on step so the worker can resume.',
+            'action': 'release',
+        }
+    if concise_unblock:
+        return {
+            'choice_id': None,
+            'label': concise_unblock,
+            'why': clean_why or 'Unblocks the waiting worker so execution can resume.',
+            'action': 'release' if (card_id and ask_kind_norm == 'approval') else 'answer',
+        }
     return {
         'choice_id': None,
-        'label': str(label).strip(),
-        'why': str(why).strip(),
-        'action': act,
+        'label': 'Reply with guidance',
+        'why': clean_why or 'Needs your short direction or override to unblock waiting work.',
+        'action': 'open_nuance',
     }
 
 
@@ -703,6 +775,7 @@ def to_panel_request(
     hr = meta.get('human_request') if isinstance(meta.get('human_request'), Mapping) else {}
 
     structural_fields: dict[str, Any] = {}
+    raw_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else hr.get('context')
     for k in (
         'ask_kind',
         'situation',
@@ -710,13 +783,16 @@ def to_panel_request(
         'why_human',
         'if_skipped',
         'recommended_choice_id',
+        'what_changes',
+        'why_extend_over_alternatives',
         'unblock_effect',
         'archive_effect',
     ):
         raw_val = ask.get(k) if ask.get(k) is not None else hr.get(k)
+        if raw_val is None and isinstance(raw_ctx, Mapping):
+            raw_val = raw_ctx.get(k)
         if isinstance(raw_val, str) and raw_val.strip():
             structural_fields[k] = raw_val.strip()
-    raw_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else hr.get('context')
     if isinstance(raw_ctx, Mapping) and raw_ctx:
         structural_fields['context'] = dict(raw_ctx)
     if isinstance(ask.get('brief'), Mapping):
@@ -791,6 +867,8 @@ def to_panel_request(
                 situation=structural_fields.get('situation', ''),
                 tried=structural_fields.get('tried', ''),
                 why_human=structural_fields.get('why_human', ''),
+                what_changes=structural_fields.get('what_changes', ''),
+                why_extend_over_alternatives=structural_fields.get('why_extend_over_alternatives', ''),
                 if_skipped=structural_fields.get('if_skipped', ''),
                 worker_session_id=worker_session_id,
                 wip_branch=wip_branch,
@@ -1070,7 +1148,7 @@ class AuroraAsksClient:
             'session_state': payload,
         }
 
-    def get_all_state(self, *, include_archived: bool = False, limit: int = 200) -> dict[str, Any]:
+    def get_all_state(self, *, include_archived: bool = False, limit: int = 500) -> dict[str, Any]:
         data = self._request(
             'GET',
             '/v1/state',
@@ -1230,6 +1308,39 @@ class AuroraAsksClient:
             if exc.status not in (404, 405, 501):
                 raise
 
+        missing_sids = [
+            sid for sid in lineages
+            if not (snapshot_ok and sid in by_sid) and not is_synthetic_owner_session(sid)
+        ]
+        asks_by_sid: Optional[dict[str, list[dict[str, Any]]]] = None
+        asks_exhaustive = False
+        if snapshot_ok and missing_sids:
+            try:
+                asks_data = self._request('GET', '/v1/asks', query={'limit': 500})
+                if isinstance(asks_data, list):
+                    raw_asks = asks_data
+                elif isinstance(asks_data, Mapping) and isinstance(asks_data.get('asks'), list):
+                    raw_asks = asks_data['asks']
+                elif isinstance(asks_data, Mapping) and isinstance(asks_data.get('items'), list):
+                    raw_asks = asks_data['items']
+                else:
+                    raw_asks = []
+                asks_by_sid = {}
+                for ask in raw_asks:
+                    if not isinstance(ask, Mapping):
+                        continue
+                    st = str(ask.get('state') or 'open').strip().lower()
+                    if st not in ('open', 'needs_context'):
+                        continue
+                    card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else {}
+                    owner_sid = str(ask.get('session_id') or card_obj.get('owning_session_id') or '').strip()
+                    if owner_sid:
+                        asks_by_sid.setdefault(owner_sid, []).append(dict(ask))
+                asks_exhaustive = len(raw_asks) < 500
+            except AuroraAsksError as exc:
+                if exc.status not in (404, 405, 501):
+                    raise
+
         result: dict[str, list[dict[str, Any]]] = {}
         for session_id, lineage_ids in lineages.items():
             ids = list(dict.fromkeys([str(session_id), *(str(x) for x in (lineage_ids or ()) if x)]))
@@ -1256,13 +1367,30 @@ class AuroraAsksClient:
                             seen.add(dedup)
                         collected.append(req)
                 result[session_id] = collected
+            elif is_synthetic_owner_session(session_id):
+                result[session_id] = []
+            elif asks_by_sid is not None and asks_exhaustive:
+                for member_id in ids:
+                    for ask in asks_by_sid.get(member_id, ()):
+                        card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None
+                        req = to_panel_request(
+                            ask,
+                            session_id=member_id,
+                            card=card_obj,
+                            profile=profile,
+                            gateway=gateway,
+                        )
+                        dedup = str(req.get('ask_id') or req.get('card_id') or req.get('requestId') or '')
+                        if dedup and dedup in seen:
+                            continue
+                        if dedup:
+                            seen.add(dedup)
+                        collected.append(req)
+                result[session_id] = collected
             else:
-                if is_synthetic_owner_session(session_id):
-                    result[session_id] = []
-                else:
-                    result[session_id] = self.panel_requests(
-                        session_id, ids, profile=profile, gateway=gateway
-                    )
+                result[session_id] = self.panel_requests(
+                    session_id, ids, profile=profile, gateway=gateway
+                )
         return result
 
     def resolve_ask(

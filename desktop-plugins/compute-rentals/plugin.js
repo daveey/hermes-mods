@@ -406,11 +406,12 @@ function Inventory({ ctx, identity }) {
         align: 'start',
         className: 'w-[480px]',
         'aria-label': 'Compute rentals inventory',
-        style: { width: 'min(480px, calc(100vw - 24px))', padding: 0, overflow: 'hidden' },
+        'data-selectable-text': 'true',
+        style: { width: 'min(480px, calc(100vw - 24px))', padding: 0, overflow: 'hidden', userSelect: 'text', WebkitUserSelect: 'text' },
       },
       h(
         'div',
-        { className: 'hermes-cr' },
+        { className: 'hermes-cr', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
         h(
           'div',
           { className: 'hermes-cr-head' },
@@ -520,9 +521,7 @@ function Inventory({ ctx, identity }) {
   )
 }
 
-// The last inventory answer, shared with session-tasks (its machine chips read the same route on the same ambient
-// connection every 30 s). `machines` and `gateway_id` do not depend on the session/profile query, so one answer
-// serves both: session-tasks uses it while it is younger than its own poll interval, else reads for itself.
+// The last inventory answer for the current ambient connection/profile.
 // Read-only: window.__computeRentals.inventory = { connectionId, profile, at, data } | null.
 let lastInventory = null
 export function rememberInventory(identity, data, at = Date.now()) {
@@ -1179,11 +1178,184 @@ function rateText(machine, exact = false) {
   return `${machine.currency} ${exact ? machine.hourly_rate : formatRate(machine.hourly_rate)}/h`
 }
 
+// ── Archive guard (warn before archiving a chat that still holds rented machines) ──
+
+const MACHINE_RANK = { running: 0, error: 1 }
+const LINEAGE_TTL_MS = 5 * 60_000
+const LINEAGE_KEY = 'hermes.computeRentals.lineage.v1'
+const LINEAGE_MAX = 500
+const lineageCache = new Map()
+const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v))
+
+function guardStorage() {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : (typeof localStorage !== 'undefined' ? localStorage : null)
+  } catch {
+    return null
+  }
+}
+
+function guardApi(path, connection, timeoutMs = 15_000, profile) {
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  if (!bridge) return Promise.reject(new Error('Hermes desktop bridge unavailable'))
+  if (!connection) return Promise.reject(new Error('Session owner connection unavailable'))
+  return bridge({ path, connectionId: connection, ...(profile !== undefined ? { profile } : {}), timeoutMs })
+}
+
+async function safe(fn, fallback) {
+  try {
+    return await fn()
+  } catch {
+    return fallback
+  }
+}
+
+function savedLineage(cacheKey) {
+  try {
+    const ids = JSON.parse(guardStorage()?.getItem(LINEAGE_KEY) || '{}')[cacheKey]
+    return Array.isArray(ids) && ids.length ? new Set(ids) : null
+  } catch {
+    return null
+  }
+}
+
+function saveLineage(cacheKey, ids) {
+  try {
+    const all = JSON.parse(guardStorage()?.getItem(LINEAGE_KEY) || '{}')
+    delete all[cacheKey]
+    all[cacheKey] = [...ids]
+    const keys = Object.keys(all)
+    for (const k of keys.slice(0, Math.max(0, keys.length - LINEAGE_MAX))) delete all[k]
+    guardStorage()?.setItem(LINEAGE_KEY, JSON.stringify(all))
+  } catch {
+    // unavailable: the in-memory cache still serves this window
+  }
+}
+
+async function lineageIds(storedId, connection, profile = 'default') {
+  const cacheKey = JSON.stringify([connection || '', profile, storedId])
+  const hit = lineageCache.get(cacheKey)
+  if (hit && Date.now() - hit.at < LINEAGE_TTL_MS) return hit.ids
+  const saved = savedLineage(cacheKey)
+  if (saved) {
+    lineageCache.set(cacheKey, { at: Date.now(), ids: saved })
+    return saved
+  }
+  const ids = new Set([storedId])
+  let cur = storedId
+  for (let hop = 0; hop < 12 && cur; hop++) {
+    try {
+      const row = await guardApi(`/api/sessions/${encodeURIComponent(cur)}`, connection, 5_000, profile)
+      if (!row || row.id !== cur || (row.parent_session_id != null && typeof row.parent_session_id !== 'string')) {
+        ids.incomplete = `malformed row from GET /api/sessions/${cur}`
+        return ids
+      }
+      ids.add(row.id)
+      cur = str(row.parent_session_id)
+      if (cur) ids.add(cur)
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      ids.incomplete = `GET /api/sessions/${cur} failed: ${message.slice(0, 200)}`
+      if (hop === 0 && /^404\b/.test(message)) ids.unstored = true
+      return ids
+    }
+  }
+  if (cur) {
+    ids.incomplete = 'ancestry deeper than 12 hops'
+    return ids
+  }
+  lineageCache.set(cacheKey, { at: Date.now(), ids })
+  saveLineage(cacheKey, ids)
+  return ids
+}
+
+function rateLabel(m) {
+  if (m?.billing_class === 'internal_prepaid') return ''
+  const rate = Number(m?.hourly_rate)
+  if (!m?.currency || m?.hourly_rate == null || !Number.isFinite(rate)) return ''
+  const amount = rate === 0 ? '0' : rate >= 10 ? rate.toFixed(0) : rate.toFixed(2)
+  return m.currency === 'USD' ? `$${amount}/h` : `${amount} ${m.currency}/h`
+}
+
+export function machineChips(machines, { gatewayId, profile, ids } = {}) {
+  const lineage = ids instanceof Set ? ids : new Set(ids || [])
+  if (!gatewayId || !profile || !lineage.size) return []
+  const seen = new Set()
+  const out = []
+  for (const m of Array.isArray(machines) ? machines : []) {
+    if (!m?.key || seen.has(m.key)) continue
+    const mine = (m.ownership || []).some(
+      (o) => o && o.gateway_id === gatewayId && o.profile === profile && lineage.has(str(o.session_id)),
+    )
+    if (!mine) continue
+    seen.add(m.key)
+    const status = str(m.status).toLowerCase() || 'unknown'
+    const rate = rateLabel(m)
+    const name = str(m.display_name) || str(m.provider_id) || 'machine'
+    out.push({
+      key: `box:${m.key}`,
+      kind: 'machine',
+      id: str(m.key),
+      state: status,
+      label: name,
+      extra: rate,
+      title: [
+        `${name} · ${str(m.provider)}${m.region ? ` ${m.region}` : ''} · ${status}${m.stale ? ' (stale)' : ''}`,
+        str(m.hardware),
+        rate || (m.billing_class === 'internal_prepaid' ? 'internal prepaid' : 'rate unknown'),
+        m.ssh ? `ssh: ${m.ssh}` : '',
+      ].filter(Boolean).join('\n'),
+      since: status === 'running' ? (Date.parse(str(m.started_at)) || 0) / 1000 : 0,
+    })
+  }
+  return out.sort((a, b) => (MACHINE_RANK[a.state] ?? 9) - (MACHINE_RANK[b.state] ?? 9))
+}
+
+// Archive guard line: the machines this chat still holds, so archiving it
+// (which only hides the chat) doesn't leave them running unnoticed.
+export function machineArchiveLines(chips, max = 3) {
+  const machines = (chips || []).filter((c) => c?.kind === 'machine')
+  if (!machines.length) return []
+  const part = (c) => `${c.label} (${[c.state, c.extra].filter(Boolean).join(', ')})`
+  const shown = machines.slice(0, max).map(part).join(', ')
+  const more = machines.length > max ? ` +${machines.length - max} more` : ''
+  return [{ label: machines.length === 1 ? 'Rented machine' : `Rented machines (${machines.length})`, value: shown + more }]
+}
+
+// ctx.registerArchiveGuard: look up the machines bound to the chat being
+// archived on ITS gateway (connectionId from the row), across its lineage.
+export async function archiveGuard({ sessionId, ids, profile, connectionId } = {}) {
+  if (!sessionId) return []
+  // ArchiveGuardContext uses an omitted connection for the registry primary.
+  // Resolve that contract here, not in guardApi(): other callers' missing owners
+  // remain unknown, and the active gateway is never a substitute for primary.
+  if (connectionId === undefined) {
+    const connections = await safe(() => host.connections(), [])
+    connectionId = connections?.find((c) => c.primary)?.id
+  }
+  const lineage = new Set(ids || [])
+  const resolved = await lineageIds(sessionId, connectionId, profile || 'default')
+  if (resolved.incomplete) {
+    // The dialog line cannot say which owner was asked or why it failed, and
+    // hermes:api never logs an expected 404; error level reaches desktop.log.
+    console.error(`[compute-rentals archive-guard] ancestry unavailable for ${sessionId} via ${connectionId || '(no owner)'}/${profile || 'default'}: ${resolved.incomplete}`)
+    return [{ label: 'Unverified work', value: 'Session ancestry unavailable; linked work or rented machines may still be active.' }]
+  }
+  for (const id of resolved) lineage.add(id)
+  const inv = await guardApi('/api/plugins/compute-rentals/inventory?session_id=&profile=&gateway_id=', connectionId, 2_000, profile || 'default')
+  if (!inv || !Array.isArray(inv.machines)) return []
+  const chips = machineChips(inv.machines, { gatewayId: str(inv.gateway_id), profile: profile || 'default', ids: lineage })
+  return machineArchiveLines(chips)
+}
+
 export default {
   id: ID,
   name: 'Compute Rentals',
   defaultEnabled: false,
   register(ctx) {
+    // Hosts with the fork's archive confirmation ask before archiving a chat
+    // that still holds rented machines (Kanban tasks are core's own check).
+    ctx.registerArchiveGuard?.(archiveGuard)
     if (typeof document !== 'undefined' && document.head) {
       const style = document.createElement('style')
       style.dataset.hermesPlugin = ID

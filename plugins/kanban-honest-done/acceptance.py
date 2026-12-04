@@ -112,32 +112,39 @@ def state_db(env=None) -> Path:
     return Path(home) / "state.db"
 
 
-def _ro_connect(path, timeout: float = 2) -> sqlite3.Connection:
-    """Open existing evidence read-only, escaping URI metacharacters in its path.
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
 
-    Probe the schema because a WAL open can fail on first read rather than connect.
-    If sidecars need creating, mode=rw never creates a database and query_only
-    forbids row/schema writes. Close every connection whose setup fails.
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
     """
-    uri = Path(path).resolve().as_uri()
-    conn = None
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=timeout)
-        conn.execute("select 1 from sqlite_master limit 1").close()
-    except sqlite3.OperationalError:
-        if conn is not None:
-            conn.close()
-        conn = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=timeout)
-        try:
-            conn.execute("PRAGMA query_only=ON").close()
-        except sqlite3.Error:
-            conn.close()
-            raise
-    except sqlite3.Error:
-        if conn is not None:
-            conn.close()
-        raise
-    return conn
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+def _ro_connect(path, timeout: float = 2) -> sqlite3.Connection:
+    """Open existing evidence read-only, escaping URI metacharacters in its path."""
+    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 # Compatibility name used by existing authority-reader callers/tests.

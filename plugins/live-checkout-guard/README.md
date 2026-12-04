@@ -298,7 +298,7 @@ text-only mentions, shell input, and rejection of inline approval flags.
 harmless Bash/fake-updater oracles, including inert pipeline controls; it also
 checks literal printer output against Bash. `tests_update_floor.py` replays the
 committed wave corpus against the frozen main refusal floor and asserts parity
-with the real `kanban-worker-nice` prefix generator. Run
+with terminal niceness prefixes. Run
 `scripts/test-all -k live-checkout-guard`.
 
 ### External executable custody

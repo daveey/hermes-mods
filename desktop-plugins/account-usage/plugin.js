@@ -1307,7 +1307,7 @@ const GRID = { display: 'grid', gridTemplateColumns: '10px minmax(0,1.3fr) minma
 // Claude rows add a narrow Fable column (fableColumn).
 const GRID_FABLE = { ...GRID, gridTemplateColumns: '10px minmax(0,1.2fr) minmax(0,1fr) minmax(0,1fr) minmax(0,0.55fr)' }
 const gridFor = g => (fableColumn(g) ? GRID_FABLE : GRID)
-const PANEL_STYLE = { width: 'min(460px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(80vh, 680px)', overflowY: 'auto', overflowX: 'hidden' }
+const PANEL_STYLE = { width: 'min(460px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(80vh, 680px)', overflowY: 'auto', overflowX: 'hidden', userSelect: 'text', WebkitUserSelect: 'text' }
 
 function DisableLine({ g, a, disableStore, disableState }) {
   if (!g.canDisable || !disableStore) return null
@@ -1549,13 +1549,13 @@ function UsageBar({ store, selectionStore, reconnectStore, disableStore }) {
         ] })
       })
     }) }),
-    jsx(PopoverContent, { side: 'top', align: 'end', className: 'w-[480px]', style: PANEL_STYLE,
+    jsx(PopoverContent, { side: 'top', align: 'end', className: 'w-[480px]', 'data-selectable-text': 'true', style: PANEL_STYLE,
       // Never steal focus from the composer on open; closing never refocuses the bar.
       onOpenAutoFocus: e => e.preventDefault(), onCloseAutoFocus: e => e.preventDefault(),
       // Focus moving elsewhere (e.g. back to the composer) never closes it: only a click (bar or outside) or Esc.
       onFocusOutside: e => e.preventDefault(),
       children:
-      jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 4, fontSize: 12 }, children: [
+      jsxs('div', { 'data-selectable-text': 'true', style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 4, fontSize: 12, userSelect: 'text', WebkitUserSelect: 'text' }, children: [
         jsx(GrafanaLink, {}),
         jsx(ForecastTable, { groups, hl: shown.slug, onPick: setHl }),
         jsx('div', { style: { borderTop: '1px solid var(--border)' } }),

@@ -231,3 +231,54 @@ def test_blockers_resolve_cron_names_drop_gateway_noise_and_stop_safely(tmp_path
     # Path traversal in profile is rejected.
     with pytest.raises(ValueError):
         blockers_mod.act_on_blocker(home, {"action": "stop", "kind": "cron", "id": "x", "profile": "../etc"})
+
+
+@pytest.mark.parametrize("mod_name", ["blockers", "summary"])
+def test_ro_connect_tries_mode_ro_first_and_enforces_query_only(tmp_path, monkeypatch, mod_name):
+    mod = load(mod_name)
+    home = tmp_path / "home"
+    _seed_state_db(home, {"s1": "Title"})
+    db = home / "state.db"
+
+    real_connect = sqlite3.connect
+    seen_uris = []
+
+    def spy_connect(target, *args, **kwargs):
+        seen_uris.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+    conn = mod._ro_connect(db)
+    assert conn is not None
+    try:
+        assert seen_uris and seen_uris[0].endswith("?mode=ro")
+        assert conn.execute("PRAGMA query_only").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM sessions")
+    finally:
+        conn.close()
+
+    # When mode=ro fails (WAL db without sidecars), falls back to mode=rw + PRAGMA query_only=ON.
+    seen_uris.clear()
+
+    def fail_ro_connect(target, *args, **kwargs):
+        seen_uris.append(str(target))
+        if "mode=ro" in str(target):
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fail_ro_connect)
+    conn = mod._ro_connect(db)
+    assert conn is not None
+    try:
+        assert [u.split("?")[-1] for u in seen_uris] == ["mode=ro", "mode=rw"]
+        assert conn.execute("PRAGMA query_only").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM sessions")
+    finally:
+        conn.close()
+
+    # Missing database returns None and is never created.
+    missing = home / "missing.db"
+    assert mod._ro_connect(missing) is None
+    assert not missing.exists()

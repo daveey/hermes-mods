@@ -19,37 +19,25 @@ load_bearing:
     role: LLM subscription credit bars, sparklines, and active-account attribution
   - name: session-panel
     role: Desktop session sidebar feed (linked cards, finished cards, asks, dependency chains)
-  - name: session-outcome
-    role: Structured chat closeout tool (done/decide/wait) and outcome tracking
-  - name: lanes
-    role: Board lanes top bar, target-vs-actual shares, and lane steering API
   - name: runners
     role: Fleet worker slots, Aurora worker inventory, and CI runner list
   - name: throughput
     role: Per-minute token/session/card throughput chip, series, and throttle controls
   - name: hub-status
     role: Gateway health state and 30-day transition log for Desktop status bar
-  - name: latency
-    role: Operation latency ledger, hourly/minute histograms, and span inspection
   - name: pool-llm
     role: Multi-model auto-failover router over subscription pools and bounded fallback
   - name: llm-split
     role: Quota-vs-traffic split chip and model routing weight synchronization
 
 disabled_for_burnin:
-  # Remaining reactive *-guard plugins (6) — kept while referenced by active/excluded suites or guards
+  # Remaining reactive *-guard plugins (4)
   - name: chrome-recycle-guard
     category: guard
     reason: Reactive Chrome recycle guard
   - name: live-checkout-guard
     category: guard
     reason: Reactive live-checkout edit guard
-  - name: mac-heavy-guard
-    category: guard
-    reason: Reactive local heavy-process guard (shared shell lexer used by tailnet)
-  - name: owner-recommendation-guard
-    category: guard
-    reason: Reactive owner-recommendation guard (referenced by ask-gate tests)
   - name: push-guard
     category: guard
     reason: Reactive git push/PR merge guard
@@ -57,28 +45,7 @@ disabled_for_burnin:
     category: guard
     reason: Reactive worker ship-only guard
 
-  # Remaining retired / redundant / fork-coupled plugins (8) — kept while referenced by active/excluded suites or scripts
-  - name: ask-gate
-    category: retired
-    reason: Fork-specific pre-final ask gate
-  - name: chat-closeout
-    category: redundant
-    reason: Overlaps with session-outcome (required by hub-required-plugins)
-  - name: fast-rate-limit-fallback
-    category: fork-coupled
-    reason: AST-pinned core monkeypatch (tested in account-usage compatibility suite)
-  - name: kanban-drift
-    category: retired
-    reason: Legacy SQLite kanban drift monitor (referenced by hub drift launcher and coach tests)
+  # Remaining retired / fork-coupled plugins (1) — kept while referenced by active suites
   - name: kanban-honest-done
     category: retired
     reason: Legacy fork kanban completion gate
-  - name: kanban-worker-nice
-    category: retired
-    reason: Legacy local worker renice helper (referenced by live-checkout-guard and coach tests)
-  - name: open-asks
-    category: redundant
-    reason: Superseded by session-panel Aurora asks view
-  - name: worktree-owner
-    category: retired
-    reason: Legacy worktree ownership tracker (invoked by mac-worktree-gc)

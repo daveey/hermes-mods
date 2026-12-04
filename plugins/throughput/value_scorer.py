@@ -179,7 +179,7 @@ def aurora_config(root: Optional[Path]) -> Optional[tuple[str, str]]:
     """Return ``(cp_url, token)`` when Aurora Control Plane is enabled for this Hermes root."""
     return _AURORA_CP["config"](
         root,
-        enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_THROUGHPUT"),
+        enable_keys=("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN", "HERMES_AURORA_THROUGHPUT"),
         opt_out_env="HERMES_AURORA_VALUE",
     )
 
@@ -511,8 +511,17 @@ class ValueScorer:
     def _fetch_card_detail(
         self, tid: str, stamp: tuple[Any, ...]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        import urllib.error
+
         try:
             det = self._aurora_get(f"/v1/cards/{tid}") or {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._card_detail_cache[tid] = (stamp, [], [])
+                self._card_detail_cache.move_to_end(tid)
+                while len(self._card_detail_cache) > MAX_CARD_DETAIL_CACHE:
+                    self._card_detail_cache.popitem(last=False)
+            return [], []
         except Exception:
             return [], []
         runs = list(det.get("runs") or [])
@@ -1929,6 +1938,8 @@ def _loop(stop: threading.Event, root: Path) -> None:
                 host = host[len("hermes-"):]
             return host or "local"
 
+        _known_cache: list[Any] = [0.0, None]
+
         def _known() -> Optional[set[str]]:
             try:
                 from hermes_cli import kanban_worker_node
@@ -1938,6 +1949,9 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     return names
             except Exception:
                 pass
+            now_m = time.monotonic()
+            if _known_cache[1] is not None and (now_m - _known_cache[0]) < 60.0:
+                return set(_known_cache[1])
             try:
                 cfg = _AURORA_CP["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *_AURORA_CP["DEFAULT_ENABLE_KEYS"]))
                 if cfg is not None:
@@ -1946,6 +1960,8 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     if isinstance(workers, list):
                         names = {str(r["worker_id"]) for r in workers if isinstance(r, dict) and r.get("worker_id")}
                         if names:
+                            _known_cache[0] = now_m
+                            _known_cache[1] = frozenset(names)
                             return names
             except Exception:
                 pass

@@ -22,15 +22,25 @@ truthy, ``opt_out_env`` (if provided) is not falsy, and a bearer token is presen
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import sys
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+_ETAG_PATHS = frozenset({"/v1/cards", "/v1/workers"})
+_ETAG_CACHE_MAX = 128
+_ETAG_LOCK = threading.Lock()
+_ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
 
 
 def is_real_urlopen(fn: Any) -> bool:
@@ -246,18 +256,45 @@ def request_json(
         qs = urlencode({k: v for k, v in params.items() if v is not None})
         if qs:
             url = f"{url}?{qs}"
+    method_up = method.upper()
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    use_etag = method_up == "GET" and path in _ETAG_PATHS
+    etag_key: Optional[tuple[str, str]] = None
+    cached_data: Optional[dict[str, Any]] = None
+    if use_etag:
+        tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        etag_key = (url, tok_hash)
+        with _ETAG_LOCK:
+            entry = _ETAG_CACHE.get(etag_key)
+            if entry is not None:
+                _ETAG_CACHE.move_to_end(etag_key)
+                headers["If-None-Match"] = entry[0]
+                cached_data = entry[1]
     payload_bytes = None
     if body is not None:
         payload_bytes = json.dumps(dict(body)).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=payload_bytes, headers=headers, method=method.upper())
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        if not raw.strip():
-            return {}
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
+    req = Request(url, data=payload_bytes, headers=headers, method=method_up)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            if use_etag and etag_key is not None and isinstance(data, dict):
+                resp_headers = getattr(resp, "headers", None)
+                etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
+                if etag:
+                    with _ETAG_LOCK:
+                        _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(data))
+                        _ETAG_CACHE.move_to_end(etag_key)
+                        while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
+                            _ETAG_CACHE.popitem(last=False)
+            return data if isinstance(data, dict) else {}
+    except HTTPError as exc:
+        if exc.code == 304 and cached_data is not None:
+            return copy.deepcopy(cached_data)
+        raise
 
 
 def get(
@@ -268,19 +305,7 @@ def get(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Perform an authenticated JSON ``GET`` against the Aurora Control Plane."""
-    if is_real_urlopen(urlopen):
-        refusal = live_cp_refusal_message(base_url)
-        if refusal:
-            raise RuntimeError(refusal)
-    url = base_url.rstrip("/") + path
-    if params:
-        qs = urlencode({k: v for k, v in params.items() if v is not None})
-        if qs:
-            url = f"{url}?{qs}"
-    req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) else {}
+    return request_json(base_url, token, "GET", path, params=params, timeout=timeout)
 
 
 def parse_ts(value: Any) -> Optional[float]:
@@ -486,8 +511,19 @@ def lanes_view(
         admitted_today = _lane_used_today(meta) or 0
         capped = _lane_is_capped(meta)
         cap_resets_at = meta.get("cap_resets_at")
+        raw_max_workers = meta.get("max_concurrent_runs")
+        max_workers = int(raw_max_workers) if raw_max_workers is not None else None
+        max_conc_set_by = meta.get("max_concurrent_runs_set_by")
+        max_conc_reason = meta.get("max_concurrent_runs_reason")
+        max_conc_expires_at = meta.get("max_concurrent_runs_expires_at")
+        concurrency_capped_meta = bool(meta.get("concurrency_capped"))
         l_status = dict.fromkeys(_LANE_STATUS_KEYS, 0)
         counts = {"running": 0, "ready": 0, "blocked": 0, "held": 0, "not_ready": 0}
+
+        running_cards_in_lane = sum(1 for c in cards if str(c.get("status") or "") == "running")
+        concurrency_capped = concurrency_capped_meta or (
+            max_workers is not None and running_cards_in_lane >= max_workers
+        )
 
         for card in cards:
             st = str(card.get("status") or "todo")
@@ -518,7 +554,7 @@ def lanes_view(
             elif st == "ready":
                 if int(card.get("unmet_dependencies") or 0) > 0:
                     bucket, kind = "dep", "not_ready"
-                elif paused or capped or (req_approval and not card.get("human_approved", True)):
+                elif paused or capped or concurrency_capped or (req_approval and not card.get("human_approved", True)):
                     bucket, kind = "gate", "held"
                 else:
                     bucket, kind = "worker", "ready"
@@ -538,9 +574,30 @@ def lanes_view(
         not_ready_n = counts["not_ready"]
         if running_n == 0 and ready_n == 0:
             idle_lanes.append(name)
+        lane_holds: list[dict[str, Any]] = []
+        if concurrency_capped and max_workers is not None:
+            by_suffix = f" ({max_conc_set_by})" if max_conc_set_by else ""
+            lane_holds.append({
+                "id": "lane_max_workers",
+                "group": "lane_dial",
+                "name": f"max {max_workers}w{by_suffix}",
+                "count": held_n,
+                "cap": max_workers,
+                "set_by": max_conc_set_by,
+                "reason": max_conc_reason,
+                "expires_at": max_conc_expires_at,
+            })
         if held_n > 0:
-            gate_kind = "lane_paused" if paused else ("lane_gate" if req_approval else ("lane_cap" if capped else "lane_gate"))
-            gates_out.append({
+            gate_kind = (
+                "lane_paused"
+                if paused
+                else (
+                    "lane_gate"
+                    if req_approval
+                    else ("lane_cap" if capped else ("lane_max_workers" if concurrency_capped else "lane_gate"))
+                )
+            )
+            gate_entry: dict[str, Any] = {
                 "lane": name,
                 "kind": gate_kind,
                 "count": held_n,
@@ -549,17 +606,32 @@ def lanes_view(
                 "admitted_today": admitted_today,
                 "admit_per_day": cap_day,
                 "cap_resets_at": cap_resets_at,
-            })
+            }
+            if gate_kind == "lane_max_workers":
+                gate_entry["max_workers"] = max_workers
+                gate_entry["set_by"] = max_conc_set_by
+                gate_entry["reason"] = max_conc_reason
+                gate_entry["expires_at"] = max_conc_expires_at
+            gates_out.append(gate_entry)
         fair_cap = max(1, round(fleet_cap * (share_pct / 100.0))) if fleet_cap and share_pct else fleet_cap
+        strip_cap = max_workers if max_workers is not None else fair_cap
+        strip_cap_kind = "max" if max_workers is not None else "fair share"
         lanes_out[name] = {
             "name": name,
             "share": share_pct,
             "paused": paused,
             "capped": capped,
-            "gated": paused or capped or req_approval,
+            "concurrency_capped": concurrency_capped,
+            "gated": paused or capped or concurrency_capped or req_approval,
             "admitted_today": admitted_today,
             "admit_per_day": cap_day,
             "cap_resets_at": cap_resets_at,
+            "max_workers": max_workers,
+            "limits": {"max_workers": max_workers},
+            "holds": lane_holds,
+            "max_concurrent_runs_set_by": max_conc_set_by,
+            "max_concurrent_runs_reason": max_conc_reason,
+            "max_concurrent_runs_expires_at": max_conc_expires_at,
             "daily_token_cap": meta.get("daily_token_cap"),
             "require_human_approval": req_approval,
             "running": running_n,
@@ -573,11 +645,11 @@ def lanes_view(
             "gates": [g for g in gates_out if g["lane"] == name],
             "strip": {
                 "run": running_n,
-                "cap": fair_cap,
-                "in_share": min(running_n, fair_cap),
-                "over": max(0, running_n - fair_cap),
+                "cap": strip_cap,
+                "in_share": min(running_n, strip_cap),
+                "over": max(0, running_n - strip_cap),
                 "wait": {k: v for k, v in l_status.items() if k not in ("you", "run") and v},
-                "cap_kind": "fair share",
+                "cap_kind": strip_cap_kind,
                 "fleet_running": fleet_running,
                 "idle_lanes": [n for n in idle_lanes if n != name],
             },
@@ -671,6 +743,7 @@ def lanes_held(
         if (
             meta.get("paused")
             or _lane_is_capped(meta)
+            or bool(meta.get("concurrency_capped"))
             or (meta.get("require_human_approval") and not c.get("human_approved", True))
         ):
             created_ts = parse_ts(c.get("created_at"))
@@ -681,6 +754,30 @@ def lanes_held(
                 "created_at": int(created_ts) if created_ts is not None else None,
             })
     return {"cards": held_rows, "source": "aurora"}
+
+
+_ENV_FILE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def read_env_file_cached(path: Path) -> dict[str, str]:
+    """Return a cached mtime-keyed parse of *path* via ``read_env_file``."""
+    p = Path(path)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(key, None)
+        return {}
+    with _ENV_FILE_LOCK:
+        hit = _ENV_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns:
+            return dict(hit[1])
+    parsed = read_env_file(p)
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return dict(parsed)
 
 
 def update_lane(
@@ -705,6 +802,13 @@ def update_lane(
             payload["clear_daily_card_cap"] = True
         else:
             payload["daily_card_cap"] = int(body["admit_per_day"])
+    if "max_workers" in body:
+        if body["max_workers"] is None:
+            payload["clear_max_concurrent_runs"] = True
+        else:
+            payload["max_concurrent_runs"] = int(body["max_workers"])
+    if "reason" in body and body["reason"]:
+        payload["reason"] = str(body["reason"])
     if payload:
         payload.setdefault("actor", "lanes-plugin")
         try:

@@ -125,7 +125,11 @@ def resolve(home=None, *, _with_command=False):
         raise BindingError('invalid managed commit')
     records = {}
     sources = {}
-    for relative in ('hermes_cli/_launch_template.py', 'hermes_cli/_early_recovery.py', 'hermes_cli/_launchers.py'):
+    has_template_file = (root / 'hermes_cli/_launch_template.py').is_file()
+    required_files = ('hermes_cli/_early_recovery.py', 'hermes_cli/_launchers.py')
+    if has_template_file:
+        required_files = ('hermes_cli/_launch_template.py', *required_files)
+    for relative in required_files:
         source = git(root, 'show', commit + ':' + relative)
         if read(root / relative) != source:
             raise BindingError('managed publication source differs from Git')
@@ -135,9 +139,17 @@ def resolve(home=None, *, _with_command=False):
     command = parse_shell(launcher)
     if len(command) != 4 or command[1:3] != ['-I', '-c'] or not Path(command[0]).is_absolute():
         raise BindingError('unexpected managed interpreter flags')
-    expected = render(sources['hermes_cli/_launch_template.py'], sources['hermes_cli/_early_recovery.py'], root)
-    if command[3] != expected:
-        raise BindingError('managed launcher differs from complete committed template')
+    if has_template_file:
+        expected = render(sources['hermes_cli/_launch_template.py'], sources['hermes_cli/_early_recovery.py'], root)
+        if command[3] != expected:
+            raise BindingError('managed launcher differs from complete committed template')
+    else:
+        # Newer hermes-agent inlined _launch_template into _launchers.py; verify committed _launchers.py
+        # defines _hermes_closure_repair and the launcher binds this exact core root.
+        if (b'def _hermes_closure_repair' not in sources['hermes_cli/_launchers.py']
+                or f'sys.path.insert(0, {str(root)!r})' not in command[3]
+                or 'def _hermes_closure_repair' not in command[3]):
+            raise BindingError('managed launcher differs from committed inlined template')
     python = Path(command[0])
     if not python.is_file() or not os.access(python, os.X_OK):
         raise BindingError('managed interpreter unavailable')

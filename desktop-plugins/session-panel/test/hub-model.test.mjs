@@ -58,14 +58,7 @@ test('linked shepherd: actual reader and reducer paint the original bound Releas
 test('mounted panel owns progress during cold, failed and recovered delivery without mounting retired strip or companion', async () => {
   m.resetFeedForTests()
   const route = { ...current }
-  const tasks = await import('../../session-tasks/plugin.js')
-  const taskContribs = []
-  const dispose = tasks.default.register({ register: c => taskContribs.push(c) })
-  assert.equal(taskContribs.length, 0, 'session-tasks registers zero composer panels')
   window.__sessionPanel = { ownsProgress: m.ownsProgress, covers: m.covers }
-  window.hermesDesktop = { api: async ({ path }) => path.startsWith('/api/sessions/') ? { id: route.session, parent_session_id: null } : [] }
-  await tasks.refresh()
-  delete window.hermesDesktop
   assert.equal(m.ownsProgress(route), false, 'registration alone is not a mounted panel')
   await paint(React.createElement(m.Panel))
   try {
@@ -91,7 +84,7 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
     await paint(React.createElement(m.Panel))
     assert.equal(m.ownsProgress(route), true)
     assert.equal(m.covers(route), true, 'normal model coverage recovers independently')
-  } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel; dispose() }
+  } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel }
   assert.equal(m.ownsProgress(route), false, 'unmount releases ownership')
 })
 const publicCases = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('./hub-model-fixtures.py', import.meta.url))], { encoding: 'utf8' }))
@@ -164,15 +157,6 @@ test('aged parked board data keeps its status and age in the panel and task chip
   assert.equal(row.evidence_state, 'unknown')
   // e44ba1cb: a delivery wait keeps its wait_kind up to HISTORICAL_DELIVERY_S (360 s); this data is 2m old
   assert.equal(row.wait_kind, 'ci')
-  const tasks = await import('../../session-tasks/plugin.js')
-  window.__sessionPanel = { clockRow: m.clockRow }
-  const [chip] = tasks.withModelDisplay([{ kind: 'kanban', id: row.id, gateway: row.gateway,
-    profile: row.profile, board: row.board, state: 'scheduled', observations: [], title: 'Card' }], model, now)
-  assert.equal(chip.display.detail, m.clockRow(row, now).detail)
-  await paint(React.createElement(tasks.Chip, { chip, now: now * 1000 }))
-  assert.match(document.querySelector('[data-session-task]').title, /panel data 2m old/)
-  assert.doesNotMatch(document.querySelector('[data-session-task]').title, /status unknown/)
-  delete window.__sessionPanel
 })
 
 const cases = { ...publicCases, ...privateCases }
@@ -267,14 +251,6 @@ for (const age of [599, 600, 601, 6 * 86400]) {
   }
   assert.equal(model.header.status.presentation.stripe, 'waiting', 'stored canonical status remains truthful; backend attention wins')
   assert.equal(document.querySelectorAll('[data-choice-id]').length, 0)
-  const tasks = await import('../../session-tasks/plugin.js')
-  window.__sessionPanel = { clockRow: m.clockRow }
-  const [chip] = tasks.withModelDisplay([{ kind: 'kanban', id: row.id, gateway: row.gateway, profile: row.profile,
-    board: row.board, state: 'triage', observations: [], title: 'Owned triage' }], model, now)
-  assert.equal(chip.look, red ? 'triage' : 'agent-wait')
-  await paint(React.createElement(tasks.Chip, { chip, now: now * 1000 }))
-  assert.doesNotMatch(document.body.textContent, /Needs you|Needs your decision/)
-  delete window.__sessionPanel
  })
 }
 for (const age of [600, 601, 6 * 86400]) {
@@ -527,11 +503,9 @@ for (const state of ['dismissed', 'answered', 'withdrawn', 'open']) {
   }
  })
 }
-const tasksEta = await import('../../session-tasks/plugin.js')
-test('ETA formatter matches both standalone plugins', () => {
+test('ETA formatter formats wait durations', () => {
  for (const [seconds, text] of [[30, '30s'], [720, '12m'], [12240, '3.4h'], [50400, '14h'], [172800, '2d'], [129600, '1.5d']]) {
   assert.equal(m.formatWaitDuration(seconds), text)
-  assert.equal(tasksEta.formatWaitDuration(seconds), text)
  }
 })
 for (const kind of ['ci', 'deploy', 'clock']) for (const state of ['normal', 'over', 'unknown']) {
@@ -559,29 +533,10 @@ for (const kind of ['ci', 'deploy', 'clock']) for (const state of ['normal', 'ov
   assert.equal(actions[0][1].target.id, row.id)
   await paint(m.renderModel(model, { now: now + 60 }))
   if (state === 'normal') assert.equal(document.querySelector('[data-eta-left]').textContent, '12m')
-  // An unread watch (core external_unknown: missed poll, job unread) keeps the producer's colour on the chip.
-  for (const wait_state of ['external_unknown', 'external_running']) {
-   const wait = {...row.wait_eta, wait_kind:kind, wait_state, waiting_on: kind === 'clock' ? 'the clock until 2026-11-24 14:30 UTC' : `${kind} example`}
-   const [unread] = tasksEta.sessionTaskChips([{id:row.id, status:'scheduled', wait}])
-   assert.equal(unread.look, kind === 'deploy' ? 'deploy' : 'delivery', wait_state)
-   assert.equal(tasksEta.chipColor(unread.look), kind === 'deploy' ? '#a371f7' : '#38bdf8', wait_state)
-  }
-  const wait = {...row.wait_eta, wait_kind:kind, wait_state:'external_running', waiting_on: kind === 'clock' ? 'the clock until 2026-11-24 14:30 UTC' : `${kind} example`}
-  const [chip] = tasksEta.sessionTaskChips([{id:row.id, status:'scheduled', wait}])
-  assert.equal(chip.look, kind === 'deploy' ? 'deploy' : 'delivery')
-  assert.equal(tasksEta.chipColor(chip.look), kind === 'deploy' ? '#a371f7' : '#38bdf8')
-  assert.deepEqual(tasksEta.waitReadout(chip.waitEta, now), m.waitReadout({...row.wait_eta,wait_kind:kind}, now))
-  await paint(React.createElement(tasksEta.Chip, { chip, now: now * 1000 }))
-  assert.ok(document.querySelector('[data-chip-pip]') === null)
-  assert.equal(document.querySelector('[data-wait-eta]').dataset.waitEta, kind)
-  assert.equal(document.querySelector('[data-eta-left]').style.color, etaColor)
-  await paint(React.createElement(tasksEta.CardRow, {chip, now: now * 1000}))
-  assert.equal(document.querySelector('[data-wait-eta]').dataset.waitEta, kind)
-  assert.equal(document.querySelector('[data-eta-left]').style.color, etaColor)
  })
 }
-test('an unread hub-deploy watch (external_unknown) paints purple on the panel row, header, chip and card row', async () => {
-  const { model, now, wait } = cases.eta_deploy_unread
+test('an unread hub-deploy watch (external_unknown) paints purple on the panel row and header', async () => {
+  const { model, now } = cases.eta_deploy_unread
   const row = model.sections.waiting[0]
   assert.equal(row.wait_kind, 'deploy')
   assert.equal(model.header.wait_kind, 'deploy')
@@ -591,41 +546,13 @@ test('an unread hub-deploy watch (external_unknown) paints purple on the panel r
   assert.equal(window.getComputedStyle(pip).borderTopColor, 'rgb(163, 113, 247)')
   assert.equal(document.querySelector('[data-model-pip="waiting"] [data-card-colour]').dataset.cardColour, 'violet')
   assert.ok(document.querySelector('[data-line-row]').title.includes('waiting on hub deploy'))
-  const [chip] = tasksEta.sessionTaskChips([{ id: row.id, status: 'scheduled', board: 'default', title: 'deploy wait', wait }])
-  assert.equal(chip.look, 'deploy')
-  assert.equal(chip.waitingOn, wait.waiting_on, 'the chip keeps the named prerequisite')
-  await paint(React.createElement(tasksEta.CardRow, { chip, now: now * 1000 }))
-  const card = document.querySelector('[data-session-task="kanban-row"]')
-  assert.equal(card.dataset.waitLook, 'deploy')
-  assert.equal(card.firstChild.style.color, 'rgb(163, 113, 247)')
-  assert.ok(card.textContent.includes(wait.waiting_on))
-  // Controls: a down watch keeps the status colour; a CI park with an unread watch stays light blue.
-  const [down] = tasksEta.sessionTaskChips([{ id: 't_down', status: 'scheduled', wait: { ...wait, wait_state: 'external_down' } }])
-  assert.notEqual(down.look, 'deploy')
-  const [ci] = tasksEta.sessionTaskChips([{ id: 't_ci', status: 'scheduled', wait: { ...wait, wait_kind: 'ci', waiting_on: 'ci run 1' } }])
-  assert.equal(ci.look, 'delivery')
-  assert.equal(tasksEta.chipColor(ci.look), '#38bdf8')
 })
-test('ordinary waits and stale/blocked chip controls keep pips', async () => {
+test('ordinary waits without wait_kind keep pips and omit ETA', async () => {
  const model = structuredClone(cases.eta_ci_normal.model)
  delete model.sections.waiting[0].wait_kind
  await paint(m.renderModel(model))
  assert.ok(document.querySelector('[data-row-pip]'))
  assert.ok(document.querySelector('[data-wait-eta]') === null)
- for (const status of ['blocked','running']) {
-  const [chip] = tasksEta.sessionTaskChips([{id:'t_control',status,wait:{wait_state:'external_running',waiting_on:'ci example',waited_since:1,expected_s:50}}])
-  await paint(React.createElement(tasksEta.Chip,{chip,now:100000}))
-  assert.ok(document.querySelector('[data-chip-pip]'))
-  assert.ok(document.querySelector('[data-wait-eta]') === null)
- }
- const [stale] = tasksEta.sessionTaskChips([{id:'t_stale',status:'scheduled',stale:true,wait:{wait_state:'external_running',waiting_on:'the clock until tomorrow',waited_since:1,expected_s:50}}])
- // A stale scheduled card keeps its last-known delivery colour (the panel row's `last_wait_kind`), never its ETA.
- assert.equal(stale.look,'delivery')
- assert.equal(stale.waitEta,null)
- assert.equal(stale.waitingOn,'')
- const [staleBlocked] = tasksEta.sessionTaskChips([{id:'t_stale_b',status:'blocked',stale:true,wait:{wait_state:'external_running',waiting_on:'ci example',waited_since:1,expected_s:50}}])
- assert.equal(staleBlocked.look,null, 'a blocked card keeps its own status colour')
- for (const wait_state of ['human','stalled']) assert.notEqual(tasksEta.waitLook({wait_state,wait_kind:'clock',waiting_on:'the clock until tomorrow'}),'delivery')
 })
 const producerCases = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('./status-producer-fixtures.py', import.meta.url))], { encoding: 'utf8' }))
 test('real core status producer available for composed acceptance', { skip: !process.env.HERMES_CORE_SOURCE }, () => {
@@ -1305,23 +1232,29 @@ test('Open card resolves the supplied owner target rather than the focused conne
  // The ask row's own card (a dependency opens from the right-click menu instead).
  row.actions = [{ kind: 'open_card', label: 'Open original', target: { gateway: 'owner-gateway', profile: 'work', board: 'board-a', id: row.id } }]
  const opened = []
- window.__sessionTasks = {
-  connectionForHubGateway: gateway => gateway === 'owner-gateway' ? 'owner-connection' : null,
-  openTaskChip: chip => opened.push(chip)
+ host.state.gateways = atom(() => [{ id: 'owner-connection', kind: 'remote', gateway: 'owner-gateway' }])
+ window.__hermesKanbanOpenTask = Object.assign(
+  (id, board, connectionId, profile) => { opened.push({ id, board, connectionId, profile }); return true },
+  { supportsQualifiedOwners: true }
+ )
+ try {
+  m.ingestBundle(current.connectionId, current.profile, { session: current.session, model })
+  await paint(J.jsx(m.Panel, {}))
+  const button = [...document.querySelectorAll('button')].find(b => b.textContent === 'Open original')
+  if (button) await React.act(async () => button.click())
+  else {
+   // A cold, unvouched ask is historical, not an actionable ask. Safe owner
+   // navigation remains on its line-row square (the normal non-ask control).
+   const pip = document.querySelector('[data-row-pip]')
+   assert.ok(pip)
+   await React.act(async () => pip.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true })))
+  }
+  assert.deepEqual(opened, [{ id: row.id, board: 'board-a', connectionId: 'owner-connection', profile: 'work' }])
+ } finally {
+  await paint(null)
+  delete host.state.gateways
+  delete window.__hermesKanbanOpenTask
  }
- m.ingestBundle(current.connectionId, current.profile, { session: current.session, model })
- await paint(J.jsx(m.Panel, {}))
- const button = [...document.querySelectorAll('button')].find(b => b.textContent === 'Open original')
- if (button) await React.act(async () => button.click())
- else {
-  // A cold, unvouched ask is historical, not an actionable ask. Safe owner
-  // navigation remains on its line-row square (the normal non-ask control).
-  const pip = document.querySelector('[data-row-pip]')
-  assert.ok(pip)
-  await React.act(async () => pip.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true })))
- }
- assert.deepEqual(opened, [{ id: row.id, kind: 'kanban', gatewayId: 'owner-gateway', profile: 'work', board: 'board-a', connectionId: 'owner-connection' }])
- await paint(null)
 })
 test('unmirrored card choices fail closed: no composer draft and no decision POST', async () => {
  const model = structuredClone(publicCases.own_letters.model)
@@ -1702,8 +1635,7 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
  const calls = []
  const before = {...current}
  globalThis.hubHarness.menus = true
- host.state.gateways = atom(() => [{id: 'owner-connection', kind: 'remote'}])
- window.__sessionTasks = {connectionForHubGateway: g => g === 'owner' ? 'owner-connection' : null}
+ host.state.gateways = atom(() => [{id: 'owner-connection', kind: 'remote', gateway: 'owner'}])
  host.requestProfile = async (...args) => {
   calls.push(args)
   return args[1] === 'session.resume' ? {stored_session_id: 'owner-chat', session_id: 'owner-runtime'} :
@@ -1727,7 +1659,7 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
   assert.equal(document.querySelector('[data-process-view]'), null, 'returning does not reopen a retired view')
  } finally {
   await paint(null); current = before; m.resetFeedForTests()
-  delete host.state.gateways; delete host.requestProfile; delete window.__sessionTasks
+  delete host.state.gateways; delete host.requestProfile
   globalThis.hubHarness.menus = false
  }
 })
@@ -1735,13 +1667,13 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
 test('Open session routes to the card owner gateway via host.openSession', async () => {
  const calls = []
  host.openSession = async (id, opts) => { calls.push([id, opts]) }
- window.__sessionTasks = { connectionForHubGateway: g => g === 'hub' ? 'conn-hub' : null }
+ host.state.gateways = atom(() => [{ id: 'conn-hub', kind: 'remote', gateway: 'hub' }])
  try {
   assert.equal(await m.openSessionAction({ kind: 'open_session', target: { session: 's1', gateway: 'hub', profile: 'default' } }, current), true)
   assert.deepEqual(calls, [['s1', { route: { connectionId: 'conn-hub', mode: 'remote', profile: 'default', targetProfile: 'default' } }]])
   assert.equal(await m.openSessionAction({ kind: 'open_session', target: { session: 's2', gateway: 'gone' } }, current), false)
   assert.equal(calls.length, 1, 'an unconnected gateway opens nothing')
- } finally { delete host.openSession; delete window.__sessionTasks }
+ } finally { delete host.openSession; delete host.state.gateways }
 })
 test('a running card whose snapshot goes stale keeps a blue box and square, not amber, then recovers', async () => {
  const base = Object.values(cases).find(c => c.model?.sections?.running?.some(r => r.kind === 'card' && !r.non_running_reason))

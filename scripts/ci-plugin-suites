@@ -50,39 +50,27 @@ DEFAULT_SUITE_WEIGHT = 10
 # Measured core-seconds (3.11, 3.14) on ubuntu-latest for LPT shard balancing; unlisted suites default to 10s.
 SUITE_WEIGHTS: dict[str, tuple[int, int]] = {
     "plugins/account-usage": (5, 130),
-    "plugins/ask-gate": (60, 89),
-    "plugins/chat-closeout": (43, 278),
     "plugins/chrome-recycle-guard": (19, 18),
-    "plugins/coach/1": (416, 842),
-    "plugins/coach/2": (582, 996),
     "plugins/compute-rentals": (15, 12),
     "plugins/core-update": (10, 15),
     "plugins/cpu-budget": (12, 10),
-    "plugins/fast-rate-limit-fallback": (1, 94),
     "plugins/hub-status": (24, 23),
-    "plugins/hub-sync": (24, 16),
     "plugins/inbox": (52, 192),
     "plugins/kanban-honest-done": (32, 28),
-    "plugins/lanes": (37, 327),
-    "plugins/latency": (63, 43),
     "plugins/live-checkout-guard": (335, 296),
-    "plugins/mac-heavy-guard": (110, 87),
     "plugins/pool-llm": (61, 62),
     "plugins/project-work": (12, 17),
     "plugins/push-guard": (11, 11),
     "plugins/runners": (273, 275),
     "plugins/session-mentions": (49, 58),
-    "plugins/session-outcome": (7, 30),
     "plugins/session-panel": (117, 1320),
     "plugins/session-repair": (7, 460),
     "plugins/ship-only-guard": (54, 88),
     "plugins/tailnet": (32, 41),
     "plugins/throughput": (100, 310),
     "plugins/user-terminal": (155, 191),
-    "plugins/worktree-owner": (23, 19),
     "repo-guards": (49, 36),
     "skills/apple/invisible-chrome-agent": (103, 95),
-    "skills/productivity/hermes-coach": (19, 18),
     "tests": (149, 114),
 }
 
@@ -113,12 +101,7 @@ def shard_suites(suites: list[str], shard_index: int, shard_count: int,
         raise ValueError(f"invalid shard {shard_index}/{shard_count}")
     if shard_count == 1:
         return list(suites)
-    expanded: list[str] = []
-    for s in suites:
-        if s == "plugins/coach":
-            expanded.extend(("plugins/coach/1", "plugins/coach/2"))
-        else:
-            expanded.append(s)
+    expanded = list(suites)
     bins: list[tuple[int, int, set[str]]] = [(0, idx, set()) for idx in range(shard_count)]
     heapq.heapify(bins)
     for s in sorted(expanded, key=lambda name: (-suite_weight(name, python_ver), name)):

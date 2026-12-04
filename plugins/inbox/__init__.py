@@ -259,7 +259,18 @@ def _pre_llm_call(session_id=None, **context):
     return routed
 
 
-# ── CLI ─────────────────────────────────────────────────────────────────────
+def _aurora_asks_module():
+    aa_path = Path(__file__).resolve().parents[1] / "session-panel" / "aurora_asks.py"
+    spec = importlib.util.spec_from_file_location("_hermes_inbox_cli_aurora_asks", aa_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("aurora_asks helper unavailable")
+    aa = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = aa
+    try:
+        spec.loader.exec_module(aa)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return aa
 def _setup_cli(parser) -> None:
     sub = parser.add_subparsers(dest="inbox_cmd")
     p = sub.add_parser("post", help="post a proposal")
@@ -305,6 +316,23 @@ def _setup_cli(parser) -> None:
     x.add_argument("session_id")
     x.add_argument("action")
     x.add_argument("--input", help="value for an action with an input ('-' reads stdin)")
+    d = sub.add_parser("decide", help="submit a human ask decision to Aurora Control Plane")
+    d.add_argument("--session", default="", help="owning session id (defaults to card:<card_id> or inbox)")
+    d.add_argument("--ask-id", dest="ask_id", default=None, help="Aurora ask id")
+    d.add_argument("--card-id", dest="card_id", default=None, help="Kanban card id")
+    d.add_argument("--choice-id", dest="choice_id", default="answer", help="choice id (default: answer)")
+    d.add_argument("--choice-action", dest="choice_action", default=None, help="choice action (approve/release/answer/revise/decline/archive/defer)")
+    d.add_argument("--answer", default="", help="answer or guidance text ('-' reads stdin)")
+    d.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="optional idempotency key")
+    ca = sub.add_parser("card-action", help="run a direct human card hold action (release/retry/archive/undefer)")
+    ca.add_argument("--card-id", dest="card_id", required=True, help="Kanban card id")
+    ca.add_argument("--action", required=True, choices=("release", "retry", "archive", "undefer"), help="card action")
+    ca.add_argument("--session", default=None, help="optional session id")
+    ca.add_argument("--note", default=None, help="optional operator note")
+    dd = sub.add_parser("discuss-dispatch", help="queue a Desktop-dispatched prompt/riff action from an inline discussion")
+    dd.add_argument("--target-key", dest="target_key", required=True, help="discussion target key")
+    dd.add_argument("--action", required=True, help="card action id or __riff__")
+    dd.add_argument("--input", default=None, help="optional input text ('-' reads stdin)")
 
 
 def _run_cli(args) -> int:
@@ -410,7 +438,76 @@ def _run_cli(args) -> int:
         inbox.unarchive_key(args.key)
         print(f"released key {args.key!r}")
         return 0
-    print("usage: hermes inbox {post,list,archive,junk,act,outcome,types,unmute,unarchive-key}")
+    if cmd == "decide":
+        import uuid as _uuid
+        try:
+            aa = _aurora_asks_module()
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        ask_id = getattr(args, "ask_id", None)
+        card_id = getattr(args, "card_id", None)
+        if not ask_id and not card_id:
+            print("error: decide requires --ask-id or --card-id", file=sys.stderr)
+            return 2
+        answer = sys.stdin.read() if args.answer == "-" else (args.answer or "")
+        session = str(args.session or (f"card:{card_id}" if card_id else "inbox")).strip()
+        idem = args.idempotency_key or str(_uuid.uuid4())
+        try:
+            res = aa.decide(
+                session_id=session,
+                ask_id=ask_id,
+                card_id=card_id,
+                choice_id=args.choice_id,
+                choice_action=args.choice_action,
+                answer_text=answer,
+                idempotency_key=idem,
+                actor="human:inbox-discuss",
+                home=inbox.home,
+            )
+            try:
+                inbox.touch_sidecar("decide")
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, "ask_id": ask_id, "card_id": card_id, "choice_id": args.choice_id, "result": res}))
+        return 0
+    if cmd == "card-action":
+        try:
+            aa = _aurora_asks_module()
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        try:
+            res = aa.card_action(
+                card_id=args.card_id,
+                action=args.action,
+                session_id=args.session,
+                note=args.note,
+                actor="human:inbox-discuss",
+                home=inbox.home,
+            )
+            try:
+                inbox.touch_sidecar("card-action")
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, "card_id": args.card_id, "action": args.action, "result": res}))
+        return 0
+    if cmd == "discuss-dispatch":
+        val = sys.stdin.read() if args.input == "-" else args.input
+        try:
+            queued = inbox.queue_discussion_action(args.target_key, args.action, val)
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, "target_key": args.target_key, **queued}))
+        return 0
+    print("usage: hermes inbox {post,list,archive,junk,act,decide,card-action,discuss-dispatch,outcome,types,unmute,unarchive-key}")
     return 2
 
 

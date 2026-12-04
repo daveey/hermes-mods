@@ -1,6 +1,6 @@
 """Direct Aurora Control Plane ask read/resolve tests for session-panel.
 
-Proves that when HERMES_AURORA_PRIMARY=1 or plugins/user-steps is disabled/absent:
+Proves that when HERMES_AURORA_PRIMARY=1:
 - session-panel never imports plugins/user-steps;
 - panel_reconcile / reconcile_sources are zero-LLM no-ops;
 - active asks are read directly from Aurora CP (/v1/state/sessions/{id} and /v1/state);
@@ -270,14 +270,15 @@ def _make_reader(api, home: Path):
     return r
 
 
-def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fake_cp, tmp_path):
+def test_aurora_primary_never_imports_user_steps_and_reconcile_is_noop(fake_cp, tmp_path):
     api = _load('_sp_direct_api_1', 'dashboard/plugin_api.py')
     # Ensure no cached user-steps module exists before check.
     for key in [k for k in sys.modules if 'user_steps' in k or 'user-steps' in k]:
         sys.modules.pop(key, None)
 
     assert not hasattr(api.CoreReaders, '_user_step_api')
-    assert api.panel_reconcile(tmp_path, 'local-sess-1', ['local-sess-1']) == []
+    assert not hasattr(api, 'panel_reconcile')
+    assert not hasattr(api.CoreReaders, 'panel_reconcile')
 
     readers = _make_reader(api, tmp_path)
     assert readers._use_direct_aurora_asks() is True
@@ -287,33 +288,6 @@ def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fak
     assert readers.decision_store_stamp() is None
     assert not any('user_steps' in k or 'user-steps' in k for k in sys.modules)
     assert fake_cp.requests_log == []
-
-
-def test_user_steps_disabled_in_config_returns_none_without_aurora_primary(monkeypatch, tmp_path):
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    monkeypatch.delenv('HERMES_AURORA_CP_URL', raising=False)
-    monkeypatch.delenv('HERMES_CONTROL_PLANE_URL', raising=False)
-    monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
-    (tmp_path / 'config.yaml').write_text('plugins:\n  disabled:\n    - user-steps\n', encoding='utf-8')
-
-    aa = _load('_sp_direct_aa_cfg', 'aurora_asks.py')
-    assert aa.user_steps_disabled(home=tmp_path) is True
-
-    api = _load('_sp_direct_api_cfg', 'dashboard/plugin_api.py')
-    assert not hasattr(api.CoreReaders, '_user_step_api')
-    readers = _make_reader(api, tmp_path)
-    assert readers.user_step_requests('sess-x', ['sess-x']) == []
-    assert readers.reconcile_sources(['sess-x']) == set()
-
-
-def test_absent_user_steps_directory_on_disk_disables_import(monkeypatch, tmp_path):
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    aa = _load('_sp_direct_aa_absent', 'aurora_asks.py')
-    empty_plugins_root = tmp_path / 'plugins-without-user-steps'
-    empty_plugins_root.mkdir()
-    assert aa.user_steps_disabled(home=tmp_path, plugins_root=empty_plugins_root) is True
 
 
 def test_named_profile_inherits_parent_aurora_env_file(monkeypatch, tmp_path):
@@ -778,6 +752,17 @@ def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(fake_cp, 
     # 404 from /v1/cards/<id> must return None cleanly instead of raising HTTPError under HERMES_AURORA_PRIMARY=1.
     assert reader._card('t_nonexistent_404', 'default') is None
 
+    # High-comment cards are bounded to the newest MAX_CARD_COMMENTS entries so feed bundles stay compact.
+    fake_cp.cards['t_cp_chatty'] = {
+        'card': {'id': 't_cp_chatty', 'title': 'Chatty card', 'lane': 'babybear', 'status': 'ready'},
+        'runs': [],
+        'comments': [{'id': f'c_{i}', 'body': f'note {i}'} for i in range(50)],
+        'events': [],
+    }
+    res_chatty = reader._card('t_cp_chatty', 'default')
+    assert res_chatty is not None
+    assert [c['id'] for c in res_chatty['detail']['comments']] == [f'c_{i}' for i in range(40, 50)]
+
     kh = kh_mod.KeyedHints.__new__(kh_mod.KeyedHints)
     assert kh.sessions({}, 'default') == set()
 
@@ -929,6 +914,100 @@ def test_stale_row_human_request_never_clobbers_aurora_request_and_synthesizes_v
         post_arch = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
         assert post_arch['body']['choice_id'] is None
         assert post_arch['body']['choice_action'] == 'archive'
+
+
+def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, monkeypatch):
+    aa = _load('_sp_direct_aa_export_batch', 'aurora_asks.py')
+    env_path = tmp_path / 'aurora-cp.env'
+    env_path.write_text(
+        'export HERMES_AURORA_PRIMARY=1\n'
+        'export HERMES_CONTROL_PLANE_URL="http://127.0.0.1:18888/"\n'
+        'export HERMES_CONTROL_PLANE_TOKEN=\'tok-exp\'\n',
+        encoding='utf-8',
+    )
+    assert not hasattr(aa, 'user_steps_disabled')
+    parsed = aa._aurora_guard()['read_env_file_cached'](env_path)
+    assert parsed['HERMES_AURORA_PRIMARY'] == '1'
+    assert parsed['HERMES_CONTROL_PLANE_URL'] == 'http://127.0.0.1:18888/'
+    assert parsed['HERMES_CONTROL_PLANE_TOKEN'] == 'tok-exp'
+
+    client = aa.AuroraAsksClient(base_url='http://127.0.0.1:18888', api_token='tok-exp')
+    calls = []
+
+    def fake_request(method, path, *, query=None, body=None):
+        calls.append((method, path, query))
+        if path == '/v1/state':
+            assert query == {'include_archived': False, 'limit': 500}
+            return {
+                'sessions': [
+                    {'identity': {'id': 's1'}, 'asks': [], 'cards': []},
+                ],
+            }
+        if path == '/v1/asks':
+            assert query == {'limit': 500}
+            return {
+                'asks': [
+                    {
+                        'id': 'ask_201',
+                        'session_id': 's201',
+                        'question': 'Approve deploy?',
+                        'choices': [{'id': 'yes', 'label': 'Yes', 'effect': 'approve'}],
+                        'state': 'open',
+                    },
+                ],
+            }
+        raise AssertionError(f'unexpected N+1 call: {method} {path}')
+
+    monkeypatch.setattr(client, '_request', fake_request)
+    res = client.panel_requests_many({
+        's1': ['s1'],
+        's201': ['s201'],
+        's202': ['s202'],
+    })
+    assert res['s1'] == []
+    assert len(res['s201']) == 1 and res['s201'][0]['ask_id'] == 'ask_201'
+    assert res['s202'] == []
+    assert calls == [
+        ('GET', '/v1/state', {'include_archived': False, 'limit': 500}),
+        ('GET', '/v1/asks', {'limit': 500}),
+    ]
+
+
+def test_panel_requests_many_truncated_asks_falls_back(monkeypatch):
+    aa = _load('_sp_direct_aa_trunc_batch', 'aurora_asks.py')
+    client = aa.AuroraAsksClient(base_url='http://127.0.0.1:18888', api_token='tok-trunc')
+    fallback_calls = []
+
+    def fake_request(method, path, *, query=None, body=None):
+        if path == '/v1/state':
+            return {'sessions': []}
+        if path == '/v1/asks':
+            return {
+                'asks': [
+                    {
+                        'id': 'ask_hit_0' if i == 0 else f'other_{i}',
+                        'session_id': 's_trunc_parent' if i == 0 else f'other_s_{i}',
+                        'question': 'Q?',
+                        'choices': [],
+                        'state': 'open',
+                    }
+                    for i in range(500)
+                ],
+            }
+        raise AssertionError(f'unexpected call: {method} {path}')
+
+    def fake_panel_requests(sid, lineage_ids=None, **kw):
+        fallback_calls.append((sid, list(lineage_ids or ())))
+        return [
+            {'ask_id': 'ask_hit_0'},
+            {'ask_id': 'ask_missed_beyond_500'},
+        ]
+
+    monkeypatch.setattr(client, '_request', fake_request)
+    monkeypatch.setattr(client, 'panel_requests', fake_panel_requests)
+    res = client.panel_requests_many({'s_trunc': ['s_trunc', 's_trunc_parent']})
+    assert fallback_calls == [('s_trunc', ['s_trunc', 's_trunc_parent'])]
+    assert [r['ask_id'] for r in res['s_trunc']] == ['ask_hit_0', 'ask_missed_beyond_500']
 
 
 

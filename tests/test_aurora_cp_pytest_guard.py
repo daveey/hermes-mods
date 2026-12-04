@@ -186,7 +186,7 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
             finally:
                 aa._ENV_FILE_CACHE.clear()
 
-    def test_runners_throughput_and_latency_block_live_aurora_in_pytest(self):
+    def test_runners_and_throughput_block_live_aurora_in_pytest(self):
         pg_client = self._load_tracked("_test_runners_pg_client_guard", "runners/pg_client.py")
         tp_pkg = types.ModuleType("_test_tp_pkg")
         tp_pkg.__path__ = [str(PLUGINS / "throughput")]
@@ -196,13 +196,6 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
         self._load_tracked("_test_tp_pkg.overhead", "throughput/overhead.py")
         self._load_tracked("_test_tp_pkg.sampler", "throughput/sampler.py")
         tp_cards = self._load_tracked("_test_tp_pkg.cards", "throughput/cards.py")
-
-        lat_pkg = types.ModuleType("_test_lat_pkg")
-        lat_pkg.__path__ = [str(PLUGINS / "latency")]
-        self._added_modules.append("_test_lat_pkg")
-        sys.modules["_test_lat_pkg"] = lat_pkg
-        lat_store = self._load_tracked("_test_lat_pkg.store", "latency/store.py")
-        lat_collectors = self._load_tracked("_test_lat_pkg.collectors", "latency/collectors.py")
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(
             os.environ,
@@ -222,7 +215,6 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                 "HERMES_AURORA_KANBAN",
                 "HERMES_AURORA_STORES_FORCE",
                 "HERMES_AURORA_RUNNERS",
-                "HERMES_LATENCY_DATABASE_URL",
                 "HERMES_AURORA_DATABASE_URL",
                 "HERMES_HOME",
             ):
@@ -237,10 +229,6 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
             # throughput.store refuses live :8780
             with self.assertRaisesRegex(RuntimeError, "Refusing live Aurora Control Plane call"):
                 tp_store._cp_request("http://127.0.0.1:8780", "tok", "GET", "/v1/cards/throughput")
-
-            # latency.collectors._aurora_get refuses live :8780
-            with self.assertRaisesRegex(RuntimeError, "Refusing live Aurora Control Plane call"):
-                lat_collectors._aurora_get("http://127.0.0.1:8780", "tok", "/v1/cards")
 
             fake_home = tmp_path / "tp_home"
             fake_default = fake_home / ".hermes"
@@ -266,16 +254,6 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     cfg = tp_cards._aurora_cards_config(alias_home)
                     self.assertIsNotNone(cfg)
                     self.assertEqual(cfg[1], "")
-
-                    # latency.store.resolve_pg_dsn ignores protected ~/.hermes/aurora-cp.env (even with hermes_test DSN)
-                    self.assertIsNone(lat_store.resolve_pg_dsn(fake_default))
-                    self.assertIsNone(lat_store.resolve_pg_dsn(alias_home))
-                    os.environ["HERMES_AURORA_DATABASE_URL"] = "postgresql://127.0.0.1:5432/hermes_local"
-                    self.assertIsNone(lat_store.resolve_pg_dsn(tmp_path))
-                    os.environ["HERMES_LATENCY_DATABASE_URL"] = "postgresql://127.0.0.1:5432/hermes_test"
-                    self.assertEqual(
-                        lat_store.resolve_pg_dsn(tmp_path), "postgresql://127.0.0.1:5432/hermes_test"
-                    )
             finally:
                 tp_store._ENV_FILE_CACHE.clear()
 

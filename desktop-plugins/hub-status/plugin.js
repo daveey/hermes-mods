@@ -97,7 +97,7 @@ const CSS = `
 .hs-strip{display:inline-flex;gap:1px;align-items:center;height:9px}
 .hs-strip i{width:3px;height:9px;border-radius:1px;opacity:.85}
 .hs-dur{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:10.5px;font-variant-numeric:tabular-nums}
-.hs-pop{font-size:12px}
+.hs-pop{font-size:12px;-webkit-user-select:text;user-select:text}
 .hs-hd{display:flex;align-items:center;gap:8px;margin-bottom:8px}
 .hs-hd b{font-size:13px;font-weight:600}
 .hs-sub{color:var(--muted-foreground);font-size:11px}
@@ -882,6 +882,8 @@ function Popup({ store, cur, now }) {
 
   return jsxs('div', {
     className: 'hs-pop hs-root',
+    'data-selectable-text': 'true',
+    style: { userSelect: 'text', WebkitUserSelect: 'text' },
     children: [
       jsxs('div', {
         className: 'hs-hd',
@@ -1000,6 +1002,7 @@ function Chip({ store, placement = 'titlebar' }) {
         align: 'end',
         sideOffset: 6,
         className: 'hs-panel',
+        'data-selectable-text': 'true',
         ...(inTitlebar ? {
           onClick: stop, onPointerDown: stop, onPointerMove: stop, onPointerUp: stop,
           onFocus: stop, // portal focus must not open the outer titlebar Tooltip
@@ -1007,7 +1010,7 @@ function Chip({ store, placement = 'titlebar' }) {
           onOpenAutoFocus: e => e.preventDefault(),
           onFocusOutside: e => e.preventDefault()
         } : {}),
-        style: { width: 'min(400px, calc(100vw - 24px))' },
+        style: { width: 'min(400px, calc(100vw - 24px))', userSelect: 'text', WebkitUserSelect: 'text' },
         children: open ? jsxs('div', { children: [jsx(GrafanaLink, {}), jsx(Popup, { store, cur: m.cur, now })] }) : null
       })
     ]
