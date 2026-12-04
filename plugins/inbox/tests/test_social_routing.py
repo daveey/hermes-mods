@@ -273,45 +273,38 @@ def _add_project(home: Path, slug: str, path: str, pid: str):
     conn.close()
 
 
-@pytest.fixture(autouse=True)
-def _selfheal_manual_mode(monkeypatch):
-    """Self-heal posts reach the Inbox only in self-heal's manual mode (auto-approve on refuses them in post(),
-    see test_store.py::test_selfheal_posts_refused_while_auto_approve_is_on); the routing below is that mode's."""
-    monkeypatch.setenv("COACH_SELFHEAL_AUTO_APPROVE", "0")
-
-
 @pytest.mark.needs_core
 def test_poster_named_project_routes_new_card(env):
     inbox, db, pr = env
     from ask_fixtures import register_test_posters
-    register_test_posters(inbox.home)  # routing test: the self-attest gate is covered in test_agent_owned_asks
-    sh = str(Path(pr).parent / "self-heal")
-    _add_project(Path(inbox.home), "self-heal", sh, "p_sh")
-    r = inbox.post("Kanban goes unknown", "b", "p", key="selfheal:k1", poster="self-heal", inherited_cwd="/Users/me")
-    assert cwd_of(db, r) == sh
+    register_test_posters(inbox.home, extra=("ops-watch",))
+    ops = str(Path(pr).parent / "ops-watch")
+    _add_project(Path(inbox.home), "ops-watch", ops, "p_ops")
+    r = inbox.post("Approve rotation window", "b", "p", key="ops-watch:k1", poster="ops-watch", inherited_cwd="/Users/me")
+    assert cwd_of(db, r) == ops
 
 
 @pytest.mark.needs_core
 def test_poster_named_project_routes_conditional_post(env):
     inbox, db, pr = env
     from ask_fixtures import register_test_posters
-    register_test_posters(inbox.home)  # routing test: the self-attest gate is covered in test_agent_owned_asks
-    sh = str(Path(pr).parent / "self-heal")
-    _add_project(Path(inbox.home), "self-heal", sh, "p_sh")
-    r = inbox.post("Cron fails hourly", "b", "p", key="selfheal:k2", poster="Self Heal",
+    register_test_posters(inbox.home, extra=("ops-watch",))
+    ops = str(Path(pr).parent / "ops-watch")
+    _add_project(Path(inbox.home), "ops-watch", ops, "p_ops")
+    r = inbox.post("Approve rotation window", "b", "p", key="ops-watch:k2", poster="Ops Watch",
                    inherited_cwd="/Users/me", if_absent=True)
-    assert cwd_of(db, r) == sh
+    assert cwd_of(db, r) == ops
 
 
 @pytest.mark.needs_core
 def test_poster_project_explicit_cwd_and_unknown_poster(env):
     inbox, db, pr = env
     from ask_fixtures import register_test_posters
-    register_test_posters(inbox.home)
-    sh = str(Path(pr).parent / "self-heal")
-    _add_project(Path(inbox.home), "self-heal", sh, "p_sh")
-    r = inbox.post("A", "b", "p", key="selfheal:k3", poster="self-heal", cwd="/tmp/x", inherited_cwd="/Users/me")
+    register_test_posters(inbox.home, extra=("ops-watch",))
+    ops = str(Path(pr).parent / "ops-watch")
+    _add_project(Path(inbox.home), "ops-watch", ops, "p_ops")
+    r = inbox.post("A", "b", "p", key="ops-watch:k3", poster="ops-watch", cwd="/tmp/x", inherited_cwd="/Users/me")
     assert cwd_of(db, r) == "/tmp/x"
     r = inbox.post("B", "b", "p", key="other:k4", poster="nightly-audit", inherited_cwd="/Users/me")
     assert cwd_of(db, r) == "/Users/me"
-    assert rt.route_cwd(Path(inbox.home), explicit=None, inherited=sh + "/wt", social=False, poster="self-heal") == sh + "/wt"
+    assert rt.route_cwd(Path(inbox.home), explicit=None, inherited=ops + "/wt", social=False, poster="ops-watch") == ops + "/wt"

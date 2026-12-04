@@ -9,22 +9,13 @@ import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 ASK = {"interaction": "approval", "why_human": "Only David can approve", "action": "Approve the thing"}
-ENGINE_BUDGET_YAML = """name: engine-budget
-label: Engine budget
+X_DM_YAML = """name: x-dm
+label: X DM
 fields:
-  day: {required: true}
+  id: {required: true}
 actions:
-  - id: raise
-    label: Raise cap…
-    icon: arrow-up
-    style: primary
-    kind: task
-    input: {placeholder: New total cap in USD for today (a number), max: 8}
-    prompt: "Raise today's total cap to {{input}} USD for day {{day}}."
-  - id: leave
-    label: Leave paused
-    icon: close
-    kind: resolve
+  - {id: send, label: Send, style: primary, kind: resolve}
+  - {id: skip, label: Skip, kind: resolve}
 """
 CRON_ENV = ("HERMES_CRON_SESSION", "1")
 KANBAN_ENV = ("HERMES_KANBAN_TASK", "t_card")
@@ -49,14 +40,14 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "kanban_task_creator", lambda **kw: cards.append(kw) or "t-x")
     types = tmp_path / "inbox" / "types"
     types.mkdir(parents=True)
-    (types / "engine-budget.yaml").write_text(ENGINE_BUDGET_YAML)
+    (types / "x-dm.yaml").write_text(X_DM_YAML)
     return plugin, st, cards, monkeypatch
 
 
 def post(door, plugin, title, poster, *, ask=None, type=None):
     args = {"title": title, "body": "b", "accept_prompt": "go", "poster": poster, "key": "k:1"}
     if type:
-        args.update(type=type, fields={"day": "2026-10-30"})
+        args.update(type=type, fields={"id": "dm-1"})
     if ask:
         args["ask"] = ask
     if door == "tool":
@@ -65,7 +56,7 @@ def post(door, plugin, title, poster, *, ask=None, type=None):
     plugin._setup_cli(parser)
     argv = ["post", title, "--body", "b", "--prompt", "go", "--poster", poster, "--key", "k:1"]
     if type:
-        argv += ["--type", type, "--field", "day=2026-10-30"]
+        argv += ["--type", type, "--field", "id=dm-1"]
     if ask:
         argv += ["--ask", json.dumps(ask)]
     return plugin._run_cli(parser.parse_args(argv)) == 0
@@ -77,7 +68,7 @@ def post(door, plugin, title, poster, *, ask=None, type=None):
 def test_declared_inbox_family_cannot_post_defect_typed_card_from_agent_run(env, door, marker, poster):
     plugin, st, cards, mp = env
     mp.setenv(*marker)
-    assert not post(door, plugin, "Detector misses replies", poster, type="engine-budget")
+    assert not post(door, plugin, "Detector misses replies", poster, type="x-dm")
     assert not st.Inbox().list()
     assert "poster_type_forbidden" in cards[0]["body"]
     assert poster in cards[0]["body"] and ("kanban" in cards[0]["body"] or "cron" in cards[0]["body"])

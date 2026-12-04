@@ -250,13 +250,13 @@ def test_same_key_after_a_reply_lands_in_that_conversation_not_a_new_card(env):
 @pytest.mark.needs_core
 def test_prompt_label_replaces_the_prompt_dump_on_the_card(env):
     inbox, db, clock = env
-    long_prompt = "Review improvement 1 (coach-apply show 1). " * 10
-    r = inbox.post("Tip: Park cards", "**Now:** x", long_prompt, key="k:1", poster="coach · improvements",
+    long_prompt = "Review rollout batch 1 (show details). " * 10
+    r = inbox.post("Tip: Park cards", "**Now:** x", long_prompt, key="k:1", poster="p · digest",
                    prompt_label="check whether this is helping, then keep or undo it")
     [m] = db.get_messages(r["session_id"])
     assert "**Do it:** check whether this is helping, then keep or undo it" in m["content"]
-    assert "Review improvement 1" not in m["content"] and "**Proposed:**" not in m["content"]
-    assert "_From coach · improvements. Reply to adjust it, or archive to dismiss._" in m["content"]
+    assert "Review rollout batch 1" not in m["content"] and "**Proposed:**" not in m["content"]
+    assert "_From p · digest. Reply to adjust it, or archive to dismiss._" in m["content"]
     assert inbox.list()[0]["accept_prompt"] == long_prompt.strip()  # Do it still sends the whole prompt
     clock["t"] += 10
     inbox.post("Tip: Park cards", "update", long_prompt, key="k:1", prompt_label="keep or undo")
@@ -329,32 +329,32 @@ def test_poster_family_muted_after_two_ignored_cards(tmp_path, monkeypatch):
     assert {t["idempotency_key"] for t in tasks} == {"inbox-muted:cron"}
     assert tasks[0]["assignee"] == "default"
     # other families are unaffected
-    assert inbox.post("Approve spend", "b", "go", poster="coach")["updated"] is False
+    assert inbox.post("Approve spend", "b", "go", poster="p")["updated"] is False
     db.close()
 
 
 @pytest.mark.needs_core
 def test_accepted_card_does_not_break_the_streak_but_a_resolved_decision_does(tmp_path, monkeypatch):
     inbox, db, clock, tasks = _env_with_tasks(tmp_path, monkeypatch)
-    _post_and_archive(inbox, clock, "coach", 1)
+    _post_and_archive(inbox, clock, "p", 1)
     clock["t"] += 60
-    r = inbox.post("useful", "b", "go", key="u", poster="coach")
+    r = inbox.post("useful", "b", "go", key="u", poster="p")
     inbox.accept(r["session_id"])  # a generic Do it on a repair is not a decision
-    _post_and_archive(inbox, clock, "coach", 1)
+    _post_and_archive(inbox, clock, "p", 1)
     with pytest.raises(store.PosterMuted):
-        inbox.post("blocked", "b", "go", poster="coach")
+        inbox.post("blocked", "b", "go", poster="p")
     clock["t"] += 60
-    inbox.unmute("coach", fix_commit=_FIX)
+    inbox.unmute("p", fix_commit=_FIX)
     # a resolved decision resets the streak
-    _post_and_archive(inbox, clock, "coach", 1)
+    _post_and_archive(inbox, clock, "p", 1)
     clock["t"] += 60
-    d = inbox.post("pick", "b", "go", key="pick", poster="coach")
+    d = inbox.post("pick", "b", "go", key="pick", poster="p")
     store._set_session_archived(db, d["session_id"], False)
     import sqlite3
     with sqlite3.connect(inbox.path) as side:
         side.execute("UPDATE items SET state='resolved' WHERE session_id=?", (d["session_id"],))
-    _post_and_archive(inbox, clock, "coach", 1)
-    assert inbox.post("still allowed", "b", "go", poster="coach")["updated"] is False
+    _post_and_archive(inbox, clock, "p", 1)
+    assert inbox.post("still allowed", "b", "go", poster="p")["updated"] is False
     db.close()
 
 
@@ -363,26 +363,26 @@ def test_sidebar_archive_counts_and_unmute_needs_a_fix_commit(tmp_path, monkeypa
     inbox, db, clock, tasks = _env_with_tasks(tmp_path, monkeypatch)
     for i in range(store.MUTE_AFTER):  # archived through the session door, not inbox.archive
         clock["t"] += 60
-        r = inbox.post(f"x{i}", "b", "go", key=f"x{i}", poster="coach")
+        r = inbox.post(f"x{i}", "b", "go", key=f"x{i}", poster="p")
         store._set_session_archived(db, r["session_id"], True)
     with pytest.raises(store.PosterMuted):
-        inbox.post("x3", "b", "go", poster="coach")
+        inbox.post("x3", "b", "go", poster="p")
     clock["t"] += 60
     with pytest.raises(ValueError):
-        inbox.unmute("coach")
+        inbox.unmute("p")
     with pytest.raises(ValueError):
-        inbox.unmute("coach", fix_commit="fixed it, trust me")
-    inbox.unmute("coach", fix_commit=_FIX)
-    assert inbox.post("after unmute", "b", "go", poster="coach")["updated"] is False
+        inbox.unmute("p", fix_commit="fixed it, trust me")
+    inbox.unmute("p", fix_commit=_FIX)
+    assert inbox.post("after unmute", "b", "go", poster="p")["updated"] is False
     db.close()
 
 
 @pytest.mark.needs_core
 def test_mute_expires_after_window(tmp_path, monkeypatch):
     inbox, db, clock, tasks = _env_with_tasks(tmp_path, monkeypatch)
-    _post_and_archive(inbox, clock, "coach", store.MUTE_AFTER)
+    _post_and_archive(inbox, clock, "p", store.MUTE_AFTER)
     clock["t"] += store.MUTE_WINDOW_S + 1
-    assert inbox.post("a week later", "b", "go", poster="coach")["updated"] is False
+    assert inbox.post("a week later", "b", "go", poster="p")["updated"] is False
     db.close()
 
 
@@ -390,9 +390,9 @@ def test_mute_expires_after_window(tmp_path, monkeypatch):
 def test_rekey_update_of_open_card_is_not_refused(tmp_path, monkeypatch):
     inbox, db, clock, tasks = _env_with_tasks(tmp_path, monkeypatch)
     clock["t"] += 60
-    inbox.post("open one", "b", "go", key="keep", poster="coach")
-    _post_and_archive(inbox, clock, "coach", store.MUTE_AFTER)
-    assert inbox.post("open one v2", "b2", "go", key="keep", poster="coach")["updated"] is True
+    inbox.post("open one", "b", "go", key="keep", poster="p")
+    _post_and_archive(inbox, clock, "p", store.MUTE_AFTER)
+    assert inbox.post("open one v2", "b2", "go", key="keep", poster="p")["updated"] is True
     db.close()
 
 
@@ -412,50 +412,3 @@ def test_mute_card_failure_is_visible_not_silent(tmp_path, monkeypatch, capsys, 
     assert "inbox-muted:p-fenced" in err and "NOT be filed" in err and "fenced" in err
     assert "NOT be filed" in caplog.text
     db.close()
-
-
-# ── self-heal posts are enforced at the post path, not only in card text (defect plugin-0001f0af0f) ──
-# Fix cards filed before an instruction-template change kept their old `hermes inbox post` step and reached
-# David's Inbox anyway. While auto-approve is on (the default), nothing from self-heal may be posted.
-
-@pytest.mark.needs_core
-def test_selfheal_result_post_is_always_refused(env, monkeypatch):
-    inbox, _, _ = env
-    monkeypatch.setenv("COACH_SELFHEAL_AUTO_APPROVE", "0")  # even in manual mode: results are never Inbox cards
-    with pytest.raises(store.AgentFixablePost, match="selfheal-results/"):
-        inbox.post("Fixed: x", "proof", "", poster="cron · audit", type="selfheal-result")
-    assert inbox.list() == []
-
-
-@pytest.mark.needs_core
-def test_selfheal_posts_refused_while_auto_approve_is_on(env, monkeypatch):
-    inbox, _, _ = env
-    monkeypatch.delenv("COACH_SELFHEAL_AUTO_APPROVE", raising=False)  # default: auto-approve on
-    with pytest.raises(store.AgentFixablePost, match="self_heal.py event fixed --result"):
-        inbox.post("Proposal: x", "why", "Do it", poster="self-heal", type="selfheal", key="selfheal:fp1")
-    with pytest.raises(store.AgentFixablePost):  # the poster alone, any type
-        inbox.post("Fixed: x", "proof", "Do it", poster="Self-Heal")
-    with pytest.raises(store.AgentFixablePost):  # the type alone, any poster
-        inbox.post("Proposal: y", "why", "Do it", poster="agent", type="selfheal")
-    (env[0].home / "coach").mkdir(parents=True, exist_ok=True)
-    (env[0].home / "coach" / "selfheal-config.json").write_text(json.dumps({"auto_approve": True}))
-    with pytest.raises(store.AgentFixablePost):
-        inbox.post("Fixed: z", "proof", "Do it", poster="self-heal")
-    assert inbox.list() == []
-
-
-@pytest.mark.needs_core
-def test_selfheal_post_allowed_in_manual_mode(env, monkeypatch):
-    inbox, _, _ = env
-    monkeypatch.setenv("COACH_SELFHEAL_AUTO_APPROVE", "0")
-    r = inbox.post("Proposal: x", "why", "Do it", poster="self-heal", key="selfheal:fp1")
-    assert r["session_id"] and [i["poster"] for i in inbox.list()] == ["self-heal"]
-
-
-@pytest.mark.needs_core
-def test_selfheal_manual_mode_from_config_file(env, monkeypatch):
-    inbox, _, _ = env
-    monkeypatch.delenv("COACH_SELFHEAL_AUTO_APPROVE", raising=False)
-    (inbox.home / "coach").mkdir(parents=True, exist_ok=True)
-    (inbox.home / "coach" / "selfheal-config.json").write_text(json.dumps({"auto_approve": False}))
-    assert inbox.post("Proposal: x", "why", "Do it", poster="self-heal")["session_id"]

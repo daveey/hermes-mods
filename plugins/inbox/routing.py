@@ -106,7 +106,7 @@ def within(path: Optional[str], folder: Optional[str]) -> bool:
 
 
 def poster_slug(poster: Optional[str]) -> Optional[str]:
-    """Project slug a poster name maps to ('self-heal' -> 'self-heal', 'Self Heal' -> 'self-heal')."""
+    """Project slug a poster name maps to ('slack-follower' -> 'slack-follower', 'Slack Follower' -> 'slack-follower')."""
     s = re.sub(r"[^a-z0-9]+", "-", str(poster or "").lower()).strip("-")
     return s or None
 
@@ -117,7 +117,7 @@ def route_cwd(home: Path, *, explicit: Optional[str], inherited: Optional[str], 
 
     explicit (caller passed cwd) always wins. A social card with no explicit cwd goes to the host's
     `pr` project folder; otherwise a card whose poster names a live project on this host (poster
-    'self-heal' -> project slug 'self-heal') goes to that project's folder. In both cases an
+    'ops-watch' -> project slug 'ops-watch') goes to that project's folder. In both cases an
     inherited cwd already inside the target folder is kept (a worktree or subdir stays where it is).
     Anything else keeps the inherited cwd.
     """

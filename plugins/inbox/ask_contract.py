@@ -32,7 +32,7 @@ def effective_poster(home, poster):
     """Bind the caller-declared label to the runtime. The label is trusted only when nothing contradicts it:
     inside a Kanban/cron run a poster the registry leaves unrestricted (`*`) and non-agent-owned (cli, desktop,
     oneshot) is re-labelled `<runtime> · <declared>`, so the registry lookup, AGENT_OWNERS and the noise breaker
-    all see the runtime family. Restricted posters (social, slack, coach) keep their own bounded type lists."""
+    all see the runtime family. Restricted posters (social, slack) keep their own bounded type lists."""
     rt = runtime_family()
     if not rt or not poster or family(poster) == rt:
         return poster
@@ -119,12 +119,11 @@ _DEFECT = re.compile(r"\b(?:misses|wrongly|crash(?:es|ed|ing)?|stall(?:s|ed|ing)
 _QUOTED = re.compile(r"\"[^\"]*\"|“[^”]*”")
 
 
-# Agent-owned posters (registry owner kanban/coach/cron) can attest any ask themselves, so an ask counts only when it
+# Agent-owned posters (registry owner kanban/cron) can attest any ask themselves, so an ask counts only when it
 # came from the card's human_request. No key exemption: keys are caller-chosen, so a key allowlist is a bypass. A
-# recurring owner decision (spend cap) uses a resolve-typed card its registry row lists (no "*" for agent owners),
-# and that title still passes the status/defect backstop. `defect_titles` (self-heal) opts out: its titles name a
-# defect by design and selfheal_reason in store.py gates them.
-AGENT_OWNERS = frozenset({"kanban", "coach", "cron"})
+# recurring owner decision uses a resolve-typed card its registry row lists (no "*" for agent owners), and that
+# title still passes the status/defect backstop.
+AGENT_OWNERS = frozenset({"kanban", "cron"})
 SELF_ATTESTED_MSG = ("this poster is agent-owned and the ask is self-attested. If David must act, block your card "
                      "with kanban_block(human_request={...}) and the Inbox ask is derived from it; otherwise fix it "
                      "or use a Kanban card")
@@ -145,7 +144,7 @@ def status_reason(row, actions, title="", body=""):
     if _SENT_NOTICE.search(title or ""):
         return "content_status"
     if any(a.get("kind") == "resolve" for a in actions):
-        if row.get("owner") in AGENT_OWNERS and not row.get("defect_titles"):
+        if row.get("owner") in AGENT_OWNERS:
             if _STATUS.search(_QUOTED.sub(" ", title or "")):
                 return "content_status"
         return None
@@ -173,8 +172,8 @@ def reason(*, home, poster, ask, actions, type_name="default", title="", body=""
         return status
     if any(a.get("kind") == "resolve" for a in actions):
         # A decision type carries its own ask, but for an agent-owned poster it is no way around the wording
-        # backstop: "Detector misses replies" on an engine-budget card is still agent work.
-        if row.get("owner") in AGENT_OWNERS and not row.get("defect_titles"):
+        # backstop: "Deploy is stuck on the hub" on a resolve-typed card is still agent work.
+        if row.get("owner") in AGENT_OWNERS:
             own = _QUOTED.sub(" ", title or "")  # quoted third-party text (a reply draft's tweet) is not ours
             if _DEFECT.search(own):
                 return "content_defect"

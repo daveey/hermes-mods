@@ -125,7 +125,7 @@ def test_owner_decisions_still_post(monkeypatch, tmp_path):
     assert len(inbox.list()) == 2
 
 
-# ── typed decisions reset the streak; every mute refusal has an owner card (self-heal cron-3299286b9a) ──
+# ── typed decisions reset the streak; every mute refusal has an owner card (cron-3299286b9a) ──
 
 def _typed_env(tmp_path, monkeypatch):
     """A real store whose conditional path (`if_absent`) is the one x_reply_watch uses."""

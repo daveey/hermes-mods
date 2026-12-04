@@ -1,4 +1,4 @@
-"""A resolve-typed card is no way around the ask contract for agent-owned posters (kanban/coach/cron).
+"""A resolve-typed card is no way around the ask contract for agent-owned posters (kanban/cron).
 
 kanban and cron may only use the decision types they actually post (registry allowed_types, no "*"), and an
 agent-owned resolve-typed post still runs the status/defect wording backstop on its title. Tool and CLI doors.
@@ -12,53 +12,8 @@ import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 ASK = {"interaction": "approval", "why_human": "Only David can approve", "action": "Approve the thing"}
-LEGACY_COACH_TYPES = {
-    "engine-budget.yaml": """name: engine-budget
-label: Engine budget
-fields:
-  day: {required: true}
-actions:
-  - id: raise
-    label: Raise cap…
-    icon: arrow-up
-    style: primary
-    kind: task
-    input: {placeholder: New total cap in USD for today (a number), max: 8}
-    prompt: "Raise today's total cap to {{input}} USD for day {{day}}."
-  - id: leave
-    label: Leave paused
-    icon: close
-    kind: resolve
-""",
-    "coach-improvement.yaml": """name: coach-improvement
-label: Coach improvement
-fields:
-  id: {required: true}
-actions:
-  - id: review
-    label: Review
-    icon: search
-    style: primary
-    kind: prompt
-    prompt: "{{accept_prompt}}"
-  - {id: keep, label: Keep, icon: check, kind: resolve, row: true}
-""",
-    "selfheal.yaml": """name: selfheal
-label: Self-heal proposal
-fields:
-  fp: {required: true}
-actions:
-  - id: do_it
-    label: Do it
-    icon: play
-    style: primary
-    kind: resolve
-    confirm: Start the fix card for this defect now?
-  - {id: not_now, label: Not now, icon: clock, kind: resolve}
-""",
-}
-# Stand-ins for the private x-presence types: same names, resolve actions, minimal fields.
-SOCIAL = {
+# Stand-ins for external skill types: same names, resolve actions, minimal fields.
+TYPES = {
     "x-post": {"name": "x-post", "fields": {"id": {"required": True}},
                "actions": [{"id": "approve", "label": "Approve", "kind": "resolve"}]},
     "x-reply-draft": {"name": "x-reply-draft", "fields": {"id": {"required": True}},
@@ -66,6 +21,8 @@ SOCIAL = {
     # a thread's approval card: the whole numbered thread, so its text is not capped at one post's 280
     "x-post-thread": {"name": "x-post-thread", "fields": {"id": {"required": True}, "text": {"max": 7200}},
                       "actions": [{"id": "approve", "label": "Approve", "kind": "resolve"}]},
+    "hub-claude-login": {"name": "hub-claude-login", "fields": {"host": {"required": True}},
+                         "actions": [{"id": "done", "label": "Signed in", "kind": "resolve"}]},
 }
 
 
@@ -83,9 +40,7 @@ def env(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     types = tmp_path / "inbox" / "types"
     types.mkdir(parents=True)
-    for fname, body in LEGACY_COACH_TYPES.items():
-        (types / fname).write_text(body)
-    for name, spec in SOCIAL.items():
+    for name, spec in TYPES.items():
         (types / f"{name}.yaml").write_text(json.dumps(spec))
     plugin = load("_tap_plugin", "__init__.py")
     st = plugin.store_module()
@@ -113,13 +68,12 @@ def post(door, plugin, title, key, poster, type_name, fields, ask=None):
 
 
 BYPASS = [
-    # reviewer probe cases (review round 3): no ask, resolve-typed, agent-owned
-    ("kanban · fix things", "engine-budget", {"day": "2026-10-30"}, "Detector misses replies", "poster_type_forbidden"),
-    ("kanban · x", "coach-improvement", {"id": "c1"}, "Detector misses replies", "poster_type_forbidden"),
-    ("cron", "engine-budget", {"day": "2026-10-30"}, "Nightly job failed", "poster_type_forbidden"),
-    ("coach", "engine-budget", {"day": "2026-10-30"}, "Coach detector misses replies", "content_defect"),
+    # no ask, resolve-typed, agent-owned: disallowed types + allowed types with status/defect wording
+    ("kanban · fix things", "x-reply-draft", {"id": "r1"}, "Detector misses replies", "poster_type_forbidden"),
+    ("cron", "hub-claude-login", {"host": "hub"}, "Nightly job failed", "poster_type_forbidden"),
     # an allowed type still gets the wording backstop
     ("cron · x-daily-post", "x-post", {"id": "p1"}, "Nightly job failed", "content_status"),
+    ("cron · x-daily-post", "x-post", {"id": "p1"}, "Detector misses replies", "content_defect"),
     ("kanban · ship", "x-post", {"id": "p2"}, "Deploy is stuck on the hub", "content_defect"),
 ]
 
@@ -143,9 +97,7 @@ REAL = [
      "X post pending: Q-T4, Sun Nov 15 3pm", None),
     ("kanban · thread card", "x-post-thread", {"id": "Q-T4", "text": "1/ " + "a" * 400 + "\n2/ b"},
      "X post pending: Q-T4, Sun Nov 15 3pm", None),
-    ("coach · engine budget", "engine-budget", {"day": "2026-10-30"}, "Engine budget: total cap hit 2026-10-30", ASK),
-    ("coach · improvement", "coach-improvement", {"id": "c9"}, "Rule: Never complete cards by punting live checks",
-     None),
+    ("kanban · hub auth", "hub-claude-login", {"host": "hermes-hub"}, "Re-authenticate Claude on hermes-hub", ASK),
 ]
 
 
@@ -155,18 +107,6 @@ REAL = [
 def test_real_typed_agent_producers_are_still_accepted(env, door, poster, type_name, fields, title, ask):
     plugin, st, cards, _ = env
     assert post(door, plugin, title, "real:1", poster, type_name, fields, ask), cards
-    assert len(st.Inbox().list()) == 1
-
-
-@pytest.mark.needs_core
-@pytest.mark.parametrize("door", ["tool", "cli"])
-def test_manual_mode_selfheal_proposal_is_still_accepted(env, door):
-    """Self-heal titles describe a defect by design; selfheal_reason (auto_approve) is what gates them."""
-    plugin, st, cards, home = env
-    (home / "coach").mkdir()
-    (home / "coach" / "selfheal-config.json").write_text(json.dumps({"auto_approve": False}))
-    assert post(door, plugin, "Desktop backend logs a dropped connection as a crash", "selfheal:fp1",
-                "self-heal", "selfheal", {"fp": "fp1"}), cards
     assert len(st.Inbox().list()) == 1
 
 
