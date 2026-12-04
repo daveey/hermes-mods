@@ -71,9 +71,9 @@ def config(path, relative, feature, *, require_token=True):
     # merged files: an environment token alias must beat any file token alias.
     layers = [os.environ]
     for home in dict.fromkeys((root, base)):
-        if not guard.pytest_live_aurora_blocked() or guard.env_files_allowed_under_pytest(home):
-            layers.extend((guard.read_env_file(home / 'aurora-cp.env'),
-                           guard.read_env_file(home / '.env')))
+        # Use the shared guarded layer reader; merging aliases before resolving
+        # them would incorrectly let a lower-priority file win by key order.
+        layers.extend(guard._read_root_env_layers(home))
 
     def resolve(keys, default=''):
         return next((str(layer[k]).strip() for layer in layers for k in keys
