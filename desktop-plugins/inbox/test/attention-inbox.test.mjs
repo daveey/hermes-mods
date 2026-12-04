@@ -7,7 +7,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 export async function resolve(spec, ctx, next) {
   if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
     'export const host = globalThis.__host = { state: {} };' +
-    'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
+    'export const atom = v => { let x = v; const ls = new Set(); return { get: () => x, set: n => { x = n; for (const fn of [...ls]) fn(n) }, listen: fn => { ls.add(fn); return () => ls.delete(fn) } } };' +
     'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
     'export const ROUTES_AREA = "routes";' +
     'export const PALETTE_AREA = "palette"; export const KEYBINDS_AREA = "keybinds";' +
@@ -317,8 +317,7 @@ test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-pl
 })
 
 test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox act(), secondary Tweet Skip, inline Proposal input, and registration shapes', async () => {
-  // 0. SIDEBAR_NAV_AREA fallback when SDK omits symbol, plus PALETTE_AREA and KEYBINDS_AREA registration shapes
-  assert.equal(m.SIDEBAR_NAV_AREA, 'sidebar.nav')
+  // 0. PALETTE_AREA and KEYBINDS_AREA registration shapes (no legacy sidebar/layout registrations)
   const registrations = []
   m.default.register({
     register: r => registrations.push(r),
@@ -331,6 +330,8 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   assert.equal(paletteReg.data.action, 'inbox.openAttention')
   assert.deepEqual(keybindReg.data.defaults, ['mod+shift+i'])
   assert.equal(keybindReg.data.category, 'navigation')
+  assert.equal(registrations.some(r => r.area === 'sidebar.sections' || r.area === 'sidebar.nav'), false, 'no legacy sidebar registrations')
+  assert.equal(registrations.some(r => /layout-legacy|layout-horizontal|session-tab|bots-tab/.test(r.id)), false, 'no legacy layout/tab registrations')
 
   // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (with profile + retainProfile!)
   assert.deepEqual(m.routeFor({ profile: 'social' }, 'local', [{ id: 'local', kind: 'local' }]), {
@@ -483,7 +484,7 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   store.dispose()
 })
 
-test('syncCalmSidebarStyle mounts and cleanly removes the calm-sidebar stylesheet', () => {
+test('syncInboxSelectionStyle mounts and cleanly removes stylesheet including project_inbox row hiding', () => {
   const children = []
   globalThis.document = {
     createElement: tag => ({
@@ -502,16 +503,17 @@ test('syncCalmSidebarStyle mounts and cleanly removes the calm-sidebar styleshee
       children,
       appendChild(el) { children.push(el) },
       querySelector(sel) {
-        return sel.includes(m.CALM_SIDEBAR_ATTR) ? children.find(c => c.attrs[m.CALM_SIDEBAR_ATTR] === 'true') || null : null
+        return sel.includes(m.INBOX_STYLE_ATTR) ? children.find(c => c.attrs[m.INBOX_STYLE_ATTR] === 'true') || null : null
       }
     }
   }
   try {
-    const el = m.syncCalmSidebarStyle(true)
+    const el = m.syncInboxSelectionStyle(true)
     assert.ok(el)
     assert.equal(children.length, 1)
-    assert.match(el.textContent, /session-status-stripe/)
-    m.syncCalmSidebarStyle(false)
+    assert.match(el.textContent, /\[data-session-row\]:has\(\[data-project-inbox-row\]\)/)
+    assert.match(el.textContent, /li:has\(\[data-project-inbox-row\]\)/)
+    m.syncInboxSelectionStyle(false)
     assert.equal(children.length, 0)
   } finally {
     delete globalThis.document
@@ -803,21 +805,6 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   const send1Btns = all(cardTree, n => n && n.type === 'button' && /Send option 1/.test(text(n)))
   assert.equal(send1Btns.length, 1, 'primary Send option 1 button must appear once, not twice')
 
-  // Section hides in horizontal mode (top drawer replaces it) and keeps Open Attention Inbox reachable in legacy mode
-  const navCalls = []
-  host.navigate = p => navCalls.push(p)
-  host.state.focusedStoredSessionId = host.state.focusedStoredSessionId || { get: () => null }
-  store.$items.set([])
-  store.$asks.set([])
-  store.$socialSessions.set([])
-  assert.equal(render(m.Section({ store })), null, 'Section is hidden in horizontal mode when top drawer is active')
-  store.$layoutMode.set('legacy')
-  const emptySec = render(m.Section({ store }))
-  const openRow = all(emptySec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
-  assert.ok(openRow, 'Open Attention Inbox row must render even when empty')
-  openRow.props.onSelect()
-  assert.deepEqual(navCalls, ['/attention'])
-
   // Progressive refresh(): fast gateway publishes immediately without waiting for slow/hung secondary gateways
   host.activeConnectionId = () => 'fast-gw'
   host.state.gateways = { get: () => [{ id: 'fast-gw', kind: 'ssh' }, { id: 'hung-gw', kind: 'ssh' }] }
@@ -847,18 +834,6 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   assert.equal(progStore.$asksHealthy.get()['hung-gw'], false)
   releaseHung?.({ items: [] })
   progStore.dispose()
-
-  // Unified Section renders Open Attention Inbox + proposal row actions even when asks & socialSessions are empty
-  store.$asks.set([])
-  store.$socialSessions.set([])
-  store.$items.set([
-    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 }
-  ])
-  const propSec = render(m.Section({ store }))
-  const propOpenRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
-  assert.ok(propOpenRow, 'Open Attention Inbox row must render when only proposal items exist')
-  const propRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Proposal only item')[0]
-  assert.ok(propRow && propRow.props?.actions, 'Proposal row still exposes inline RowActions')
 
   // mergeAsks drops malformed empty ask objects lacking identifiers and session_id
   assert.equal(m.mergeAsks([{ gateway: 'hub', profile: 'default', asks: [{}, { ask_id: 'a-valid', title: 'Valid' }] }]).length, 1)
@@ -2442,11 +2417,7 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
     '0-count categories (handson, proposals) are hidden'
   )
 
-  // 3. Left sidebar Section hides duplicate per-item rows when AttentionInboxPage mounts (via useEffect) in legacy mode
-  store.$layoutMode.set('legacy')
-  const secOffRoute = render(m.Section({ store }))
-  assert.ok(all(secOffRoute, n => n.type === 'SidebarSectionRow').length >= 3, 'off-route Section shows Open Attention Inbox + preview rows')
-
+  // 3. Mounting/unmounting AttentionInboxPage toggles $onAttentionRoute via useEffect
   const effectCleanups = []
   globalThis.__onUseEffect = fn => {
     const cleanup = fn?.()
@@ -2455,19 +2426,12 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
   try {
     render(m.AttentionInboxPage({ store }))
     assert.equal(store.$onAttentionRoute.get(), true, 'mounting AttentionInboxPage sets $onAttentionRoute via useEffect')
-    const secOnRoute = render(m.Section({ store }))
-    const onRouteRows = all(secOnRoute, n => n.type === 'SidebarSectionRow')
-    assert.equal(onRouteRows.length, 1, 'while AttentionInboxPage is mounted, Section collapses duplicate item rows to just Open Attention Inbox')
-    assert.equal(onRouteRows[0].props.label, 'Open Attention Inbox')
-    assert.equal(onRouteRows[0].props.active, true)
   } finally {
     globalThis.__onUseEffect = null
   }
 
   for (const cleanup of effectCleanups) cleanup()
   assert.equal(store.$onAttentionRoute.get(), false, 'unmounting AttentionInboxPage resets $onAttentionRoute via useEffect cleanup')
-  const secAfterUnmount = render(m.Section({ store }))
-  assert.ok(all(secAfterUnmount, n => n.type === 'SidebarSectionRow').length >= 3, 'unmounting AttentionInboxPage restores sidebar preview rows')
 
   assert.equal(m.isBoilerplateIfSkipped('Card remains parked waiting on your input.'), true)
   assert.equal(m.isBoilerplateIfSkipped('Draft stays unpublished until you approve or archive.'), true)
@@ -2607,13 +2571,16 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     // 1. Cold boot navigates '#/' -> '/attention' while keeping left Sessions sidebar OPEN (never calls view.toggleSidebar)
     m.default.register(ctx)
     await sleep(10)
+    const store = fakeWin.__inbox.store
+    await store.refresh()
+    await store.fetchLoops()
     assert.deepEqual(navCalls, ['/attention'])
     assert.equal(sessionsVisAtom.get(), true, 'left Sessions sidebar stays open on cold boot')
     assert.equal(runActionCalls.includes('view.toggleSidebar'), false, 'never auto-collapses left sidebar')
 
-    // Registrations: horizontal top drawer, /loops single-segment route, sessionRow.trailing marker
+    // Registrations: horizontal top drawer auto-expanded when items arrived, /loops single-segment route, sessionRow.trailing marker
     const drawerReg = registrations.find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
-    assert.ok(drawerReg, 'registers inbox:needs-you-drawer in panes area')
+    assert.ok(drawerReg, 'registers inbox:needs-you-drawer in panes area once items arrive')
     assert.deepEqual(drawerReg.data.dock, { pane: 'workspace', pos: 'top', enforce: true })
     assert.equal(drawerReg.data.height, '178px')
     assert.equal(drawerReg.data.collapsible, true)
@@ -2626,19 +2593,18 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.ok(rowMarkerReg, 'registers ProjectInboxRowMarker in sessionRow.trailing')
     const synthMarker = render(rowMarkerReg.render({ sessionId: 'project_inbox_babybear' }))
     assert.equal(synthMarker.props['data-project-inbox-row'], 'project_inbox_babybear')
+    const gwSynthMarker = render(rowMarkerReg.render({ sessionId: 'hub:project_inbox_babybear' }))
+    assert.equal(gwSynthMarker.props['data-project-inbox-row'], 'hub:project_inbox_babybear')
     assert.equal(render(rowMarkerReg.render({ sessionId: 'sess-normal-1' })), null)
-    assert.ok(m.CALM_SIDEBAR_CSS.includes('data-project-inbox-row'), 'CALM_SIDEBAR_CSS hides synthetic project_inbox rows')
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-project-inbox-row'), 'INBOX_SELECTION_CSS hides synthetic project_inbox rows')
 
-    const store = fakeWin.__inbox.store
-    await store.refresh()
-    await store.fetchLoops()
-
-    // 2. Calm Titlebar renders Needs You toggle pill [2] + Loops pill [12↻] (NO Session/Bots tabs, NO duplicate + button)
+    // 2. Calm Titlebar renders ONLY Needs You toggle pill [2] + Loops pill [12↻] (NO 1|2 switcher, NO legacy tabs, NO + button)
     const navTabReg = registrations.find(r => r.id === 'nav-tabs' && r.area === 'titleBar.center')
     assert.ok(navTabReg)
     const barTree = render(navTabReg.render())
     assert.equal(slot(barTree, 'inbox-nav-tab').length, 0, 'legacy 3-tab switcher removed')
     assert.equal(slot(barTree, 'inbox-nav-new').length, 0, 'duplicate + button removed')
+    assert.equal(slot(barTree, 'layout-mode-switcher').length, 0, '1|2 layout switcher removed')
     const togglePill = slot(barTree, 'needs-you-toggle-pill')[0]
     assert.ok(togglePill, 'renders Needs You toggle pill')
     assert.equal(togglePill.props['aria-pressed'], 'true')
@@ -2647,8 +2613,20 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.ok(loopsPill, 'renders Loops pill')
     assert.equal(text(slot(barTree, 'loops-nav-badge')[0]), '12↻')
 
-    // 3. HorizontalMailDrawer renders rows, filter pills, j/k nav, and clicking a row navigates to /attention
+    // 3. HorizontalMailDrawer renders rows, hides 0-count filter pills, single Hide button (no Compact/Expand), j/k nav, and row click -> /attention
     const drawerTree = render(drawerReg.render())
+    const drawerFilterBtns = all(drawerTree, n => n && n.type === 'button' && n.props?.['data-drawer-category'])
+    assert.deepEqual(
+      drawerFilterBtns.map(b => b.props['data-drawer-category']),
+      ['all', 'decisions'],
+      'HorizontalMailDrawer hides 0-count category chips (proposals, handson, tweets)'
+    )
+    assert.equal(all(drawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-density-compact').length, 0, 'Compact button removed')
+    assert.equal(all(drawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-density-expanded').length, 0, 'Expand button removed')
+    const hideBtn = all(drawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse')[0]
+    assert.ok(hideBtn, 'renders single Hide button')
+    assert.equal(text(hideBtn), 'Hide')
+
     const mailRows = slot(drawerTree, 'horizontal-mail-row')
     assert.equal(mailRows.length, 2)
     assert.match(text(mailRows[0]), /Unblocks 7/)
@@ -2708,6 +2686,8 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     const navBeforeAux = navCalls.length
     m.default.register(ctx)
     assert.equal(navCalls.length, navBeforeAux, 'HUD window skips Inbox boot redirect')
+    assert.equal(render(navTabReg.render()), null, 'TitlebarNavTabs hides in auxiliary HUD window')
+    fakeWin.location.search = ''
     globalThis.document.documentElement.dataset.shell = 'portal'
     assert.equal(render(navTabReg.render()), null, 'TitlebarNavTabs hides when Portal shell is active')
   } finally {
@@ -2810,28 +2790,24 @@ test('decideAsk restores ask only when targeted ask/hold stays active, and unblo
   }
 })
 
-test('Layout mode switching (⌘1 legacy ↔ ⌘2 horizontal): keybinds, window keydown, Titlebar tabs, drawer hide/reveal, and ProjectInboxRowMarker', async () => {
+test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on item arrival, and manual toggle/Hide dispose and re-register pane', async () => {
   const prevWin = globalThis.window
   const prevDoc = globalThis.document
-  const prevLS = globalThis.localStorage
   const prevPaneVis = host.paneVisibility
   const prevRevealPane = host.revealPane
   const prevUndismissPane = host.undismissPane
-  const prevDismissPane = host.dismissPane
   const prevNavigate = host.navigate
   const prevFocus = host.state.focusedStoredSessionId
 
-  const storageMap = new Map()
   const listeners = new Map()
   const registrations = []
   const disposers = []
-  const revealCalls = []
-  const undismissCalls = []
-  const dismissCalls = []
-  const navCalls = []
+  const drawerVisAtom = { _v: false, get() { return this._v }, set(v) { this._v = v } }
+  let activeDrawerPanes = 0
+  let paneRegistrations = 0
+  let paneDisposals = 0
+  let currentDrawerReg = null
 
-  const sessionsVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
-  const drawerVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
   const fakeWin = {
     location: { hash: '#/attention', search: '' },
     addEventListener(type, fn) {
@@ -2846,107 +2822,109 @@ test('Layout mode switching (⌘1 legacy ↔ ⌘2 horizontal): keybinds, window 
     }
   }
 
+  let serverAsks = []
   try {
     globalThis.window = fakeWin
     globalThis.document = { hidden: false, documentElement: { dataset: {} } }
-    globalThis.localStorage = {
-      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
-      setItem: (k, v) => storageMap.set(k, String(v))
-    }
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
-    host.paneVisibility = id => (id === 'sessions' ? sessionsVisAtom : id === m.NEEDS_YOU_DRAWER_PANE_ID ? drawerVisAtom : null)
-    host.revealPane = id => {
-      revealCalls.push(id)
-      if (id === 'sessions') sessionsVisAtom.set(true)
-      if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true)
-    }
-    host.undismissPane = id => { undismissCalls.push(id); if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
-    host.dismissPane = id => { dismissCalls.push(id); if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(false) }
-    host.navigate = p => { navCalls.push(p); fakeWin.location.hash = `#${p}` }
+    host.paneVisibility = id => (id === m.NEEDS_YOU_DRAWER_PANE_ID ? drawerVisAtom : null)
+    host.revealPane = id => { if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
+    host.undismissPane = id => { if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
+    host.navigate = p => { fakeWin.location.hash = `#${p}` }
 
     const ctx = {
       storage: { get: (_k, f) => f, set() {} },
       rest: async () => ({
         items: [],
-        asks: [{ ask_id: 'ask-l1', card_id: 'c_l1', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Ship PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }],
+        asks: serverAsks.slice(),
         asks_ok: true,
         social_sessions: []
       }),
       setInterval() {},
-      register: r => registrations.push(r),
+      register: r => {
+        registrations.push(r)
+        if (r.id === 'needs-you-drawer' && r.area === 'panes') {
+          paneRegistrations += 1
+          activeDrawerPanes += 1
+          currentDrawerReg = r
+          return () => {
+            paneDisposals += 1
+            activeDrawerPanes -= 1
+            drawerVisAtom.set(false)
+            if (currentDrawerReg === r) currentDrawerReg = null
+          }
+        }
+        return () => {}
+      },
       onDispose: fn => disposers.push(fn),
       addEventListener: (target, type, fn) => {
         target.addEventListener(type, fn)
         disposers.push(() => target.removeEventListener(type, fn))
-      },
-      runAction: id => {
-        if (id === 'view.toggleSidebar') { sessionsVisAtom.set(!sessionsVisAtom.get()); return { ok: true } }
-        return { ok: true }
       }
     }
 
+    // 1. Cold boot with 0 items: drawer starts collapsed, 0 panes registered, no legacy Mod+1/Mod+2 keybinds
     m.default.register(ctx)
+    await sleep(5)
     const store = fakeWin.__inbox.store
     await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), true, 'starts collapsed on boot when empty')
+    assert.equal(activeDrawerPanes, 0, 'no top drawer pane registered when empty on boot')
+    assert.equal(registrations.some(r => r.data?.defaultBinding === 'Mod+1' || r.data?.defaultBinding === 'Mod+2'), false, 'no legacy Mod+1/Mod+2 keybinds')
+    assert.equal(fakeWin.__inboxLayoutKeyDown, undefined, 'no legacy window.__inboxLayoutKeyDown listener')
 
-    // 1. KEYBINDS_AREA registers Mod+1 and Mod+2 cleanly
-    const kbLegacy = registrations.find(r => r.area === 'keybinds' && r.data?.defaultBinding === 'Mod+1')
-    const kbHoriz = registrations.find(r => r.area === 'keybinds' && r.data?.defaultBinding === 'Mod+2')
-    assert.ok(kbLegacy && kbLegacy.data.id === 'inbox.layoutLegacy', 'registers Mod+1 keybind')
-    assert.ok(kbHoriz && kbHoriz.data.id === 'inbox.layoutHorizontal', 'registers Mod+2 keybind')
+    // 2. Items arrive (0 -> 1): auto-expands and registers top drawer pane
+    serverAsks = [
+      { ask_id: 'ask-auto-1', card_id: 'c_auto_1', session_id: 'hub:project_inbox_babybear', ask_kind: 'decision', title: 'Ship PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }
+    ]
+    await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), false, 'auto-expands when attention transitions 0 -> >0')
+    assert.equal(activeDrawerPanes, 1, 'registers top drawer pane on auto-expand')
+    assert.equal(paneRegistrations, 1)
 
+    // 3. Items drop back to 0 (1 -> 0): auto-collapses and disposes top drawer pane
+    serverAsks = []
+    await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), true, 'auto-collapses when attention drops to 0')
+    assert.equal(activeDrawerPanes, 0, 'disposes top drawer pane on auto-collapse')
+    assert.equal(paneDisposals, 1)
+
+    // 4. Manual Needs You toggle when empty pins drawer open across empty refreshes, then toggles closed
     const navTabReg = registrations.find(r => r.id === 'nav-tabs')
-    const drawerReg = registrations.find(r => r.id === 'needs-you-drawer')
-    const markerReg = registrations.find(r => r.id === 'project-inbox-row-marker')
+    const barClosed = render(navTabReg.render())
+    slot(barClosed, 'needs-you-toggle-pill')[0].props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), false, 'manual click opens empty drawer')
+    assert.equal(activeDrawerPanes, 1, 're-registers drawer pane on manual open')
+    await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), false, 'stays pinned open when user explicitly opened while empty')
+    assert.equal(activeDrawerPanes, 1)
 
-    // 2. ⌘1 (Meta+1) switches to 'legacy' mode, persists, renders classic Inbox/Session/Bots tabs, hides drawer & marker
-    let prevented1 = false
-    for (const fn of [...(listeners.get('keydown') || [])]) {
-      fn({ key: '1', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault() { prevented1 = true } })
-    }
-    assert.equal(prevented1, true)
-    assert.equal(store.$layoutMode.get(), 'legacy')
-    assert.equal(storageMap.get(m.LAYOUT_MODE_KEY), 'legacy')
-    assert.ok(dismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+    // 5. Clicking Hide inside the drawer collapses & disposes pane and suppresses auto-expand on subsequent arrival
+    const openDrawerTree = render(currentDrawerReg.render())
+    const hideBtn = all(openDrawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse')[0]
+    assert.ok(hideBtn && text(hideBtn) === 'Hide')
+    hideBtn.props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), true, 'Hide button collapses drawer')
+    assert.equal(activeDrawerPanes, 0, 'Hide button disposes drawer pane')
 
-    const legacyBar = render(navTabReg.render())
-    assert.deepEqual(slot(legacyBar, 'inbox-nav-tab').map(b => b.props['data-tab']), ['inbox', 'session', 'bots'])
-    assert.equal(slot(legacyBar, 'inbox-nav-new').length, 1)
-    assert.equal(slot(legacyBar, 'layout-mode-switcher').length, 1)
-    assert.equal(render(drawerReg.render()), null, 'HorizontalMailDrawer returns null in legacy mode')
-    assert.equal(render(markerReg.render({ sessionId: 'project_inbox_babybear' })), null, 'ProjectInboxRowMarker disabled in legacy mode')
-    const legacyPage = render(m.AttentionInboxPage({ store }))
-    assert.equal(slot(legacyPage, 'attention-split-view').length, 1, 'legacy mode uses classic split view')
+    serverAsks = [
+      { ask_id: 'ask-auto-2', card_id: 'c_auto_2', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Another PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }
+    ]
+    await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), true, 'respects explicit user Hide when new items arrive')
+    assert.equal(activeDrawerPanes, 0)
 
-    // 3. ⌘2 (Meta+2) switches back to 'horizontal' mode, reveals drawer, restores sessions sidebar, enables marker & calm pills
-    let prevented2 = false
-    for (const fn of [...(listeners.get('keydown') || [])]) {
-      fn({ key: '2', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault() { prevented2 = true } })
-    }
-    assert.equal(prevented2, true)
-    assert.equal(store.$layoutMode.get(), 'horizontal')
-    assert.equal(storageMap.get(m.LAYOUT_MODE_KEY), 'horizontal')
-    assert.ok(undismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
-    assert.ok(revealCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
-    assert.ok(revealCalls.includes('sessions'))
-    assert.equal(sessionsVisAtom.get(), true)
-
-    const horizBar = render(navTabReg.render())
-    assert.equal(slot(horizBar, 'needs-you-toggle-pill').length, 1)
-    assert.equal(slot(horizBar, 'loops-nav-pill').length, 1)
-    assert.equal(slot(horizBar, 'inbox-nav-tab').length, 0)
-    assert.ok(render(drawerReg.render()), 'HorizontalMailDrawer renders in horizontal mode')
-    const markerNode = render(markerReg.render({ sessionId: 'project_inbox_babybear' }))
-    assert.equal(markerNode.props['data-project-inbox-row'], 'project_inbox_babybear')
+    // Manual toggle re-opens drawer
+    slot(render(navTabReg.render()), 'needs-you-toggle-pill')[0].props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), false)
+    assert.equal(activeDrawerPanes, 1)
   } finally {
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
     globalThis.document = prevDoc
-    globalThis.localStorage = prevLS
     host.paneVisibility = prevPaneVis
     host.revealPane = prevRevealPane
     host.undismissPane = prevUndismissPane
-    host.dismissPane = prevDismissPane
     host.navigate = prevNavigate
     host.state.focusedStoredSessionId = prevFocus
   }

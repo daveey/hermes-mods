@@ -1,8 +1,9 @@
 /**
  * Hermes Inbox & Unified Attention Inbox:
- * - Left-pane Inbox section surfacing open items & jumping straight to `/attention`
+ * - Horizontal Mail Top-Drawer (`inbox:needs-you-drawer`) auto-collapsing when empty
  * - Full-page Unified Attention Inbox (`/attention`) combining Inbox proposals, social cards,
  *   Aurora human asks / card holds, and active `pr` social drafting sessions into one calm surface.
+ * - Repo & Campaign Loops (`/loops`) for tracking `.repopt/` loops and Aurora lanes.
  *
  * Auto-Vetter titlebar chip & history panel live in standalone `desktop-plugins/vetter/plugin.js`.
  *
@@ -19,9 +20,6 @@
 import {
   atom,
   host,
-  SIDEBAR_SECTIONS_AREA,
-  SidebarSection,
-  SidebarSectionRow,
   TRANSCRIPT_DIRECTIVE_AREA,
   useValue
 } from '@hermes/plugin-sdk'
@@ -35,7 +33,6 @@ const POLL_MS = 5 * 60_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
-export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebar.nav'
 export const TITLEBAR_CENTER_AREA = sdk.TITLEBAR_AREAS?.center || 'titleBar.center'
 export const PANES_AREA = sdk.PANES_AREA || 'panes'
 export const SESSION_ROW_TRAILING_AREA = sdk.SESSION_ROW_AREAS?.trailing || 'sessionRow.trailing'
@@ -45,30 +42,9 @@ export const ATTENTION_PATH = '/attention'
 export const LOOPS_PATH = '/loops'
 export const NEEDS_YOU_DRAWER_PANE_ID = 'inbox:needs-you-drawer'
 export const SESSIONS_PANE_ID = 'sessions'
-export const BOTS_PANE_ID = 'hermes-bots:pane'
-export const LAYOUT_MODE_KEY = 'hermes.inbox.layoutMode'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
-const FALLBACK_LAYOUT_ATOM = atom('horizontal')
 const EMPTY_LOOPS_ATOM = atom({ loops: [] })
-
-function readInitialLayoutMode() {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
-      const saved = localStorage.getItem(LAYOUT_MODE_KEY)
-      if (saved === 'legacy' || saved === 'horizontal') return saved
-    }
-  } catch {}
-  return 'horizontal'
-}
-
-function writeLayoutMode(mode) {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem(LAYOUT_MODE_KEY, mode)
-    }
-  } catch {}
-}
 
 export function normalizeLoopSpecs(view) {
   const kaizen = view?.telemetry?.kaizen || {}
@@ -117,8 +93,6 @@ export function normalizeLoopSpecs(view) {
 
 // A burst of pushes (a poster updating several cards) becomes one read per connection.
 const COALESCE_MS = 400
-const FIRST = 5
-const STEP = 10
 const LOCAL = 'local'
 const UNDO_PUBLISH_MS = 5_000
 const VERIFY_POLL_MS = 2_500
@@ -132,14 +106,6 @@ export const CATEGORIES = [
   { id: 'proposals', label: 'Proposals' }
 ]
 
-export const CALM_SIDEBAR_ATTR = 'data-hermes-calm-sidebar'
-export const CALM_SIDEBAR_CSS = [
-  '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }',
-  'div:has(> [data-slot="session-status-stripe"]):has([data-project-inbox-row]) { display: none !important; }',
-  '[data-slot="project-loop-pill"] { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--foreground) 14%, var(--border, #27272a)); background: color-mix(in srgb, var(--foreground) 5%, transparent); color: var(--muted-foreground, #a1a1aa); font-size: 0.65rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; cursor: pointer; white-space: nowrap; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }',
-  '[data-slot="project-loop-pill"]:hover { color: var(--foreground, #fafafa); border-color: var(--accent, #3b82f6); background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); }'
-].join('\n')
-
 export const INBOX_STYLE_ATTR = 'data-hermes-inbox-style'
 export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
 export const INBOX_SELECTION_CSS = [
@@ -147,18 +113,18 @@ export const INBOX_SELECTION_CSS = [
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
   '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *{-webkit-user-select:text;user-select:text}',
   '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *{-webkit-user-select:none;user-select:none}',
+  '[data-session-row]:has([data-project-inbox-row]), li:has([data-project-inbox-row]), div:has(> [data-slot="session-status-stripe"]):has([data-project-inbox-row]) { display: none !important; }',
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
-  '[data-slot="inbox-nav-tab"],[data-slot="needs-you-toggle-pill"],[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
-  '[data-slot="inbox-nav-tab"]:hover,[data-slot="needs-you-toggle-pill"]:hover,[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
-  '[data-slot="inbox-nav-tab"][aria-pressed="true"]:hover,[data-slot="needs-you-toggle-pill"][aria-pressed="true"]:hover,[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="needs-you-toggle-pill"],[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
+  '[data-slot="needs-you-toggle-pill"]:hover,[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
+  '[data-slot="needs-you-toggle-pill"][aria-pressed="true"]:hover,[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
   '[data-slot="horizontal-mail-row"]{transition:background-color 100ms ease,border-color 100ms ease}',
   '[data-slot="horizontal-mail-row"]:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)!important}',
   '[data-slot="horizontal-mail-row"][aria-selected="true"]{background:color-mix(in srgb,var(--accent) 11%,transparent)!important}',
-  '[data-slot="inbox-nav-new"]:hover{color:var(--foreground)!important;background:var(--ui-control-hover-background,color-mix(in srgb,var(--foreground) 8%,transparent))}',
   '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
 
@@ -220,9 +186,6 @@ export function syncStyleTag(attr, datasetKey, css, enabled) {
   head.appendChild?.(el)
   return el
 }
-
-export const syncCalmSidebarStyle = enabled =>
-  syncStyleTag(CALM_SIDEBAR_ATTR, 'hermesCalmSidebar', CALM_SIDEBAR_CSS, enabled)
 
 export const syncInboxSelectionStyle = enabled =>
   syncStyleTag(INBOX_STYLE_ATTR, 'hermesInboxStyle', INBOX_SELECTION_CSS, enabled)
@@ -1220,14 +1183,11 @@ export function createStore(ctx) {
   const $onLoopsRoute = atom(false)
   const $currentRoutePath = atom(currentHashPath())
   const $lastSessionRoute = atom('/')
-  const $lastBotRoute = atom('/')
-  const $autoCollapsedSidebar = atom(false)
-  const $lastSidebarPane = atom(SESSIONS_PANE_ID)
 
-  // Layout mode ('legacy' via ⌘1 | 'horizontal' via ⌘2) + Horizontal Mail Top-Drawer state
-  const $layoutMode = atom(readInitialLayoutMode())
-  const $drawerCollapsed = atom(ctx.storage?.get?.('drawerCollapsed', false) ?? false)
-  const $drawerDensity = atom(ctx.storage?.get?.('drawerDensity', 'default') ?? 'default') // 'compact' | 'default' | 'expanded'
+  // Horizontal Mail Top-Drawer state (starts collapsed on boot; auto-expands when items arrive)
+  const $drawerCollapsed = atom(true)
+  let userCollapsedDrawer = false
+  let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
   const $loopsData = atom({ available: false, cp_available: false, loops: [], lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
@@ -1323,12 +1283,19 @@ export function createStore(ctx) {
     const all = curSel && curPinned[curSel] && !liveUids.has(curSel)
       ? [curPinned[curSel], ...liveAll]
       : liveAll
+    const prevCount = ($attention.get() || []).length
     prevAttentionByUid = new Map(liveAll.map(e => [e.uid, e]))
     $attention.set(all)
     if (all.length && (!curSel || !all.some(e => e.uid === curSel))) {
       $selectedUid.set(all[0].uid)
     } else if (!all.length && curSel) {
       $selectedUid.set(null)
+    }
+    if (prevCount === 0 && all.length > 0 && !userCollapsedDrawer) {
+      userPinnedOpenWhenEmpty = false
+      $drawerCollapsed.set(false)
+    } else if (all.length === 0 && !userPinnedOpenWhenEmpty && !$drawerCollapsed.get()) {
+      $drawerCollapsed.set(true)
     }
   }
 
@@ -1574,71 +1541,10 @@ export function createStore(ctx) {
   }
 
   const paneVis = paneId => (typeof host.paneVisibility === 'function' ? host.paneVisibility(paneId) : null)
-  const isSidebarShown = () => Boolean(paneVis(SESSIONS_PANE_ID)?.get?.() || paneVis(BOTS_PANE_ID)?.get?.())
-  const isNarrowViewport = () => Boolean(host.state?.viewport?.get?.()?.narrow)
-
-  let cancelCollapseRetry = null
-  let collapseRetryToken = 0
-  const clearCollapseRetry = () => {
-    collapseRetryToken += 1
-    if (cancelCollapseRetry) {
-      cancelCollapseRetry()
-      cancelCollapseRetry = null
-    }
-  }
-
-  // In 'legacy' mode (⌘1), auto-collapse left sidebar on /attention; in 'horizontal' mode (⌘2), keep left Sessions sidebar open.
-  const collapseSidebarForAttention = () => {
-    clearCollapseRetry()
-    if ($layoutMode.get() !== 'legacy') return
-    if (isAuxiliaryDesktopWindow() || isNarrowViewport() || isPortalShellActive()) return
-    const attemptCollapse = attempt => {
-      if ($layoutMode.get() !== 'legacy') return
-      if (!$onAttentionRoute.get() && currentHashPath() !== ATTENTION_PATH) return
-      if (isNarrowViewport() || isPortalShellActive()) return
-      if (!isSidebarShown()) return
-      $lastSidebarPane.set(paneVis(BOTS_PANE_ID)?.get?.() ? BOTS_PANE_ID : SESSIONS_PANE_ID)
-      const res = ctx.runAction?.('view.toggleSidebar')
-      if (res && res.ok !== false) {
-        $autoCollapsedSidebar.set(true)
-        return
-      }
-      if (res && res.reason === 'unavailable' && attempt < 6) {
-        const token = collapseRetryToken
-        const delays = [50, 120, 250, 500, 800, 1200]
-        const delay = delays[attempt] || 800
-        const fire = () => {
-          cancelCollapseRetry = null
-          if (token === collapseRetryToken) attemptCollapse(attempt + 1)
-        }
-        if (typeof ctx.setTimeout === 'function') {
-          const disposer = ctx.setTimeout(fire, delay)
-          cancelCollapseRetry = typeof disposer === 'function' ? disposer : () => clearTimeout(disposer)
-        } else {
-          const id = setTimeout(fire, delay)
-          cancelCollapseRetry = () => clearTimeout(id)
-        }
-      }
-    }
-    attemptCollapse(0)
-  }
-
-  const restoreSidebarFromAttention = preferredPane => {
-    clearCollapseRetry()
-    $autoCollapsedSidebar.set(false)
-    host.revealPane?.(preferredPane || $lastSidebarPane.get() || SESSIONS_PANE_ID)
-  }
-
-  const ensureSessionSidebarForOpen = () => {
-    if ($autoCollapsedSidebar.get() || !isSidebarShown()) {
-      restoreSidebarFromAttention(SESSIONS_PANE_ID)
-    }
-  }
 
   const recordNonAttentionRoute = path => {
     if (!path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) return
-    if (paneVis(BOTS_PANE_ID)?.get?.()) $lastBotRoute.set(path)
-    else $lastSessionRoute.set(path)
+    $lastSessionRoute.set(path)
   }
 
   const setOnLoopsRoute = v => {
@@ -1651,7 +1557,6 @@ export function createStore(ctx) {
     if (path === ATTENTION_PATH) {
       setOnAttentionRoute(true)
       setOnLoopsRoute(false)
-      if ($layoutMode.get() === 'legacy') collapseSidebarForAttention()
       return
     }
     if (path === LOOPS_PATH) {
@@ -1664,48 +1569,23 @@ export function createStore(ctx) {
       setOnLoopsRoute(false)
       if (!OVERLAY_PATH_RE.test(path)) {
         recordNonAttentionRoute(path)
-        if ($autoCollapsedSidebar.get()) restoreSidebarFromAttention(SESSIONS_PANE_ID)
       }
     }
   }
 
   const setDrawerCollapsed = val => {
     const next = Boolean(val)
-    $drawerCollapsed.set(next)
-    ctx.storage?.set?.('drawerCollapsed', next)
-  }
-
-  const setDrawerDensity = mode => {
-    const valid = mode === 'compact' || mode === 'expanded' ? mode : 'default'
-    $drawerDensity.set(valid)
-    ctx.storage?.set?.('drawerDensity', valid)
-    if ($drawerCollapsed.get()) setDrawerCollapsed(false)
-  }
-
-  const setLayoutMode = mode => {
-    const next = mode === 'legacy' ? 'legacy' : 'horizontal'
-    const prev = $layoutMode.get()
-    $layoutMode.set(next)
-    writeLayoutMode(next)
-    ctx.storage?.set?.('layoutMode', next)
-    if (next === 'legacy') {
-      setDrawerCollapsed(true)
-      host.dismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-      const path = currentHashPath()
-      if (path === LOOPS_PATH) {
-        host.navigate?.(ATTENTION_PATH)
-      } else if (path === ATTENTION_PATH || $onAttentionRoute.get()) {
-        collapseSidebarForAttention()
-      }
-      if (prev !== next) host.notify?.({ kind: 'info', message: 'Switched to Legacy View (⌘1)' })
-    } else {
-      setDrawerCollapsed(false)
-      host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-      host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-      restoreSidebarFromAttention(SESSIONS_PANE_ID)
-      if (prev !== next) host.notify?.({ kind: 'info', message: 'Switched to Horizontal Drawer View (⌘2)' })
+    if (next) {
+      userCollapsedDrawer = true
+      userPinnedOpenWhenEmpty = false
+      $drawerCollapsed.set(true)
+      return
     }
-    return next
+    userCollapsedDrawer = false
+    userPinnedOpenWhenEmpty = ($attention.get() || []).length === 0
+    $drawerCollapsed.set(false)
+    host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
   }
 
   const toggleNeedsYouDrawer = () => {
@@ -1717,8 +1597,6 @@ export function createStore(ctx) {
       return false
     }
     setDrawerCollapsed(false)
-    host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-    host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     return true
   }
 
@@ -1733,19 +1611,7 @@ export function createStore(ctx) {
   }
 
   const openInboxTab = () => {
-    if ($layoutMode.get() === 'legacy') {
-      if (currentHashPath() === ATTENTION_PATH) {
-        setOnAttentionRoute(true)
-        setOnLoopsRoute(false)
-        collapseSidebarForAttention()
-        return
-      }
-      host.navigate?.(ATTENTION_PATH)
-      return
-    }
-    setDrawerCollapsed(false)
-    host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-    host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    if (($attention.get() || []).length > 0) setDrawerCollapsed(false)
     if (currentHashPath() === ATTENTION_PATH) {
       setOnAttentionRoute(true)
       setOnLoopsRoute(false)
@@ -1754,40 +1620,9 @@ export function createStore(ctx) {
     host.navigate?.(ATTENTION_PATH)
   }
 
-  const openSessionTab = () => {
-    const fromBots = Boolean(paneVis(BOTS_PANE_ID)?.get?.())
-    const path = currentHashPath()
-    if (fromBots && path && path !== ATTENTION_PATH && path !== LOOPS_PATH && !OVERLAY_PATH_RE.test(path)) {
-      $lastBotRoute.set(path)
-    }
-    restoreSidebarFromAttention(SESSIONS_PANE_ID)
-    if (fromBots || !path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) {
-      host.navigate?.($lastSessionRoute.get() || '/')
-    }
-  }
-
-  const openBotsTab = () => {
-    const fromSessions = !paneVis(BOTS_PANE_ID)?.get?.() && currentHashPath() !== ATTENTION_PATH && currentHashPath() !== LOOPS_PATH
-    const path = currentHashPath()
-    if (fromSessions && path && path !== ATTENTION_PATH && path !== LOOPS_PATH && !OVERLAY_PATH_RE.test(path)) {
-      $lastSessionRoute.set(path)
-    }
-    restoreSidebarFromAttention(BOTS_PANE_ID)
-    if (fromSessions || !path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) {
-      host.navigate?.($lastBotRoute.get() || '/')
-    }
-  }
-
-  const openNewSession = () => {
-    restoreSidebarFromAttention(SESSIONS_PANE_ID)
-    const res = ctx.runAction?.('session.new')
-    if (!res || res.ok === false) host.navigate?.('/')
-  }
-
   const open = item => {
     const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
     markRead(item)
-    ensureSessionSidebarForOpen()
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
   }
 
@@ -1835,7 +1670,6 @@ export function createStore(ctx) {
       }
     }
     if (!targetSid) return false
-    ensureSessionSidebarForOpen()
     const route = routeFor({ gateway: gw, profile: prof }, routedGateway(), host.state.gateways?.get?.() ?? [])
     try {
       await host.openSession?.(targetSid, route ? { route } : {})
@@ -1861,7 +1695,6 @@ export function createStore(ctx) {
     }
     const targetSid = str(entry.workerSessionId || entry.session_id).trim()
     if (!targetSid) return false
-    ensureSessionSidebarForOpen()
     const route = routeFor({ gateway: entry.gateway, profile: entry.profile }, routedGateway(), host.state.gateways?.get?.() ?? [])
     try {
       await host.openSession?.(targetSid, route ? { route } : {})
@@ -3404,7 +3237,6 @@ export function createStore(ctx) {
   }
 
   const dispose = () => {
-    clearCollapseRetry()
     if (flushTimer) {
       clearTimeout(flushTimer)
       flushTimer = null
@@ -3447,11 +3279,7 @@ export function createStore(ctx) {
     $onLoopsRoute,
     $currentRoutePath,
     $lastSessionRoute,
-    $lastBotRoute,
-    $autoCollapsedSidebar,
-    $layoutMode,
     $drawerCollapsed,
-    $drawerDensity,
     $loopsData,
     $loopsGateway,
     $loopsLoading,
@@ -3484,12 +3312,7 @@ export function createStore(ctx) {
     openCardWorkingSession,
     openInAttention,
     openInboxTab,
-    openSessionTab,
-    openBotsTab,
-    openNewSession,
-    setLayoutMode,
     setDrawerCollapsed,
-    setDrawerDensity,
     toggleNeedsYouDrawer,
     selectFromDrawer,
     setOnLoopsRoute,
@@ -3506,8 +3329,6 @@ export function createStore(ctx) {
     openLoopSetup,
     matchLoopForEntry,
     syncRouteState,
-    collapseSidebarForAttention,
-    restoreSidebarFromAttention,
     markRead,
     archive,
     archiveHotkey,
@@ -3589,94 +3410,6 @@ export function RowActions({ store, item }) {
       ...extra.map(a => jsx(RowActionButton, { action: a, onClick: () => void store.act(item, a) }, a.id)),
       junk,
       archive
-    ]
-  })
-}
-
-export function Section({ store }) {
-  const attention = useValue(store.$attention)
-  const open = useValue(store.$open)
-  const onAttentionRoute = useValue(store.$onAttentionRoute)
-  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
-  const focused = useValue(host.state.focusedStoredSessionId)
-  const [visible, setVisible] = useState(FIRST)
-
-  // In Horizontal Mail mode (⌘2), the top Needs You drawer replaces the left-sidebar Inbox section.
-  if (layoutMode === 'horizontal') return null
-
-  const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
-  const rows = onAttentionRoute
-    ? []
-    : attention.length
-      ? attention.slice(0, visible).map(entry => {
-        if (entry.kind === 'inbox' && entry.category !== 'tweets') {
-          const item = entry.raw
-          const who = posterShort(item.poster)
-          return jsx(
-            SidebarSectionRow,
-            {
-              label: entry.title,
-              tip: [entry.title, entry.origin && `from ${entry.origin}`].filter(Boolean).join(' — '),
-              accentColor: entry.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
-              strong: !!entry.unread,
-              active: focused === item.session_id,
-              meta: [ago(entry.updated_at), who].filter(Boolean).join(' · '),
-              actions: jsx(RowActions, { store, item }),
-              onSelect: () => store.openInAttention(entry.uid)
-            },
-            entry.uid
-          )
-        }
-        return jsx(
-          SidebarSectionRow,
-          {
-            label: entry.title,
-            tip: `${entry.archetypeLabel} · ${entry.origin} — ★ ${entry.recommended.label}`,
-            accentColor: entry.category === 'handson' ? '#f59e0b' : entry.kind === 'ask' ? '#ef4444' : 'var(--accent)',
-            strong: entry.unread || entry.kind === 'ask',
-            icon: entry.category === 'tweets' ? 'comment-discussion' : entry.category === 'handson' ? 'terminal' : 'bell',
-            active: focused === entry.session_id,
-            meta: [ago(entry.updated_at), entry.archetypeLabel].filter(Boolean).join(' · '),
-            onSelect: () => store.openInAttention(entry.uid)
-          },
-          entry.uid
-        )
-      })
-    : [
-        jsx(
-          SidebarSectionRow,
-          {
-            label: 'Nothing to review',
-            muted: true,
-            tip: 'Hermes posts asks, social drafts, and proposals here',
-            onSelect: () => void store.refresh()
-          },
-          'inbox-empty'
-        )
-      ]
-
-  return jsx(SidebarSection, {
-    label: 'Inbox',
-    ...(urgentCount > 0 ? { count: urgentCount } : {}),
-    open,
-    onToggle: () => store.setOpen(!open),
-    hiddenCount: onAttentionRoute ? 0 : Math.max(0, attention.length - visible),
-    loadMoreStep: STEP,
-    onLoadMore: () => setVisible(n => n + STEP),
-    children: [
-      jsx(
-        SidebarSectionRow,
-        {
-          label: 'Open Attention Inbox',
-          icon: 'inbox',
-          active: Boolean(onAttentionRoute),
-          meta: `${attention.length} total`,
-          tip: 'Open full-page Unified Attention Inbox (/attention)',
-          onSelect: () => host.navigate?.(ATTENTION_PATH)
-        },
-        'open-attention-inbox'
-      ),
-      ...rows
     ]
   })
 }
@@ -5999,15 +5732,13 @@ export function AttentionInboxPage({ store }) {
   const selected = useValue(store.$selected)
   const discussionsByGw = useValue(store.$discussionsByGw)
   const discussThreadsMap = useValue(store.$discussThreads)
-  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
   const drawerVisible = Boolean(useValue(drawerVisAtom))
   const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const singleStage = layoutMode !== 'legacy' && drawerVisible && !drawerCollapsed
+  const singleStage = drawerVisible && !drawerCollapsed
 
   useEffect(() => {
     store.setOnAttentionRoute?.(true)
-    if (store.$layoutMode?.get?.() === 'legacy') store.collapseSidebarForAttention?.()
     return () => store.setOnAttentionRoute?.(false)
   }, [store])
 
@@ -6179,7 +5910,10 @@ export function AttentionInboxPage({ store }) {
                         type: 'button',
                         className: BTN,
                         'data-action': 'browse-sessions',
-                        onClick: () => store.openSessionTab?.(),
+                        onClick: () => {
+                          host.revealPane?.(SESSIONS_PANE_ID)
+                          host.navigate?.(store.$lastSessionRoute?.get?.() || '/')
+                        },
                         children: 'Browse Sessions'
                       })
                     ]
@@ -6343,215 +6077,18 @@ export function CardVettingBadge({ store, entry }) {
 
 export function TitlebarNavTabs({ store }) {
   const attention = useValue(store.$attention)
-  const onAttentionRoute = useValue(store.$onAttentionRoute || FALLBACK_BOOL_ATOM)
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
-  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
   const hostDrawerAtom = typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null
   const drawerVisAtom = hostDrawerAtom || FALLBACK_BOOL_ATOM
   const drawerVisVal = useValue(drawerVisAtom)
   const drawerVisible = hostDrawerAtom ? Boolean(drawerVisVal) : true
-  const botsAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(BOTS_PANE_ID) : null) || FALLBACK_BOOL_ATOM
-  const botsVisible = Boolean(useValue(botsAtom))
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
 
-  if (isPortalShellActive()) return null
+  if (isAuxiliaryDesktopWindow() || isPortalShellActive()) return null
 
   const count = Array.isArray(attention) ? attention.length : 0
-  const isLegacy = layoutMode === 'legacy'
-
-  const modeBtnStyle = active => ({
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 18,
-    height: 18,
-    padding: 0,
-    borderRadius: 4,
-    fontSize: '0.6875rem',
-    fontWeight: active ? 700 : 500,
-    fontVariantNumeric: 'tabular-nums',
-    lineHeight: 1,
-    cursor: 'pointer',
-    border: active ? `1px solid color-mix(in srgb, var(--foreground) 18%, ${C.border})` : '1px solid transparent',
-    background: active ? 'color-mix(in srgb, var(--foreground) 12%, transparent)' : 'transparent',
-    color: active ? 'var(--foreground)' : C.muted
-  })
-
-  const modeSwitcher = jsxs('div', {
-    'data-slot': 'layout-mode-switcher',
-    role: 'group',
-    'aria-label': 'Layout mode',
-    style: {
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 2,
-      height: 22,
-      padding: 1,
-      borderRadius: 6,
-      border: `1px solid ${C.border}`,
-      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
-    },
-    children: [
-      jsx('button', {
-        type: 'button',
-        'data-layout-mode': 'legacy',
-        'aria-pressed': isLegacy ? 'true' : 'false',
-        title: 'Legacy Inbox View (⌘1)',
-        style: modeBtnStyle(isLegacy),
-        onPointerDown: e => e?.stopPropagation?.(),
-        onClick: () => store.setLayoutMode?.('legacy'),
-        children: '1'
-      }),
-      jsx('button', {
-        type: 'button',
-        'data-layout-mode': 'horizontal',
-        'aria-pressed': !isLegacy ? 'true' : 'false',
-        title: 'Horizontal Mail Drawer View (⌘2)',
-        style: modeBtnStyle(!isLegacy),
-        onPointerDown: e => e?.stopPropagation?.(),
-        onClick: () => store.setLayoutMode?.('horizontal'),
-        children: '2'
-      })
-    ]
-  })
-
-  if (isLegacy) {
-    const onInbox = Boolean(onAttentionRoute || currentRoutePath === ATTENTION_PATH)
-    const activeTab = onInbox ? 'inbox' : botsVisible ? 'bots' : 'session'
-    const tabStyle = active => ({
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 5,
-      height: 20,
-      padding: '0 8px',
-      borderRadius: 5,
-      fontSize: '0.75rem',
-      fontWeight: active ? 600 : 500,
-      lineHeight: 1,
-      cursor: 'pointer',
-      whiteSpace: 'nowrap',
-      border: active
-        ? `1px solid color-mix(in srgb, var(--foreground) 16%, ${C.border})`
-        : '1px solid transparent',
-      background: active ? 'color-mix(in srgb, var(--foreground) 11%, transparent)' : 'transparent',
-      color: active ? 'var(--foreground)' : C.muted
-    })
-
-    return jsxs('div', {
-      'data-slot': 'inbox-titlebar-nav',
-      'data-layout-mode': 'legacy',
-      style: {
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-        marginLeft: 6,
-        WebkitAppRegion: 'no-drag'
-      },
-      children: [
-        jsxs('div', {
-          'data-slot': 'inbox-titlebar-tabs',
-          role: 'tablist',
-          'aria-label': 'Workspace views',
-          style: {
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 2,
-            height: 24,
-            padding: 2,
-            borderRadius: 7,
-            border: `1px solid ${C.border}`,
-            background: 'color-mix(in srgb, var(--foreground) 4%, transparent)'
-          },
-          children: [
-            jsxs('button', {
-              type: 'button',
-              'data-slot': 'inbox-nav-tab',
-              'data-tab': 'inbox',
-              'aria-pressed': activeTab === 'inbox' ? 'true' : 'false',
-              title: 'Attention Inbox (⌘⇧I)',
-              style: tabStyle(activeTab === 'inbox'),
-              onPointerDown: e => e?.stopPropagation?.(),
-              onClick: () => store.openInboxTab?.(),
-              children: [
-                jsx('span', { children: 'Inbox' }),
-                count > 0
-                  ? jsx('span', {
-                      'data-slot': 'inbox-nav-badge',
-                      style: {
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        minWidth: 15,
-                        height: 15,
-                        padding: '0 4px',
-                        borderRadius: 999,
-                        fontSize: '0.625rem',
-                        fontWeight: 700,
-                        fontVariantNumeric: 'tabular-nums',
-                        background: C.accent,
-                        color: 'var(--accent-foreground, white)'
-                      },
-                      children: String(count)
-                    })
-                  : null
-              ]
-            }),
-            jsx('button', {
-              type: 'button',
-              'data-slot': 'inbox-nav-tab',
-              'data-tab': 'session',
-              'aria-pressed': activeTab === 'session' ? 'true' : 'false',
-              title: 'Session',
-              style: tabStyle(activeTab === 'session'),
-              onPointerDown: e => e?.stopPropagation?.(),
-              onClick: () => store.openSessionTab?.(),
-              children: 'Session'
-            }),
-            jsx('button', {
-              type: 'button',
-              'data-slot': 'inbox-nav-tab',
-              'data-tab': 'bots',
-              'aria-pressed': activeTab === 'bots' ? 'true' : 'false',
-              title: 'Bots',
-              style: tabStyle(activeTab === 'bots'),
-              onPointerDown: e => e?.stopPropagation?.(),
-              onClick: () => store.openBotsTab?.(),
-              children: 'Bots'
-            })
-          ]
-        }),
-        jsx('button', {
-          type: 'button',
-          'data-slot': 'inbox-nav-new',
-          'data-action': 'new-session-tab',
-          'aria-label': 'New Session',
-          title: 'New Session (⌘N)',
-          style: {
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: 24,
-            height: 24,
-            borderRadius: 6,
-            border: `1px solid ${C.border}`,
-            background: 'transparent',
-            color: C.muted,
-            fontSize: '0.875rem',
-            fontWeight: 500,
-            lineHeight: 1,
-            cursor: 'pointer'
-          },
-          onPointerDown: e => e?.stopPropagation?.(),
-          onClick: () => store.openNewSession?.(),
-          children: '+'
-        }),
-        modeSwitcher
-      ]
-    })
-  }
-
   const drawerOpen = drawerVisible && !drawerCollapsed
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
@@ -6579,7 +6116,6 @@ export function TitlebarNavTabs({ store }) {
 
   return jsxs('div', {
     'data-slot': 'inbox-titlebar-nav',
-    'data-layout-mode': 'horizontal',
     style: {
       display: 'inline-flex',
       alignItems: 'center',
@@ -6593,7 +6129,7 @@ export function TitlebarNavTabs({ store }) {
         'data-slot': 'needs-you-toggle-pill',
         'data-action': 'toggle-needs-you-drawer',
         'aria-pressed': drawerOpen ? 'true' : 'false',
-        title: drawerOpen ? 'Collapse Needs You top drawer (⌘⇧I)' : 'Show Needs You top drawer (⌘⇧I)',
+        title: drawerOpen ? 'Hide Needs You top drawer (⌘⇧I)' : 'Show Needs You top drawer (⌘⇧I)',
         style: pillStyle(drawerOpen),
         onPointerDown: e => e?.stopPropagation?.(),
         onClick: () => store.toggleNeedsYouDrawer?.(),
@@ -6653,8 +6189,7 @@ export function TitlebarNavTabs({ store }) {
               })
             : null
         ]
-      }),
-      modeSwitcher
+      })
     ]
   })
 }
@@ -6762,201 +6297,12 @@ export function AttentionLoopProvenance({ store, entry }) {
   })
 }
 
-// ── Sidebar Project Pills & Synthetic project_inbox_<lane> Row Marker ───────
+// ── Synthetic project_inbox_<lane> Row Marker ───────────────────────────────
 
 export function ProjectInboxRowMarker(props) {
-  const layoutMode = useValue(props?.store?.$layoutMode || FALLBACK_LAYOUT_ATOM)
-  if (layoutMode === 'legacy') return null
   const sid = str(props?.sessionId || props?.session?.id || props?.session?.session_id || props?.id || '').trim()
-  if (!sid.startsWith('project_inbox_')) return null
+  if (!/(^|:)project_inbox_/.test(sid)) return null
   return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
-}
-
-export function syncProjectHeaderPills(store, opts = {}) {
-  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined' || !document.body) {
-    return () => {}
-  }
-
-  const debounceMs = Number.isFinite(Number(opts.debounceMs)) ? Math.max(0, Number(opts.debounceMs)) : 120
-  const normalizeName = v => str(v).trim().replace(/^.*\//, '').toLowerCase()
-  const setAttrIfChanged = (el, name, val) => {
-    if (el.getAttribute?.(name) !== val) el.setAttribute?.(name, val)
-  }
-  const removeAttrIfPresent = (el, name) => {
-    if (el.hasAttribute?.(name)) el.removeAttribute?.(name)
-  }
-
-  const findObserveRoot = () => {
-    const firstHeader = document.querySelector?.('[data-sessions-project]')
-    if (firstHeader && typeof firstHeader.closest === 'function') {
-      const container = firstHeader.closest('aside, nav, [data-sidebar], [data-slot="sidebar"], [data-pane="sidebar"]')
-      if (container) return container
-    }
-    return document.body
-  }
-
-  const isIrrelevantMutation = rec => {
-    if (!rec) return false
-    if (rec.type === 'childList' && (!rec.addedNodes?.length && !rec.removedNodes?.length)) return true
-    const t = rec.target
-    if (t && typeof t.closest === 'function') {
-      if (t.closest('[data-slot="horizontal-mail-drawer"], [data-slot="loops-page"], [data-slot="chat-panel"], [data-chat-messages], pre, code')) {
-        return true
-      }
-    }
-    return false
-  }
-
-  let observer = null
-  let observedRoot = null
-  let disposed = false
-  let debounceTimer = null
-
-  const attachPillHandler = btn => {
-    btn.onclick = e => {
-      e?.preventDefault?.()
-      e?.stopPropagation?.()
-      const lane = btn.getAttribute?.('data-lane')
-      if (lane) {
-        store.openLoopDetail?.(lane, 'progress')
-        return
-      }
-      const rp = btn.getAttribute?.('data-repo-path')
-      if (rp) store.openLoopSetup?.(rp)
-    }
-  }
-
-  const applyPills = () => {
-    if (disposed) return
-    try { observer?.disconnect?.() } catch {}
-    try {
-      if (store.$layoutMode?.get?.() === 'legacy') {
-        const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
-        for (const p of pills) p.remove()
-        return
-      }
-      const data = store.$loopsData?.get?.() || {}
-      const loops = Array.isArray(data.loops) ? data.loops : []
-      const unconfigured = Array.isArray(data.unconfigured_repos) ? data.unconfigured_repos : []
-      const headers = document.querySelectorAll?.('[data-sessions-project]') || []
-
-      for (const hdr of headers) {
-        if (!hdr || typeof hdr.querySelector !== 'function') continue
-        const existing = hdr.querySelector('[data-slot="project-loop-pill"]')
-        const rawAttr = str(hdr.getAttribute?.('data-sessions-project') || hdr.dataset?.sessionsProject || hdr.dataset?.repoPath || '')
-        let labelText = rawAttr
-        if (!labelText) {
-          const cloneText = str(hdr.textContent || '')
-          const existingText = existing ? str(existing.textContent || '') : ''
-          labelText = existingText ? cloneText.replace(existingText, '').trim() : cloneText.trim()
-        }
-        const key = normalizeName(labelText)
-        if (!key) continue
-
-        const matchedLoop = loops.find(l => {
-          const lane = normalizeName(l.lane)
-          const rn = normalizeName(l.repo_name || l.name || l.repo_path)
-          return lane === key || rn === key
-        })
-        const matchedUnconf = !matchedLoop
-          ? unconfigured.find(r => {
-              const rn = normalizeName(r.repo_name || r.name || r.repo_path || r.path)
-              return rn === key
-            })
-          : null
-
-        if (!matchedLoop && !matchedUnconf) {
-          if (existing) existing.remove()
-          continue
-        }
-
-        const btn = existing || document.createElement('button')
-        if (!existing) {
-          btn.type = 'button'
-          attachPillHandler(btn)
-        }
-        setAttrIfChanged(btn, 'data-slot', 'project-loop-pill')
-        setAttrIfChanged(btn, 'data-row-actions', '')
-        if (matchedLoop) {
-          const settled = Number(matchedLoop.done ?? matchedLoop.settled ?? 0) || 0
-          const total = Number(matchedLoop.total ?? matchedLoop.total_cards ?? 0) || 0
-          const pct = Number.isFinite(Number(matchedLoop.pct)) ? Math.round(Number(matchedLoop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
-          const running = Number(matchedLoop.running ?? matchedLoop.active_runs ?? 0) || 0
-          const nextLane = str(matchedLoop.lane)
-          const nextTitle = `Open ${matchedLoop.lane} Repo Loop (${settled}/${total} settled, ${running} running)`
-          const nextText = `${pct}% · ${running}↻`
-          setAttrIfChanged(btn, 'data-lane', nextLane)
-          removeAttrIfPresent(btn, 'data-repo-path')
-          if (btn.title !== nextTitle) btn.title = nextTitle
-          if (btn.textContent !== nextText) btn.textContent = nextText
-        } else {
-          const rp = str(matchedUnconf.repo_path || matchedUnconf.path || labelText)
-          const nextTitle = `Set up Repo Loop for ${labelText}`
-          const nextText = '+ Loop'
-          setAttrIfChanged(btn, 'data-repo-path', rp)
-          removeAttrIfPresent(btn, 'data-lane')
-          if (btn.title !== nextTitle) btn.title = nextTitle
-          if (btn.textContent !== nextText) btn.textContent = nextText
-        }
-        if (!existing) hdr.appendChild(btn)
-      }
-    } finally {
-      if (!disposed && observer && document.body) {
-        observedRoot = findObserveRoot()
-        try { observer.observe(observedRoot, { childList: true, subtree: true }) } catch {}
-        if (observedRoot !== document.body && observedRoot?.parentNode) {
-          try { observer.observe(observedRoot.parentNode, { childList: true }) } catch {}
-        }
-      }
-    }
-  }
-
-  let scheduled = false
-  const scheduleImmediate = () => {
-    if (scheduled || disposed) return
-    scheduled = true
-    const run = () => {
-      scheduled = false
-      try { applyPills() } catch {}
-    }
-    if (typeof queueMicrotask === 'function') queueMicrotask(run)
-    else setTimeout(run, 0)
-  }
-
-  const onMutations = records => {
-    if (disposed) return
-    if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantMutation)) return
-    if (debounceMs <= 0) {
-      scheduleImmediate()
-      return
-    }
-    if (debounceTimer) return
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null
-      if (!disposed) try { applyPills() } catch {}
-    }, debounceMs)
-    debounceTimer.unref?.()
-  }
-
-  observer = new MutationObserver(onMutations)
-  const unsubLoops = store.$loopsData?.listen?.(scheduleImmediate)
-  const unsubLayout = store.$layoutMode?.listen?.(scheduleImmediate)
-  applyPills()
-
-  return () => {
-    disposed = true
-    if (debounceTimer) {
-      clearTimeout(debounceTimer)
-      debounceTimer = null
-    }
-    try { observer?.disconnect?.() } catch {}
-    try { unsubLoops?.() } catch {}
-    try { unsubLayout?.() } catch {}
-    try {
-      const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
-      for (const p of pills) p.remove()
-    } catch {}
-  }
 }
 
 // ── Horizontal Mail Top-Drawer (`inbox:needs-you-drawer`) ───────────────────
@@ -6969,19 +6315,13 @@ const DRAWER_CAT_LABELS = {
   tweets: 'Tweets'
 }
 
-const DEFAULT_DENSITY_ATOM = atom('default')
-
 export function HorizontalMailDrawer({ store }) {
-  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const attention = useValue(store.$attention)
   const selectedUid = useValue(store.$selectedUid)
   const category = useValue(store.$category)
   const selected = useValue(store.$selected)
   const collapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const density = useValue(store.$drawerDensity || DEFAULT_DENSITY_ATOM)
   useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
-
-  if (layoutMode === 'legacy') return null
 
   const counts = categoryCounts(attention)
   const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
@@ -7082,13 +6422,13 @@ export function HorizontalMailDrawer({ store }) {
     })
   }
 
-  const drawerCategories = ['all', 'decisions', 'proposals', 'handson', 'tweets']
-  const rowPad = density === 'compact' ? '4px 10px' : density === 'expanded' ? '8px 12px' : '6px 12px'
+  const drawerCategories = ['all', 'decisions', 'proposals', 'handson', 'tweets'].filter(
+    catId => catId === 'all' || (counts[catId] ?? 0) > 0 || category === catId
+  )
 
   return jsxs('div', {
     'data-slot': 'horizontal-mail-drawer',
     'data-collapsed': 'false',
-    'data-density': density,
     tabIndex: -1,
     onKeyDown: onDrawerKeyDown,
     style: {
@@ -7101,7 +6441,7 @@ export function HorizontalMailDrawer({ store }) {
       overflow: 'hidden'
     },
     children: [
-      // Drawer Header + Inline Category Filter Pills + Density/Collapse Controls
+      // Drawer Header + Inline Category Filter Pills + Hide Control
       jsxs('div', {
         'data-slot': 'horizontal-mail-header',
         style: {
@@ -7160,37 +6500,17 @@ export function HorizontalMailDrawer({ store }) {
               }, catId)
             })
           }),
-          jsxs('div', {
+          jsx('div', {
             style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
-            children: [
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'drawer-density-compact',
-                'aria-pressed': density === 'compact' ? 'true' : 'false',
-                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: density === 'compact' ? 'var(--foreground)' : C.muted },
-                onClick: () => store.setDrawerDensity?.(density === 'compact' ? 'default' : 'compact'),
-                children: 'Compact'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'drawer-density-expanded',
-                'aria-pressed': density === 'expanded' ? 'true' : 'false',
-                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: density === 'expanded' ? 'var(--foreground)' : C.muted },
-                onClick: () => store.setDrawerDensity?.(density === 'expanded' ? 'default' : 'expanded'),
-                children: 'Expand'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'drawer-collapse',
-                title: 'Collapse drawer',
-                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
-                onClick: () => store.setDrawerCollapsed?.(true),
-                children: 'Collapse'
-              })
-            ]
+            children: jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'drawer-collapse',
+              title: 'Hide drawer',
+              style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
+              onClick: () => store.setDrawerCollapsed?.(true),
+              children: 'Hide'
+            })
           })
         ]
       }),
@@ -7242,7 +6562,7 @@ export function HorizontalMailDrawer({ store }) {
                   display: 'flex',
                   alignItems: 'center',
                   gap: 8,
-                  padding: rowPad,
+                  padding: '6px 12px',
                   borderBottom: `1px solid color-mix(in srgb, ${C.border} 65%, transparent)`,
                   borderLeft: `3px solid ${active ? color : 'transparent'}`,
                   cursor: 'pointer',
@@ -8628,12 +7948,8 @@ export default {
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
-    syncCalmSidebarStyle(true)
-    ctx.onDispose?.(() => syncCalmSidebarStyle(false))
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
-    const disposeProjectPills = syncProjectHeaderPills(store)
-    ctx.onDispose?.(disposeProjectPills)
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
     // Defer initial loops fetch slightly so PROJECTS and Inbox hydrate first without contention.
@@ -8652,7 +7968,7 @@ export default {
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // Sync route state on hash navigation (never auto-collapsing the left Sessions sidebar).
+    // Sync route state on hash navigation.
     if (typeof window !== 'undefined') {
       const onHashChange = () => store.syncRouteState()
       if (typeof ctx.addEventListener === 'function') {
@@ -8682,50 +7998,18 @@ export default {
         if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
-    // Layout mode hotkeys (⌘1 → Legacy Inbox View, ⌘2 → Horizontal Mail Drawer View)
-    if (typeof window !== 'undefined' && window.location && typeof window.addEventListener === 'function') {
-      const onLayoutKeyDown = e => {
-        if (!e || e.defaultPrevented) return
-        if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-        if (e.key !== '1' && e.key !== '2') return
-        e.preventDefault()
-        store.setLayoutMode(e.key === '1' ? 'legacy' : 'horizontal')
-      }
-      if (typeof ctx.addEventListener === 'function') {
-        ctx.addEventListener(window, 'keydown', onLayoutKeyDown)
-      } else {
-        if (window.__inboxLayoutKeyDown) window.removeEventListener('keydown', window.__inboxLayoutKeyDown)
-        window.__inboxLayoutKeyDown = onLayoutKeyDown
-        window.addEventListener('keydown', onLayoutKeyDown)
-        ctx.onDispose?.(() => {
-          window.removeEventListener('keydown', onLayoutKeyDown)
-          if (window.__inboxLayoutKeyDown === onLayoutKeyDown) window.__inboxLayoutKeyDown = null
-        })
-      }
-    }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
     let unregisterDrawerPane = null
-    let registeredDrawerHeight = null
-    const drawerHeightFor = density =>
-      density === 'expanded' ? '260px' : density === 'compact' ? '120px' : '178px'
     const syncDrawerPane = () => {
-      const mode = store.$layoutMode.get()
-      const collapsed = Boolean(store.$drawerCollapsed.get())
-      const shouldShow = mode === 'horizontal' && !collapsed
+      const shouldShow = !Boolean(store.$drawerCollapsed.get())
       if (!shouldShow) {
         if (typeof unregisterDrawerPane === 'function') {
           unregisterDrawerPane()
           unregisterDrawerPane = null
-          registeredDrawerHeight = null
         }
         return
       }
-      const desiredHeight = drawerHeightFor(store.$drawerDensity.get())
-      if (unregisterDrawerPane && registeredDrawerHeight === desiredHeight) return
-      if (typeof unregisterDrawerPane === 'function') {
-        unregisterDrawerPane()
-        unregisterDrawerPane = null
-      }
+      if (unregisterDrawerPane) return
       const dispose = ctx.register({
         id: 'needs-you-drawer',
         area: PANES_AREA,
@@ -8737,29 +8021,23 @@ export default {
           tabTitleText: () => 'Needs You',
           placement: 'main',
           dock: { pane: 'workspace', pos: 'top', enforce: true },
-          height: desiredHeight,
+          height: '178px',
           collapsible: true,
           hideOnly: true
         },
         render: () => jsx(HorizontalMailDrawer, { store })
       })
       unregisterDrawerPane = typeof dispose === 'function' ? dispose : () => {}
-      registeredDrawerHeight = desiredHeight
       host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
       host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     }
     syncDrawerPane()
-    const offLayoutDrawer = store.$layoutMode.listen?.(syncDrawerPane)
     const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)
-    const offDensityDrawer = store.$drawerDensity.listen?.(syncDrawerPane)
     ctx.onDispose?.(() => {
-      offLayoutDrawer?.()
       offCollapsedDrawer?.()
-      offDensityDrawer?.()
       if (typeof unregisterDrawerPane === 'function') {
         unregisterDrawerPane()
         unregisterDrawerPane = null
-        registeredDrawerHeight = null
       }
     })
     ctx.register({
@@ -8768,17 +8046,10 @@ export default {
       order: 90,
       render: props => jsx(ProjectInboxRowMarker, { ...props, store })
     })
-    ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
     ctx.register({ id: 'loops-page', area: ROUTES_AREA, data: { path: LOOPS_PATH }, render: () => jsx(LoopsPage, { store }) })
-    ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ATTENTION_PATH, label: 'Attention', codicon: 'inbox' } })
-    ctx.register({ id: 'nav-loops', area: SIDEBAR_NAV_AREA, data: { path: LOOPS_PATH, label: 'Loops', codicon: 'sync' } })
     const openAttention = () => store.openInboxTab()
     const openLoops = () => store.openLoopsPortfolio()
-    const openSession = () => store.openSessionTab()
-    const openBots = () => store.openBotsTab()
-    const switchToLegacy = () => store.setLayoutMode('legacy')
-    const switchToHorizontal = () => store.setLayoutMode('horizontal')
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
@@ -8790,26 +8061,6 @@ export default {
       data: { id: 'inbox.openLoops', action: 'inbox.openLoops', title: 'Open Repo & Campaign Loops', label: 'Open Repo & Campaign Loops', handler: openLoops, onSelect: openLoops, run: openLoops }
     })
     ctx.register({
-      id: 'open-layout-legacy',
-      area: PALETTE_AREA,
-      data: { id: 'inbox.layoutLegacy', action: 'inbox.layoutLegacy', title: 'Switch to Legacy Inbox View (⌘1)', label: 'Switch to Legacy Inbox View (⌘1)', handler: switchToLegacy, onSelect: switchToLegacy, run: switchToLegacy }
-    })
-    ctx.register({
-      id: 'open-layout-horizontal',
-      area: PALETTE_AREA,
-      data: { id: 'inbox.layoutHorizontal', action: 'inbox.layoutHorizontal', title: 'Switch to Horizontal Mail View (⌘2)', label: 'Switch to Horizontal Mail View (⌘2)', handler: switchToHorizontal, onSelect: switchToHorizontal, run: switchToHorizontal }
-    })
-    ctx.register({
-      id: 'open-session-tab',
-      area: PALETTE_AREA,
-      data: { id: 'inbox.openSessionTab', action: 'inbox.openSessionTab', title: 'Switch to Session', label: 'Switch to Session', handler: openSession, onSelect: openSession, run: openSession }
-    })
-    ctx.register({
-      id: 'open-bots-tab',
-      area: PALETTE_AREA,
-      data: { id: 'inbox.openBotsTab', action: 'inbox.openBotsTab', title: 'Switch to Bots', label: 'Switch to Bots', handler: openBots, onSelect: openBots, run: openBots }
-    })
-    ctx.register({
       id: 'keybind-attention',
       area: KEYBINDS_AREA,
       data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', defaults: ['mod+shift+i'], category: 'navigation', handler: openAttention, run: openAttention }
@@ -8818,26 +8069,6 @@ export default {
       id: 'keybind-loops',
       area: KEYBINDS_AREA,
       data: { id: 'inbox.openLoops', label: 'Open Repo & Campaign Loops', defaultBinding: 'Mod+Shift+L', defaults: ['mod+shift+l'], category: 'navigation', handler: openLoops, run: openLoops }
-    })
-    ctx.register({
-      id: 'keybind-layout-legacy',
-      area: KEYBINDS_AREA,
-      data: { id: 'inbox.layoutLegacy', label: 'Switch to Legacy Inbox View (⌘1)', defaultBinding: 'Mod+1', defaults: ['mod+1'], category: 'navigation', handler: switchToLegacy, run: switchToLegacy }
-    })
-    ctx.register({
-      id: 'keybind-layout-horizontal',
-      area: KEYBINDS_AREA,
-      data: { id: 'inbox.layoutHorizontal', label: 'Switch to Horizontal Mail View (⌘2)', defaultBinding: 'Mod+2', defaults: ['mod+2'], category: 'navigation', handler: switchToHorizontal, run: switchToHorizontal }
-    })
-    ctx.register({
-      id: 'keybind-session-tab',
-      area: KEYBINDS_AREA,
-      data: { id: 'inbox.openSessionTab', label: 'Switch to Session', defaults: [], category: 'navigation', handler: openSession, run: openSession }
-    })
-    ctx.register({
-      id: 'keybind-bots-tab',
-      area: KEYBINDS_AREA,
-      data: { id: 'inbox.openBotsTab', label: 'Switch to Bots', defaults: [], category: 'navigation', handler: openBots, run: openBots }
     })
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(LegacySocialCard, { ctx, ...props }) } })
