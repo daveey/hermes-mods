@@ -537,8 +537,7 @@ def test_running_whose_claim_expired():
             candidate_data['runs'][0]['lease_expires_at'] = iso(NOW-401)
         else:
             candidate['last_heartbeat_at'] = iso(NOW-(501 if broken=='heartbeat' else 500))
-        runtime_rules = ('BS-no-progress',) if broken == 'heartbeat' else ('BS-stuck-run','BS-no-progress')
-        for runtime_rule in runtime_rules:
+        for runtime_rule in ('BS-stuck-run','BS-no-progress'):
             selected = ['BS-overdue-wake',runtime_rule]
             failed = current_wire_scan([first,candidate],
                 {first['id']:first_data,candidate['id']:candidate_data}, selected, now=NOW)

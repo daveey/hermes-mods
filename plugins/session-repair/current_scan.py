@@ -435,6 +435,8 @@ def diagnose(e, source, wanted, now, *, clock=None):
         expiry = stamp(e.card.get('lease_expires_at'))
         if expiry != stamp(run.get('lease_expires_at')):
             raise EvidenceUnavailable('lease_snapshot_changed')
+        if stamp(e.card.get('last_heartbeat_at')) != stamp(run.get('last_heartbeat_at')):
+            raise EvidenceUnavailable('heartbeat_snapshot_changed')
         if 'BS-stuck-run' not in relevant:
             return runtime_visibility(e, run, now)
         if now - expiry <= 300 and now - last <= 3600:
