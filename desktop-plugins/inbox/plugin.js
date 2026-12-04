@@ -1065,9 +1065,10 @@ function normalizeSocialSessionEntry(s) {
   const drafting = !!s.drafting
   const archetypeLabel = drafting ? 'Tweet Session · Drafting…' : 'Tweet Session'
   const recommended = ensureRecommended(s.recommended, {
-    id: 'riff',
-    choice_id: 'riff',
-    label: 'Review & steer draft inline',
+    id: 'discuss',
+    choice_id: 'discuss',
+    action: 'open_discuss',
+    label: 'Discuss & steer draft inline',
     why: 'Active social drafting session in your pr workspace.'
   })
   const origin = str(s.origin || (s.handle ? `pr · ${s.handle}` : '') || s.project || 'pr').trim()
@@ -1823,18 +1824,18 @@ export function createStore(ctx) {
   const decideAsk = async (entry, choice = null) => {
     if (!entry) return false
     const c = choice || entry.recommended || {}
-    if (c.action === 'open_nuance' && c.answerText == null && c.answer_text == null) {
-      openInlineInput(entry, 'nuance')
+    if ((c.action === 'open_nuance' || c.action === 'open_discuss') && c.answerText == null && c.answer_text == null) {
+      openDiscuss(entry)
       return true
     }
     const explicitNuance = Boolean(c.isNuance)
     const choiceId = explicitNuance
       ? 'answer'
-      : str(c.choice_id || (c.id === 'open_nuance' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
+      : str(c.choice_id || (c.id === 'open_nuance' || c.id === 'open_discuss' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
     const rawAction = explicitNuance
       ? 'answer'
       : str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
-    const mappedAction = rawAction === 'open_nuance' ? 'answer' : rawAction
+    const mappedAction = rawAction === 'open_nuance' || rawAction === 'open_discuss' ? 'answer' : rawAction
     const choiceAction = VALID_CHOICE_ACTIONS.has(mappedAction) ? mappedAction : undefined
     const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
     const session = str(entry.session_id || (entry.card_id ? `card:${entry.card_id}` : 'inbox'))
@@ -1955,19 +1956,14 @@ export function createStore(ctx) {
     return true
   }
 
-  /** Inline Riff with Hermes: keeps item right inside Attention Inbox marked `drafting: true`! */
+  /** Programmatic in-place draft revision (used by `discuss-dispatch --action __riff__`): keeps item inside Attention Inbox marked `drafting: true`. */
   const riffItem = async (entry, text) => {
     const trimmed = str(text).trim()
     if (!entry || !trimmed) return false
     const sid = entry.session_id
     if (!sid) return false
 
-    const curDraft = $nuanceDraft.get()
-    const savedDraft = curDraft && curDraft.uid === entry.uid
-      ? curDraft
-      : { uid: entry.uid, mode: entry.category === 'tweets' ? 'riff' : 'nuance', value: trimmed }
     $busy.set(sid)
-    if (curDraft && curDraft.uid === entry.uid) $nuanceDraft.set(null)
 
     const raw = entry.raw || { session_id: sid, gateway: entry.gateway, profile: entry.profile }
     const nextCount = (Number(raw.riff_count) || 0) + 1
@@ -2016,12 +2012,11 @@ export function createStore(ctx) {
           : i)))
       } else if (entry.kind === 'social_session') {
         $socialSessions.set($socialSessions.get().map(s => (s.session_id === sid && s.gateway === entry.gateway
-          ? { ...s, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.last_riff_prompt }
+          ? { ...s, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.riff_count ? raw.last_riff_prompt : undefined }
           : s)))
       }
       $selectedUid.set(entry.uid)
-      $nuanceDraft.set(savedDraft)
-      host.notifyError?.(e, 'Could not send riff to Hermes')
+      host.notifyError?.(e, 'Could not send revision to Hermes')
       return false
     } finally {
       $busy.set('')
@@ -2149,7 +2144,7 @@ export function createStore(ctx) {
       $nuanceDraft.set({ uid: entry.uid, mode: 'edit', value: initialVal, action: editAct })
       return
     }
-    $nuanceDraft.set({ uid: entry.uid, mode: mode || 'nuance', value: '' })
+    openDiscuss(entry)
   }
 
   const runAttentionAction = (entry, action) => {
@@ -2635,6 +2630,38 @@ export function createStore(ctx) {
     $discussDrafts.set({ ...($discussDrafts.get() || {}), [uid]: str(value) })
   }
 
+  const focusDiscussInput = (rootEl, uid) => {
+    const scope = rootEl && typeof rootEl.querySelector === 'function'
+      ? rootEl
+      : (typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document : null)
+    if (!scope) return
+    const sel = uid
+      ? `[data-slot="attention-discuss-input"][data-uid="${String(uid).replace(/"/g, '\\"')}"]`
+      : '[data-slot="attention-discuss-input"]'
+    const input = scope.querySelector(sel) || (!uid && rootEl ? scope.querySelector('[data-slot="attention-discuss-input"]') : null)
+    input?.focus?.()
+  }
+
+  const openDiscuss = (entry, rootEl = null) => {
+    if (!entry) return
+    const curMap = $discussOpen.get() || {}
+    if (curMap[entry.uid] !== true) {
+      $discussOpen.set({ ...curMap, [entry.uid]: true })
+    }
+    if (knownDiscussSessionId(entry)) {
+      const sk = discussScopeKey(entry)
+      const curThread = sk ? $discussThreads.get()?.[sk] : null
+      if (!curThread || (!curThread.loaded && !curThread.loading)) {
+        void fetchDiscuss(entry)
+      }
+    }
+    focusDiscussInput(rootEl, entry.uid)
+    if (typeof setTimeout === 'function') {
+      const t = setTimeout(() => focusDiscussInput(rootEl, entry.uid), 0)
+      t?.unref?.()
+    }
+  }
+
   const toggleDiscuss = entry => {
     if (!entry) return
     const curMap = $discussOpen.get() || {}
@@ -2968,6 +2995,7 @@ export function createStore(ctx) {
     peekKeyFor,
     knownDiscussSessionId,
     fetchDiscuss,
+    openDiscuss,
     toggleDiscuss,
     setDiscussDraft,
     sendDiscussMessage,
@@ -3922,14 +3950,6 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
         jsx('button', {
           type: 'button',
           className: BTN,
-          'data-action': 'riff-tweet',
-          disabled,
-          onClick: () => store.openInlineInput(entry, 'riff'),
-          children: 'Riff with Hermes (r)'
-        }),
-        jsx('button', {
-          type: 'button',
-          className: BTN,
           'data-action': 'junk-item',
           disabled,
           onClick: () => void store.act(entry.raw, JUNK),
@@ -4194,15 +4214,6 @@ export function AttentionQueueRow({ entry, active, discussStatus = null, onSelec
   })
 }
 
-function nuanceSubmitChoice(_entry, text) {
-  return {
-    id: 'answer',
-    action: 'answer',
-    isNuance: true,
-    answerText: text
-  }
-}
-
 function DiscussMarkdown({ content }) {
   const txt = str(content)
   const Md = sdk.Streamdown
@@ -4266,7 +4277,17 @@ export function AttentionDiscussSection({ store, entry }) {
     children: [
       jsxs('div', {
         'data-slot': 'attention-discuss-header',
-        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: C.muted },
+        'data-ui-chrome': 'true',
+        style: {
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 8,
+          fontSize: '0.75rem',
+          color: C.muted,
+          userSelect: 'none',
+          WebkitUserSelect: 'none'
+        },
         children: [
           jsx('strong', {
             style: { color: 'var(--foreground)', fontSize: '0.75rem', fontWeight: 650 },
@@ -4286,7 +4307,12 @@ export function AttentionDiscussSection({ store, entry }) {
               })
             : jsx('span', {
                 style: { fontSize: '0.6875rem' },
-                children: '· Talk through trade-offs, inspect PRs/logs, or say what to decide'
+                children:
+                  entry.category === 'tweets'
+                    ? '· Revise drafts in-place, check context, or tell Hermes what to post'
+                    : entry.category === 'proposals'
+                      ? '· Discuss this proposal, revise in-place, or tell Hermes what to run'
+                      : '· Talk through trade-offs, inspect PRs/logs, or tell Hermes what to decide'
               }),
           running
             ? jsx('span', {
@@ -4313,9 +4339,10 @@ export function AttentionDiscussSection({ store, entry }) {
                 className: BTN,
                 'data-action': 'toggle-discuss',
                 'aria-expanded': isOpen ? 'true' : 'false',
+                'aria-keyshortcuts': 'd r',
                 style: { padding: '2px 7px', fontSize: '0.6875rem' },
                 onClick: () => store.toggleDiscuss(entry),
-                children: isOpen ? 'Hide' : 'Discuss (d)'
+                children: isOpen ? 'Hide' : 'Discuss (d / r)'
               })
             ]
           })
@@ -4430,7 +4457,12 @@ export function AttentionDiscussSection({ store, entry }) {
                     'data-slot': 'attention-discuss-input',
                     'data-uid': entry.uid,
                     value: draftValue,
-                    placeholder: 'Ask about this decision, inspect PRs/logs, or tell Hermes what to decide… (d)',
+                    placeholder:
+                      entry.category === 'tweets'
+                        ? 'Ask Hermes to revise this draft, check context, or post… (d / r)'
+                        : entry.category === 'proposals'
+                          ? 'Discuss this proposal, ask for changes, or tell Hermes what to run… (d / r)'
+                          : 'Ask about this decision, inspect PRs/logs, or tell Hermes what to decide… (d / r)',
                     className: 'min-h-8 min-w-0 flex-1 resize-y rounded-md border border-(--border) bg-transparent px-2.5 py-1.5 text-[0.8125rem] leading-snug outline-none focus:border-(--accent)',
                     onChange: e => store.setDiscussDraft(entry.uid, e.target.value),
                     onKeyDown: e => {
@@ -4774,14 +4806,6 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                   disabled,
                   onClick: () => void store.unblockAskNow(entry),
                   children: 'Done → Unblock Now'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'reply-nuance',
-                  disabled,
-                  onClick: () => store.openInlineInput(entry, 'nuance'),
-                  children: 'Reply with Nuance… (r)'
                 })
               ]
             })
@@ -4789,37 +4813,24 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
         })
       : null
 
-    const singleDecisionBar = entry.category !== 'handson'
+    const singleDecisionBar = entry.category !== 'handson' && !useChoiceCards
       ? (() => {
-          const isOpenNuance = entry.recommended?.action === 'open_nuance'
-          const showPrimaryBtn = !useChoiceCards
+          const isOpenDiscuss = entry.recommended?.action === 'open_nuance' || entry.recommended?.action === 'open_discuss'
           return jsxs('div', {
             style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
             children: [
-              showPrimaryBtn
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': isOpenNuance ? 'reply-nuance' : 'decide-recommended',
-                    style: { ...WRAP_BTN_STYLE, ...ACCENT },
-                    disabled,
-                    onClick: () => {
-                      if (isOpenNuance) store.openInlineInput(entry, 'nuance')
-                      else void store.decideAsk(entry, entry.recommended)
-                    },
-                    children: `${entry.recommended.label} (⏎)`
-                  })
-                : null,
-              !isOpenNuance
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'reply-nuance',
-                    disabled,
-                    onClick: () => store.openInlineInput(entry, 'nuance'),
-                    children: 'Reply with Nuance… (r)'
-                  })
-                : null
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': isOpenDiscuss ? 'focus-discuss' : 'decide-recommended',
+                style: { ...WRAP_BTN_STYLE, ...ACCENT },
+                disabled,
+                onClick: e => {
+                  if (isOpenDiscuss) store.openDiscuss(entry, e?.currentTarget?.closest?.('[data-slot="attention-inbox-page"]'))
+                  else void store.decideAsk(entry, entry.recommended)
+                },
+                children: `${entry.recommended.label} (⏎)`
+              })
             ]
           })
         })()
@@ -4831,48 +4842,7 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
       children: [
         choiceButtons,
         handsOnBox,
-        singleDecisionBar,
-        draft && draft.mode === 'nuance'
-          ? jsxs('div', {
-              'data-slot': 'attention-nuance-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
-              children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-nuance-input',
-                  value: draft.value,
-                  placeholder: 'Add nuance or custom instruction to unblock…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      void store.decideAsk(entry, nuanceSubmitChoice(entry, str(draft.value).trim()))
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-nuance',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.decideAsk(entry, nuanceSubmitChoice(entry, str(draft.value).trim())),
-                  children: 'Send & Unblock'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
-              ]
-            })
-          : null
+        singleDecisionBar
       ]
     })
   } else if (entry.category === 'tweets') {
@@ -5004,48 +4974,7 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
               ]
             })
           : null,
-        draft && draft.mode === 'riff'
-          ? jsxs('div', {
-              'data-slot': 'attention-riff-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
-              children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-riff-input',
-                  value: draft.value,
-                  placeholder: 'Steer Hermes inline (e.g. shorter, punchier, reference benchmark)…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      void store.riffItem(entry, draft.value)
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-riff',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.riffItem(entry, draft.value),
-                  children: 'Send Riff'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
-              ]
-            })
-          : null,
-        !isWeeklyBatch
+        !isWeeklyBatch && (primary || secondaryTweetActions.length > 0 || entry.kind === 'inbox')
           ? jsxs('div', {
               style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
               children: [
@@ -5081,15 +5010,6 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                       children: 'Edit & Post (e)'
                     })
                   : null,
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'riff-tweet',
-                  style: entry.kind === 'social_session' ? ACCENT : undefined,
-                  disabled,
-                  onClick: () => store.openInlineInput(entry, 'riff'),
-                  children: 'Riff with Hermes (r)'
-                }),
                 entry.kind === 'inbox'
                   ? jsx('button', {
                       type: 'button',
@@ -5196,47 +5116,6 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
               ]
             })
           : null,
-        draft && draft.mode === 'nuance'
-          ? jsxs('div', {
-              'data-slot': 'attention-nuance-box',
-              style: { display: 'flex', alignItems: 'center', gap: 8 },
-              children: [
-                jsx('input', {
-                  type: 'text',
-                  autoFocus: true,
-                  'data-slot': 'attention-nuance-input',
-                  value: draft.value,
-                  placeholder: 'Steer Hermes inline on this proposal…',
-                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
-                      e.preventDefault()
-                      void store.riffItem(entry, draft.value)
-                    }
-                  }
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'submit-proposal-riff',
-                  style: ACCENT,
-                  disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.riffItem(entry, draft.value),
-                  children: 'Send Riff'
-                }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  onClick: () => store.$nuanceDraft.set(null),
-                  children: 'Cancel'
-                })
-              ]
-            })
-          : null,
         jsxs('div', {
           style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
           children: [
@@ -5260,14 +5139,6 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                 children: actItem.label
               }, actItem.id)
             ),
-            jsx('button', {
-              type: 'button',
-              className: BTN,
-              'data-action': 'riff-proposal',
-              disabled,
-              onClick: () => store.openInlineInput(entry, 'nuance'),
-              children: 'Riff with Hermes (r)'
-            }),
             jsx('button', {
               type: 'button',
               className: BTN,
@@ -5697,15 +5568,6 @@ export function AttentionInboxPage({ store }) {
     return null
   }
 
-  const focusDiscussInput = (pageEl, uid) => {
-    if (!pageEl || typeof pageEl.querySelector !== 'function') return
-    const sel = uid
-      ? `[data-slot="attention-discuss-input"][data-uid="${String(uid).replace(/"/g, '\\"')}"]`
-      : '[data-slot="attention-discuss-input"]'
-    const input = pageEl.querySelector(sel) || pageEl.querySelector('[data-slot="attention-discuss-input"]')
-    input?.focus?.()
-  }
-
   const onPageKeyDown = e => {
     if (!e || e.defaultPrevented) return
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && str(e.key).toLowerCase() === 'a' && !isEditable(e.target)) {
@@ -5738,18 +5600,12 @@ export function AttentionInboxPage({ store }) {
       e.preventDefault()
       const prev = filtered[Math.max(0, idx - 1)]
       if (prev) store.$selectedUid.set(prev.uid)
-    } else if (e.key === 'd' && activeEntry) {
+    } else if ((e.key === 'd' || e.key === 'r') && activeEntry) {
       e.preventDefault()
-      const pageEl = e.currentTarget
-      store.$discussOpen.set({ ...(store.$discussOpen.get() || {}), [activeEntry.uid]: true })
-      focusDiscussInput(pageEl, activeEntry.uid)
-      if (typeof setTimeout === 'function') setTimeout(() => focusDiscussInput(pageEl, activeEntry.uid), 0)
+      store.openDiscuss(activeEntry, e.currentTarget)
     } else if (e.key === 'p' && activeEntry) {
       e.preventDefault()
       store.togglePeek(activeEntry)
-    } else if (e.key === 'r' && activeEntry && !activeEntry.resolvedByAgent) {
-      e.preventDefault()
-      store.openInlineInput(activeEntry, activeEntry.category === 'tweets' ? 'riff' : 'nuance')
     } else if (e.key === 'e' && activeEntry && !activeEntry.resolvedByAgent && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox' && !isWeeklyDraftsItem(activeEntry.raw)) {
       e.preventDefault()
       store.openInlineInput(activeEntry, 'edit')
@@ -5766,7 +5622,7 @@ export function AttentionInboxPage({ store }) {
         const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'social_session') {
-        store.openInlineInput(activeEntry, 'riff')
+        store.openDiscuss(activeEntry, e.currentTarget)
       } else if (activeEntry.raw) {
         const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
