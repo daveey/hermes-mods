@@ -159,13 +159,14 @@ def _load_repoptimizer():
             except Exception:
                 existing = None
 
+        configured_env_pkg: Optional[Path] = None
         env_override_pkg: Optional[Path] = None
         raw_env_src = os.environ.get("REPOPT_SRC")
         if raw_env_src:
-            cand_env_pkg = Path(raw_env_src).expanduser() / "repoptimizer"
+            configured_env_pkg = Path(raw_env_src).expanduser() / "repoptimizer"
             try:
-                if (cand_env_pkg / "__init__.py").is_file():
-                    env_override_pkg = cand_env_pkg
+                if (configured_env_pkg / "__init__.py").is_file():
+                    env_override_pkg = configured_env_pkg
             except OSError:
                 env_override_pkg = None
 
@@ -176,7 +177,14 @@ def _load_repoptimizer():
                     return existing
             else:
                 existing_pkg = Path(existing_file).parent
-                same_as_env = env_override_pkg is None or existing_pkg == env_override_pkg
+                is_configured_env_pkg = (
+                    configured_env_pkg is not None and existing_pkg == configured_env_pkg
+                )
+                same_as_env = (
+                    is_configured_env_pkg
+                    or env_override_pkg is None
+                    or existing_pkg == env_override_pkg
+                )
                 if same_as_env:
                     cur_mtime = _max_py_mtime_ns(existing_pkg)
                     if _REPOPT_STAMP is None and _has_repopt_submodules(existing):
@@ -202,6 +210,12 @@ def _load_repoptimizer():
                                 _REPOPT_STAMP = (str(existing_pkg), cur_mtime)
                                 invalidate_cache()
                                 return reloaded
+                            if _has_repopt_submodules(existing):
+                                return existing
+                            if is_configured_env_pkg:
+                                return None
+                        elif is_configured_env_pkg:
+                            return existing if _has_repopt_submodules(existing) else None
 
         candidates = [
             raw_env_src,
@@ -236,6 +250,13 @@ def _load_repoptimizer():
                 if had_prior and stamp_changed:
                     invalidate_cache()
                 return mod
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            matches_env = env_override_pkg is None or (
+                bool(existing_file) and Path(existing_file).parent == env_override_pkg
+            )
+            if matches_env and _has_repopt_submodules(existing):
+                return existing
         return None
 
 

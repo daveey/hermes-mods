@@ -341,6 +341,124 @@ class RepoptimizerDiscoveryTests(unittest.TestCase):
                 self.bridge._REPOPT_STAMP = None
                 self.bridge.invalidate_cache()
 
+    def test_transient_broken_reload_preserves_v1_without_fallback_hijack_then_recovers_to_v2(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "hermes_home"
+            home.mkdir()
+            code_dir = root / "code"
+            code_dir.mkdir()
+
+            # Create a competing fallback checkout under fake Path.home()/code/repoptimizer/src
+            # so any accidental fallback hijack off REPOPT_SRC would visibly return 'wrong-fallback'!
+            fallback_pkg = code_dir / "repoptimizer" / "src" / "repoptimizer"
+            fallback_pkg.mkdir(parents=True)
+            (fallback_pkg / "__init__.py").write_text('__version__ = "fallback"\n', encoding="utf-8")
+            (fallback_pkg / "loop_registry.py").write_text(
+                "def discover(*a, **kw): return [{'lane': 'alpha', 'repo': 'org/alpha', 'repo_path': ''}]\n",
+                encoding="utf-8",
+            )
+            (fallback_pkg / "telemetry.py").write_text(
+                "def collect_snapshot(*a, **kw): return {'rev': 'wrong-fallback'}\n",
+                encoding="utf-8",
+            )
+            (fallback_pkg / "loop_view.py").write_text(
+                "from . import telemetry\n"
+                "class LaneNotFound(LookupError): pass\n"
+                "def build_unified_view(getter, lane_name, **kw):\n"
+                "    return {'version': 2, 'lane': lane_name, 'lane_status': 'active', 'telemetry': telemetry.collect_snapshot()}\n",
+                encoding="utf-8",
+            )
+
+            src = root / "explicit_repopt_src"
+            pkg = src / "repoptimizer"
+            pkg.mkdir(parents=True)
+            init_py = pkg / "__init__.py"
+            telem_py = pkg / "telemetry.py"
+            init_py.write_text('__version__ = "0.1.9"\n', encoding="utf-8")
+            (pkg / "loop_registry.py").write_text(
+                "def discover(*a, **kw): return [{'lane': 'alpha', 'repo': 'org/alpha', 'repo_path': ''}]\n",
+                encoding="utf-8",
+            )
+            telem_py.write_text(
+                "def collect_snapshot(*a, **kw): return {'rev': 'v1'}\n",
+                encoding="utf-8",
+            )
+            (pkg / "loop_view.py").write_text(
+                "from . import telemetry\n"
+                "class LaneNotFound(LookupError): pass\n"
+                "def build_unified_view(getter, lane_name, **kw):\n"
+                "    return {'version': 2, 'lane': lane_name, 'lane_status': 'active', 'telemetry': telemetry.collect_snapshot()}\n",
+                encoding="utf-8",
+            )
+
+            saved_mods = {
+                k: v for k, v in sys.modules.items() if k == "repoptimizer" or k.startswith("repoptimizer.")
+            }
+            for k in list(saved_mods):
+                sys.modules.pop(k, None)
+            self.bridge._REPOPT_STAMP = None
+            self.bridge.invalidate_cache()
+            try:
+                fake_cp = SimpleNamespace(config=lambda h: None)
+                with (
+                    mock.patch.dict("os.environ", {"REPOPT_SRC": str(src)}),
+                    mock.patch.object(Path, "home", return_value=root),
+                    mock.patch.object(self.bridge, "_code_root", return_value=code_dir),
+                    mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+                ):
+                    # 1. Load V1 from REPOPT_SRC
+                    v1_view = self.bridge.get_loop_view(home, "alpha")
+                    self.assertEqual(v1_view["telemetry"]["rev"], "v1")
+                    v1_stamp = self.bridge._REPOPT_STAMP
+                    self.assertIsNotNone(v1_stamp)
+                    self.assertEqual(Path(sys.modules["repoptimizer"].__file__), init_py)
+
+                    # 2. Simulate transient broken SyntaxError mid-git-pull with bumped mtime
+                    st1 = telem_py.stat()
+                    telem_py.write_text("def collect_snapshot(*a, **kw):\n    return (\n", encoding="utf-8")
+                    broken_ns = max(st1.st_mtime_ns, init_py.stat().st_mtime_ns) + 5_000_000_000
+                    os.utime(telem_py, ns=(st1.st_atime_ns, broken_ns))
+
+                    # Bust TTL cache too so get_loop_view executes repoptimizer directly
+                    self.bridge.invalidate_cache()
+                    during_broken = self.bridge.get_loop_view(home, "alpha")
+                    self.assertEqual(during_broken["telemetry"]["rev"], "v1")
+                    self.assertEqual(Path(sys.modules["repoptimizer"].__file__), init_py)
+                    # Stamp must stay at V1 so next valid save triggers reload
+                    self.assertEqual(self.bridge._REPOPT_STAMP, v1_stamp)
+
+                    # Also check momentary atomic rename where __init__.py is transiently missing
+                    init_backup = init_py.read_text(encoding="utf-8")
+                    init_py.unlink()
+                    try:
+                        mod_unlinked = self.bridge._load_repoptimizer()
+                        self.assertIsNotNone(mod_unlinked)
+                        self.assertEqual(Path(mod_unlinked.__file__), init_py)
+                    finally:
+                        init_py.write_text(init_backup, encoding="utf-8")
+
+                    # 3. Valid V2 save advances mtime -> hot-reloads cleanly to V2
+                    telem_py.write_text(
+                        "def collect_snapshot(*a, **kw): return {'rev': 'v2-recovered'}\n",
+                        encoding="utf-8",
+                    )
+                    v2_ns = broken_ns + 5_000_000_000
+                    os.utime(telem_py, ns=(st1.st_atime_ns, v2_ns))
+                    os.utime(init_py, ns=(st1.st_atime_ns, v2_ns))
+
+                    v2_view = self.bridge.get_loop_view(home, "alpha")
+                    self.assertEqual(v2_view["telemetry"]["rev"], "v2-recovered")
+                    self.assertEqual(Path(sys.modules["repoptimizer"].__file__), init_py)
+            finally:
+                for k in [k for k in list(sys.modules) if k == "repoptimizer" or k.startswith("repoptimizer.")]:
+                    sys.modules.pop(k, None)
+                sys.modules.update(saved_mods)
+                self.bridge._REPOPT_STAMP = None
+                self.bridge.invalidate_cache()
+
 
 class RepoptBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
