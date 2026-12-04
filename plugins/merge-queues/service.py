@@ -38,6 +38,29 @@ LOCK_RETRY_S = 60
 STALE_AFTER_S = 120
 ERROR_BACKOFF_MAX_S = 600
 SEVERITY_ORDER = {'blocked': 0, 'queued': 1, 'active': 2, 'idle': 3, 'error': 4}
+PLUGIN_DIR = Path(__file__).resolve().parent
+WATCHED_MODULES = (
+    'service.py',
+    'store.py',
+    'pg_bridge.py',
+    'collector.py',
+    'train_backlog.py',
+    'config.py',
+    'bottlenecks.py',
+    'github.py',
+)
+
+
+def _code_fingerprint(plugin_dir: Optional[Path] = None) -> tuple:
+    base = plugin_dir if plugin_dir is not None else PLUGIN_DIR
+    sig = []
+    for name in WATCHED_MODULES:
+        try:
+            st = (base / name).stat()
+            sig.append((name, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            sig.append((name, None, None, None))
+    return tuple(sig)
 
 
 class Service:
@@ -55,6 +78,8 @@ class Service:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lockfile = None
+        self._code_fp: tuple = _code_fingerprint()
+        self._stale_code = False
         self.collecting = False
         self.interval_s: Optional[int] = None
         self.collector: Optional[Collector] = None
@@ -87,6 +112,9 @@ class Service:
         if not self.config().configured:
             return False
         with self._lock:
+            if self._stale_code or self._code_changed():
+                self._stale_code = True
+                return False
             if self._thread is not None and self._thread.is_alive():
                 return True
             self._stop.clear()
@@ -97,6 +125,9 @@ class Service:
     def stop(self):
         self._stop.set()
         self._wake.set()
+
+    def _code_changed(self) -> bool:
+        return self._code_fp is not None and _code_fingerprint() != self._code_fp
 
     def _acquire(self) -> bool:
         import fcntl
@@ -127,6 +158,10 @@ class Service:
             while not self._stop.is_set():
                 if not self.config().configured:
                     return  # unconfigured: no polling at all
+                if self._code_changed():
+                    self._stale_code = True
+                    log.info('merge-queues plugin code changed on disk; refusing to acquire collector.lock')
+                    return
                 if self._acquire():
                     break
                 self._stop.wait(LOCK_RETRY_S)  # another process on this root collects
@@ -136,6 +171,10 @@ class Service:
             self.collector = Collector(self.github_factory())
             failures = 0
             while not self._stop.is_set():
+                if self._code_changed():
+                    self._stale_code = True
+                    log.info('merge-queues plugin code changed on disk; releasing collector.lock to yield')
+                    return
                 cfg = self.config()
                 if not cfg.configured:
                     return
@@ -162,15 +201,21 @@ class Service:
 
     def _sleep(self, interval):
         deadline = time.monotonic() + interval
+        if self._code_changed():
+            return
         try:
             store = self.store()
             seen = store.get_meta('refresh_requested_at', 0) or 0
             while not self._stop.is_set():
+                if self._code_changed():
+                    return
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return
                 if self._wake.wait(min(WAKE_SLICE_S, left)):
                     self._wake.clear()
+                    return
+                if self._code_changed():
                     return
                 req = store.get_meta('refresh_requested_at', 0) or 0
                 if req > seen:

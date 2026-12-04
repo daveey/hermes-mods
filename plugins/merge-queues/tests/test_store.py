@@ -37,6 +37,22 @@ def test_throughput_windows_and_cycle_uses_queue_entry(tmp_path):
     assert t7['*']['merged'] == 3 and t7['acme/widgets']['merges_per_hour'] == round(3 / 168, 2)
 
 
+def test_queue_seen_updates_for_resubmitted_pr_and_keeps_first_seen_without_enqueued_at(tmp_path):
+    s = Store(tmp_path / 'h.sqlite', clock=lambda: NOW)
+    # PR 1 initially submitted 12h ago, then rejected and resubmitted 1h ago.
+    s.record(snap(NOW - 12 * H, repos=[dict(repo='acme/widgets', depth=1, entries=[dict(number=1, enqueued_at=NOW - 12 * H)])]))
+    s.record(snap(NOW - H, repos=[dict(repo='acme/widgets', depth=1, entries=[dict(number=1, enqueued_at=NOW - H)])]))
+    # PR 2 has no explicit enqueued_at: first-seen timestamp must stay pinned across polls.
+    s.record(snap(NOW - 3 * H, repos=[dict(repo='acme/widgets', depth=1, entries=[dict(number=2, enqueued_at=None)])]))
+    s.record(snap(NOW - H, repos=[dict(repo='acme/widgets', depth=1, entries=[dict(number=2, enqueued_at=None)])]))
+    s.record(snap(NOW, merged=[m(1, NOW - 24 * H, NOW), m(2, NOW - 24 * H, NOW)]))
+    rows = dict(s._conn().execute('SELECT number, enqueued_at FROM queue_seen WHERE repo = ?', ('acme/widgets',)).fetchall())
+    assert rows[1] == NOW - H
+    assert rows[2] == NOW - 3 * H
+    t6 = s.throughput(['acme/widgets'], 6 * H, NOW)
+    assert t6['acme/widgets']['cycle_median_s'] == 2 * H  # median of 1h and 3h
+
+
 def test_prune_to_seven_days(tmp_path):
     s = Store(tmp_path / 'h.sqlite', clock=lambda: NOW)
     old = NOW - RETENTION_S - 60

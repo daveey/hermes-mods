@@ -81,11 +81,17 @@ class Store:
                            None if not mh else int(mh.get('state') == 'success'),
                            sum(int(w.get('queued') or 0) for w in (r.get('runner_wait') or {}).values())))
                 for e in r.get('entries') or []:
-                    nums = [e.get('number')] if e.get('number') else []
-                    nums += e.get('candidates') or []
-                    for n in nums:
+                    enqueued_at = e.get('enqueued_at')
+                    if e.get('number'):
+                        if enqueued_at is not None:
+                            c.execute('INSERT OR REPLACE INTO queue_seen VALUES (?, ?, ?)',
+                                      (r['repo'], int(e['number']), enqueued_at))
+                        else:
+                            c.execute('INSERT OR IGNORE INTO queue_seen VALUES (?, ?, ?)',
+                                      (r['repo'], int(e['number']), now))
+                    for n in e.get('candidates') or []:
                         c.execute('INSERT OR IGNORE INTO queue_seen VALUES (?, ?, ?)',
-                                  (r['repo'], int(n), e.get('enqueued_at') or now))
+                                  (r['repo'], int(n), enqueued_at or now))
             for m in snap.get('merged') or []:
                 if m.get('number') is None or not m.get('merged_at'):
                     continue
