@@ -81,6 +81,8 @@ def _read_env_file(path: Path) -> dict[str, str]:
                     continue
                 k, v = s.split("=", 1)
                 k = k.strip()
+                if k.startswith("export "):
+                    k = k[len("export "):].strip()
                 v = v.strip().strip('"').strip("'")
                 if k and v:
                     parsed[k] = v
@@ -132,23 +134,42 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
     if guard["pytest_live_aurora_blocked"]():
         allow_env_files = guard["env_files_allowed_under_pytest"](raw_home)
     dot_env = _read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
+    cp_env = _read_env_file(hermes_root / "aurora-cp.env") if (is_live and allow_env_files) else {}
+    opt_out_file = (
+        dot_env.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
+    )
+    if not explicit and opt_out_file in _FALSY:
+        return None
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
         or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_STORES", "").strip().lower()
     )
-    # Native stateless-worker gateways advertise the card cutover, not the
-    # session-primary flag: their run homes intentionally still use local state.
+    kanban_raw = (
+        os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower()
+        or dot_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
+    )
+    # Native stateless-worker and card-cutover gateways (e.g. MacBook/mini/pool workers)
+    # advertise HERMES_AURORA_KANBAN in env/.env/aurora-cp.env even when session-primary is 0.
+    default_series_paths = {
+        (Path.home() / ".hermes/cache/throughput/series.sqlite").resolve(),
+        (hermes_root / "cache/throughput/series.sqlite").resolve(),
+    }
     native_worker = (
-        path.expanduser().resolve() == (Path.home() / ".hermes/cache/throughput/series.sqlite").resolve()
-        and os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() in _TRUTHY
+        path.expanduser().resolve() in default_series_paths
+        and kanban_raw in _TRUTHY
     )
-    if not force and primary_raw not in _TRUTHY and not native_worker:
+    if not force and opt_out_file not in _TRUTHY and primary_raw not in _TRUTHY and not native_worker:
         return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()
         or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
+        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
         or _DEFAULT_CP_URL
     ).rstrip("/")
     token = (
@@ -157,7 +178,6 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
     )
     if not token and allow_env_files:
-        cp_env = _read_env_file(hermes_root / "aurora-cp.env")
         token = (
             cp_env.get("HERMES_AURORA_CP_TOKEN", "")
             or cp_env.get("HERMES_CP_API_TOKEN", "")

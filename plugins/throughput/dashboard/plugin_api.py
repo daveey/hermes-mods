@@ -102,8 +102,16 @@ def _services():
             _state.update(root=root, store=store_mod.Store(sampler.series_path(root)),
                           cards=cards.Cards(root, known=_known_machines),
                           value_store=value_store_mod.ValueStore(value_store_mod.value_path(root)))
-        elif "value_store" not in _state and "root" in _state:
-            _state["value_store"] = value_store_mod.ValueStore(value_store_mod.value_path(_state["root"]))
+        else:
+            if "value_store" not in _state and "root" in _state:
+                _state["value_store"] = value_store_mod.ValueStore(value_store_mod.value_path(_state["root"]))
+            # Upgrade a pre-cutover SQLite Store in place if aurora-cp.env/.env subsequently enabled Aurora.
+            cur_store = _state.get("store")
+            root = _state.get("root")
+            if cur_store is not None and root is not None and getattr(cur_store, "_aurora", None) is None:
+                if store_mod._aurora_throughput_config(sampler.series_path(root)) is not None:
+                    _state["store"] = store_mod.Store(sampler.series_path(root))
+                    _state.pop("cp", None)
     return sampler, series
 
 
@@ -300,6 +308,7 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     cg = _concurrency_guidance(value_summary=value_summary, product_summary=out.get("product_summary"))
     if cg is not None:
         out["concurrency_guidance"] = cg
+    out["sweeper_api"] = True
     return out
 
 
@@ -409,6 +418,34 @@ async def get_value(range: str = Query("6h")) -> Dict[str, Any]:  # noqa: A002
         raise HTTPException(status_code=400, detail="range must be 1h, 6h, 24h or 7d")
     note_interest([(range, "gateway")])
     return await asyncio.to_thread(cached_value, range)
+
+
+def sweeper_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
+    _services()
+    import importlib
+    sw = importlib.import_module(pkg().__name__ + ".sweeper_series")
+    return sw.build(range_key, root=_state.get("root"), now=now)
+
+
+def cached_sweeper(range_key: str, now: float | None = None) -> Dict[str, Any]:
+    key = f"sweeper|{range_key}"
+    with _lock:
+        rlock = _range_locks.setdefault(key, threading.Lock())
+    with rlock:
+        now_m = time.monotonic() if now is None else now
+        hit = _cache.get(key)
+        if hit and now_m - hit[0] < CACHE_S:
+            return hit[1]
+        payload = sweeper_build(range_key)
+        _cache[key] = (time.monotonic(), payload)
+        return payload
+
+
+@router.get("/v1/sweeper")
+async def get_sweeper(range: str = Query("6h")) -> Dict[str, Any]:  # noqa: A002
+    if range not in ("1h", "6h", "24h", "7d"):
+        raise HTTPException(status_code=400, detail="range must be 1h, 6h, 24h or 7d")
+    return await asyncio.to_thread(cached_sweeper, range)
 
 
 def value_item_payload(raw_id: str) -> Dict[str, Any]:
