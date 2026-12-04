@@ -1361,6 +1361,24 @@ def should_prestage(
     return True
 
 
+def _is_ephemeral_worktree_path(path: str) -> bool:
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    if "_wt" in parts:
+        return True
+    norm = "/" + "/".join(parts)
+    return "/kanban/workspaces/" in norm or norm.endswith("/kanban/workspaces")
+
+
+def _canonical_session_cwd(cwd: str, git_repo_root: str = "") -> str:
+    """Prevent rotated sessions from inheriting temporary worktree directories (`_wt`)."""
+    clean_cwd = str(cwd or "").strip()
+    clean_root = str(git_repo_root or "").strip()
+    if clean_cwd and _is_ephemeral_worktree_path(clean_cwd):
+        if clean_root and not _is_ephemeral_worktree_path(clean_root):
+            return clean_root
+    return clean_cwd
+
+
 def stage_handoff(
     session_id: str,
     *,
@@ -1406,7 +1424,7 @@ def stage_handoff(
         "profile": eff_profile,
         "title": title,
         "next_title": next_title,
-        "cwd": str(merged.get("cwd") or ""),
+        "cwd": _canonical_session_cwd(str(merged.get("cwd") or ""), str(merged.get("git_repo_root") or "")),
         "git_branch": str(merged.get("git_branch") or ""),
         "git_repo_root": str(merged.get("git_repo_root") or ""),
         "model": eff_model,
@@ -1540,7 +1558,10 @@ def session_status(
 
     ratio = round(prompt_tokens / max(1, thr_tokens), 4) if thr_tokens > 0 else 0.0
     title = str((staged or {}).get("title") or info.get("title") or "")
-    cwd = str((staged or {}).get("cwd") or info.get("cwd") or "")
+    cwd = _canonical_session_cwd(
+        str((staged or {}).get("cwd") or info.get("cwd") or ""),
+        str((staged or {}).get("git_repo_root") or info.get("git_repo_root") or ""),
+    )
     open_cards = (staged or {}).get("open_cards")
     if open_cards is None:
         open_cards = parent_open_cards(session_id, home=home) if ratio >= prestage_ratio else []
