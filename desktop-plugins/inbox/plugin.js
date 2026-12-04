@@ -1197,7 +1197,7 @@ export function createStore(ctx) {
   const $loopsMode = atom('portfolio') // 'portfolio' | 'detail' | 'setup'
   const $selectedLoopLane = atom(null)
   const $selectedLoopCampaign = atom(null)
-  const $selectedLoopTab = atom('progress') // 'progress' | 'dag' | 'kaizen' | 'explorer'
+  const $selectedLoopTab = atom('progress') // 'progress' | 'dag' | 'kaizen' | 'explorer' | 'roles'
   const $selectedDagKey = atom(null)
   const $explorerGroupFilter = atom('all')
   const $setupRepoPath = atom('')
@@ -7135,6 +7135,7 @@ export function LoopsPage({ store }) {
     const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
     const nextGateGroups = Array.isArray(nextGate?.unlockedGroups) ? nextGate.unlockedGroups : []
     const nextGateHumanHold = Boolean(nextGate?.hasHumanHold)
+    const rootBlockers = Array.isArray(telemetry.rootBlockers) ? telemetry.rootBlockers : []
     const spineServices = Array.isArray(telemetry.spineServices) ? telemetry.spineServices : []
     const workers = Array.isArray(telemetry.workers) ? telemetry.workers : []
     const groups = Array.isArray(telemetry.groups) ? telemetry.groups : []
@@ -7145,6 +7146,42 @@ export function LoopsPage({ store }) {
     const probes = Array.isArray(kaizen.probes) ? kaizen.probes : []
     const specs = normalizeLoopSpecs(view)
     const ideas = Array.isArray(kaizen.ideas) ? kaizen.ideas : []
+
+    const rolesRoi = telemetry.rolesAndRoi || {}
+    const roiFunnel = rolesRoi.funnel || {}
+    const fProposed = Number(roiFunnel.proposed ?? 0) || 0
+    const fPassed = Number(roiFunnel.passed ?? 0) || 0
+    const fKilled = Number(roiFunnel.killed ?? roiFunnel.rejected ?? 0) || 0
+    const fAuto = Number(roiFunnel.auto_approved ?? roiFunnel.autoApproved ?? 0) || 0
+    const fInbox = Number(roiFunnel.inbox_escalated ?? roiFunnel.inbox ?? 0) || 0
+    const fShipped = Number(roiFunnel.shipped ?? 0) || 0
+    const discoveryOverheadPct = Number(rolesRoi.discoveryOverheadPct ?? 0) || 0
+    const maxDiscoveryOverheadPct = Number(rolesRoi.maxDiscoveryOverheadPct ?? rolesRoi.discoveryTargetPct ?? 20) || 20
+    const discoveryWithinBudget = discoveryOverheadPct <= maxDiscoveryOverheadPct
+    const popQuizCount = Number(rolesRoi.popQuizCount ?? 0) || 0
+    const rawCal = rolesRoi.calibration
+    const calItems = Array.isArray(rawCal)
+      ? rawCal
+      : (Array.isArray(rawCal?.items) ? rawCal.items : [])
+    const calMedianRaw = (rawCal && !Array.isArray(rawCal) ? (rawCal.medianCostRatio ?? rawCal.median_cost_ratio) : null)
+      ?? rolesRoi.calibrationMedianRatio
+      ?? null
+    let calWithinP90Raw = (rawCal && !Array.isArray(rawCal))
+      ? (rawCal.withinP90Pct ?? rawCal.within_p90_pct ?? null)
+      : (rolesRoi.withinP90Pct ?? null)
+    if (calWithinP90Raw == null && calItems.length > 0) {
+      const settledWithP90 = calItems.filter(it => (it.actual_cost_usd ?? it.actualCostUsd) != null && (it.cost_p90 ?? it.costP90) != null)
+      if (settledWithP90.length > 0) {
+        const withinCount = settledWithP90.filter(it => Number(it.actual_cost_usd ?? it.actualCostUsd) <= Number(it.cost_p90 ?? it.costP90)).length
+        calWithinP90Raw = Math.round((withinCount / settledWithP90.length) * 100)
+      }
+    }
+    const rawRoles = rolesRoi.roles ?? rolesRoi.byRole ?? []
+    const roleRows = Array.isArray(rawRoles)
+      ? rawRoles
+      : Object.entries(rawRoles).map(([role, vals]) => ({ role, ...(vals && typeof vals === 'object' ? vals : {}) }))
+    const rawScanners = rolesRoi.scanners ?? rolesRoi.byLens ?? []
+    const scannerRows = Array.isArray(rawScanners) ? rawScanners : []
 
     const soakDays = Number(metrics.soakDays ?? metrics.soak_days ?? 2) || 2
     const baseEta = etaMode === 'burst'
@@ -7170,7 +7207,8 @@ export function LoopsPage({ store }) {
       { id: 'progress', label: 'Burndown & Tracks' },
       { id: 'dag', label: 'Critical-Path DAG' },
       { id: 'kaizen', label: 'Supply, Specs & Probes' },
-      { id: 'explorer', label: 'Card Explorer' }
+      { id: 'explorer', label: 'Card Explorer' },
+      { id: 'roles', label: 'Roles & ROI' }
     ]
 
     return jsxs('div', {
@@ -7503,6 +7541,84 @@ export function LoopsPage({ store }) {
                   ]
                 }),
 
+                // Top Transitive Root Blockers (from repoptimizer 6b7b4f9)
+                rootBlockers.length > 0
+                  ? jsxs('div', {
+                      'data-slot': 'loops-root-blockers',
+                      style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, borderRadius: 10, border: `1px solid ${C.border}` },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.82rem' }, children: 'Top Transitive Root Blockers' }),
+                            jsx('span', { style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${rootBlockers.length} leaf blocker${rootBlockers.length === 1 ? '' : 's'}` })
+                          ]
+                        }),
+                        jsx('div', {
+                          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 8 },
+                          children: rootBlockers.map((b, idx) => {
+                            const bKey = str(b.nodeKey ?? b.cardId ?? b.id ?? b.key ?? b.card_id)
+                            const bTitle = str(b.title || bKey || `Blocker ${idx + 1}`)
+                            const bSt = str(b.st ?? b.status ?? 'todo').toLowerCase()
+                            const bHold = Boolean(b.hold ?? b.hasHumanHold)
+                            const bUnblocks = Number(b.transitiveUnblocks ?? b.fanout ?? b.downstreamCount ?? b.unblocks ?? 0) || 0
+                            const bPr = b.pr ?? b.pr_number ?? null
+                            let badgeLabel = bSt
+                            let badgeColor = loopToneColor(bSt)
+                            if (bHold) {
+                              badgeColor = '#ef4444'
+                              badgeLabel = typeof b.hold === 'string' && b.hold
+                                ? `${bSt} · ${b.hold}`
+                                : (bSt === 'triage' ? 'triage · HOLD' : `${bSt} · HOLD`)
+                            } else if (bSt === 'scheduled' && b.wait?.kind) {
+                              badgeLabel = b.wait.kind === 'merge_queue' ? 'MQ' : str(b.wait.kind)
+                            }
+                            return jsxs('button', {
+                              type: 'button',
+                              'data-slot': 'root-blocker-row',
+                              'data-action': 'jump-root-blocker',
+                              'data-blocker-key': bKey,
+                              onClick: () => {
+                                if (bKey) {
+                                  store.$selectedDagKey.set(bKey)
+                                  store.$selectedLoopTab.set('dag')
+                                }
+                              },
+                              style: {
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                padding: '7px 10px',
+                                borderRadius: 8,
+                                border: `1px solid ${bHold ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
+                                background: 'transparent',
+                                color: 'inherit',
+                                cursor: bKey ? 'pointer' : 'default',
+                                textAlign: 'left',
+                                fontSize: '0.76rem',
+                                minWidth: 0
+                              },
+                              children: [
+                                jsx('span', {
+                                  'data-slot': 'root-blocker-unblocks',
+                                  style: { padding: '1px 6px', borderRadius: 6, border: `1px solid ${C.border}`, fontWeight: 700, fontSize: '0.68rem', color: bUnblocks >= 3 ? '#f59e0b' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 },
+                                  children: `Unblocks ${bUnblocks}`
+                                }),
+                                jsx('span', {
+                                  'data-slot': 'root-blocker-badge',
+                                  style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${badgeColor}`, color: badgeColor, fontSize: '0.65rem', fontWeight: 650, flexShrink: 0 },
+                                  children: badgeLabel
+                                }),
+                                bPr ? jsx('span', { style: { fontSize: '0.68rem', color: C.accent, flexShrink: 0 }, children: `#${bPr}` }) : null,
+                                jsx('span', { style: { fontWeight: 600, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: bTitle })
+                              ]
+                            }, bKey || idx)
+                          })
+                        })
+                      ]
+                    })
+                  : null,
+
                 // Dual-Mode SVG Chart
                 jsxs('div', {
                   'data-slot': 'loops-burn-chart',
@@ -7833,6 +7949,219 @@ export function LoopsPage({ store }) {
                           ]
                         }, cid)
                       })
+                })
+              ]
+            })
+          : null,
+
+        // Tab 5: Roles & ROI (`roles`)
+        selectedTab === 'roles'
+          ? jsxs('div', {
+              'data-slot': 'loops-tab-roles',
+              style: { display: 'flex', flexDirection: 'column', gap: 14 },
+              children: [
+                // KPI Strip
+                jsxs('div', {
+                  'data-slot': 'roles-kpi-strip',
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 },
+                  children: [
+                    jsxs('div', {
+                      'data-slot': 'kpi-selective-funnel',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Selective Funnel' }),
+                        jsx('div', {
+                          style: { fontSize: '0.82rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', lineHeight: 1.35 },
+                          children: `${fProposed} Proposed → ${fPassed} Passed / ${fKilled} Killed → ${fAuto} Auto-Approved → ${fInbox} Inbox → ${fShipped} Shipped`
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      'data-slot': 'kpi-discovery-overhead',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 },
+                          children: [
+                            jsx('span', { children: 'Discovery Overhead' }),
+                            jsx('span', {
+                              'data-slot': 'discovery-budget-badge',
+                              style: {
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                border: `1px solid ${discoveryWithinBudget ? '#22c55e' : '#f59e0b'}`,
+                                color: discoveryWithinBudget ? '#22c55e' : '#f59e0b',
+                                fontSize: '0.625rem',
+                                fontWeight: 700
+                              },
+                              children: `<= ${maxDiscoveryOverheadPct}%`
+                            })
+                          ]
+                        }),
+                        jsx('div', {
+                          style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: discoveryWithinBudget ? '#22c55e' : '#f59e0b' },
+                          children: `${Number(discoveryOverheadPct.toFixed(1))}%`
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      'data-slot': 'kpi-pop-quiz',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Pop-Quiz Guard' }),
+                        jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${popQuizCount} invariants` }),
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: popQuizCount > 0 ? '.repopt/pop-quiz.jsonl active' : 'No pop-quiz items yet' })
+                      ]
+                    }),
+                    jsxs('div', {
+                      'data-slot': 'kpi-calibration-ratio',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Median Calibration Ratio' }),
+                        jsx('div', {
+                          style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' },
+                          children: calMedianRaw != null ? `${Number(calMedianRaw).toFixed(2)}x` : '—'
+                        }),
+                        jsx('div', {
+                          style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                          children: calWithinP90Raw != null ? `${Number(calWithinP90Raw)}% within P90` : 'Cold-start (no settled actuals)'
+                        })
+                      ]
+                    })
+                  ]
+                }),
+
+                // Roles Activity & Spend + Scanner Lenses Tables
+                jsxs('div', {
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 },
+                  children: [
+                    jsxs('div', {
+                      'data-slot': 'roles-activity-table',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.82rem' }, children: `Roles Activity & Spend (${roleRows.length})` }),
+                        !roleRows.length
+                          ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No role activity recorded yet.' })
+                          : jsxs('table', {
+                              style: { width: '100%', borderCollapse: 'collapse', fontSize: '0.76rem' },
+                              children: [
+                                jsx('thead', {
+                                  children: jsxs('tr', {
+                                    style: { borderBottom: `1px solid ${C.border}`, color: C.muted, textAlign: 'left', fontSize: '0.68rem', textTransform: 'uppercase' },
+                                    children: [
+                                      jsx('th', { style: { padding: '4px 6px' }, children: 'Role' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Runs' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Completed' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Cost' })
+                                    ]
+                                  })
+                                }),
+                                jsx('tbody', {
+                                  children: roleRows.map((row, idx) => {
+                                    const rName = str(row.role || row.id || `role-${idx}`)
+                                    const rRuns = Number(row.runs ?? 0) || 0
+                                    const rCompleted = row.completed ?? row.completed_runs ?? null
+                                    const rCost = Number(row.cost_usd ?? row.costUsd ?? 0) || 0
+                                    return jsxs('tr', {
+                                      'data-slot': 'role-activity-row',
+                                      style: { borderBottom: `1px solid color-mix(in srgb, ${C.border} 55%, transparent)` },
+                                      children: [
+                                        jsx('td', { style: { padding: '6px', fontWeight: 600 }, children: rName }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: String(rRuns) }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: C.muted }, children: rCompleted != null ? String(Number(rCompleted) || 0) : '—' }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `$${rCost.toFixed(2)}` })
+                                      ]
+                                    }, `${rName}-${idx}`)
+                                  })
+                                })
+                              ]
+                            })
+                      ]
+                    }),
+
+                    jsxs('div', {
+                      'data-slot': 'roles-scanners-table',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.82rem' }, children: `Scanner Lenses (${scannerRows.length})` }),
+                        !scannerRows.length
+                          ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No scanner lenses configured.' })
+                          : jsxs('table', {
+                              style: { width: '100%', borderCollapse: 'collapse', fontSize: '0.76rem' },
+                              children: [
+                                jsx('thead', {
+                                  children: jsxs('tr', {
+                                    style: { borderBottom: `1px solid ${C.border}`, color: C.muted, textAlign: 'left', fontSize: '0.68rem', textTransform: 'uppercase' },
+                                    children: [
+                                      jsx('th', { style: { padding: '4px 6px' }, children: 'ID' }),
+                                      jsx('th', { style: { padding: '4px 6px' }, children: 'Source' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Cadence' }),
+                                      jsx('th', { style: { padding: '4px 6px' }, children: 'Lens' })
+                                    ]
+                                  })
+                                }),
+                                jsx('tbody', {
+                                  children: scannerRows.map((sc, idx) => {
+                                    const sId = str(sc.id || `lens-${idx}`)
+                                    const sSrc = str(sc.source || 'repo')
+                                    const sCad = Number(sc.cadence_minutes ?? sc.cadenceMinutes ?? 0) || 0
+                                    const sLens = str(sc.lens || '')
+                                    return jsxs('tr', {
+                                      'data-slot': 'scanner-lens-row',
+                                      style: { borderBottom: `1px solid color-mix(in srgb, ${C.border} 55%, transparent)` },
+                                      children: [
+                                        jsx('td', { style: { padding: '6px', fontWeight: 600 }, children: sId }),
+                                        jsx('td', { style: { padding: '6px', color: C.muted }, children: sSrc }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `${sCad}m` }),
+                                        jsx('td', { style: { padding: '6px', color: C.muted, wordBreak: 'break-all' }, children: sLens })
+                                      ]
+                                    }, `${sId}-${idx}`)
+                                  })
+                                })
+                              ]
+                            })
+                      ]
+                    })
+                  ]
+                }),
+
+                // Estimate vs. Actual Calibration Rows
+                jsxs('div', {
+                  'data-slot': 'roles-calibration-list',
+                  style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `Estimate vs. Actual Calibration (${calItems.length})` }),
+                    !calItems.length
+                      ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No proposal calibration items recorded yet.' })
+                      : calItems.map((it, idx) => {
+                          const cId = str(it.id ?? it.proposal_id ?? it.proposalId ?? `cal-${idx}`)
+                          const cTitle = str(it.title || cId)
+                          const cP50 = it.cost_p50 ?? it.costP50 ?? it.estimated_cost_usd ?? it.estimatedCostUsd ?? null
+                          const cP90 = it.cost_p90 ?? it.costP90 ?? null
+                          const aCost = it.actual_cost_usd ?? it.actualCostUsd ?? null
+                          const cRatio = it.cost_ratio_vs_p50 ?? it.costRatioVsP50 ?? it.costRatio ?? (aCost != null && cP50 != null && Number(cP50) > 0 ? Number(aCost) / Number(cP50) : null)
+                          const ratioColor = cRatio == null
+                            ? C.muted
+                            : (Number(cRatio) <= 1.25 ? '#22c55e' : (Number(cRatio) <= 2.0 ? '#f59e0b' : '#ef4444'))
+                          const estText = cP50 != null && cP90 != null
+                            ? `Est $${Number(cP50).toFixed(2)}–$${Number(cP90).toFixed(2)}`
+                            : (cP50 != null ? `Est $${Number(cP50).toFixed(2)}` : 'Est —')
+                          const actText = aCost != null ? `Actual $${Number(aCost).toFixed(2)}` : 'Actual pending'
+                          return jsxs('div', {
+                            'data-slot': 'calibration-row',
+                            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.76rem' },
+                            children: [
+                              jsx('span', { style: { fontWeight: 600, flex: '1 1 180px', minWidth: 0 }, children: cTitle }),
+                              jsx('span', { style: { color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: estText }),
+                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: actText }),
+                              jsx('span', {
+                                style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${ratioColor}`, color: ratioColor, fontSize: '0.66rem', fontWeight: 650, fontVariantNumeric: 'tabular-nums' },
+                                children: cRatio != null ? `${Number(cRatio).toFixed(2)}x` : '—'
+                              })
+                            ]
+                          }, cId)
+                        })
+                  ]
                 })
               ]
             })

@@ -251,6 +251,96 @@ class RepoptimizerDiscoveryTests(unittest.TestCase):
                 self.assertIsNotNone(result)
                 self.assertEqual(Path(result.__file__), init)
 
+    def test_hot_reloads_repoptimizer_on_submodule_mtime_advance_and_clears_caches(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "hermes_home"
+            home.mkdir()
+            code_dir = root / "code"
+            code_dir.mkdir()
+            src = root / "ext_src"
+            pkg = src / "repoptimizer"
+            pkg.mkdir(parents=True)
+
+            (pkg / "__init__.py").write_text('__version__ = "0.1.9"\n', encoding="utf-8")
+            (pkg / "loop_registry.py").write_text(
+                "def discover(home=None, *, search_dirs=None, **kw):\n"
+                "    return [{'lane': 'alpha', 'repo': 'org/alpha', 'repo_path': ''}]\n",
+                encoding="utf-8",
+            )
+            (pkg / "telemetry.py").write_text(
+                "SCHEMA_REV = 'old'\n"
+                "def collect_snapshot(*a, **kw):\n"
+                "    return {'rev': SCHEMA_REV}\n",
+                encoding="utf-8",
+            )
+            (pkg / "loop_view.py").write_text(
+                "from . import telemetry\n"
+                "class LaneNotFound(LookupError): pass\n"
+                "def build_unified_view(getter, lane_name, **kw):\n"
+                "    return {'version': 2, 'lane': lane_name, 'lane_status': 'active', 'telemetry': telemetry.collect_snapshot()}\n",
+                encoding="utf-8",
+            )
+
+            saved_mods = {
+                k: v for k, v in sys.modules.items() if k == "repoptimizer" or k.startswith("repoptimizer.")
+            }
+            for k in list(saved_mods):
+                sys.modules.pop(k, None)
+            self.bridge._REPOPT_STAMP = None
+            self.bridge.invalidate_cache()
+            try:
+                fake_cp = SimpleNamespace(config=lambda h: None)
+                with (
+                    mock.patch.dict("os.environ", {"REPOPT_SRC": str(src)}),
+                    mock.patch.object(self.bridge, "_code_root", return_value=code_dir),
+                    mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+                ):
+                    loops_v1 = self.bridge.list_loops_and_repos(home)
+                    view_v1 = self.bridge.get_loop_view(home, "alpha")
+                    self.assertEqual(loops_v1["loops"][0]["lane"], "alpha")
+                    self.assertEqual(view_v1["telemetry"]["rev"], "old")
+                    self.assertTrue(bool(self.bridge._LIST_CACHE))
+                    self.assertTrue(bool(self.bridge._VIEW_CACHE))
+                    self.assertIn("repoptimizer.telemetry", sys.modules)
+
+                    # Advance submodule mtimes without touching __init__.py
+                    telem_py = pkg / "telemetry.py"
+                    reg_py = pkg / "loop_registry.py"
+                    prev_stat = telem_py.stat()
+                    telem_py.write_text(
+                        "SCHEMA_REV = 'v0.2.0-rootBlockers'\n"
+                        "def collect_snapshot(*a, **kw):\n"
+                        "    return {'rev': SCHEMA_REV, 'rootBlockers': [{'id': 'c1', 'fanout': 4}]}\n",
+                        encoding="utf-8",
+                    )
+                    reg_py.write_text(
+                        "def discover(home=None, *, search_dirs=None, **kw):\n"
+                        "    return [\n"
+                        "        {'lane': 'alpha', 'repo': 'org/alpha', 'repo_path': ''},\n"
+                        "        {'lane': 'craftmax', 'repo': 'org/craftmax', 'repo_path': ''},\n"
+                        "    ]\n",
+                        encoding="utf-8",
+                    )
+                    bumped_ns = max(prev_stat.st_mtime_ns, reg_py.stat().st_mtime_ns) + 5_000_000_000
+                    os.utime(telem_py, ns=(prev_stat.st_atime_ns, bumped_ns))
+                    os.utime(reg_py, ns=(prev_stat.st_atime_ns, bumped_ns))
+
+                    # Immediate call within 10s TTL must hot-reload submodules and bust caches
+                    view_v2 = self.bridge.get_loop_view(home, "alpha")
+                    loops_v2 = self.bridge.list_loops_and_repos(home)
+                    self.assertEqual(view_v2["telemetry"]["rev"], "v0.2.0-rootBlockers")
+                    self.assertEqual(view_v2["telemetry"]["rootBlockers"][0]["fanout"], 4)
+                    self.assertEqual([lp["lane"] for lp in loops_v2["loops"]], ["alpha", "craftmax"])
+            finally:
+                for k in [k for k in list(sys.modules) if k == "repoptimizer" or k.startswith("repoptimizer.")]:
+                    sys.modules.pop(k, None)
+                sys.modules.update(saved_mods)
+                self.bridge._REPOPT_STAMP = None
+                self.bridge.invalidate_cache()
+
 
 class RepoptBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -480,6 +570,67 @@ class RepoptBridgeTests(unittest.TestCase):
             doc_res = self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
             self.assertTrue(doc_res["ok"])
             self.assertEqual(doc_res["lane"], "alpha")
+
+    def test_v2_bootstrap_and_quiz_doctor_signature_compatibility(self) -> None:
+        repos = self._setup_sample_repos()
+        gamma = repos["gamma"]
+        alpha = repos["alpha"]
+
+        init_calls: list[dict] = []
+        run_quiz_calls: list[dict] = []
+        quiz_calls: list[dict] = []
+
+        fake_v2 = _build_fake_repoptimizer()
+        orig_init = fake_v2.init_cmd.init_repo
+        orig_doc = fake_v2.doctor.run_doctor
+
+        def _init_with_v2(repo_dir, *, repo_slug=None, lane=None, merge_mode=None, merge_command=None, force=False, v2=False):
+            init_calls.append({"repo_dir": Path(repo_dir), "v2": v2})
+            res = orig_init(repo_dir, repo_slug=repo_slug, lane=lane, merge_mode=merge_mode, merge_command=merge_command, force=force)
+            if v2:
+                pq = Path(repo_dir) / ".repopt" / "pop-quiz.jsonl"
+                pq.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_text('{"id":"q1","question":"Q","answer":"A"}\n', encoding="utf-8")
+            return res
+
+        def _doc_with_run_quiz(repo_dir, *, run_probes=False, run_quiz=False):
+            run_quiz_calls.append({"run_probes": run_probes, "run_quiz": run_quiz})
+            return orig_doc(repo_dir, run_probes=run_probes)
+
+        def _doc_with_quiz(repo_dir, *, run_probes=False, quiz=False):
+            quiz_calls.append({"run_probes": run_probes, "quiz": quiz})
+            return orig_doc(repo_dir, run_probes=run_probes)
+
+        fake_v2.init_cmd.init_repo = _init_with_v2
+        fake_v2.doctor.run_doctor = _doc_with_run_quiz
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: None,
+            request_json=lambda *a, **kw: {"ok": True},
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_v2),
+        ):
+            applied = self.bridge.apply_bootstrap(self.hermes_home, {"repo_path": str(gamma), "lane": "gamma"})
+            self.assertTrue(applied["ok"])
+            self.assertEqual(len(init_calls), 1)
+            self.assertTrue(init_calls[0]["v2"])
+            self.assertTrue(run_quiz_calls[-1]["run_quiz"])
+
+            # alpha has no .repopt/pop-quiz.jsonl yet -> run_quiz=False
+            self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": True})
+            self.assertEqual(run_quiz_calls[-1], {"run_probes": True, "run_quiz": False})
+
+            # Create .repopt/pop-quiz.jsonl in alpha -> run_quiz=True (and quiz=True for `quiz` kwarg signature)
+            (alpha / ".repopt" / "pop-quiz.jsonl").write_text('{"id":"q1"}\n', encoding="utf-8")
+            self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
+            self.assertEqual(run_quiz_calls[-1], {"run_probes": False, "run_quiz": True})
+
+            fake_v2.doctor.run_doctor = _doc_with_quiz
+            self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
+            self.assertEqual(quiz_calls[-1], {"run_probes": False, "quiz": True})
 
     def test_create_repo_idea_rejects_malicious_slugs(self) -> None:
         self._setup_sample_repos()
