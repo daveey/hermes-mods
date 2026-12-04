@@ -1029,17 +1029,30 @@ function finiteNum(v) {
   return Number.isFinite(n) ? n : null
 }
 
+function isFailedVetterRun(run) {
+  if (!run || typeof run !== 'object') return true
+  const outcome = str(run.outcome).trim().toLowerCase()
+  const status = str(run.status).trim().toLowerCase()
+  const action = str(run.action_taken).trim().toLowerCase()
+  return outcome === 'failed' || status === 'failed' || action === 'none'
+}
+
 export function extractCardVettingInfo(entry, cachedRuns = null) {
   const raw = entry?.raw && typeof entry.raw === 'object' ? entry.raw : {}
   const ctx = raw.context && typeof raw.context === 'object' ? raw.context : {}
   const vet = raw.vetting && typeof raw.vetting === 'object' ? raw.vetting : {}
   const runs = Array.isArray(cachedRuns) ? cachedRuns : (Array.isArray(vet.runs) ? vet.runs : [])
-  const latestRun = runs[0] || null
+  const completedRuns = runs.filter(r => !isFailedVetterRun(r))
+  const latestRun = completedRuns[0] || null
 
-  const passes = finiteNum(
-    ctx.vetting_passes ?? vet.vetting_passes ?? raw.vetting_passes ??
-    ctx.pass_count ?? latestRun?.pass_number ?? latestRun?.vetting_passes
-  ) ?? (runs.length || 0)
+  const inlinePasses = finiteNum(
+    ctx.vetting_passes ?? vet.vetting_passes ?? raw.vetting_passes ?? ctx.pass_count
+  )
+  const passes = inlinePasses ?? (
+    completedRuns.length > 0
+      ? (finiteNum(latestRun?.pass_number ?? latestRun?.vetting_passes) ?? completedRuns.length)
+      : 0
+  )
 
   const vettedBy = str(
     ctx.vetted_by ?? vet.vetted_by ?? raw.vetted_by ?? latestRun?.vetted_by ?? ''
@@ -1055,7 +1068,7 @@ export function extractCardVettingInfo(entry, cachedRuns = null) {
   ).trim()
 
   if (!passes && !vettedBy && !escalationCategory && !whyNotDecided) return null
-  return { passes, vettedBy, escalationCategory, whyNotDecided, runs }
+  return { passes, vettedBy, escalationCategory, whyNotDecided, runs: completedRuns }
 }
 
 export function discussTargetKey(entry) {
