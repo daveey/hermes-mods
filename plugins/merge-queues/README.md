@@ -33,8 +33,9 @@ discover_from_runners: false    # also watch repository scopes from runners.yaml
 Fallback when the file is absent: a `merge_queues:` mapping with the same keys in `config.yaml`. At most 20 repos.
 
 `mode: auto` picks `native_mq` when the branch has a merge queue, `merge_train` when an open PR's head starts with
-`train_branch_prefix`, else `pr_queue`. In `pr_queue` mode, PRs with auto-merge enabled count as waiting from the time
-auto-merge was enabled; other ready PRs are listed but never raise a wait alarm.
+`train_branch_prefix`, else `pr_queue` (monitor-only open PRs). In `pr_queue` mode, PRs with auto-merge enabled count
+as queued/backed up from the time auto-merge was enabled; other ready manual PRs are listed under **Open PRs (manual)**
+(`summary.manual_open`) without counting toward `summary.total_queued` or raising wait alarms.
 
 GitHub token: `HERMES_MERGE_QUEUES_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` (cached for ten minutes,
 never written anywhere or returned by the API).

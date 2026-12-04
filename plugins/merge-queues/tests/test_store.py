@@ -121,6 +121,22 @@ def test_service_status_from_store(tmp_path):
     assert svc.status('6h')['stale_reason'] == 'no_recent_poll'
 
 
+def test_service_summary_excludes_manual_pr_queue_entries_from_total_queued(tmp_path):
+    _write_cfg(tmp_path, 'repos:\n  - {repo: acme/widgets, mode: native_mq}\n  - {repo: acme/manual, mode: pr_queue}\n')
+    svc = Service(tmp_path, clock=lambda: NOW)
+    mq_entry = dict(number=1, position=1, state='AWAITING_CHECKS', enqueued_at=NOW - 600, wait_s=600, alarm=True)
+    auto_pr = dict(number=2, position=1, state='AWAITING_CHECKS', enqueued_at=NOW - 300, wait_s=300, alarm=True)
+    manual_pr = dict(number=3, position=2, state='AWAITING_REVIEW', enqueued_at=NOW - 7200, wait_s=7200, alarm=False)
+    svc.store().record(snap(repos=[
+        dict(repo='acme/widgets', branch='main', mode='native_mq', depth=1, oldest_wait_s=600, entries=[mq_entry]),
+        dict(repo='acme/manual', branch='main', mode='pr_queue', depth=2, oldest_wait_s=7200, entries=[auto_pr, manual_pr]),
+    ]))
+    st = svc.status('24h')
+    assert st['summary']['total_queued'] == 2
+    assert st['summary']['manual_open'] == 1
+    assert st['summary']['oldest_wait_s'] == 600
+
+
 def test_refresh_is_rate_limited(tmp_path):
     _write_cfg(tmp_path, 'repos: [acme/widgets]\n')
     clock = [NOW]
