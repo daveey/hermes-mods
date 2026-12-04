@@ -10,28 +10,26 @@ Each message is a real session. It has the normal transcript, can be resumed and
 | open, read | you open it (any door that focuses the chat) | Inbox section, plain row |
 | accepted | **Do it** (sends `accept_prompt`), or you type any reply | un-hidden → a normal chat in Recents |
 | resolved | a typed card's `resolve` action (Approve, Skip, Edit…) | archived view; decision readable via `outcome(key)` |
-| archived | Archive button (row hover / composer bar), `hermes inbox archive`, or the normal session archive | archived view (restorable) |
+| archived | Archive button (sidebar row hover or `/attention` card), `hermes inbox archive`, or the normal session archive | archived view (restorable) |
 
 The card ends with the full **Proposed:** prompt, or, when the poster passes `prompt_label`, one line **Do it:** <label> (Do it still sends the whole prompt).
 
 Re-posting with the same `key` updates the open message (new assistant note, title, prompt; marked unread again) instead of adding a duplicate. Once you replied to it (accepted, not archived), a re-post with that key lands in that chat as an unread update instead of opening a second card; after Archive the next post is a new card. At most 20 open messages are kept. Past that, the oldest read ones are archived.
 
-## Social cards (`::social-card`)
+## Social cards (`thread` field)
 
 A typed card whose fields include `thread` (a JSON list of turns `{author, self, text, url, target}`, oldest first)
-posts its first message as the title plus `::social-card{session="<id>"}`. The Desktop inbox plugin draws the card
-from the item's fields: a chat of the thread (older turns folded), the selected option as a draft bubble, the
-`option_N` texts with their `option_N_angle` labels, an optional one-line `summary`, and `grounding`/`sources`
-under "Why this reply". The full plain text (body, previews, actions line) stays in the same message inside an
-HTML comment, so the card's agent and raw readers still see everything. Cards without a valid `thread` render as
-before. Tests: `tests/test_social_card.py`, `desktop-plugins/inbox/test/social-card.test.mjs`.
+is rendered in the full-page **Attention Inbox** (`/attention`) directly from the item's fields (`SocialCardView`): a
+chat of the thread (older turns folded), the selected option as a draft bubble, `option_N` texts with `option_N_angle`
+labels (`1…9` option hotkeys), an optional one-line `summary`, and `grounding`/`sources` under "Why this reply". New
+posts write visible plain markdown directly to the session transcript (body, previews, actions line), while a read-only
+`::social-card` transcript directive fallback renders historical sessions stored with `::social-card`. Tests:
+`tests/test_social_card.py`, `desktop-plugins/inbox/test/social-card.test.mjs`.
 
 **Raw readers** (scripts that read a card's stored message from `state.db`, like the x-reply watcher's readback)
-must parse `store.plain_message_text(content)`, never the raw message: it unwraps a social card and undoes the
-comment escaping exactly (one space is inserted after `--` before `>` and after `<` before `!--`), so the result is
-the text the card would have had without `thread`; other messages pass through unchanged.
-`test_plain_message_text_inverts_every_render_path` pins this for every render path, so a format change that
-would break raw readers fails Inbox CI instead of their cron jobs.
+should call `store.plain_message_text(content)`: new plain-markdown messages pass through unchanged, and historical
+`::social-card` messages have their hidden HTML comment unwrapped and unescaped so every render path returns the exact
+plain text (`test_plain_message_text_inverts_every_render_path`).
 
 ## Producer settlement
 
@@ -211,7 +209,7 @@ actions:
 | `prompt` | renders `prompt` (`{{field}}`, `{{input}}`, `{{key}}`, `{{title}}`, `{{accept_prompt}}`; one plain substitution pass, values are never re-expanded) and runs it in the card's chat, like Do it. |
 | Archive | always present (the id `archive` is reserved): dismissed, no decision, outcome `archived`. |
 
-Action options: `input` (`field`, `multiline`, `max`, `placeholder`, `required` default true) opens an inline editor in the composer bar (char counter, Esc cancels, ⌘Enter saves); `confirm` (true or a message); `style` (`primary` first / `secondary` / `danger`); `icon` (a codicon name); `row: true` also shows the button on the sidebar row's hover (actions without `input` only). Field options: `required`, `max` (enforced at post time and on edit), `preview` (shown as a quoted block with a char count on the card), `label`. Validation is strict: unique action ids, known kinds only (`prompt`, `resolve`, `task`), prompt and task actions need a prompt that uses only declared fields, `assignee`/`board` match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`; each skill matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` (case is preserved, including for `assignee` and `board`; only `task` takes assignee/board/title/skills), unknown keys are rejected, `row` is for `resolve`/`task` actions without input. YAML is safe-loaded as YAML 1.2 (PyYAML with only `true`/`false` as booleans, else ruamel.yaml, else JSON), so `id: no` stays a string; anchors/aliases and specs over 64 KB / 2000 nodes are rejected. A prompt action's button tooltip shows its template.
+Action options: `input` (`field`, `multiline`, `max`, `placeholder`, `required` default true) opens an inline editor on the card in `/attention` (char counter, Esc cancels, ⌘Enter submits); `confirm` (true or a message); `style` (`primary` first / `secondary` / `danger`); `icon` (a codicon name); `row: true` also shows the button on the sidebar row's hover (actions without `input` only). Field options: `required`, `max` (enforced at post time and on edit), `preview` (shown as a quoted block with a char count on the card), `label`. Validation is strict: unique action ids, known kinds only (`prompt`, `resolve`, `task`), prompt and task actions need a prompt that uses only declared fields, `assignee`/`board` match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`; each skill matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` (case is preserved, including for `assignee` and `board`; only `task` takes assignee/board/title/skills), unknown keys are rejected, `row` is for `resolve`/`task` actions without input. YAML is safe-loaded as YAML 1.2 (PyYAML with only `true`/`false` as booleans, else ruamel.yaml, else JSON), so `id: no` stays a string; anchors/aliases and specs over 64 KB / 2000 nodes are rejected.
 
 **Sources** (first wins): ad-hoc local `<HERMES_HOME>/inbox/types/<name>.yaml` (written by `inbox_types define` / `PUT /types/{name}`), then `<skill>/inbox-types/<name>.yaml` in every skills dir (`~/.hermes/skills` + `skills.external_dirs`), then the built-in `default` (`do_it`: prompt `{{accept_prompt}}`). Type names match `^[a-z0-9][a-z0-9_-]{0,63}$`. `define` refuses `default` and names a skill already owns (edit the skill's file instead). Ship a type with the skill that posts it.
 
@@ -305,8 +303,9 @@ Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db`
 ## Desktop half & Unified Attention Inbox (`/attention`)
 
 `desktop-plugins/inbox/plugin.js`:
-- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `edit`, clickable header origin links to `worker_session_id`, per-card inline **Discuss with Hermes** (`d` / `r`), a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
-- Registers a `SIDEBAR_SECTIONS_AREA` section (order 5, ahead of Kanban's Blocked at 10).
+- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet drafts (`SocialCardView` and active `pr` chats), Aurora human asks/holds (`attention_normalized: true` from Aurora CP / `aurora_asks.py`), and hands-on verification steps in a fixed **Split Triage** layout with always-on **Calm Sidebar** styling, inline `decide` / `edit` (`e`), option hotkeys (`⌥1…⌥9` for ask choices, `1…9` for social options, `⏎` for recommended), clickable header origin links to `worker_session_id`, per-card inline **Discuss with Hermes** (`d` / `r`), and a 5-second Undo window on live social publish.
+- Registers a `SIDEBAR_SECTIONS_AREA` section (order 5, ahead of Kanban's Blocked at 10) whose rows jump straight to `/attention` (collapsing duplicate preview rows while `/attention` is mounted) and expose `row: true`, Junk, and Archive hover actions on non-tweet Inbox items.
+- Registers a lightweight read-only `::social-card` `TRANSCRIPT_DIRECTIVE_AREA` fallback so historical sessions stored before plain-markdown social posts still render their thread view when opened in Chat.
 - Reads `/items` on every gateway (`ctx.rest(…, {connectionId})`) on load, after each action, and when a gateway
   pushes `plugin.inbox.changed` {feed, seq}. Each `/items` answer carries `feed` (the gateway process, hostname:pid);
   a push re-reads only the connection(s) whose last answer had that feed (a burst within 400 ms is one read; an
@@ -315,15 +314,11 @@ Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db`
   hidden; showing it runs one full pass, which absorbs any pushes that arrived meanwhile.
   Every read takes a generation number when it starts; a gateway's rows are replaced only by a read that started
   later than the one shown, so a slow single-gateway answer never overwrites a newer full pass.
-- Opens rows on their own gateway (owner route).
-- Marks a message read through core's `PATCH /api/sessions/{id} {unread:false}` when its chat is focused.
-- Adds a composer bar when the focused chat is an open message: the card type's actions (primary first, Archive last), with an inline editor for `input` actions and a confirm prompt for `confirm` ones. `prompt` actions submit the returned prompt into the chat; `resolve` and `task` actions close the card and open the next message (`task` also toasts "Queued <id>"). Items from a gateway without card types (`api` < 3, no `actions`) keep **Do it** / **Archive**.
-- `row: true` actions appear on the row's hover next to Archive.
-- **⌥1…⌥9** (Alt+1…9 off macOS) on an open card run the bar's buttons in order; each button shows its key (`kbd`, `aria-keyshortcuts`) and Archive shows ⌘⇧A. A capture-phase window `keydown` listener matches `event.code` (⌥digit types ¡™£… on macOS) with no ⌘/⌃/⇧, so it works while typing in the composer and the character is not typed. Top-row digits only (not the numpad: Windows Alt+numpad codes). Passed through untouched when the open chat isn't a card or its bar isn't on screen, during IME composition, on key repeat, from an editable outside the chat surface, a dialog or a terminal, when core already claimed the chord (`defaultPrevented`), or when ⌥digit types a layout character other than the US ¡™£¢∞§¶•ª (German/French/Nordic ⌥5…⌥9 = `[ ] | { } @ ~` still type in the composer). Swallowed without running anything while the card's inline editor is open or its action is in flight. An `input` action's key opens its editor. A user keybind on ⌥digit in Settings → Keybinds would conflict on a card (the plugin uses `stopImmediatePropagation`, but core's listener may run first). Why ⌥: ⌘1–9 / ⌃1–9 / ⌘⌥1–9 are core's profile, session and tab slots; bare digits would need focus out of the composer. These keys don't appear in Settings → Keybinds (contributed keybinds can't fire from the composer with Alt chords).
-- Archive / `resolve` / `task` on the open card step to the next message; on the last one to the session core's ⌘⇧A would open (`ctx.openNextSession`, fork core patch 0157); an older core opens a fresh draft instead of leaving you on the archived chat. If you moved to another chat while the action's request was in flight, nothing navigates. The row's hover Archive does the same when that row is the open chat.
+- Marks a message read through core's fenced `PATCH /api/sessions/{id} {unread:false}` when its chat is focused.
+- Archive / `resolve` / `task` on an open card step to the next message when that card's chat is focused; on the last one to the session core's ⌘⇧A would open (`ctx.openNextSession`, fork core patch 0157); an older core opens a fresh draft instead of leaving you on the archived chat.
 - **⌘⇧A** on a message archives it and opens the next message (the one below, else the top); on the last one it steps to the next session like core's ⌘⇧A. Uses `ctx.registerArchiveHotkeyHandler` (fork core patch 0147, `core/plugin-archive-hotkey.md`); on an older core ⌘⇧A archives through core.
 
-The row's hover Archive button and bold unread title use the `actions`/`strong` props of `SidebarSectionRow` (fork core patch, see `core/sidebar-row-actions.md`). On an older core the row ignores them and still works: archive it from the composer bar.
+The row's hover Archive button and bold unread title use the `actions`/`strong` props of `SidebarSectionRow` (fork core patch, see `core/sidebar-row-actions.md`).
 
 ## Change push
 

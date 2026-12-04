@@ -1,6 +1,7 @@
-"""Social cards: an item with a structured ``thread`` field posts a ``::social-card`` directive
-(Desktop draws it from the fields) with the full plain text kept in a hidden comment; items
-without one render exactly as before.
+"""Social cards: an item with a structured ``thread`` field stores visible plain markdown in its
+session transcript (while Attention Inbox draws the rich thread UI from ``item.fields``), and
+``plain_message_text`` preserves exact readback for both plain messages and historical ``::social-card``
+messages.
 
 Run: see ../README.md (Tests).
 """
@@ -83,29 +84,16 @@ def _post(inbox, fields, key="bsky-reply-draft:x/post/3"):
 
 
 @pytest.mark.needs_core
-def test_thread_card_posts_directive_and_hidden_full_text(env):
+def test_thread_card_posts_visible_plain_text(env):
     inbox, db = env
     sid = _post(inbox, _fields(thread=json.dumps(THREAD), summary="They asked X.", option_1_angle="Ask"))
     text = _first(db, sid)
-    head, rest = text.split("\n\n", 1)
-    assert head == "**Bluesky reply draft: @a.example.com**"
-    assert rest.startswith(f'::social-card{{session="{sid}"}}\n\n<!-- social-card:text\n')
-    assert text.endswith("\n-->")
-    hidden = text.split("<!-- social-card:text\n", 1)[1][:-4]
-    # the full plain text (body, draft preview, actions) stays readable for the card's agent
-    assert "Replying to this: body text" in hidden and "Draft — not posted." in hidden
-    assert "> Draft reply" in hidden and "Actions: **Post**" in hidden
-    assert "-->" not in hidden and "<!--" not in hidden  # cannot close the comment early
-
-
-@pytest.mark.needs_core
-def test_thread_text_cannot_escape_the_comment(env):
-    inbox, db = env
-    body = "x --> <img src=x onerror=alert(1)> <!-- y"
-    sid = inbox.post("Bluesky reply draft: @a.example.com", body, type="bsky-reply-draft",
-                     key="bsky-reply-draft:x/post/4", fields=_fields(thread=json.dumps(THREAD)), poster="t")["session_id"]
-    text = _first(db, sid)
-    assert text.count("-->") == 1 and text.endswith("-->") and text.count("<!--") == 1
+    assert text == (
+        "**Bluesky reply draft: @a.example.com**\n\nReplying to this: body text\n\nDraft — not posted.\n\n"
+        "> Draft reply\n\n_text: 11/300 chars_\n\n"
+        "_Bluesky reply draft from t. Actions: **Post**, **Skip**, **Archive**._")
+    assert "::social-card" not in text
+    assert "<!-- social-card:text" not in text
 
 
 @pytest.mark.needs_core
@@ -120,20 +108,20 @@ def test_card_without_thread_is_unchanged(env):
 
 @pytest.mark.needs_core
 @pytest.mark.parametrize("bad", ["", "not json", "{}", "[]", json.dumps([{"author": "a"}]), json.dumps(["s"])])
-def test_malformed_thread_falls_back_to_plain(env, bad):
+def test_malformed_thread_renders_plain(env, bad):
     inbox, db = env
     sid = _post(inbox, _fields(thread=bad))
     assert "::social-card" not in _first(db, sid)
 
 
 @pytest.mark.needs_core
-def test_repost_update_also_uses_directive(env):
+def test_repost_update_also_posts_visible_plain_text(env):
     inbox, db = env
     sid = _post(inbox, _fields(thread=json.dumps(THREAD)))
     again = _post(inbox, _fields(thread=json.dumps(THREAD), text="Draft reply v2"))
     assert again == sid
     upd = db.get_messages(sid)[-1]["content"]
-    assert upd.startswith("**Update ") and f'::social-card{{session="{sid}"}}' in upd and "> Draft reply v2" in upd
+    assert upd.startswith("**Update ") and "::social-card" not in upd and "> Draft reply v2" in upd
 
 
 SNAP = {"name": "bsky-reply-draft", "label": "Bluesky reply draft",
@@ -147,41 +135,29 @@ TRICKY = ["plain body", "", "x --> y <!-- z", "already -- > and < !-- escaped",
 @pytest.mark.parametrize("body", TRICKY)
 def test_plain_message_text_inverts_every_render_path(body):
     """Contract for raw readers (e.g. x_reply_adapter): plain_message_text(stored message) is the
-    exact text the card would have had without the social-card wrapper, whatever the render path."""
+    exact text the card would have had without a thread field, whatever the render path."""
     social = {"text": "Draft --> reply", "thread": json.dumps(THREAD)}
     plain_fields = {"text": "Draft --> reply"}
     expected_post = store._typed_post_text("Title", body, "t", SNAP, plain_fields, "s1")
     expected_upd = store._typed_update_text(body, SNAP, plain_fields, 1_000_000.0, "s1")
-    assert "::social-card" not in expected_post  # baseline: no thread -> plain render
+    assert "::social-card" not in expected_post
     cases = [
         (store._typed_post_text("Title", body, "t", SNAP, social, "s1"), expected_post),
         (store._typed_post_text("Title", body, "t", SNAP, social, None), expected_post),
         (store._typed_update_text(body, SNAP, social, 1_000_000.0, "s1"), expected_upd),
-        (expected_post, expected_post),  # typed, no thread: passes through
-        (store._post_text("Title", body, "", "t"), None),  # untyped: passes through
+        (expected_post, expected_post),
+        (store._post_text("Title", body, "", "t"), None),
     ]
     for stored, want in cases:
         if want is None:
             want = stored
+        assert "::social-card" not in stored
         assert store.plain_message_text(stored) == want
-        if "::social-card" in stored:  # the hidden copy still cannot close the comment early
-            hidden = stored.split("<!-- social-card:text\n", 1)[1][:-4]
-            assert "-->" not in hidden and "<!--" not in hidden
     assert body in store.plain_message_text(cases[0][0])
 
 
-def test_hidden_text_escape_is_safe_and_exactly_invertible():
-    import random
-    rng = random.Random(3299286)
-    for _ in range(50_000):
-        t = "".join(rng.choice("<!- >x\n") for _ in range(rng.randint(0, 16)))
-        e = store._escape_comment_text(t)
-        assert "-->" not in e and "<!--" not in e, (t, e)
-        assert store._unescape_comment_text(e) == t, (t, e)
-
-
 def test_plain_message_text_reads_messages_stored_before_the_inverse_existed():
-    # d8d7283d-era stored message: '-->' / '<!--' escaped by a single space
+    # Historical ::social-card message: '-->' / '<!--' escaped by a single space inside hidden HTML comment
     old = ("**T**\n\n::social-card{session=\"s\"}\n\n<!-- social-card:text\n"
            "< !-- x-reply-context:start -- >\nctx\n< !-- x-reply-context:end -- >\n\n> d\n-->")
     assert store.plain_message_text(old) == (

@@ -97,17 +97,27 @@ const ctx = {
 inboxPlugin.register(ctx)
 
 function Shell() {
+  const [showAttention, setShowAttention] = React.useState(true)
+  React.useEffect(() => {
+    window.__setShowAttention = setShowAttention
+  }, [])
+  const section = contributions.find(c => c.id === 'section')
   const route = contributions.find(c => c.id === 'attention-page')
   return React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '220px 1fr', height: '100vh' } },
-    React.createElement('aside', { id: 'sidebar-chrome' }, 'SIDEBAR CHROME NON-SELECTABLE'),
-    React.createElement('main', { id: 'stage-pane', style: { minWidth: 0, height: '100%' } }, route ? route.render() : null)
+    React.createElement('aside', { id: 'sidebar-chrome' },
+      'SIDEBAR CHROME NON-SELECTABLE',
+      section ? section.render() : null
+    ),
+    React.createElement('main', { id: 'stage-pane', style: { minWidth: 0, height: '100%' } },
+      showAttention && route ? route.render() : React.createElement('div', { id: 'chat-stage' }, 'Session Chat')
+    )
   )
 }
 createRoot(document.getElementById('root')).render(React.createElement(Shell))
 `
 
 const sdk = `
-import { useState, useEffect } from 'react'
+import React, { useState, useEffect } from 'react'
 export function atom(initial) {
   let val = initial
   const subs = new Set()
@@ -136,8 +146,8 @@ export const SIDEBAR_NAV_AREA = 'sidebar.nav'
 export const PALETTE_AREA = 'palette'
 export const KEYBINDS_AREA = 'keybinds'
 export const TRANSCRIPT_DIRECTIVE_AREA = 'transcript.directives'
-export const SidebarSection = () => null
-export const SidebarSectionRow = () => null
+export const SidebarSection = ({ children }) => React.createElement('div', { 'data-slot': 'sidebar-section' }, children)
+export const SidebarSectionRow = ({ label, active }) => React.createElement('div', { 'data-slot': 'sidebar-row', 'data-active': active ? 'true' : 'false' }, label)
 export const Popover = ({ children }) => children
 export const PopoverTrigger = ({ children }) => children
 export const PopoverContent = ({ children }) => children
@@ -240,18 +250,23 @@ test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / 
     await page.evaluate(() => document.execCommand('selectAll'))
     const nativeAllText = await page.evaluate(() => String(window.getSelection()))
     assert.match(nativeAllText, /acme-sdk baseline: supported Python env/)
-    assert.match(nativeAllText, /Recommended: I added ACME_READ_TOKEN/)
+    assert.match(nativeAllText, /I added ACME_READ_TOKEN — Single-transaction trigger install/)
+    assert.match(nativeAllText, /Agent re-runs PR #3 CI/)
     assert.match(nativeAllText, /BEFORE UPDATE\/DELETE preimage-capture triggers/)
     assert.match(nativeAllText, /ACME_READ_TOKEN/)
     assert.match(nativeAllText, /Worker rechecked repo and org secrets/)
-    assert.match(nativeAllText, /Card remains parked waiting on your input/)
+    assert.doesNotMatch(nativeAllText, /Card remains parked waiting on your input/, 'boilerplate If skipped is suppressed')
     assert.doesNotMatch(nativeAllText, /SIDEBAR CHROME NON-SELECTABLE/, 'sidebar chrome stays excluded')
     assert.equal(await page.locator('[data-action="peek-session"]').count(), 0, 'legacy Peek Session button removed')
+    assert.equal(await page.locator('[data-slot="attention-layout-toggle"]').count(), 0, 'Split/Stream layout toggle removed')
+    assert.equal(await page.locator('[data-slot="calm-sidebar-toggle"]').count(), 0, 'Calm Sidebar toggle button removed')
+    assert.equal(await page.locator('style[data-hermes-calm-sidebar="true"]').count(), 1, 'Calm Sidebar stylesheet mounted unconditionally')
     assert.equal(await page.locator('a[data-slot="attention-origin"][data-action="open-working-session"]').count(), 1, 'origin renders as clickable working-session link')
     assert.match(nativeAllText, /c_101/, 'origin card id remains selectable')
     assert.doesNotMatch(nativeAllText, /↗/, 'origin link arrow glyph stays excluded from selection')
     assert.equal(await page.locator('[data-action="reply-nuance"]').count(), 0, 'legacy Reply with Nuance button removed')
     assert.doesNotMatch(nativeAllText, /Discuss with Hermes/, 'discuss header chrome stays excluded from selection')
+    assert.doesNotMatch(nativeAllText, /Send/, 'discuss Send button stays excluded from selection')
     assert.doesNotMatch(nativeAllText, /Options \(2\)/i, 'options chrome header stays excluded from selection')
     assert.doesNotMatch(nativeAllText, /Choose/, 'compact Choose CTA button stays excluded from selection')
 
@@ -263,6 +278,22 @@ test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / 
     assert.match(modAText, /acme-sdk baseline: supported Python env/)
     assert.match(modAText, /ACME_READ_TOKEN/)
     assert.doesNotMatch(modAText, /SIDEBAR CHROME NON-SELECTABLE/)
+
+    // 5. Real React useEffect mount/unmount lifecycle: mounting AttentionInboxPage hides duplicate sidebar item rows; unmounting restores them
+    const onRouteRows = await page.locator('[data-slot="sidebar-row"]').allTextContents()
+    assert.deepEqual(onRouteRows, ['Open Attention Inbox'], 'sidebar preview rows hidden while AttentionInboxPage is mounted')
+    assert.equal(await page.locator('[data-slot="sidebar-row"][data-active="true"]').count(), 1)
+
+    await page.evaluate(() => window.__setShowAttention(false))
+    await page.waitForFunction(() => document.querySelectorAll('[data-slot="sidebar-row"]').length === 2)
+    const offRouteRows = await page.locator('[data-slot="sidebar-row"]').allTextContents()
+    assert.equal(offRouteRows.length, 2, 'unmounting AttentionInboxPage restores sidebar preview rows via useEffect cleanup')
+    assert.equal(offRouteRows[0], 'Open Attention Inbox')
+    assert.match(offRouteRows[1], /acme-sdk baseline/)
+    assert.equal(await page.locator('[data-slot="sidebar-row"]').first().getAttribute('data-active'), 'false')
+
+    await page.evaluate(() => window.__setShowAttention(true))
+    await page.waitForFunction(() => document.querySelectorAll('[data-slot="sidebar-row"]').length === 1)
 
     assert.deepEqual(errors, [])
   } finally {
