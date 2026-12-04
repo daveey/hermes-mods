@@ -48,7 +48,7 @@ def test_self_attested_ask_on_unlisted_key_is_refused(env, door, poster):
     plugin, st, cards, _ = env
     assert not post(door, plugin, "Failure report", "worker-failed:1", poster, ASK)
     assert not st.Inbox().list()
-    assert "ask_self_attested" in cards[0]["body"] and "kanban_block(human_request" in cards[0]["body"]
+    assert "ask_self_attested" in cards[0]["body"] and "kanban_ask_human" in cards[0]["body"]
 
 
 @pytest.mark.parametrize("door", ["tool", "cli"])
