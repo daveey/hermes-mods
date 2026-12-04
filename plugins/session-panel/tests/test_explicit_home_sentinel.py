@@ -29,8 +29,10 @@ def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, m
         assert detail['task']['title'] == 'EXPLICIT-DATA'
         with pytest.raises(refusal, match='user_steps'):
             reader.decision_inputs('chat', ['chat'])
-        with pytest.raises(refusal, match='user_steps'):
-            reader.panel_inputs('chat', ['chat'])
+        partial = reader.panel_inputs('chat', ['chat'])
+        assert partial['requests'] == [] and partial['outcome_json'] is None
+        assert 'aurora asks unavailable: explicit-home user_steps adapter unavailable' in partial['input_errors']
+        assert reader.unavailable_seen() == frozenset({'user_steps'})
         assert 'chat' in reader.reconcile_sources(['chat'])
         assert tripwires == []
     finally:

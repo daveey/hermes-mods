@@ -8,7 +8,7 @@ payload fields cannot retarget the reader.
 |---|---|
 | Session lineage and stamps | Read the named home's `state.db`. Explicit-home lineage uses the file directly because core's typed reader also resolves ambient provider configuration. |
 | Local boards and card details | Enumerate the explicit home's boards and open them read-only. Outside-home targets are refused. Card status remains display evidence. |
-| Decision and panel inputs | Validate the install identity. Explicit request reads contribute no Aurora authority. Outcomes and process/sub-agent inventories are empty. |
+| Decision and panel inputs | Direct decision/request reads raise typed `UnsupportedHomeAdapter('user_steps')`: an install identity is not a scoped Aurora ask reader. Composed panel inputs retain local facts with a named `input_errors` diagnostic and unknown derived health; empty request placeholders confer no authority. No ambient Aurora configuration, rental collector or runtime probe is consulted. |
 | External inventory | Contributes no rows. An unresolved external reference has unknown coverage. |
 | Snapshot and timing paths | Namespace by canonical home, lifecycle generation and authorization generation. |
 
