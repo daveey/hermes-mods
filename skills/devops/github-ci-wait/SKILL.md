@@ -138,9 +138,10 @@ How to run it from an agent:
   min, loop `--once` with a fresh `token-broker exec` per check (`sleep 300` between; stop on exit 0 or 1), so
   each check gets its own budget. Exit 75 with a `shared_quota_brake` ledger row: `references/quota-brake-recovery.md`.
 - In a Kanban worker there is no async notify, and a poll loop burns `max_runtime_seconds` (most worker
-  timeouts were exactly this). Run `--once`; if it exits 2, call `kanban_continue(checkpoint=<sha, what to
-  check, next steps>, resume_after_seconds=600..1800)` and end the run. The card re-queues itself and the
-  next run starts with `--once` again.
+  timeouts were exactly this). Run `--once`; if it exits 2, park with `kanban_wait` (e.g.
+  `wait={kind: "github_run", repo: "OWNER/REPO", gh_run_id: ID, git_sha: "<sha>"}`, `deadline_at=<ISO8601>`,
+  `note="<sha, what to check, next steps>"`) — or legacy `kanban_continue(...)` — and end the run. The card
+  wakes/re-queues itself and the next run starts with `--once` again.
 - Before telling anyone it is "waiting on CI/the release", run `--once` with the same arguments: it has often
   shipped already, a mistyped sha fails at once (`Needed a single revision`), and an unmerged PR head exits 3
   unless you pass `--branch <its head branch>`. A background run reports these only in its exit notice, after
@@ -265,21 +266,17 @@ one-shot checks, not another long-lived shell loop.
 
 ## Kanban card parked on an external PR
 
-Use the runtime's read-only terminal-state probe as the `wake_check`, not a `gh ... --jq .state` test (that
-treats API failures as pending and never wakes for a superseded PR). The same applies to a chat background loop
-that waits for PR A to merge and then ships PR B: use the probe (exit 2 = stop and report), and before the ship step
+Use `kanban_wait` with a typed structural wait (`wait={kind: "merge_queue"|"github_pr_checks"|"github_run", repo: "OWNER/REPO", pr_number: N, ...}`, `deadline_at=<ISO8601>`), not a raw `gh ... --jq .state` test (that
+treats API failures as pending and never wakes for a superseded PR) and not `kanban_block` or legacy `kanban_schedule`. The same applies to a chat background loop
+that waits for PR A to merge and then ships PR B: use a terminal-state probe (exit 2 = stop and report), and before the ship step
 re-read B's head and confirm it equals the approved sha. If a credential outage hits while the loop runs, every
 poll looks pending until the loop times out. If B's head moves while the loop waits, the loop ships a stale
 approval. Graphite merge queues close the
-original PRs they land: CLOSED, never MERGED. The `kanban-pr-wake-guard` plugin now refuses raw gh PR
-state/merge wake checks on `kanban_block` and `kanban_schedule`, and warns on non-terminal probes such as
-`reviewDecision` that may never become true after closure. Use:
-`hermes --run-module hermes_cli.kanban_pr_wake https://github.com/OWNER/REPO/pull/N`. Exit 1 = OPEN, 0 = merged
-or closed-unmerged (wake to reconcile; neither is acceptance), 2 = evidence/auth error, never pending.
-**Check it exists first** (`hermes --run-module hermes_cli.kanban_pr_wake --help`): current Aurora core has no
-such module, and an ImportError exits 1, which looks exactly like "still OPEN" forever. If it is missing, use
-`gh pr view N --repo OWNER/REPO --json state --jq .state | grep -Eqx 'MERGED|CLOSED'` as the `wake_check` on
-`kanban_continue` (the `hermes kanban schedule` CLI is refused on Aurora), with `resume_after_seconds` >= 86400
+original PRs they land: CLOSED, never MERGED. On Aurora core, `hermes_cli.kanban_pr_wake` does not exist
+(an ImportError exits 1, which looks like "still OPEN" forever) and `hermes kanban schedule` is refused.
+Use native `kanban_wait` (`merge_queue` / `github_pr_checks` / `github_run`), or if a custom shell probe is
+strictly required, pass `gh pr view N --repo OWNER/REPO --json state --jq .state | grep -Eqx 'MERGED|CLOSED'`
+as `wake_check` on `kanban_wait` (`wait={kind: "named_probe", target: "OWNER/REPO#N", ...}`, `deadline_at` >= 24 h out)
 so the backstop doesn't escalate after 2 short timeouts. Never fall back to clock-only hourly re-reconcile runs:
 each one is a full agent run that only re-reads queue position.
 - When the change will land through a replacement commit while the original PR stays OPEN (a squash train, a
