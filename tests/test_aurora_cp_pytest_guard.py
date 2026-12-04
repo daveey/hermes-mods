@@ -194,7 +194,7 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
         sys.modules["_test_tp_pkg"] = tp_pkg
         tp_store = self._load_tracked("_test_tp_pkg.store", "throughput/store.py")
         self._load_tracked("_test_tp_pkg.overhead", "throughput/overhead.py")
-        self._load_tracked("_test_tp_pkg.sampler", "throughput/sampler.py")
+        tp_sampler = self._load_tracked("_test_tp_pkg.sampler", "throughput/sampler.py")
         tp_cards = self._load_tracked("_test_tp_pkg.cards", "throughput/cards.py")
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(
@@ -254,6 +254,23 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     cfg = tp_cards._aurora_cards_config(alias_home)
                     self.assertIsNotNone(cfg)
                     self.assertEqual(cfg[1], "")
+
+                    # Ephemeral worker HERMES_HOME with force=1 never reads protected ~/.hermes/aurora-cp.env
+                    eph_home = tmp_path / "hermes-work" / "run-1" / "hermes_home"
+                    eph_home.mkdir(parents=True)
+                    os.environ["HERMES_HOME"] = str(eph_home)
+                    os.environ["HERMES_AURORA_STORES_FORCE"] = "1"
+                    eph_cfg = tp_store._aurora_throughput_config(tmp_path / "isolated.sqlite")
+                    self.assertIsNotNone(eph_cfg)
+                    self.assertEqual(eph_cfg[1], "")
+
+                    # sampler._aurora_primary_enabled_for blocks protected ~/.hermes env files under pytest
+                    os.environ.pop("HERMES_AURORA_PRIMARY", None)
+                    (fake_default / "aurora-cp.env").write_text(
+                        "HERMES_AURORA_PRIMARY=1\nHERMES_CP_API_TOKEN=prod-tok\n",
+                        encoding="utf-8",
+                    )
+                    self.assertFalse(tp_sampler._aurora_primary_enabled_for(fake_default))
             finally:
                 tp_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
 

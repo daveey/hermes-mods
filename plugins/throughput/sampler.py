@@ -60,7 +60,6 @@ def _aurora_primary_enabled_for(root: Path) -> bool:
         guard["is_flag_enabled"](
             resolved,
             ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"),
-            allow_env_files=(resolved in live_roots or force),
         )
     )
 

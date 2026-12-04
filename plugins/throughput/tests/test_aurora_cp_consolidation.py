@@ -191,6 +191,102 @@ def test_env_precedence_os_environ_over_aurora_cp_env_over_dotenv(tmp_path: Path
     assert value_scorer.aurora_config(root) == ("http://127.0.0.1:19003", "tok-from-os-env")
 
 
+def test_synonym_group_layer_precedence_os_over_cp_env_over_dotenv(tmp_path: Path, monkeypatch):
+    """P1 regression: synonym keys resolve layer-by-layer (os.environ > aurora-cp.env > .env), never key-by-key."""
+    _scrub_aurora_env(monkeypatch)
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    root = tmp_path / "synonym_home"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    # .env sets the FIRST synonym in TOKEN_KEYS and URL_KEYS
+    (root / ".env").write_text(
+        "HERMES_AURORA_KANBAN=1\n"
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:19201\n"
+        "HERMES_AURORA_CP_TOKEN=tok-dotenv-first-synonym\n",
+        encoding="utf-8",
+    )
+    # aurora-cp.env sets the SECOND synonym in TOKEN_KEYS and URL_KEYS -> must beat .env!
+    (root / "aurora-cp.env").write_text(
+        "HERMES_CONTROL_PLANE_URL=http://127.0.0.1:19202\n"
+        "HERMES_CP_API_TOKEN=tok-cp-env-second-synonym\n",
+        encoding="utf-8",
+    )
+    series = sampler_mod.series_path(root)
+    assert store_mod._aurora_throughput_config(series) == (
+        "http://127.0.0.1:19202",
+        "tok-cp-env-second-synonym",
+        "default",
+    )
+    assert cards_mod._aurora_cards_config(root) == ("http://127.0.0.1:19202", "tok-cp-env-second-synonym")
+    assert value_scorer.aurora_config(root) == ("http://127.0.0.1:19202", "tok-cp-env-second-synonym")
+
+    # os.environ sets the THIRD token synonym and SECOND URL synonym -> must beat aurora-cp.env and .env!
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:19203")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "tok-os-third-synonym")
+    assert store_mod._aurora_throughput_config(series) == (
+        "http://127.0.0.1:19203",
+        "tok-os-third-synonym",
+        "default",
+    )
+    assert cards_mod._aurora_cards_config(root) == ("http://127.0.0.1:19203", "tok-os-third-synonym")
+    assert value_scorer.aurora_config(root) == ("http://127.0.0.1:19203", "tok-os-third-synonym")
+
+
+def test_ephemeral_worker_force_never_leaks_host_default_hermes_env(tmp_path: Path, monkeypatch):
+    """P1 regression: forced Store under ephemeral HERMES_HOME must never read host ~/.hermes env files."""
+    _scrub_aurora_env(monkeypatch)
+    host_user = tmp_path / "host_user"
+    host_hermes = host_user / ".hermes"
+    host_hermes.mkdir(parents=True)
+    for fname in ("aurora-cp.env", ".env"):
+        (host_hermes / fname).write_text(
+            "HERMES_AURORA_PRIMARY=1\n"
+            "HERMES_AURORA_CP_URL=http://198.51.100.99:8780\n"
+            "HERMES_CP_API_TOKEN=LEAKED-HOST-SECRET\n",
+            encoding="utf-8",
+        )
+    eph_home = tmp_path / "hermes-work" / "run-42" / "hermes_home"
+    eph_home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_user))
+    monkeypatch.setenv("HERMES_HOME", str(eph_home))
+    monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
+
+    # 1) Under standard pytest guard (HERMES_AURORA_ALLOW_IN_PYTEST unset):
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    cfg_pytest = store_mod._aurora_throughput_config(tmp_path / "isolated_series.sqlite")
+    assert cfg_pytest == ("http://127.0.0.1:8780", "", "default")
+    # Even pointing directly at ~/.hermes/cache/throughput/series.sqlite under pytest blocks ~/.hermes env files!
+    cfg_host_pytest = store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes))
+    assert cfg_host_pytest == ("http://127.0.0.1:8780", "", "default")
+
+    # 2) Outside pytest (HERMES_AURORA_ALLOW_IN_PYTEST=1): ephemeral worker home still NEVER reads host ~/.hermes!
+    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+    cfg_prod = store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home))
+    assert cfg_prod == ("http://127.0.0.1:8780", "", "default")
+
+
+def test_sampler_aurora_primary_blocks_protected_default_home_under_pytest(tmp_path: Path, monkeypatch):
+    """P1 regression: sampler._aurora_primary_enabled_for must respect pytest env-file guard on ~/.hermes."""
+    _scrub_aurora_env(monkeypatch)
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    host_user = tmp_path / "sampler_host_user"
+    host_hermes = host_user / ".hermes"
+    host_hermes.mkdir(parents=True)
+    _make_local_state_db(host_hermes / "state.db")
+    for fname in ("aurora-cp.env", ".env"):
+        (host_hermes / fname).write_text(
+            "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_SESSIONS=1\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_user))
+    monkeypatch.setattr(sampler_mod, "hermes_root", lambda: host_hermes)
+
+    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is False
+    monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
+    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is False
+
+
 def test_storage_consistency_logs_warning_on_divergence(tmp_path: Path, monkeypatch, caplog):
     _scrub_aurora_env(monkeypatch)
     api = _load_api()
