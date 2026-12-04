@@ -324,9 +324,23 @@ def _main():
         def ready():
             os.write(ready_fd, b'1')
             os.close(ready_fd)
+        def revoke(job, reason):
+            # A failed setup must not strand a newly created human ask. A
+            # confirmed binding has its separate typed reconciliation contract.
+            try:
+                if not (Path(job) / 'terminal-enrollment-confirmed.json').exists():
+                    flow.module('structural_enrollment').compensate_setup(Path(job),
+                        plugin._home().resolve(), save=plugin._completion_module().save)
+            except Exception:
+                # The durable cancellation intent survives for an exact cold
+                # retry. Never turn a conflicting/unavailable witness into a
+                # broad hold clear, or log transport credential material.
+                plugin.log.warning('user_terminal: exact setup compensation pending')
+            finally:
+                plugin.withdraw_job(job, reason)
         serve(config['job'], config['endpoint'], config['identity'],
               check=check, admit=lambda: (Path(config['job']) / 'terminal-enrollment-confirmed.json').is_file(),
-              revoke=plugin.withdraw_job, ready=ready)
+              revoke=revoke, ready=ready)
         controller.finish()
         shutil.rmtree(Path(config['endpoint']).parent, ignore_errors=True)
         return 0

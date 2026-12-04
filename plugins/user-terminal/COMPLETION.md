@@ -1,12 +1,11 @@
 # Terminal completion delivery on typed core
 
-Current limitation: new structural CP asks refuse BEFORE hold creation because
-the public core has no idempotent creation / exact request-witness recovery /
-witness-scoped nonexecuting compensation contract. See README.md. Descriptions
-below of the earlier private-dispatch experiment and its positive flow tests
-are engineering history, NOT a qualified current handler path. Those positive
-tests remain unchanged and may fail; safe refusal is not behavior parity. Native
-Mac qualification belongs to the parent integration owner, not this Linux gate.
+Structural CP setup now consumes the published `store.completions` request-witness
+API on Core896645e2 / CPdb9aecd5. See README.md for capability preflight, frozen
+request bytes, cold recovery and exact nonexecuting compensation. Historical
+private-dispatch assertions remain retained as qualification tests, not alternate
+production authority. Native Mac qualification belongs to the parent integration
+owner, not this Linux gate. No all-green result is implied here.
 
 
 ## Qualification

@@ -2990,6 +2990,18 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
             job = jobs_dir() / Path(job_id).name
             if not job.is_dir():
                 return _err(f"unknown job_id {job_id}")
+            flow = _cp_flow_module()
+            structural = flow.module('structural_enrollment')
+            if (job / structural.CANCEL).exists():
+                structural.compensate_setup(job, _home().resolve(), save=_completion_module().save)
+            elif ((job / structural.REQUEST).exists() and not (job / 'final.lock').exists()
+                    and not (job / 'supervision.json').exists()):
+                from types import SimpleNamespace
+                try:
+                    flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
+                except flow.StructuralRequestPending:
+                    return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
+                        'error': 'Structural request outcome requires exact public recovery; retry this job_id only.'})
             res = wait_for(job, wait_s, reconcile=True)
             if attached:
                 res["attachment"] = attached
@@ -3027,13 +3039,10 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
             from types import SimpleNamespace
             flow = _cp_flow_module()
             try:
-                flow.stage(SimpleNamespace(**globals()), job, env=dict(os.environ))
-                supervision = flow.module('cp_supervision')
-                supervision.start_supervision(job, core_root=flow.core_root(),
-                    observation_env={k: v for k, v in os.environ.items() if k in supervision.OBSERVATION_KEYS})
-            except Exception:
-                fail_job(job, 'CP supervised terminal setup failed; no command started')
-                raise
+                flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
+            except flow.StructuralRequestPending:
+                return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
+                    'error': 'Structural request outcome requires exact public recovery. Resume this job_id; do not create another job.'})
             return json.dumps({**wait_for(job, 0), 'structural_ask': json.loads(
                 (job / 'terminal-structural-ask.json').read_text()),
                 'note': 'Exact terminal ask recorded. The supervised opener waits for origin settlement and typed enrollment; do not create another hold or job.'})
