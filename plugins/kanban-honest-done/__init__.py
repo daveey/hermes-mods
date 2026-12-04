@@ -214,8 +214,8 @@ def classify_consent(tool_name: str, args: Any, session_id: str, own: Optional[s
             sessions += consent_mod.live_sessions()
             sessions = list(dict.fromkeys(sessions))
         return consent_mod.check_relay(tool_name, args, sessions)
-    except core._sibling("aurora").Unavailable:
-        return core._sibling("aurora").REFUSAL
+    except core._sibling("aurora").Unavailable as exc:
+        return str(exc) or core._sibling("aurora").REFUSAL
     except consent_mod.Unavailable:
         return consent_mod.REFUSAL
 
@@ -230,8 +230,8 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
                or classify_create(tool_name, args) or classify_acceptance(tool_name, args, session_id or ""))
         if not why and own:
             why = classify(tool_name, args, own)
-    except core._sibling("aurora").Unavailable:
-        return {"action": "block", "message": core._sibling("aurora").REFUSAL}
+    except core._sibling("aurora").Unavailable as exc:
+        return {"action": "block", "message": str(exc) or core._sibling("aurora").REFUSAL}
     except Exception:  # never let this plugin break a tool call
         logger.debug("kanban-honest-done classify failed", exc_info=True)
         return None
