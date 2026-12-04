@@ -365,7 +365,8 @@ test('syncProjectHeaderPills scopes observer to sidebar, ignores chat mutations,
   let queryAllCalls = 0
   let observerCb = null
 
-  const sidebarRoot = { id: 'sidebar' }
+  const sidebarParent = { id: 'shell' }
+  const sidebarRoot = { id: 'sidebar', parentNode: sidebarParent }
   const fakeBtn = {
     type: 'button',
     _attrs: {},
@@ -386,7 +387,7 @@ test('syncProjectHeaderPills scopes observer to sidebar, ignores chat mutations,
   }
   globalThis.MutationObserver = class {
     constructor(cb) { observerCb = cb }
-    observe(target) { observedTargets.push(target) }
+    observe(target, opts) { observedTargets.push({ target, opts }) }
     disconnect() {}
   }
   globalThis.document = {
@@ -406,7 +407,14 @@ test('syncProjectHeaderPills scopes observer to sidebar, ignores chat mutations,
   try {
     await store.fetchLoops()
     const dispose = m.syncProjectHeaderPills(store, { debounceMs: 30 })
-    assert.equal(observedTargets.at(-1), sidebarRoot, 'observer should scope to sidebar container when present')
+    assert.ok(
+      observedTargets.some(o => o.target === sidebarRoot && o.opts?.subtree === true),
+      'observer should scope subtree observation to sidebar container when present'
+    )
+    assert.ok(
+      observedTargets.some(o => o.target === sidebarParent && !o.opts?.subtree),
+      'observer should also watch sidebar parent childList (subtree=false) to catch sidebar remount'
+    )
     const initialQueries = queryAllCalls
 
     // Chat transcript mutations must be ignored completely (zero DOM scans)

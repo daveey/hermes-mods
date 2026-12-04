@@ -6904,6 +6904,9 @@ export function syncProjectHeaderPills(store, opts = {}) {
       if (!disposed && observer && document.body) {
         observedRoot = findObserveRoot()
         try { observer.observe(observedRoot, { childList: true, subtree: true }) } catch {}
+        if (observedRoot !== document.body && observedRoot?.parentNode) {
+          try { observer.observe(observedRoot.parentNode, { childList: true }) } catch {}
+        }
       }
     }
   }
