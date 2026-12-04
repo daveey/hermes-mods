@@ -278,3 +278,36 @@ def test_missing_aurora_cp_file_falls_back_cleanly_without_file_not_found(tmp_pa
     monkeypatch.setattr(store, "__file__", str(fake_file))
     assert store._aurora_guard() is None
     assert store._aurora_kanban_selected() is False
+
+
+def test_profile_home_inherits_root_aurora_cp_env_url_and_token(tmp_path, monkeypatch):
+    local = _install_legacy_sqlite_trap(monkeypatch)
+    for k in (
+        "HERMES_AURORA_KANBAN",
+        "HERMES_AURORA_PRIMARY",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_CONTROL_PLANE_URL",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    prof_home = tmp_path / "profiles" / "work"
+    prof_home.mkdir(parents=True)
+    (prof_home / ".env").write_text("HERMES_AURORA_PRIMARY=1\n", encoding="utf-8")
+    (tmp_path / "aurora-cp.env").write_text(
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:9998\nHERMES_CP_API_TOKEN=tok-root\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(prof_home))
+    captured = []
+    cp = store._aurora_guard()
+    monkeypatch.setitem(cp, "create_card", lambda base, tok, payload, timeout=10.0: (
+        captured.append((base, tok, payload)) or {"created": True, "card": {"id": "t_prof1"}}
+    ))
+    tid = make(title="From profile", body="inherit root cp", idempotency_key="k-prof")
+    assert tid == "t_prof1"
+    assert len(captured) == 1
+    assert captured[0][0] == "http://127.0.0.1:9998"
+    assert captured[0][1] == "tok-root"
+    assert local == []

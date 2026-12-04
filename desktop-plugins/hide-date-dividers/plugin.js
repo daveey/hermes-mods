@@ -73,13 +73,14 @@ export default {
     let observer = null
     const attach = () => {
       if (!observer) return
+      if (observedRoot && observedRoot.isConnected === false) observedRoot = null
       const sidebar = findSidebarRoot()
       const target = sidebar || document.body
-      if (!target || (observedRoot === target && (sidebar || !observedRoot))) return
+      if (!target || observedRoot === target) return
       observer.disconnect()
       observedRoot = target
-      // Scope full subtree observation strictly to the sidebar container; only watch direct children of body until sidebar mounts.
-      observer.observe(target, sidebar ? { childList: true, subtree: true } : { childList: true, subtree: false })
+      // Observe body subtree only until the sidebar mounts inside #root, then narrow strictly to sidebar.
+      observer.observe(target, { childList: true, subtree: true })
     }
     const schedule = records => {
       if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantMutation)) return

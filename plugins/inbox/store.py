@@ -346,23 +346,26 @@ def _aurora_client():
     if cp is None:
         raise TaskError("Aurora Kanban is enabled, but plugins/aurora_cp.py is unavailable")
     try:
+        home = _home()
         cfg = cp["config"](
-            _home(),
+            home,
             enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY", *cp["DEFAULT_ENABLE_KEYS"]),
             require_token=False,
         )
-        if cfg is None:
-            # _aurora_kanban_selected() may be True via cp_env token alone; fall back to env/default URL + token.
+        base_url = cfg[0].rstrip("/") if cfg is not None else ""
+        token = cfg[1] if cfg is not None else ""
+        if cfg is None or not token or base_url == cp["DEFAULT_CP_URL"]:
+            # Profile homes may inherit CP URL/token from the root Hermes home (home.parent.parent).
             root_env: dict[str, str] = {}
-            home = _home()
             dirs = [home, *([home.parent.parent] if home.parent.name == "profiles" else [])]
             for d in reversed(dirs):
                 root_env.update(cp["read_root_env"](d))
             merged = {**root_env, **os.environ}
-            base_url = next((str(merged.get(k) or "").strip() for k in cp["URL_KEYS"] if str(merged.get(k) or "").strip()), cp["DEFAULT_CP_URL"]).rstrip("/")
-            token = next((str(merged.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(merged.get(k) or "").strip()), "")
-        else:
-            base_url, token = cfg
+            env_url = next((str(merged.get(k) or "").strip() for k in cp["URL_KEYS"] if str(merged.get(k) or "").strip()), "")
+            if not base_url or (base_url == cp["DEFAULT_CP_URL"] and env_url):
+                base_url = (env_url or cp["DEFAULT_CP_URL"]).rstrip("/")
+            if not token:
+                token = next((str(merged.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(merged.get(k) or "").strip()), "")
         return _AuroraCPCardClient(cp, base_url, token)
     except Exception as exc:
         raise TaskError(f"Aurora Kanban client setup failed: {exc}") from exc
