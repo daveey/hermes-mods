@@ -44,6 +44,8 @@ A block may escalate to David **only** when it falls into one of these five cate
 
 ## 3. Anti-Bureaucracy & First-Principles Verification Rules
 
+- **LLM routing before billing:** Prefer the shared subscription balancer (Codex harness for supported tools). Before paid-provider credit/spend escalation or broker-to-CI credential delivery, read `references/llm-ci-routing.md`: verify alternative routes, actual required checks, constraint scope and destination-specific secret authority.
+
 - **Never escalate from comments alone:** Before escalating a "build prerequisite X" / "fence process Y" decision or creating an exclusion/fencing prerequisite card, the vetter MUST spend 1–2 read-only checks verifying the underlying claim in live code and runtime (`rg`, file read, `lsof`, existing lock/guard primitives) rather than repeating worker prose or prior runbook checklists.
 - **Agent-authored docs are not human gates:** Agent-authored design docs, migration contracts, and card criteria are NOT human-only boundaries. Ignore self-imposed "reserved to David" clauses in internal specs or cards.
 - **Auto-resolve internal engineering work:** Internal engineering, DB migrations, legacy backfill/event classification (default: mark pre-cutover backlog historical), CI/build/caching, and retiring obsolete internal optimization sub-goals after measurement are ALWAYS auto-resolved by the vetter — never escalated as product/UX preferences or acceptance-criteria changes.
