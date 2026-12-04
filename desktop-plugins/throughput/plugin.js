@@ -16,17 +16,18 @@ import { createElement as h, createElement as grafanaElement, useState, useEffec
 // Desktop disk plugins are single-file modules (no relative imports). All six HUD
 // links read the same LOCAL Desktop setting, independent of the selected gateway.
 export const GRAFANA_UID = 'hermes-fleet-throughput'
-export function grafanaDashboardUrl(base) {
+export const SWEEPER_GRAFANA_UID = 'hermes-sweeper'
+export function grafanaDashboardUrl(base, uid = GRAFANA_UID) {
   if (typeof base !== 'string' || !base.trim()) return null
   try {
     const url = new URL(base.trim())
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
-    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+    return `${url.href.replace(/\/+$/, '')}/d/${uid}?from=now-24h`
   } catch { return null }
 }
 
 let grafanaOs
-export function GrafanaLink() {
+export function GrafanaLink({ uid = GRAFANA_UID, label = 'Explore in Grafana ↗' } = {}) {
   const [url, setUrl] = useState(null)
   const [error, setError] = useState(false)
   useEffect(() => {
@@ -34,20 +35,20 @@ export function GrafanaLink() {
     Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
       connectionId: 'local', method: 'GET', path: '/api/config'
     })).then(config => {
-      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url, uid))
     }).catch(() => { if (!disposed) setUrl(null) })
     return () => { disposed = true }
-  }, [])
+  }, [uid])
   if (!url) return null
   return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
-    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': uid,
       style: { textDecoration: 'underline', cursor: 'pointer' },
       onClick: async e => {
         e.preventDefault(); e.stopPropagation()
         try { setError(!await grafanaOs?.openExternal(url)) }
         catch { setError(true) }
       }
-    }, 'Explore in Grafana ↗'),
+    }, label),
     error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
 }
 // End Grafana link
@@ -85,8 +86,11 @@ export const validSeries = (body, by = 'gateway') =>
   !!body && Array.isArray(body.gateways) && (by !== 'model' || Array.isArray(body.models)) && !!body.series && !!body.bucket_s
 export const validValue = (body) =>
   !!body && Array.isArray(body.gateways) && !!body.pos && !!body.neg && Array.isArray(body.net_rate_per_min) && Array.isArray(body.ticks) && !!body.summary && !!body.bucket_s
+export const validSweeper = (body) =>
+  !!body && Array.isArray(body.sweeps) && !!body.actions && !!body.tokens && !!body.summary && !!body.bucket_s
 export const seriesQueryKey = (range, by = 'gateway') => by === 'model' ? ['throughput', 'series', range, 'model'] : ['throughput', 'series', range]
 export const valueQueryKey = (range) => ['throughput', 'value', range]
+export const sweeperQueryKey = (range) => ['throughput', 'sweeper', range]
 export const valueItemQueryKey = (id) => ['throughput', 'value-item', id]
 
 // A push counts toward liveness only when it carries every view this window shows (by name: a view too big to push is
@@ -1831,10 +1835,192 @@ export function BreakdownsView({ payload, valuePayload, modelPayload, modelStatu
 
 const PANEL_TABS = [['overview', 'Overview'], ['breakdowns', 'Breakdowns'], ['controls', 'Controls']]
 
+const SWEEPER_MODES = [['combined', 'Both'], ['tokens', 'Tokens'], ['activity', 'Sweeps']]
+const SWEEPER_ACTION_SPECS = [
+  ['prestage_handoff', 'AGY handoff', '#7aa2ff'],
+  ['auto_resume_transient', 'AGY resume', '#3ddc97'],
+  ['completion_nudge', 'AGY nudge', '#f59e0b'],
+  ['hermes_compaction', 'Hermes compact', '#d982f0'],
+  ['session_rotate', 'Session rotate', '#5fd4e6'],
+  ['auto_rotate_session', 'AGY rotate', '#c9d36a'],
+  ['model_fallback_503', '503 fallback', '#ef7b7b']
+]
+const SWEEPER_TOKEN_SPECS = [
+  ['hermes_compacted', 'Hermes compacted', '#d982f0'],
+  ['hermes_rotated', 'Session rotated', '#5fd4e6'],
+  ['agy_rotated', 'AGY rotated', '#3ddc97']
+]
+const SWH = 114
+
+export function SweeperChart({ sweeper, view, syncIdx = null, onSyncIdx = null }) {
+  const [mode, setMode] = useState('combined')
+  const [hover, setHover] = useState(null)
+  if (!validSweeper(sweeper) || !sweeper.has_series) return null
+
+  const t0 = sweeper.since, bs = sweeper.bucket_s
+  const sweeps = sweeper.sweeps || []
+  const len = Math.max(sweeps.length, 2)
+  const sum = sweeper.summary || {}
+  const x = (i) => (i / Math.max(len - 1, 1)) * W
+  const topPad = 14, botPad = 16
+  const mid = SWH - botPad
+
+  const tokSavedBucket = Array.from({ length: len }, (_, i) =>
+    (sweeper.tokens?.hermes_compacted?.[i] || 0) +
+    (sweeper.tokens?.hermes_rotated?.[i] || 0) +
+    (sweeper.tokens?.agy_rotated?.[i] || 0)
+  )
+  const tokPrestaged = Array.from({ length: len }, (_, i) => sweeper.tokens?.agy_prestaged?.[i] || 0)
+  const actionSeries = SWEEPER_ACTION_SPECS
+    .map(([k, label, color]) => ({ key: k, label, color, v: Array.from({ length: len }, (_, i) => sweeper.actions?.[k]?.[i] || 0) }))
+    .filter((s) => s.v.some((v) => v > 0))
+  const actionTotal = Array.from({ length: len }, (_, i) => actionSeries.reduce((acc, s) => acc + s.v[i], 0))
+
+  const actMax = Math.max(...sweeps, ...actionTotal, 1)
+  const tokMax = Math.max(...tokSavedBucket, ...tokPrestaged, 1)
+  const yAct = (v) => mid - (v / actMax) * (mid - topPad)
+  const yTok = (v) => mid - (v / tokMax) * (mid - topPad)
+
+  const paths = []
+  const stackArea = (layers, yFn, opacity) => {
+    let base = new Array(len).fill(0)
+    for (const l of layers) {
+      const top = base.map((b, i) => b + (l.v[i] || 0))
+      const d = 'M' + top.map((v, i) => `${x(i).toFixed(1)},${yFn(v).toFixed(1)}`).join('L') + 'L' +
+        base.map((_, j) => `${x(len - 1 - j).toFixed(1)},${yFn(base[len - 1 - j]).toFixed(1)}`).join('L') + 'Z'
+      paths.push(h('path', { key: `sw-${l.key}`, d, fill: l.color, fillOpacity: opacity, 'data-sweeper-layer': l.key }))
+      base = top
+    }
+  }
+
+  if (mode === 'tokens') {
+    const tokLayers = SWEEPER_TOKEN_SPECS
+      .map(([k, label, color]) => ({ key: k, label, color, v: Array.from({ length: len }, (_, i) => sweeper.tokens?.[k]?.[i] || 0) }))
+      .filter((s) => s.v.some((v) => v > 0))
+    stackArea(tokLayers, yTok, 0.65)
+    if (tokPrestaged.some((v) => v > 0)) {
+      const dPre = tokPrestaged.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yTok(v).toFixed(1)}`).join('')
+      paths.push(h('path', { key: 'pre-line', 'data-line': 'agy-prestaged', d: dPre, fill: 'none', stroke: VALUE_AMBER, strokeWidth: 1.45, strokeDasharray: '3 3', vectorEffect: 'non-scaling-stroke' }))
+    }
+  } else {
+    if (sweeps.some((v) => v > 0)) {
+      const dSw = sweeps.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yAct(v).toFixed(1)}`).join('')
+      const dSwArea = `${dSw}L${x(len - 1).toFixed(1)},${mid.toFixed(1)}L${x(0).toFixed(1)},${mid.toFixed(1)}Z`
+      paths.push(h('path', { key: 'sw-area', d: dSwArea, fill: '#7aa2ff', fillOpacity: 0.12 }))
+      paths.push(h('path', { key: 'sw-line', 'data-line': 'sweeps', d: dSw, fill: 'none', stroke: '#7aa2ff', strokeOpacity: 0.72, strokeWidth: 1.3, vectorEffect: 'non-scaling-stroke' }))
+    }
+    stackArea(actionSeries, yAct, 0.78)
+    if (mode === 'combined') {
+      if (tokSavedBucket.some((v) => v > 0)) {
+        const dSaved = tokSavedBucket.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yTok(v).toFixed(1)}`).join('')
+        paths.push(h('path', { key: 'tok-saved-line', 'data-line': 'tokens-reclaimed', d: dSaved, fill: 'none', stroke: VALUE_GREEN, strokeWidth: 1.75, vectorEffect: 'non-scaling-stroke' }))
+      }
+      if (tokPrestaged.some((v) => v > 0)) {
+        const dPre = tokPrestaged.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yTok(v).toFixed(1)}`).join('')
+        paths.push(h('path', { key: 'pre-line', 'data-line': 'agy-prestaged', d: dPre, fill: 'none', stroke: VALUE_AMBER, strokeWidth: 1.35, strokeDasharray: '3 3', vectorEffect: 'non-scaling-stroke' }))
+      }
+    }
+  }
+
+  const onMove = (e) => {
+    const r = e.currentTarget.getBoundingClientRect()
+    if (!r.width) return
+    const i = Math.round(((e.clientX - r.left) / r.width) * (len - 1))
+    const vh = typeof window === 'undefined' ? 0 : window.innerHeight || 0
+    const upDir = vh > 0 && r.top + r.height / 2 > vh / 2
+    if (i >= 0 && i < len) {
+      setHover({ i, px: e.clientX - r.left, w: r.width, up: upDir })
+      onSyncIdx?.(i)
+    } else {
+      setHover(null)
+      onSyncIdx?.(null)
+    }
+  }
+  const onLeave = () => { setHover(null); onSyncIdx?.(null) }
+  const activeIdx = hover ? hover.i : (syncIdx != null && syncIdx >= 0 && syncIdx < len ? syncIdx : null)
+  const ticksAxis = [0, Math.floor(len / 2), len - 1]
+
+  const totalSessionsAffected = (sum.agy_sessions_affected || 0) + (sum.hermes_compaction_sessions_affected || 0) + (sum.hermes_rotation_sessions_affected || 0)
+  const hermesSessionsAffected = (sum.hermes_compaction_sessions_affected || 0) + (sum.hermes_rotation_sessions_affected || 0)
+  const peakHits = Math.max(sum.agy_hits_max || 0, sum.hermes_hits_max || 0)
+  const avgHits = sum.agy_hits_avg ?? sum.hermes_hits_avg ?? null
+
+  return h('section', { className: 'hermes-tp-chart hermes-tp-card hermes-tp-swchart', 'data-chart': 'sweeper' },
+    h('div', { className: 'hermes-tp-chead' },
+      h('h3', null, 'Sweeper & Compression'),
+      h('span', { className: 'hermes-tp-now' },
+        h('span', { className: 'hermes-tp-big is-pos', 'data-now': 'sweeper-reclaimed' }, fmt(sum.total_reclaimed_tokens ?? 0)),
+        h('span', { className: 'hermes-tp-lbl' }, 'tok saved')),
+      sum.agy_prestaged_tokens > 0 ? h('span', { className: 'hermes-tp-ovbadge', 'data-sweeper-staged': '' },
+        `${fmt(sum.agy_prestaged_tokens)} AGY staged (${sum.agy_prestaged_handoffs || 0})`) : null,
+      h('span', { className: 'hermes-tp-chead-right' },
+        h('span', { className: 'hermes-tp-grafinline' }, h(GrafanaLink, { uid: SWEEPER_GRAFANA_UID, label: 'Grafana ↗' })),
+        h(Seg, { label: 'Sweeper chart mode', value: mode, options: SWEEPER_MODES.map(([k]) => k), onPick: setMode, render: (k) => SWEEPER_MODES.find(([id]) => id === k)?.[1] || k }))),
+    h('div', { className: 'hermes-tp-swkpis', 'data-slot': 'sweeper-kpis' },
+      h('div', { className: 'hermes-tp-swkpi', 'data-swkpi': 'cadence' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Sweep Cadence'),
+        h('span', { className: 'hermes-tp-swkpi-val' }, sum.sweep_interval_s ? `every ${Math.round(sum.sweep_interval_s)}s` : (sum.sweeps_in_window > 0 ? `${fmt(sum.sweeps_in_window)} sweeps` : '\u2013')),
+        h('span', { className: 'hermes-tp-kpi-sub' }, `${fmt(sum.sweeps_in_window ?? 0)} in ${view.range} \u00b7 ${sum.sessions_monitored ?? 0} live`)),
+      h('div', { className: 'hermes-tp-swkpi', 'data-swkpi': 'compacted' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Compacted / Rotated'),
+        h('span', { className: 'hermes-tp-swkpi-val is-pos' }, `${fmt(sum.window_reclaimed_tokens ?? 0)} tok`),
+        h('span', { className: 'hermes-tp-kpi-sub' }, `${fmt(sum.hermes_compacted_tokens_total ?? 0)} compact \u00b7 ${fmt((sum.hermes_rotated_tokens_total ?? 0) + (sum.agy_rotated_tokens_total ?? 0))} rotate`)),
+      h('div', { className: 'hermes-tp-swkpi', 'data-swkpi': 'sessions' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Sessions Affected'),
+        h('span', { className: 'hermes-tp-swkpi-val' }, `${totalSessionsAffected}`),
+        h('span', { className: 'hermes-tp-kpi-sub' }, `${sum.agy_sessions_affected ?? 0} AGY \u00b7 ${hermesSessionsAffected} Hermes`)),
+      h('div', { className: 'hermes-tp-swkpi', 'data-swkpi': 'hits' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Hits / Session'),
+        h('span', { className: 'hermes-tp-swkpi-val' }, avgHits != null ? `avg ${avgHits.toFixed(1)}` : '0'),
+        h('span', { className: 'hermes-tp-kpi-sub' }, `max ${peakHits}x \u00b7 ${sum.compactions_total ?? 0}c / ${sum.rotations_total ?? 0}r`))),
+    h('div', { className: 'hermes-tp-plot', onMouseMove: onMove, onMouseLeave: onLeave },
+      h('svg', { viewBox: `0 0 ${W} ${SWH}`, preserveAspectRatio: 'none', height: SWH, width: '100%', role: 'img', 'aria-label': 'Sweeper & Context Compression' },
+        h('line', { x1: 0, x2: W, y1: topPad + (mid - topPad) * 0.5, y2: topPad + (mid - topPad) * 0.5, className: 'hermes-tp-grid' }),
+        h('line', { x1: 0, x2: W, y1: mid, y2: mid, stroke: 'var(--ui-stroke-secondary, #2a2f39)' }),
+        paths,
+        h('text', { x: 2, y: 11, className: 'hermes-tp-axis' },
+          mode === 'tokens' ? `tokens \u2191 peak ${fmt(tokMax)}` : `sweeps/actions \u2191 peak ${fmt(actMax)}`),
+        mode === 'combined' && tokMax > 1 ? h('text', { x: W - 2, y: 11, textAnchor: 'end', className: 'hermes-tp-axis hermes-tp-axis-amber' },
+          `tok peak ${fmt(tokMax)}`) : null,
+        activeIdx != null ? h('line', { x1: x(activeIdx), x2: x(activeIdx), y1: 0, y2: SWH - 12, stroke: 'var(--ui-text-secondary, #8a909c)', strokeWidth: 0.9, strokeDasharray: hover ? undefined : '2 2' }) : null),
+      h('div', { className: 'hermes-tp-ticks' }, ticksAxis.map((i, idx) => h('span', { key: idx }, timeLabel(t0 + i * bs, view.range)))),
+      hover ? h('div', {
+        className: 'hermes-tp-tip', role: 'tooltip',
+        style: {
+          ...(hover.px > hover.w / 2 ? { right: `${hover.w - hover.px + 10}px` } : { left: `${hover.px + 10}px` }),
+          ...(hover.up ? { bottom: '16px' } : { top: '4px' })
+        }
+      },
+        h('div', { className: 'hermes-tp-tiptime' }, `${timeLabel(t0 + hover.i * bs, view.range)} (${bs / 60}m)`),
+        h('div', { className: 'hermes-tp-tiprow' },
+          h('span', { className: 'hermes-tp-sw', style: { background: '#7aa2ff' } }),
+          h('span', null, 'AGY sweeps'),
+          h('span', { className: 'hermes-tp-num' }, fmt(sweeps[hover.i] || 0))),
+        actionSeries.filter((s) => s.v[hover.i] > 0).map((s) => h('div', { key: s.key, className: 'hermes-tp-tiprow' },
+          h('span', { className: 'hermes-tp-sw', style: { background: s.color } }),
+          h('span', null, s.label),
+          h('span', { className: 'hermes-tp-num' }, fmt(s.v[hover.i])))),
+        tokSavedBucket[hover.i] > 0 ? h('div', { className: 'hermes-tp-tiprow' },
+          h('span', { className: 'hermes-tp-sw', style: { background: VALUE_GREEN } }),
+          h('span', null, 'Tokens reclaimed'),
+          h('span', { className: 'hermes-tp-num is-pos' }, fmt(tokSavedBucket[hover.i]))) : null,
+        tokPrestaged[hover.i] > 0 ? h('div', { className: 'hermes-tp-tiprow' },
+          h('span', { className: 'hermes-tp-sw', style: { background: VALUE_AMBER } }),
+          h('span', null, 'AGY pre-staged'),
+          h('span', { className: 'hermes-tp-num' }, fmt(tokPrestaged[hover.i]))) : null) : null),
+    h('div', { className: 'hermes-tp-legend hermes-tp-sublegend', 'aria-label': 'Sweeper series legend' },
+      mode !== 'tokens' ? h('span', { className: 'hermes-tp-bkey' }, h('span', { className: 'hermes-tp-sw', style: { background: '#7aa2ff' } }), 'AGY sweeps') : null,
+      ...(mode !== 'tokens' ? actionSeries.map((s) => h('span', { key: s.key, className: 'hermes-tp-bkey' },
+        h('span', { className: 'hermes-tp-sw', style: { background: s.color } }), s.label)) : []),
+      mode !== 'activity' ? h('span', { className: 'hermes-tp-bkey' }, h('span', { className: 'hermes-tp-sw', style: { background: VALUE_GREEN } }), 'Tokens reclaimed') : null,
+      mode !== 'activity' && tokPrestaged.some((v) => v > 0) ? h('span', { className: 'hermes-tp-bkey' },
+        h('span', { className: 'hermes-tp-dash', style: { borderColor: VALUE_AMBER } }), 'AGY staged') : null))
+}
+
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, onOverride = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
+export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sweeperPayload = null, onOverride = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
   const [localTab, setLocalTab] = useState('overview')
   const rawTab = activeTab ?? localTab
   const pickTab = setActiveTab ?? setLocalTab
@@ -1929,6 +2115,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
             syncIdx, onSyncIdx: setSyncIdx, headerRight: tokenGroupingToggle
           })
         ]),
+        sweeperPayload?.has_series ? h(SweeperChart, { key: 'sweeper', sweeper: sweeperPayload, view, syncIdx, onSyncIdx: setSyncIdx }) : null,
         h(Chart, {
           key: 'cards',
           id: 'cards',
@@ -2073,6 +2260,11 @@ export function Throughput({ ctx, placement = 'bar' }) {
     if (!validValue(body)) throw Error('Invalid value response')
     return body
   }
+  const fetchSweeperRange = (range) => async () => {
+    const body = await ctx.rest(`/v1/sweeper?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+    if (!validSweeper(body)) throw Error('Invalid sweeper response')
+    return body
+  }
   const query = useQuery({
     queryKey: ['throughput', 'series', view.range],
     queryFn: fetchRange(view.range),
@@ -2084,9 +2276,11 @@ export function Throughput({ ctx, placement = 'bar' }) {
     placeholderData: (prev) => prev
   })
   const hasValueApi = !!query.data?.value_summary
+  const hasSweeperApi = !!query.data?.sweeper_api
   const prefetch = (range) => {
     if (range !== view.range) {
       if (hasValueApi) client.prefetchQuery({ queryKey: valueQueryKey(range), queryFn: fetchValueRange(range), staleTime: 10000 }).catch(() => {})
+      if (hasSweeperApi) client.prefetchQuery({ queryKey: sweeperQueryKey(range), queryFn: fetchSweeperRange(range), staleTime: 10000 }).catch(() => {})
       client.prefetchQuery({ queryKey: ['throughput', 'series', range], queryFn: fetchRange(range), staleTime: 10000 }).catch(() => {})
       if (view.by === 'model') client.prefetchQuery({ queryKey: ['throughput', 'series', range, 'model'], queryFn: fetchRange(range, 'model'), staleTime: 10000 }).catch(() => {})
     }
@@ -2096,6 +2290,17 @@ export function Throughput({ ctx, placement = 'bar' }) {
     queryFn: fetchValueRange(view.range),
     enabled: open && hasValueApi,
     refetchInterval: poll(open && hasValueApi),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 10000,
+    placeholderData: (prev) => prev
+  })
+  const sweeperQuery = useQuery({
+    queryKey: sweeperQueryKey(view.range),
+    queryFn: fetchSweeperRange(view.range),
+    enabled: open && hasSweeperApi,
+    refetchInterval: poll(open && hasSweeperApi),
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
@@ -2241,6 +2446,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     ? `${view.range} unavailable: ${String(query.error.message || query.error).slice(0, 200)}`
     : `Loading ${view.range}\u2026`
   const valuePayload = valueQuery.data && !valueQuery.isPlaceholderData && valueQuery.data.range === view.range ? valueQuery.data : null
+  const sweeperPayload = sweeperQuery.data && !sweeperQuery.isPlaceholderData && sweeperQuery.data.range === view.range ? sweeperQuery.data : null
   const n = frame ? chipNumbers(frame, view) : null
   const tokText = n ? fmtTok(n) : null
   const tokNote = n?.tokUnknown?.length ? ` (tokens not reported by ${n.tokUnknown.join(', ')})` : ''
@@ -2316,7 +2522,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
     }, frame
-      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
+      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sweeperPayload, onOverride, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
 }
 
@@ -2782,6 +2988,12 @@ export const CSS = `
 .hermes-tp-evtitle{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hermes-tp-evwhy{font-size:10px;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hermes-tp-evmeta{font-size:10px;color:var(--ui-text-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}
+.hermes-tp-swchart .is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-swkpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:5px 0 4px}
+@media (max-width:560px){.hermes-tp-swkpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.hermes-tp-swkpi{display:flex;flex-direction:column;gap:1px;padding:5px 7px;border-radius:6px;background:var(--ui-surface-secondary,rgba(127,127,127,.06));border:1px solid var(--ui-stroke-secondary,rgba(255,255,255,.05));min-width:0}
+.hermes-tp-swkpi-val{font-size:13.5px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hermes-tp-swkpi-val.is-pos{color:var(--ui-green,#3ddc97)}
 `
 
 // Additive plugin-owned area protocol, shared with lanes; no dependency on it.
