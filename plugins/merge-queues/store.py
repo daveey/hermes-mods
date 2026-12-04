@@ -49,8 +49,10 @@ def pct(values: List[float], q: float) -> Optional[int]:
 
 
 class Store:
-    def __init__(self, path: Path, clock=time.time):
+    def __init__(self, path: Path, clock=time.time, *, connection_factory=None):
         self.path, self.clock = Path(path), clock
+        # Explicit dependency injection for isolated tests; production has no local backend.
+        self._connection_factory = connection_factory
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         with self._conn() as c:
@@ -60,10 +62,9 @@ class Store:
         cfg = aurora_config(self.path)
         if cfg is not None:
             return CPConnection(*cfg)
-        c = sqlite3.connect(str(self.path), timeout=10)
-        c.execute('PRAGMA journal_mode=WAL').fetchone()
-        c.execute('PRAGMA busy_timeout=10000')
-        return c
+        if self._connection_factory is not None:
+            return self._connection_factory(self.path)
+        raise sqlite3.OperationalError('merge-queues Aurora configuration required; SQLite runtime backend removed')
 
     # -- writes ----------------------------------------------------------------------------------------------
     def record(self, snap: Dict) -> None:
