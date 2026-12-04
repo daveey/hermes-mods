@@ -19,10 +19,16 @@ def read(reader, session, lineage):
     explicit = getattr(reader, 'home_context', None) is not None
     try:
         canonical = reader.decision_inputs(session, lineage)
-    except Exception:
+    except Exception as exc:
         if explicit:
-            raise
-        out['input_errors'].append('aurora asks unavailable')
+            if not reader.is_home_adapter_unavailable(exc, 'user_steps'):
+                raise
+            # Keep home-local facts, but never certify missing asks as a
+            # successful empty capture. The reducer renders unknown with this
+            # machine-visible input error; direct ask reads still refuse.
+            out['input_errors'].append('aurora asks unavailable: explicit-home user_steps adapter unavailable')
+        else:
+            out['input_errors'].append('aurora asks unavailable')
         log.debug('panel canonical requests unavailable', exc_info=True)
     else:
         out['requests'] = canonical['requests']

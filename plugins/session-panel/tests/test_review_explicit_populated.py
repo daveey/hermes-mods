@@ -8,8 +8,10 @@ from test_explicit_home_acquisition import api, worlds, tripwires, ctx_for
 def test_explicit_requests_do_not_resolve_ambient(api, worlds, tripwires):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     try:
-        requests = readers.user_step_requests('chat', ['chat'])
-        assert requests == []
+        with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter) as refused:
+            readers.user_step_requests('chat', ['chat'])
+        assert refused.value.scope == 'user_steps'
+        assert readers.unavailable_seen() == frozenset({'user_steps'})
         assert tripwires == []
     finally:
         readers.release()

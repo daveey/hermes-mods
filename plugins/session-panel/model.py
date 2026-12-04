@@ -1685,10 +1685,74 @@ def _parked(row, on):
     return f'{state or "status unknown"} · execution reason unknown'
 
 
+def _task_diagnostic(row, records, now):
+    """Current Aurora admission is task-scoped, never an execution identity.
+
+    The authoritative Aurora reader supplies this envelope. Qualify its task and
+    owner here, and use core's nested-reason expiry without inventing a run for
+    the execution selector. Replica/unknown ownership cannot confer authority.
+    """
+    if (row.get('source') != 'aurora' or row.get('current_run_id') is not None
+            or row.get('remote') or row.get('replica') or row.get('ownership_state') == 'unknown'):
+        return None
+    try:
+        from hermes_cli.execution_observations import epoch, ident, nonblank, nonrunning_reason, SOURCE_TTLS
+    except ImportError:
+        return None
+    # Do not pick conflicting snapshots by list order or silently ignore a run.
+    if len(records) != 1:
+        return None
+    record = records[0]
+    identity, owner = obj(record.get('identity')), obj(record.get('owner'))
+    reason = obj(record.get('non_running_reason'))
+    if (identity.get('kind') != 'card' or not ident(identity.get('work_id'))
+            or identity['work_id'] != row.get('work_id', row.get('id'))
+            or any(k in identity for k in ('run_id', 'generation'))
+            or any(not ident(row.get(k)) or row[k] != identity.get(k) for k in ('gateway', 'profile', 'board'))
+            or any(owner.get(k) != identity[k] for k in ('gateway', 'profile'))
+            or reason.get('scope') != 'task' or reason.get('observer') != owner.get('gateway')):
+        return None
+    if (type(record.get('version')) not in (int, float) or record['version'] != 1
+            or record.get('state') != 'unknown' or record.get('unknown_reason') not in (None, 'source_unknown')
+            or record.get('source') != 'kanban.card' or not nonblank(record.get('source_revision'))
+            or not isinstance(record.get('evidence_refs'), list) or not record['evidence_refs']
+            or not all(nonblank(ref) for ref in record['evidence_refs'])
+            or reason.get('source_revision') != record['source_revision']
+            or reason.get('evidence_ref') not in record['evidence_refs']):
+        return None
+    sources = record.get('required_sources', [])
+    if not isinstance(sources, list) or any(not isinstance(s, dict) for s in sources):
+        return None
+    timings = [(record, 'sidebar'), (reason, 'sidebar'),
+               *((s, s.get('source_class', 'sidebar')) for s in sources)]
+    if not epoch(now):
+        return None
+    for source, source_class in timings:
+        at, until = source.get('observed_at'), source.get('valid_until')
+        if not epoch(at) or not epoch(until) or until < at:
+            return None
+        if not isinstance(source_class, str) or source_class not in SOURCE_TTLS:
+            return None
+    newest = max(source['observed_at'] for source, _ in timings)
+    if now < newest <= now + SKEW_S:
+        now = newest
+    if any(now < source['observed_at'] or now >= min(source['valid_until'], source['observed_at'] + SOURCE_TTLS[cls])
+           for source, cls in timings):
+        return None
+    selected = nonrunning_reason(reason, now=now)
+    return selected if selected.get('freshness') == 'current' else None
+
+
 def diagnostic(row, now):
-    """Use only diagnostics bound to a qualified current execution."""
+    """Qualified execution diagnostics, or separately qualified pre-run admission."""
     if row.get('status') != 'ready' or row.get('stale') or row.get('partial_source_unknown'):
         return None
+    records = row.get('execution_observations')
+    if isinstance(records, list) and any(
+            isinstance(r, dict) and (obj(r.get('non_running_reason')).get('scope') == 'task'
+                                    or not any(k in obj(r.get('identity')) for k in ('run_id', 'generation')))
+            for r in records):
+        return _task_diagnostic(row, records, now)
     selected = observation(row, now, 'card')
     identity = obj(selected.get('identity'))
     owner = obj(selected.get('owner'))

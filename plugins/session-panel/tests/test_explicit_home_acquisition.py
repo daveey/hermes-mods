@@ -226,6 +226,13 @@ ACQUIRED = {
 def test_supported_acquisition_returns_home_data_without_ambient(name, api, worlds, tripwires):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     try:
+        if name in {'decision_inputs', 'user_step_requests'}:
+            with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter) as refused:
+                ACQUIRED[name](readers)
+            assert refused.value.scope == 'user_steps'
+            assert readers.unavailable_seen() == frozenset({'user_steps'})
+            assert tripwires == []
+            return
         result = ACQUIRED[name](readers)
     finally:
         readers.release()
@@ -237,6 +244,8 @@ def test_supported_acquisition_returns_home_data_without_ambient(name, api, worl
     if name == 'panel_inputs':
         assert result['outcome_json'] is None
         assert result['gateway'] == 'gw-explicit'
+        assert result['requests'] == []
+        assert 'aurora asks unavailable: explicit-home user_steps adapter unavailable' in result['input_errors']
     if name == 'decision_inputs':
         assert result['outcome_json'] is None
 
@@ -302,9 +311,31 @@ def test_provider_produced_payload_is_complete_home_data_and_never_ambient(api, 
         assert 'AMBIENT-MARKER' not in text
         assert str(worlds['ambient']) not in text.replace(str(ctx.home), '')
         assert 'EXPLICIT-DATA' in text or worlds['task_id'] in text
+        assert 'explicit-home user_steps adapter unavailable' in text
+        assert 'unknown' in text  # partial inputs cannot certify healthy emptiness
     finally:
         produced.close()
     assert dict(os.environ) == env_before
+
+
+@pytest.mark.parametrize('failure', ['lookalike', 'foreign_scope', 'io_failure'])
+def test_partial_inputs_only_absorb_typed_user_steps_refusal(api, worlds, monkeypatch, failure):
+    readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
+    if failure == 'lookalike':
+        error = RuntimeError('UnsupportedHomeAdapter: explicit-home adapter unavailable for user_steps')
+    elif failure == 'foreign_scope':
+        error = api._home_context_mod().UnsupportedHomeAdapter('outside_home_store')
+    else:
+        error = OSError('unreadable scoped store')
+    def fail(*args):
+        raise error
+    monkeypatch.setattr(readers, 'decision_inputs', fail)
+    try:
+        with pytest.raises(type(error)) as raised:
+            readers.panel_inputs('chat', ['chat'])
+        assert raised.value is error
+    finally:
+        readers.release()
 
 
 def test_legacy_reader_fixture_does_not_admit_real_rental_collectors(api, worlds, monkeypatch):

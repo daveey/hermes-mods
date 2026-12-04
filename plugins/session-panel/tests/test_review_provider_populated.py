@@ -13,7 +13,10 @@ def test_actual_populated_provider_poisoned_process_home(api, worlds, tripwires,
     for name in ('HERMES_HOME', 'HERMES_KANBAN_HOME', 'HERMES_HUB_STATE'):
         monkeypatch.setenv(name, str(sentinel))
     try:
-        assert produced.readers.user_step_requests('chat', ['chat']) == []
+        import pytest
+        with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter) as refused:
+            produced.readers.user_step_requests('chat', ['chat'])
+        assert refused.value.scope == 'user_steps'
         wire = produced(payload_for(['chat']))
         assert tripwires == []
         text = wire.decode() if isinstance(wire, bytes) else str(wire)

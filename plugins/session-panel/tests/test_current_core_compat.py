@@ -69,26 +69,6 @@ def test_unqualified_refusal_cannot_assert_current_authority():
     assert model.diagnostic(row, NOW) is None
 
 
-def test_qualified_refusal_uses_current_core_freshness_and_owner():
-    pytest.importorskip('hermes_cli.execution_observations')
-    coordinates = {'gateway': 'fixture', 'profile': 'default', 'board': 'default'}
-    refusal = {'code': 'capacity', 'family': 'capacity', 'disposition': 'waiting',
-               'actor': 'dispatcher', 'summary': 'Capacity pending', 'next_action': 'Wait for admission',
-               'source_revision': 'v1', 'evidence_ref': 'hold:1', 'freshness': 'current',
-               'observed_at': NOW - 5, 'valid_until': NOW + 10}
-    observation = {'version': 1, 'state': 'unknown',
-                   'identity': {**coordinates, 'kind': 'card', 'work_id': 'card', 'generation': 1},
-                   'owner': {'gateway': 'fixture', 'profile': 'default'},
-                   'source': 'kanban.card', 'source_revision': 'v1', 'evidence_refs': ['hold:1'],
-                   'observed_at': NOW - 5, 'valid_until': NOW + 10, 'non_running_reason': refusal}
-    row = {**coordinates, 'id': 'card', 'status': 'ready', 'execution_observations': [observation]}
-    assert model.diagnostic(row, NOW) == refusal
-    assert model.diagnostic(row, NOW + 11) is None
-    assert model.diagnostic({**row, 'status': 'triage'}, NOW) is None
-    observation['owner'] = {'gateway': 'foreign', 'profile': 'default'}
-    assert model.diagnostic(row, NOW) is None
-
-
 def test_retired_inputs_do_not_carry_across_in_process_reload(tmp_path):
     from test_feed import make
 

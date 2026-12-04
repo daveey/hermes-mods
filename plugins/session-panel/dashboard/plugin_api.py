@@ -447,6 +447,12 @@ class CoreReaders:
                 self._unavailable_hits.add(scope)
             raise _home_context_mod().UnsupportedHomeAdapter(scope)
 
+    @staticmethod
+    def is_home_adapter_unavailable(error, scope):
+        """Recognize the typed scope refusal, never an error-message lookalike."""
+        return (isinstance(error, _home_context_mod().UnsupportedHomeAdapter)
+                and error.scope == scope)
+
     def unavailable_seen(self) -> frozenset:
         with self._unavailable_lock:
             return frozenset(self._unavailable_hits)
