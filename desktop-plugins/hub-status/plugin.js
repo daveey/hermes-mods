@@ -163,12 +163,49 @@ const CSS = `
 // ── pure helpers (exported for tests) ─────────────────────────────────────
 
 /** The hub's connection id among the registered gateways, or null. */
-export function hubConnection(gateways) {
-  const list = Array.isArray(gateways) ? gateways.filter(g => g && g.id) : []
-  const exact = list.find(g => g.id === 'hermes-hub')
+export function pickHubConnectionId(list) {
+  const items = Array.isArray(list)
+    ? list.map((g) => (typeof g === 'string' ? { id: g } : g)).filter((g) => g && typeof g.id === 'string' && g.id.trim())
+    : []
+  const exact = items.find((g) => g.id === 'hermes-hub')
   if (exact) return exact.id
-  const named = list.find(g => g.kind !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''}`))
+  const named = items.find(
+    (g) => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`)
+  )
   return named ? named.id : null
+}
+
+export const hubConnection = pickHubConnectionId
+
+export async function resolveFleetConnectionId(hostRef = host, win = globalThis.window) {
+  try {
+    const fromGws = pickHubConnectionId(hostRef?.state?.gateways?.get?.())
+    if (fromGws) return fromGws
+  } catch {}
+  try {
+    const conns = win?.hermesDesktop?.connections
+    if (Array.isArray(conns)) {
+      const hit = pickHubConnectionId(conns)
+      if (hit) return hit
+    } else if (Array.isArray(conns?.list)) {
+      const hit = pickHubConnectionId(conns.list)
+      if (hit) return hit
+    } else if (typeof conns?.list === 'function') {
+      const listed = await conns.list()
+      const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
+      if (hit) return hit
+    }
+  } catch {}
+  try {
+    if (typeof hostRef?.profileRoutes === 'function') {
+      const routes = await hostRef.profileRoutes()
+      const hit = pickHubConnectionId(
+        Array.isArray(routes) ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : []
+      )
+      if (hit) return hit
+    }
+  } catch {}
+  return null
 }
 
 /** "45s", "12m", "6h 36m", "3d 4h". */

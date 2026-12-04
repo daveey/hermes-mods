@@ -282,82 +282,50 @@ class TaskError(RuntimeError):
     """A ``task`` action could not queue its Kanban card (the inbox card stays open)."""
 
 
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
-
-    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
-    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
-    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
-    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
-    """
-    import importlib.util
-    import os
-    import sys
-    import uuid
-
-    path = os.fspath(path)
-    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load helper %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.modules.pop(name, None)
-    return vars(module)
-
-
-_AURORA_GUARD: Optional[dict[str, Any]] = None
-_AURORA_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_AURORA_FALSY = frozenset({"0", "false", "no", "off"})
 _AURORA_AFTER = "#after:"
 _AURORA_DONE = frozenset({"done", "archived", "cancelled"})
 
 
 def _aurora_guard() -> Optional[dict[str, Any]]:
-    global _AURORA_GUARD
-    if _AURORA_GUARD is None:
-        cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
-        if not cp_path.is_file():
-            return None
-        _AURORA_GUARD = _load_helper_vars(str(cp_path))
-    return _AURORA_GUARD
+    if not (Path(__file__).resolve().parents[1] / "aurora_cp.py").is_file():
+        return None
+    try:
+        return _aurora_cp()
+    except (ImportError, OSError):
+        return None
 
 
 def _aurora_kanban_selected() -> bool:
     """True when Aurora Kanban was explicitly enabled via env or ``<home>/aurora-cp.env`` / ``.env``."""
+    guard = _aurora_guard()
+    truthy = guard["TRUTHY"] if guard is not None else frozenset({"1", "true", "yes", "on"})
+    falsy = guard["FALSY"] if guard is not None else frozenset({"0", "false", "no", "off"})
     explicit = (os.environ.get("HERMES_AURORA_KANBAN") or "").strip().lower()
     if explicit:
-        return explicit in _AURORA_TRUTHY
+        return explicit in truthy
     primary = (os.environ.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
-    if primary in _AURORA_TRUTHY:
+    if primary in truthy:
         return True
-    guard = _aurora_guard()
     if guard is None:
         return False
-    pytest_blocked = guard["pytest_live_aurora_blocked"]()
-    if pytest_blocked and not (os.environ.get("HERMES_HOME") or "").strip():
+    if guard["pytest_live_aurora_blocked"]() and not (os.environ.get("HERMES_HOME") or "").strip():
         return False
     home = _home()
     dirs = [home]
     if home.parent.name == "profiles":
         dirs.append(home.parent.parent)
     cp_env: dict[str, str] = {}
-    dot_env: dict[str, str] = {}
+    merged_env: dict[str, str] = {}
     for d in reversed(dirs):
-        if pytest_blocked and not guard["env_files_allowed_under_pytest"](d, filenames=(".env", "aurora-cp.env")):
-            continue
-        dot_env.update(guard["read_env_file_cached"](d / ".env"))
-        cp_env.update(guard["read_env_file_cached"](d / "aurora-cp.env"))
-    raw_kanban = (cp_env.get("HERMES_AURORA_KANBAN") or dot_env.get("HERMES_AURORA_KANBAN") or "").strip().lower()
+        cp_env.update(guard["read_root_env"](d, include_dot_env=False))
+        merged_env.update(guard["read_root_env"](d))
+    raw_kanban = (merged_env.get("HERMES_AURORA_KANBAN") or "").strip().lower()
     if raw_kanban:
-        return raw_kanban in _AURORA_TRUTHY
-    if primary in _AURORA_FALSY:
+        return raw_kanban in truthy
+    if primary in falsy:
         return False
-    raw_primary = (cp_env.get("HERMES_AURORA_PRIMARY") or dot_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
-    if raw_primary in _AURORA_TRUTHY:
+    raw_primary = (merged_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
+    if raw_primary in truthy:
         return True
     return any((cp_env.get(k) or "").strip() for k in guard["TOKEN_KEYS"])
 

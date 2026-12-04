@@ -230,6 +230,20 @@ def counter_delta(prev: float, cur: float) -> float:
     return d if d > 0 else 0.0
 
 
+_COUNTER_UPSERT_SQL = (
+    "INSERT INTO counters(gateway, metric, minute, value, at) VALUES (?,?,?,?,?) "
+    "ON CONFLICT(gateway, metric) DO UPDATE SET minute=excluded.minute, value=excluded.value, at=excluded.at"
+)
+
+
+def _is_stale_counter(row: Optional[tuple], minute: int, at: Optional[float]) -> bool:
+    if row is None:
+        return False
+    if at is not None and row[2] is not None and float(at) == float(row[2]):
+        return True
+    return minute <= row[0]
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -255,6 +269,19 @@ class Store:
         finally:
             c.close()
 
+    def _cp(self, method: str, endpoint: str, *, payload: Optional[dict[str, Any]] = None,
+            params: Optional[dict[str, Any]] = None):
+        assert self._aurora is not None
+        base_url, token, ns = self._aurora
+        return _cp_request(
+            base_url,
+            token,
+            method,
+            endpoint,
+            payload={"namespace": ns, **payload} if payload is not None else None,
+            params={"namespace": ns, **params} if params is not None else None,
+        )
+
     # --- writes -------------------------------------------------------------------------------------
     def put(self, gateway: str, metric: str, rows: Iterable[tuple[int, Optional[float]]], *, replace: bool = True):
         """Write minute rows. ``replace=False`` keeps an existing non-NULL value (a gap fill never erases data)."""
@@ -262,20 +289,12 @@ class Store:
         if not rows:
             return
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            _cp_request(
-                base_url,
-                token,
-                "POST",
-                "/v1/stores/throughput/put",
-                payload={
-                    "namespace": ns,
-                    "gateway": gateway,
-                    "metric": metric,
-                    "rows": [[int(m), v] for m, v in rows],
-                    "replace": bool(replace),
-                },
-            )
+            self._cp("POST", "/v1/stores/throughput/put", payload={
+                "gateway": gateway,
+                "metric": metric,
+                "rows": [[int(m), v] for m, v in rows],
+                "replace": bool(replace),
+            })
             return
         sql = ("INSERT INTO minutes(gateway, metric, minute, value) VALUES (?,?,?,?) "
                "ON CONFLICT(gateway, metric, minute) DO UPDATE SET value=excluded.value"
@@ -314,22 +333,14 @@ class Store:
         previous baseline minute, so a model that is new, came back after being absent, or follows a period without
         a map starts from a baseline (its tokens stay in ``unreported``) instead of a stale cumulative."""
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            _cp_request(
-                base_url,
-                token,
-                "POST",
-                "/v1/stores/throughput/observe-token-counter",
-                payload={
-                    "namespace": ns,
-                    "gateway": gateway,
-                    "kind": kind,
-                    "minute": int(minute),
-                    "value": float(value),
-                    "at": at,
-                    "models": dict(models) if models else None,
-                },
-            )
+            self._cp("POST", "/v1/stores/throughput/observe-token-counter", payload={
+                "gateway": gateway,
+                "kind": kind,
+                "minute": int(minute),
+                "value": float(value),
+                "at": at,
+                "models": dict(models) if models else None,
+            })
             return
         normalized = {}
         for key, cumulative in list((models or {}).items())[:MAX_MODELS]:
@@ -341,9 +352,7 @@ class Store:
             model_started = c.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone() is not None
             row = c.execute("SELECT minute, value, at FROM counters WHERE gateway=? AND metric=?",
                             (gateway, kind)).fetchone()
-            if row is not None and at is not None and row[2] is not None and float(at) == float(row[2]):
-                return
-            if row is not None and minute <= row[0]:
+            if _is_stale_counter(row, minute, at):
                 return
             base = {}
             if row is not None and models:
@@ -361,13 +370,10 @@ class Store:
                 self.record_models(gateway, kind, int(row[0]), int(minute), scalar, deltas)
             # An existing scalar baseline may predate this feature. Preserve its scalar gap, but never
             # create model (even unreported) rows before our first model-aware observation.
-        upsert = ("INSERT INTO counters(gateway, metric, minute, value, at) VALUES (?,?,?,?,?) "
-                  "ON CONFLICT(gateway, metric) DO UPDATE SET minute=excluded.minute, value=excluded.value, "
-                  "at=excluded.at")
         with self._lock, self._conn() as c:
             c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '1')", (marker,))
-            c.execute(upsert, (gateway, kind, int(minute), float(value), at))
-            c.executemany(upsert, [(gateway, f"{kind}:{m}", int(minute), v, at) for m, v in models.items()])
+            c.execute(_COUNTER_UPSERT_SQL, (gateway, kind, int(minute), float(value), at))
+            c.executemany(_COUNTER_UPSERT_SQL, [(gateway, f"{kind}:{m}", int(minute), v, at) for m, v in models.items()])
             c.execute("DELETE FROM counters WHERE gateway=? AND metric GLOB ? AND minute < ?",
                       (gateway, kind + ":*", int(minute) - RETENTION_S))
 
@@ -376,46 +382,27 @@ class Store:
         report time ``at`` equals the baseline's is stale (the machine stopped reporting): nothing is written now,
         and the gap logic decides on the next fresh reading."""
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            _cp_request(
-                base_url,
-                token,
-                "POST",
-                "/v1/stores/throughput/observe-counter",
-                payload={
-                    "namespace": ns,
-                    "gateway": gateway,
-                    "metric": metric,
-                    "minute": int(minute),
-                    "value": float(value),
-                    "at": at,
-                },
-            )
+            self._cp("POST", "/v1/stores/throughput/observe-counter", payload={
+                "gateway": gateway,
+                "metric": metric,
+                "minute": int(minute),
+                "value": float(value),
+                "at": at,
+            })
             return
         with self._lock, self._conn() as c:
             row = c.execute("SELECT minute, value, at FROM counters WHERE gateway=? AND metric=?",
                             (gateway, metric)).fetchone()
-        if row is not None and at is not None and row[2] is not None and float(at) == float(row[2]):
-            return
-        if row is not None and minute <= row[0]:
+        if _is_stale_counter(row, minute, at):
             return
         if row is not None:
             self.record_delta(gateway, metric, int(row[0]), int(minute), counter_delta(float(row[1]), float(value)))
         with self._lock, self._conn() as c:
-            c.execute("INSERT INTO counters(gateway, metric, minute, value, at) VALUES (?,?,?,?,?) "
-                      "ON CONFLICT(gateway, metric) DO UPDATE SET minute=excluded.minute, value=excluded.value, "
-                      "at=excluded.at", (gateway, metric, int(minute), float(value), at))
+            c.execute(_COUNTER_UPSERT_SQL, (gateway, metric, int(minute), float(value), at))
 
     def get_meta(self, key: str) -> Optional[str]:
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            res = _cp_request(
-                base_url,
-                token,
-                "GET",
-                f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
-                params={"namespace": ns},
-            )
+            res = self._cp("GET", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}", params={})
             return res.get("value")
         with self._conn() as c:
             row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -423,14 +410,8 @@ class Store:
 
     def set_meta(self, key: str, value: str):
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            _cp_request(
-                base_url,
-                token,
-                "PUT",
-                f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
-                payload={"namespace": ns, "value": str(value)},
-            )
+            self._cp("PUT", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
+                     payload={"value": str(value)})
             return
         with self._lock, self._conn() as c:
             c.execute("INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -438,14 +419,7 @@ class Store:
 
     def prune(self, now: float):
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            _cp_request(
-                base_url,
-                token,
-                "POST",
-                "/v1/stores/throughput/prune",
-                payload={"namespace": ns, "cutoff": int(now) - RETENTION_S},
-            )
+            self._cp("POST", "/v1/stores/throughput/prune", payload={"cutoff": int(now) - RETENTION_S})
             return
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM minutes WHERE minute < ?", (int(now) - RETENTION_S,))
@@ -454,14 +428,7 @@ class Store:
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            res = _cp_request(
-                base_url,
-                token,
-                "GET",
-                "/v1/stores/throughput/reporters",
-                params={"namespace": ns, "cutoff": int(now) - RETENTION_S},
-            )
+            res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
             return {(g, m) for g, m in res.get("reporters", [])}
         with self._conn() as c:
             return {(g, m) for g, m in c.execute(
@@ -482,14 +449,8 @@ class Store:
         out: dict[tuple[str, str], list[Optional[float]]] = {}
         cover: dict[tuple[str, str], list[int]] = {}
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            res = _cp_request(
-                base_url,
-                token,
-                "GET",
-                "/v1/stores/throughput/bucketed-sampled",
-                params={"namespace": ns, "since": int(since), "until": int(until), "bucket_s": int(bucket_s)},
-            )
+            res = self._cp("GET", "/v1/stores/throughput/bucketed-sampled",
+                           params={"since": int(since), "until": int(until), "bucket_s": int(bucket_s)})
             rows = res.get("rows", [])
         else:
             with self._conn() as c:
@@ -510,14 +471,8 @@ class Store:
         (``unreported`` included: it marks the sampled minutes). Minutes where every gateway's row is NULL are
         absent."""
         if self._aurora is not None:
-            base_url, token, ns = self._aurora
-            res = _cp_request(
-                base_url,
-                token,
-                "GET",
-                "/v1/stores/throughput/model-minutes",
-                params={"namespace": ns, "since": int(since), "until": int(until)},
-            )
+            res = self._cp("GET", "/v1/stores/throughput/model-minutes",
+                           params={"since": int(since), "until": int(until)})
             kinds = res.get("kinds", {})
             return {
                 k: {

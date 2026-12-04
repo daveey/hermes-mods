@@ -58,7 +58,7 @@ const fmtK = (n) => (n == null ? '—' : n >= 1000 ? `${(n / 1000).toFixed(1)}k`
 const isHubConn = (id, hubId = null) =>
   (!!hubId && id === hubId) || id === 'hermes-hub' || (id !== 'local' && /\bhub\b/i.test(String(id || '')))
 
-function pickHubConnectionId(list) {
+export function pickHubConnectionId(list) {
   const items = Array.isArray(list)
     ? list.map((g) => (typeof g === 'string' ? { id: g } : g)).filter((g) => g && typeof g.id === 'string' && g.id.trim())
     : []
@@ -86,6 +86,15 @@ export async function resolveFleetConnectionId(hostRef = host, win = globalThis.
     } else if (typeof conns?.list === 'function') {
       const listed = await conns.list()
       const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
+      if (hit) return hit
+    }
+  } catch {}
+  try {
+    if (typeof hostRef?.profileRoutes === 'function') {
+      const routes = await hostRef.profileRoutes()
+      const hit = pickHubConnectionId(
+        Array.isArray(routes) ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : []
+      )
       if (hit) return hit
     }
   } catch {}

@@ -319,10 +319,33 @@ def _is_test_path(path: Path) -> bool:
     )
 
 
+def _docstring_constant_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                ids.add(id(first.value))
+    return ids
+
+
 def test_ast_forbids_bespoke_aurora_cp_env_parsers_outside_aurora_cp():
-    """Ensure no plugin outside ``plugins/aurora_cp.py`` defines its own aurora-cp.env parser."""
+    """Ensure no non-test plugin module outside ``plugins/aurora_cp.py`` parses aurora-cp.env or hardcodes CP URL/token keys."""
     aurora_cp_file = (PLUGINS_DIR / "aurora_cp.py").resolve()
-    forbidden_fn_names = {"_read_aurora_cp_env"}
+    forbidden_fn_names = {"_read_env_file", "_read_aurora_cp_env", "_env_file"}
+    forbidden_consts = {"_ENV_FILE_CACHE", "_DEFAULT_CP_URL", "_AURORA_TRUTHY", "_AURORA_FALSY"}
+    forbidden_literals = {
+        "aurora-cp.env",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_CONTROL_PLANE_URL",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+    }
     offenders: list[str] = []
 
     for path in sorted(PLUGINS_DIR.rglob("*.py")):
@@ -331,35 +354,33 @@ def test_ast_forbids_bespoke_aurora_cp_env_parsers_outside_aurora_cp():
         src = path.read_text(encoding="utf-8")
         rel = str(path.relative_to(PLUGINS_DIR))
         tree = ast.parse(src, filename=rel)
+        docstring_ids = _docstring_constant_ids(tree)
 
-        # 1. Throughput modules must not re-declare bespoke env-file caches or flag tables.
-        if rel.startswith("throughput/"):
-            for node in tree.body:
-                if isinstance(node, ast.FunctionDef) and node.name in {"_read_env_file", "_read_aurora_cp_env"}:
-                    offenders.append(f"{rel}:{node.lineno} defines bespoke {node.name}()")
-                if isinstance(node, ast.Assign):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name) and target.id in {
-                            "_ENV_FILE_CACHE",
-                            "_DEFAULT_CP_URL",
-                            "_AURORA_TRUTHY",
-                            "_AURORA_FALSY",
-                        }:
-                            offenders.append(f"{rel}:{node.lineno} duplicates {target.id}")
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                is_alias = (
+                    isinstance(node.value, ast.Subscript)
+                    and isinstance(node.value.slice, ast.Constant)
+                    and isinstance(node.value.value, (ast.Name, ast.Call))
+                )
+                if is_alias:
+                    continue
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in forbidden_consts:
+                        offenders.append(f"{rel}:{node.lineno} duplicates {target.id}")
 
-        # 2. Across all plugins: any module mentioning aurora-cp.env must parse it via aurora_cp.py,
-        # never via a local _read_env_file/_read_aurora_cp_env definition or direct read_text/open().
-        if "aurora-cp.env" not in src:
-            continue
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name in forbidden_fn_names | {"_read_env_file"}:
-                offenders.append(f"{rel}:{node.lineno} defines local {node.name}() alongside aurora-cp.env")
-            if isinstance(node, ast.Call):
-                fn = node.func
-                attr = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
-                if attr in {"read_text", "open"}:
-                    seg = ast.get_source_segment(src, node) or ""
-                    if "aurora-cp.env" in seg:
-                        offenders.append(f"{rel}:{node.lineno} directly opens/reads aurora-cp.env: {seg}")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden_fn_names:
+                offenders.append(f"{rel}:{node.lineno} defines bespoke {node.name}()")
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstring_ids
+            ):
+                for needle in forbidden_literals:
+                    if needle in node.value:
+                        offenders.append(
+                            f"{rel}:{node.lineno} hardcodes {needle!r} outside plugins/aurora_cp.py"
+                        )
 
-    assert not offenders, "Bespoke aurora-cp.env parsing detected outside plugins/aurora_cp.py:\n" + "\n".join(offenders)
+    assert not offenders, "Bespoke aurora-cp.env / CP env handling detected outside plugins/aurora_cp.py:\n" + "\n".join(offenders)

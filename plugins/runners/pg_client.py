@@ -101,7 +101,6 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
     """
     shared = _shared()
     truthy, falsy = shared["TRUTHY"], shared["FALSY"]
-    read_env_file = shared["read_env_file"]
     explicit = os.environ.get("HERMES_AURORA_RUNNERS", "").strip().lower()
     if explicit in falsy:
         return None
@@ -118,35 +117,25 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
 
     raw_home = os.environ.get("HERMES_HOME", "").strip()
     hermes_root = Path(raw_home or (Path.home() / ".hermes")).expanduser()
-    allow_env_files = True
-    if shared["pytest_live_aurora_blocked"]():
-        allow_env_files = shared["env_files_allowed_under_pytest"](raw_home)
-    dot_env = read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
-    primary_raw = (
-        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
-        or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
+    allow_env_files = (
+        not shared["pytest_live_aurora_blocked"]()
+        or shared["env_files_allowed_under_pytest"](raw_home)
     )
-    if not force and primary_raw not in truthy:
+    enable_keys = (
+        ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES", "HERMES_AURORA_RUNNERS", "HERMES_AURORA_STORES_FORCE")
+        if force
+        else ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES")
+    )
+    cfg = shared["config"](
+        hermes_root,
+        enable_keys=enable_keys,
+        opt_out_env="HERMES_AURORA_RUNNERS",
+        allow_env_files=allow_env_files,
+        include_dot_env=is_live,
+    )
+    if cfg is None:
         return None
-
-    cp_env = read_env_file(hermes_root / "aurora-cp.env") if allow_env_files else {}
-
-    def _first(source: Any, keys: tuple[str, ...]) -> str:
-        return next((v for v in ((source.get(k) or "").strip() for k in keys) if v), "")
-
-    token_keys = tuple(shared["TOKEN_KEYS"])
-    token = _first(os.environ, token_keys) or _first(cp_env, token_keys) or _first(dot_env, token_keys)
-    if not token:
-        return None
-    cp_url = (
-        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
-        or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or shared["DEFAULT_CP_URL"]
-    ).rstrip("/")
-    return cp_url, token, namespace
+    return cfg[0], cfg[1], namespace
 
 
 class RunnersCPClient:

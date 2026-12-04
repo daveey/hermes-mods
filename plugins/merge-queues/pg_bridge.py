@@ -12,35 +12,53 @@ import sqlite3
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any, Optional
 
-TRUTHY = {'1', 'true', 'yes', 'on'}
 TABLES = ('snapshots', 'latest', 'merged', 'queue_seen', 'jobs', 'meta')
+_AURORA_CP_CACHE: Optional[dict[str, Any]] = None
 
 
-def _env_file(path):
-    result = {}
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        lines = path.read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        return result
-    for line in lines:
-        text = line.strip()
-        if text.startswith('export '):
-            text = text[7:].strip()
-        if not text or text.startswith('#') or '=' not in text:
-            continue
-        key, value = text.split('=', 1)
-        result[key.strip()] = value.strip().strip('\"').strip("'")
-    return result
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+def _aurora_cp() -> dict[str, Any]:
+    global _AURORA_CP_CACHE
+    if _AURORA_CP_CACHE is None:
+        _AURORA_CP_CACHE = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
+    return _AURORA_CP_CACHE
 
 
 def aurora_config(path):
     home = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
     if Path(path).expanduser().resolve() != home / 'merge-queues' / 'history.sqlite':
         return None
+    cp = _aurora_cp()
     # Environment overrides .env, which overrides the Aurora CP service env file.
-    values = _env_file(home / 'aurora-cp.env')
-    values.update(_env_file(home / '.env'))
+    values = cp['read_root_env'](home, cp_overrides_dotenv=False)
     values.update(os.environ)
     # This schema is a singleton, not a per-profile namespace. Admission must be
     # explicitly configured once for its owner root; Aurora-primary alone cannot
@@ -50,11 +68,10 @@ def aurora_config(path):
         return None
     if Path(owner).expanduser().resolve() != home:
         return None
-    if values.get('HERMES_AURORA_PRIMARY', values.get('HERMES_AURORA_STORES', '')).strip().lower() not in TRUTHY:
+    if values.get('HERMES_AURORA_PRIMARY', values.get('HERMES_AURORA_STORES', '')).strip().lower() not in cp['TRUTHY']:
         return None
-    url = values.get('HERMES_AURORA_CP_URL') or 'http://127.0.0.1:8780'
-    token = (values.get('HERMES_AURORA_CP_TOKEN') or values.get('HERMES_CP_API_TOKEN')
-             or values.get('HERMES_CONTROL_PLANE_TOKEN') or '')
+    url = next((values.get(k, '').strip() for k in cp['URL_KEYS'] if values.get(k, '').strip()), cp['DEFAULT_CP_URL'])
+    token = next((values.get(k, '').strip() for k in cp['TOKEN_KEYS'] if values.get(k, '').strip()), '')
     return url.rstrip('/'), token
 
 
@@ -85,6 +102,11 @@ class CPConnection:
     def _post(self, suffix, body):
         if self.closed:
             raise sqlite3.ProgrammingError('connection is closed')
+        cp = _aurora_cp()
+        if cp['is_real_urlopen'](urllib.request.urlopen):
+            refusal = cp['live_cp_refusal_message'](self.url)
+            if refusal:
+                raise sqlite3.OperationalError(refusal)
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token

@@ -73,12 +73,7 @@ def _aurora_cp() -> Optional[dict[str, Any]]:
         with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
             if _AURORA_CP_VARS is not None:
                 return _AURORA_CP_VARS
-            spec = importlib.util.spec_from_file_location("_session_rotate_aurora_cp", helper)
-            if not spec or not spec.loader:
-                return None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _AURORA_CP_VARS = vars(mod)
+            _AURORA_CP_VARS = _load_helper_vars(helper)
             return _AURORA_CP_VARS
     except Exception:
         return None
@@ -284,23 +279,17 @@ def _cp_config_for_home(
     if _is_default_home(home):
         return cp["config"](home or hermes_home(), enable_keys=enable_keys)
     assert home is not None
-    if cp["pytest_live_aurora_blocked"]() and not cp["env_files_allowed_under_pytest"](home, filenames=("aurora-cp.env",)):
-        return None
-    env_file = cp["read_env_file"](Path(home) / "aurora-cp.env")
-    if not env_file:
-        return None
-    truthy = cp["TRUTHY"]
-    if not any(str(env_file.get(k) or "").strip().lower() in truthy for k in enable_keys):
-        return None
-    token = next((str(env_file.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(env_file.get(k) or "").strip()), "")
-    if not token:
-        return None
-    base_url = (
-        str(env_file.get("HERMES_AURORA_CP_URL") or "").strip()
-        or str(env_file.get("HERMES_CONTROL_PLANE_URL") or "").strip()
-        or cp["DEFAULT_CP_URL"]
-    ).rstrip("/")
-    return base_url, token
+    allow_env_files = (
+        not cp["pytest_live_aurora_blocked"]()
+        or cp["env_files_allowed_under_pytest"](home)
+    )
+    return cp["config"](
+        home,
+        enable_keys=enable_keys,
+        env={},
+        allow_env_files=allow_env_files,
+        include_dot_env=False,
+    )
 
 
 def _use_aurora_sessions(db_path: Optional[Path] = None, home: Optional[Path] = None) -> bool:

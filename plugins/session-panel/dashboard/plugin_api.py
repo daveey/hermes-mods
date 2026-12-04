@@ -66,6 +66,14 @@ def _load_helper_vars(path):
 
 
 _board_db_files = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "kanban_inventory.py"))["board_db_files"]
+_AURORA_CP_CACHE = None
+
+
+def _aurora_cp():
+    global _AURORA_CP_CACHE
+    if _AURORA_CP_CACHE is None:
+        _AURORA_CP_CACHE = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))
+    return _AURORA_CP_CACHE
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -1706,7 +1714,7 @@ class CoreReaders:
 
     def _aurora_cp_session_tasks(self, ids, statuses):
         """Fetch session-linked cards directly from Aurora Control Plane HTTP API."""
-        cp = _load_helper_vars(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+        cp = _aurora_cp()
         cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
             return []
@@ -2646,7 +2654,7 @@ class CoreReaders:
     def _aurora_cp_card_detail(self, card_id: str, board: str):
         """Fetch slim `{detail, board}` directly from Aurora Control Plane HTTP API when aurora_kanban lacks panel helpers."""
         import urllib.error
-        cp = _load_helper_vars(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+        cp = _aurora_cp()
         cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
             return None

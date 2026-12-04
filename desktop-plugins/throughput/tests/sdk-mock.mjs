@@ -34,6 +34,19 @@ const sdk = {
   COMPOSER_AREAS: { underside: 'composer.underside' },
   PALETTE_AREA: 'palette',
   host: { state: {} },
+  atom: (v) => {
+    let cur = v
+    return { get: () => cur, set: (next) => { cur = next } }
+  },
+  cn: (...a) => a.filter(Boolean).join(' '),
+  StatusDot: () => null,
+  Codicon: () => null,
+  DisclosureCaret: () => null,
+  Dialog: () => null,
+  DialogContent: () => null,
+  DialogHeader: () => null,
+  DialogTitle: () => null,
+  DialogDescription: () => null,
   useValue: (atom) => (atom && typeof atom.get === 'function' ? atom.get() : null),
   Popover: P.Root,
   PopoverTrigger: P.Trigger,
@@ -51,8 +64,8 @@ const sdkURL = `data:text/javascript;base64,${Buffer.from(
 ).toString('base64')}`
 export async function loadPlugin(file = new URL('../plugin.js', import.meta.url)) {
   let source = await readFile(file, 'utf8')
-  source = source.replace(/from ['"](@hermes\/plugin-sdk|react)['"]/g,
-    (_, s) => `from '${s === 'react' ? pathToFileURL(require.resolve('react')).href : sdkURL}'`)
+  source = source.replace(/from ['"](@hermes\/plugin-sdk|react|react\/jsx-runtime)['"]/g,
+    (_, s) => `from '${s === '@hermes/plugin-sdk' ? sdkURL : pathToFileURL(require.resolve(s)).href}'`)
   return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
 }
 export async function mount(component, { gcTime = 0 } = {}) {

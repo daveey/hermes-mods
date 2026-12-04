@@ -78,10 +78,8 @@ def _ro_connect(path, timeout=5):
         env = {}
         if live:
             env = {
-                **shared['read_env_file'](root / '.env'),
-                **shared['read_env_file'](root / 'aurora-cp.env'),
-                **shared['read_env_file'](home / '.env'),
-                **shared['read_env_file'](home / 'aurora-cp.env'),
+                **shared['read_root_env'](root),
+                **shared['read_root_env'](home),
             }
         explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
         force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
