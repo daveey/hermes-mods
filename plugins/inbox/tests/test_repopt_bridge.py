@@ -621,7 +621,11 @@ class RepoptBridgeTests(unittest.TestCase):
         with (
             mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
             mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
-            mock.patch.object(self.bridge, "get_loop_view", side_effect=lambda home, lane: rich_view if lane == "alpha" else {}),
+            mock.patch.object(
+                self.bridge,
+                "get_loop_view",
+                side_effect=lambda home, lane, **_kw: rich_view if lane == "alpha" else {},
+            ),
         ):
             res = self.bridge.list_loops_and_repos(self.hermes_home)
 
