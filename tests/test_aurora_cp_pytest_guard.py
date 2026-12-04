@@ -260,7 +260,8 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     eph_home.mkdir(parents=True)
                     os.environ["HERMES_HOME"] = str(eph_home)
                     os.environ["HERMES_AURORA_STORES_FORCE"] = "1"
-                    eph_cfg = tp_store._aurora_throughput_config(tmp_path / "isolated.sqlite")
+                    self.assertIsNone(tp_store._aurora_throughput_config(tmp_path / "isolated.sqlite"))
+                    eph_cfg = tp_store._aurora_throughput_config(eph_home / "cache" / "throughput" / "series.sqlite")
                     self.assertIsNotNone(eph_cfg)
                     self.assertEqual(eph_cfg[1], "")
 
