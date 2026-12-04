@@ -274,11 +274,169 @@ class TaskError(RuntimeError):
     """A ``task`` action could not queue its Kanban card (the inbox card stays open)."""
 
 
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_AURORA_GUARD: Optional[dict[str, Any]] = None
+_AURORA_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_AURORA_FALSY = frozenset({"0", "false", "no", "off"})
+_AURORA_AFTER = "#after:"
+_AURORA_DONE = frozenset({"done", "archived", "cancelled"})
+
+
+def _aurora_guard() -> Optional[dict[str, Any]]:
+    global _AURORA_GUARD
+    if _AURORA_GUARD is None:
+        cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+        if not cp_path.is_file():
+            return None
+        _AURORA_GUARD = _load_helper_vars(str(cp_path))
+    return _AURORA_GUARD
+
+
+def _aurora_kanban_selected() -> bool:
+    """True when Aurora Kanban was explicitly enabled via env or ``<home>/aurora-cp.env`` / ``.env``."""
+    explicit = (os.environ.get("HERMES_AURORA_KANBAN") or "").strip().lower()
+    if explicit:
+        return explicit in _AURORA_TRUTHY
+    primary = (os.environ.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
+    if primary in _AURORA_TRUTHY:
+        return True
+    guard = _aurora_guard()
+    if guard is None:
+        return False
+    pytest_blocked = guard["pytest_live_aurora_blocked"]()
+    if pytest_blocked and not (os.environ.get("HERMES_HOME") or "").strip():
+        return False
+    home = _home()
+    dirs = [home]
+    if home.parent.name == "profiles":
+        dirs.append(home.parent.parent)
+    cp_env: dict[str, str] = {}
+    dot_env: dict[str, str] = {}
+    for d in reversed(dirs):
+        if pytest_blocked and not guard["env_files_allowed_under_pytest"](d, filenames=(".env", "aurora-cp.env")):
+            continue
+        dot_env.update(guard["read_env_file_cached"](d / ".env"))
+        cp_env.update(guard["read_env_file_cached"](d / "aurora-cp.env"))
+    raw_kanban = (cp_env.get("HERMES_AURORA_KANBAN") or dot_env.get("HERMES_AURORA_KANBAN") or "").strip().lower()
+    if raw_kanban:
+        return raw_kanban in _AURORA_TRUTHY
+    if primary in _AURORA_FALSY:
+        return False
+    raw_primary = (cp_env.get("HERMES_AURORA_PRIMARY") or dot_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
+    if raw_primary in _AURORA_TRUTHY:
+        return True
+    return any((cp_env.get(k) or "").strip() for k in guard["TOKEN_KEYS"])
+
+
+def _aurora_client():
+    """core's ``AuroraKanbanClient`` when Aurora is the card store here (``HERMES_AURORA_KANBAN``), else None.
+    With Aurora on, a ``kb.create_task`` lands on a local SQLite board nobody reads: an invisible card."""
+    try:
+        from hermes_cli import aurora_kanban as ak
+    except ImportError as exc:
+        if _aurora_kanban_selected():
+            raise TaskError(f"Aurora Kanban is enabled, but hermes_cli.aurora_kanban is unavailable: {exc}") from exc
+        return None
+    try:
+        enabled = ak.is_enabled()
+    except Exception as exc:
+        raise TaskError(f"Aurora Kanban enablement check failed: {exc}") from exc
+    if not enabled:
+        return None
+    try:
+        return ak.AuroraKanbanClient()
+    except Exception as exc:
+        raise TaskError(f"Aurora Kanban client setup failed: {exc}") from exc
+
+
+def _aurora_create(cli, *, title, body, assignee, board, skills, key):
+    payload = {"title": title.strip(), "body": body or "", "lane": board or "default", "status": "ready",
+               "priority": 0, "created_by": "inbox", "human_approved": True, "assignee": assignee,
+               "required_capabilities": [], "skills": list(skills or []), "workspace_kind": "scratch",
+               "owning_session_id": None, "depends_on": [], "idempotency_key": key, "metadata": {"aurora_native": True}}
+    try:
+        from hermes_cli.aurora_kanban_dispatch import _create_stamp
+        payload["metadata"].update(_create_stamp("ready", []) or {})
+    except Exception:
+        pass
+    try:
+        res = cli.create_card(payload) or {}
+    except Exception as exc:
+        raise TaskError(f"Aurora card create failed: {exc}") from exc
+    card = res.get("card") or {}
+    if not card.get("id"):
+        raise TaskError(f"Aurora card create returned no card: {res!r}")
+    return res.get("created") is not False, card
+
+
+def _aurora_task_creator(cli, *, title, body, assignee, board, skills, idempotency_key) -> str:
+    """``kanban_task_creator`` on Aurora: create/comment through the control plane, never SQLite, and no
+    SQLite fallback when it fails (the inbox card stays open and the drain retries). The CP returns the existing
+    card for a repeated ``idempotency_key`` whatever its status and keys are immutable, so a refusal recurring
+    after its card finished files under ``<key>#after:<finished id>`` (the legacy chain), walked from the base."""
+    kw = dict(assignee=assignee, board=board, skills=skills)
+    chained = bool(idempotency_key) and idempotency_key.startswith(("inbox-refused:", "inbox-junk:"))
+    created, card = _aurora_create(cli, title=title, body=body, key=idempotency_key, **kw)
+    if created or not chained:
+        return card["id"]
+    for _ in range(20):
+        if card.get("status") not in _AURORA_DONE:
+            # Repeats of one refusal collect on one card.
+            try:
+                cli.add_comment(card["id"], body, author="inbox")
+            except Exception as exc:
+                raise TaskError(f"Aurora comment on {card['id']} failed: {exc}") from exc
+            return card["id"]
+        old = card["id"]
+        created, card = _aurora_create(
+            cli, title=title, key=f"{idempotency_key}{_AURORA_AFTER}{old}",
+            body=f"The earlier card {old} is done, yet this refusal recurred.\n\n{body}", **kw)
+        if created:
+            try:
+                cli.add_comment(old, f"Refused again after this card was done; follow-up: {card['id']}",
+                                author="inbox")
+            except Exception as exc:
+                raise TaskError(f"Aurora comment on {old} failed: {exc}") from exc
+            return card["id"]
+    raise TaskError(f"refusal {idempotency_key!r} has more than 20 finished cards in its chain")
+
+
 def kanban_task_creator(*, title: str, body: str, assignee: str, board=None, skills=None,
                         idempotency_key=None) -> str:
     """Create a Kanban card through the core API (the one ``kanban_create`` uses); returns its id.
     The kanban home is shared by every profile, so a card posted on another profile's inbox lands
-    on the same board; ``assignee`` names the profile that runs it."""
+    on the same board; ``assignee`` names the profile that runs it. On an Aurora-enabled host the card is
+    created through the control plane instead (``_aurora_task_creator``)."""
+    cli = _aurora_client()
+    if cli is not None:
+        return _aurora_task_creator(cli, title=title, body=body, assignee=assignee, board=board, skills=skills,
+                                    idempotency_key=idempotency_key)
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     if board and not kb.board_exists(board):

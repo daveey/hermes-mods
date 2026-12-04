@@ -361,3 +361,7 @@ PYTHONPATH=~/.hermes/hermes-agent uv run --python 3.11 --with pytest --with ruam
   --with python-dotenv --with fastapi --with httpx python -m pytest -q -p no:cacheprovider plugins/inbox/tests
 /opt/homebrew/bin/node --test --test-reporter=tap desktop-plugins/inbox/test/*.test.mjs
 ```
+
+## Aurora-enabled hosts
+
+With `HERMES_AURORA_KANBAN` on (or `HERMES_AURORA_PRIMARY` / `<HERMES_HOME>/aurora-cp.env`), `kanban_task_creator` (the `task` action, refusal and junk drains) creates and comments on cards through core's `AuroraKanbanClient` instead of the local SQLite board, keeping the `inbox-refused:`/`inbox-junk:` `#after:<done id>` chain. A control-plane or adapter setup/import failure while Aurora is enabled raises `TaskError` (the inbox card stays open); there is no SQLite fallback.
