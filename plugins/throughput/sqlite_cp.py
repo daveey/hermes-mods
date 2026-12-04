@@ -39,7 +39,7 @@ def namespace(path, relative):
     return 'profile:' + home.name if home.parent.name == 'profiles' else 'default'
 
 
-def config(path, relative, feature):
+def config(path, relative, feature, *, require_token=True):
     """Select only exact default/profile live paths; force flags cannot enroll fixtures.
 
     Environment overrides aurora-cp.env, which overrides .env. For named
@@ -67,16 +67,21 @@ def config(path, relative, feature):
     if root is None or base is None:
         return None
     guard = _load('aurora_cp.py')
-    settings = {}
-    for home in dict.fromkeys((base, root)):
+    # Resolve aliases within each precedence layer, not key-by-key across
+    # merged files: an environment token alias must beat any file token alias.
+    layers = [os.environ]
+    for home in dict.fromkeys((root, base)):
         if not guard.pytest_live_aurora_blocked() or guard.env_files_allowed_under_pytest(home):
-            settings.update(guard.read_env_file(home / '.env'))
-            settings.update(guard.read_env_file(home / 'aurora-cp.env'))
-    settings.update({k: v for k, v in os.environ.items() if v.strip()})
+            layers.extend((guard.read_env_file(home / 'aurora-cp.env'),
+                           guard.read_env_file(home / '.env')))
 
-    url = settings.get('HERMES_AURORA_CP_URL', guard.DEFAULT_CP_URL).rstrip('/')
-    token = next((settings[k] for k in guard.TOKEN_KEYS if settings.get(k)), '')
-    if not token:
+    def resolve(keys, default=''):
+        return next((str(layer[k]).strip() for layer in layers for k in keys
+                     if str(layer.get(k) or '').strip()), default)
+
+    url = resolve(guard.URL_KEYS, guard.DEFAULT_CP_URL).rstrip('/')
+    token = resolve(guard.TOKEN_KEYS)
+    if require_token and not token:
         raise sqlite3.OperationalError('Aurora primary selected but CP token is missing')
     return url, token
 
