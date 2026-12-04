@@ -48,7 +48,7 @@ def ledger_config(path, schema):
     def first(keys):
         return next((str(s[k]).strip() for s in sources for k in keys if str(s.get(k, '')).strip()), '')
     if first(('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES')).lower() not in TRUTHY:
-        return None
+        raise sqlite3.OperationalError('Live ledger requires Aurora primary; SQLite fallback refused')
     token = first(TOKEN_KEYS)
     if not token:
         raise sqlite3.OperationalError('Aurora primary ledger requires a CP token; SQLite fallback refused')

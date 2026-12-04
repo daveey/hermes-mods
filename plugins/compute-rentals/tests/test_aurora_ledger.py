@@ -47,3 +47,21 @@ def test_primary_without_token_fails_closed(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         load('ownership').OwnershipStore(tmp_path / 'compute-rentals/registry.db')
     assert not (tmp_path / 'compute-rentals/registry.db').exists()
+
+
+@pytest.mark.parametrize('primary', [None, '0', 'false'])
+@pytest.mark.parametrize('schema,relative', [
+    ('compute_rentals', 'compute-rentals/registry.db'),
+    ('worker_scaler', 'state/worker-scaler.db'),
+])
+def test_live_path_without_primary_never_recreates_sqlite(tmp_path, monkeypatch, primary, schema, relative):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_STORES', raising=False)
+    if primary is None:
+        monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    else:
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
+    path = tmp_path / relative
+    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+        load('pg_bridge').open_ledger_pg(path, schema)
+    assert not path.exists()

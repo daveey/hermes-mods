@@ -101,7 +101,8 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
     shared = _shared()
     truthy, falsy = shared["TRUTHY"], shared["FALSY"]
     explicit = os.environ.get("HERMES_AURORA_RUNNERS", "").strip().lower()
-    if explicit in falsy:
+    is_live, namespace = is_live_runners_path(Path(path))
+    if explicit in falsy and not is_live:
         return None
     force = (
         explicit in truthy
@@ -120,19 +121,25 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
         not shared["pytest_live_aurora_blocked"]()
         or shared["env_files_allowed_under_pytest"](raw_home)
     )
-    enable_keys = (
-        ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES", "HERMES_AURORA_RUNNERS", "HERMES_AURORA_STORES_FORCE")
-        if force
-        else ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES")
+    primary_keys = ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES")
+    if is_live and not shared["is_flag_enabled"](
+        hermes_root, primary_keys, allow_env_files=allow_env_files,
+        include_dot_env=True,
+    ):
+        raise CPHTTPError(503, "Live runners require Aurora primary; SQLite fallback refused")
+    enable_keys = primary_keys + (
+        ("HERMES_AURORA_RUNNERS", "HERMES_AURORA_STORES_FORCE") if force else ()
     )
     cfg = shared["config"](
         hermes_root,
         enable_keys=enable_keys,
-        opt_out_env="HERMES_AURORA_RUNNERS",
+        opt_out_env=None if is_live else "HERMES_AURORA_RUNNERS",
         allow_env_files=allow_env_files,
         include_dot_env=is_live,
     )
     if cfg is None:
+        if is_live:
+            raise CPHTTPError(503, "Aurora primary runners require a CP token; SQLite fallback refused")
         return None
     return cfg[0], cfg[1], namespace
 
