@@ -249,3 +249,53 @@ test('rowAnomaly and renderModel handle effectively_deferred and transitively_st
   assert.equal(healthyEl.hasAttribute('data-deferred'), false)
   assert.equal(healthyEl.querySelector('[data-health-badge]'), null)
 })
+
+test('transitively-deferred blocked card shows DEFERRED badge without Undefer button and keeps Release to ready in drawer', async () => {
+  const now = 1_800_000_000
+  const transitivelyDeferred = {
+    key: 'card:t_trans_def',
+    id: 't_trans_def',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    title: 'Blocked behind deferred root',
+    waiting_since: now - 300,
+    wait_kind: 'card',
+    is_deferred: false,
+    effectively_deferred: true,
+    actions: [],
+    options: [],
+    blocker: { kind: 'CARD', target: { label: 'Deferred root' }, status: { word: 'scheduled' }, last_known: false }
+  }
+  const directlyDeferred = timerRow('t_direct_def', { now, dueInSeconds: 72 * 3600, extra: { is_deferred: true, effectively_deferred: true } })
+
+  assert.equal(P.isDeferredWait(transitivelyDeferred, now), true)
+  assert.equal(P.isDirectlyDeferred(transitivelyDeferred, now), false)
+  assert.equal(P.isDeferredWait(directlyDeferred, now), true)
+  assert.equal(P.isDirectlyDeferred(directlyDeferred, now), true)
+
+  const { model } = makeModel([transitivelyDeferred, directlyDeferred])
+  const actions = []
+  await paint(P.renderModel(model, {
+    now,
+    expandedKeys: new Set(['card:t_trans_def', 'card:t_direct_def']),
+    onToggleExpand: () => {},
+    onAction: (row, action) => actions.push({ id: row.id, action })
+  }))
+
+  const transEl = document.querySelector('[data-panel-row="card:t_trans_def"]')
+  assert.equal(transEl.hasAttribute('data-deferred'), true)
+  assert.equal(transEl.querySelector('[data-blocker-kind]').textContent, 'DEFERRED')
+  assert.equal(transEl.querySelector('[data-operator-undefer="t_trans_def"]'), null, 'no inline Undefer on blocked transitively-deferred card')
+
+  const transDrawer = document.querySelector('[data-row-drawer="card:t_trans_def"]')
+  assert.ok(transDrawer, 'drawer renders for expanded transitively-deferred card')
+  assert.equal(transDrawer.querySelector('[data-drawer-undefer="t_trans_def"]'), null, 'no drawer Undefer on blocked transitively-deferred card')
+  const releaseBtn = transDrawer.querySelector('[data-drawer-release="t_trans_def"]')
+  assert.ok(releaseBtn, 'drawer keeps Release to ready on blocked transitively-deferred card')
+  assert.equal(releaseBtn.textContent, 'Release to ready')
+
+  const directDrawer = document.querySelector('[data-row-drawer="card:t_direct_def"]')
+  assert.ok(directDrawer.querySelector('[data-drawer-undefer="t_direct_def"]'), 'directly-deferred scheduled card still exposes drawer Undefer')
+  assert.equal(directDrawer.querySelector('[data-drawer-release="t_direct_def"]'), null)
+})

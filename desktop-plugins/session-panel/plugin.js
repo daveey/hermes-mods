@@ -645,13 +645,13 @@ const parseEpochSeconds = v => {
   }
   return null
 }
-export function isDeferredWait(row, now = Date.now() / 1000) {
-  if (!row) return false
+export function isDirectlyDeferred(row, now = Date.now() / 1000) {
+  if (!row || row.status === 'blocked') return false
   const b = row.blocker
-  if (row.is_deferred === true || b?.is_deferred === true
-    || row.effectively_deferred === true || b?.effectively_deferred === true) return true
+  if (row.is_deferred === true || b?.is_deferred === true) return true
   const isScheduled = b?.kind === 'TIMER' || row.wait_kind === 'clock' || row.status === 'scheduled'
   if (!isScheduled) return false
+  if (row.effectively_deferred === true || b?.effectively_deferred === true) return true
   const clockParts = b?.status?.clock_text?.text
   const clockDue = Array.isArray(clockParts)
     ? clockParts.find(p => p && typeof p === 'object' && p.format === 'remaining' && Number.isFinite(p.timestamp))?.timestamp
@@ -662,6 +662,13 @@ export function isDeferredWait(row, now = Date.now() / 1000) {
   if (Number.isFinite(due) && Number.isFinite(now) && (due - now) > DEFERRED_THRESHOLD_S) return true
   const texts = [row.schedule_reason, b?.target?.label, row.detail, ...(Array.isArray(row.details) ? row.details : [])]
   return texts.some(t => typeof t === 'string' && DEFERRED_REASON_RE.test(t))
+}
+export function isDeferredWait(row, now = Date.now() / 1000) {
+  if (!row) return false
+  const b = row.blocker
+  if (row.is_deferred === true || b?.is_deferred === true
+    || row.effectively_deferred === true || b?.effectively_deferred === true) return true
+  return isDirectlyDeferred(row, now)
 }
 /** Backend-selected producer wait; administrative agent decisions use ordinary blue. Live authority only (ETA). */
 export const deliveryWait = item => ['ci', 'deploy', 'clock', 'card'].includes(item?.wait_kind)
@@ -1447,7 +1454,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     const own = ownCard(row)
     const b = row.blocker
     const url = /^https?:\/\//.test(str(b?.url)) ? b.url : (row.actions || []).find(a => a.kind === 'open_url' && /^https?:\/\//.test(str(a.url)))?.url || null
-    const deferred = section === 'waiting' && isDeferredWait(row, now)
+    const directlyDeferred = section === 'waiting' && isDirectlyDeferred(row, now)
     const canActCard = !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || row.kind === 'overdue' || !!own)
     const target = cardTarget(row)
     return jsxs('div', {
@@ -1476,10 +1483,10 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
             title: 'Mark this completed card outcome as resolved/acknowledged',
             style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
             onClick: () => onAction(row, { kind: 'operator_dismiss_outcome', target }), children: 'Dismiss' }),
-          canActCard && !isFinishedOutcomeCard(row) && deferred && jsx('button', { type: 'button', 'data-drawer-undefer': row.id,
+          canActCard && !isFinishedOutcomeCard(row) && directlyDeferred && jsx('button', { type: 'button', 'data-drawer-undefer': row.id,
             style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer', borderColor: SECTION_COLOR.waiting, color: SECTION_COLOR.waiting },
             onClick: () => onAction(row, { kind: 'operator_undefer', target }), children: 'Undefer' }),
-          canActCard && !isFinishedOutcomeCard(row) && !deferred && jsx('button', { type: 'button', 'data-drawer-release': row.id,
+          canActCard && !isFinishedOutcomeCard(row) && !directlyDeferred && jsx('button', { type: 'button', 'data-drawer-release': row.id,
             style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
             onClick: () => onAction(row, { kind: 'operator_release', target }), children: 'Release to ready' }),
           url && onAction && jsx('button', { type: 'button', 'data-drawer-open-url': '',
@@ -1520,7 +1527,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
-    const canUndefer = deferred && !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || !!own)
+    const canUndefer = !runUnknown && isDirectlyDeferred(row, displayNow) && !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || !!own)
     const diamond = resolveDiamondBtn(row, 'waiting', anom)
     const badges = healthBadges(row, anom)
     const accentBorder = !historical && anom.state !== 'ok' ? `2px solid ${anom.severity === 'error' ? ALERT_TEXT : SECTION_COLOR.waiting}` : undefined
