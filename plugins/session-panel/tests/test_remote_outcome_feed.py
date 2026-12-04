@@ -71,11 +71,13 @@ def test_explicit_known_home_refuses_asks_before_any_ambient_call(tmp_path, monk
     assert reader._aurora_session_rows(['chat']) is None
     for call in (lambda: reader.user_step_requests('chat', ['chat']),
                  lambda: reader.decision_inputs('chat', ['chat']),
-                 lambda: reader.decision_inputs_many({'chat': ['chat']}),
-                 lambda: reader.panel_inputs('chat', ['chat'])):
+                 lambda: reader.decision_inputs_many({'chat': ['chat']})):
         with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter) as caught:
             call()
         assert caught.value.scope == 'user_steps'
+    partial = reader.panel_inputs('chat', ['chat'])
+    assert partial['requests'] == [] and partial['outcome_json'] is None
+    assert 'aurora asks unavailable: explicit-home user_steps adapter unavailable' in partial['input_errors']
     with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter) as caught:
         reader.runtime_inputs('chat', ['chat'])
     assert caught.value.scope == 'panel_runtime_inputs'

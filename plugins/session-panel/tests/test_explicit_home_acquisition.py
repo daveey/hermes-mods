@@ -312,7 +312,9 @@ def test_provider_produced_payload_is_complete_home_data_and_never_ambient(api, 
         assert str(worlds['ambient']) not in text.replace(str(ctx.home), '')
         assert 'EXPLICIT-DATA' in text or worlds['task_id'] in text
         assert 'explicit-home user_steps adapter unavailable' in text
-        assert 'unknown' in text  # partial inputs cannot certify healthy emptiness
+        current = json.loads(wire)['bundles']['chat']['model']
+        assert current['header']['state'] == 'unknown'
+        assert 'aurora asks unavailable: explicit-home user_steps adapter unavailable' in current['diagnostics']
     finally:
         produced.close()
     assert dict(os.environ) == env_before
