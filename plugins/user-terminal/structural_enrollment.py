@@ -1,0 +1,164 @@
+"""Normal CP ask -> durable exact witness -> settled-run enrollment.
+
+Call both entry points under the job attachment lock. The embedding handler owns
+execution authorization and MUST NOT open a window/dispatch a command until
+``enroll_when_settled`` returns a binding (None means wait). ``capture`` is the
+existing card_lifecycle.capture and ``enroll`` is terminal_reconcile.enroll;
+explicit collaborators keep this module usable with the plugin's file loader.
+No viewer owner registration, historical hold discovery or worker secrets on disk.
+"""
+import json
+from pathlib import Path
+
+WITNESS = 'terminal-structural-ask.json'
+ATTEMPT = 'terminal-structural-ask-attempt.json'
+
+
+def _identity(job, home):
+    from hermes_cli.plugin_session import in_delegated_child
+    if in_delegated_child(include_subprocesses=True):
+        raise PermissionError('delegated child cannot create terminal asks')
+    meta = json.loads((job / 'meta.json').read_text())
+    owner = meta.get('owner') or {}
+    if (Path(meta.get('home') or '').resolve() != Path(home).resolve()
+            or owner.get('kind') != 'card' or owner.get('board_backend') != 'cp'):
+        raise PermissionError('exact CP terminal job scope required')
+    keys = ('store_id', 'profile_name', 'profile_home', 'session_id', 'task_id', 'run_id')
+    if any(not isinstance(owner.get(k), str) or not owner[k] for k in keys):
+        raise PermissionError('terminal ask origin identity missing')
+    from persistence_assembly import profile_scope
+    scope = profile_scope(home=Path(home).resolve())
+    if (owner['profile_home'] != str(scope.profile_dir)
+            or owner['profile_name'] != scope.name):
+        raise PermissionError('terminal structural ask belongs to another profile')
+    return meta, owner, {'job_id': job.name, **{k: owner[k] for k in keys}}
+
+
+def _pending(job):
+    if any((job / name).exists() for name in ('final.lock', 'start.lock', 'opened')):
+        raise PermissionError('structural ask requires an unstarted pending job')
+
+
+def _witness(job, identity):
+    record = json.loads((job / WITNESS).read_text())
+    if record.get('identity') != identity:
+        raise PermissionError('terminal structural witness identity changed')
+    if not record.get('hold_id') or not record.get('ask_id'):
+        raise PermissionError('terminal structural witness incomplete')
+    return record
+
+
+def request_ask(job, home, *, cli, env, save, capture):
+    """Create via public structural tool while exact origin is current.
+
+    Persist the exact returned IDs inside create_hold, BEFORE the public tool
+    stamps the blocked exit envelope. An interrupted/lost create response is
+    deliberately not rediscovered or blindly retried (the route has no request
+    idempotency key). A saved witness is replayable without another hold write.
+    ``env`` is the actual authorized invocation environment, never synthesized.
+    """
+    from hermes_cli.aurora_structural import tool_ask_human
+    meta, owner, identity = _identity(job, home)
+    _pending(job)
+    if (job / WITNESS).exists():
+        return _witness(job, identity)
+    if (job / ATTEMPT).exists():
+        raise PermissionError('structural ask outcome unknown; refusing duplicate hold')
+    if (env.get('HERMES_CONTROL_PLANE_CARD_ID') != owner['task_id']
+            or env.get('HERMES_CONTROL_PLANE_RUN_ID') != owner['run_id']
+            or env.get('HERMES_SESSION_ID') != owner['session_id']
+            or not env.get('HERMES_CONTROL_PLANE_LEASE_TOKEN')):
+        raise PermissionError('structural ask requires actual originating invocation lease')
+    cut = capture(owner, home)
+    origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
+    if (cut.card.get('current_run_id') != owner['run_id']
+            or origin.get('status') != 'running' or origin.get('ended_at') is not None):
+        raise PermissionError('originating run is no longer current/running')
+    save(job / ATTEMPT, {'identity': identity, 'state': 'unknown'})
+    record = None
+
+    class DurableResponse:
+        def __getattr__(self, name):
+            return getattr(cli, name)
+
+        def create_hold(self, card_id, payload):
+            nonlocal record
+            response = cli.create_hold(card_id, payload)
+            hold = response.get('hold') or {}
+            hold_id, ask_id = hold.get('id'), response.get('ask_id')
+            if (not hold_id or not ask_id or hold.get('card_id') != owner['task_id']
+                    or hold.get('kind') != 'human_physical_step'
+                    or hold.get('ask_id') != ask_id):
+                raise PermissionError('structural hold response identity mismatch')
+            record = {'identity': identity, 'hold_id': hold_id, 'ask_id': ask_id}
+            save(job / WITNESS, record)
+            return response
+
+    args = {'ask_kind': 'user_terminal', 'title': 'Complete terminal job ' + job.name,
+            'situation': str(meta.get('reason') or 'An interactive terminal command is staged.'),
+            'tried': 'Command staged only; execution deferred until exact enrollment.',
+            'why_human': 'The command needs the user’s interactive terminal.',
+            'context': {'job_id': job.name}}
+    result = json.loads(tool_ask_human(args, cli=DurableResponse(), tid=owner['task_id'],
+        default_tid=owner['task_id'], actor='user-terminal', env=env))
+    if result.get('ok') is not True or record is None:
+        raise PermissionError('structural user_terminal ask was not created')
+    return record
+
+
+def enroll_when_settled(job, home, *, save, capture, enroll):
+    """One bounded watchdog step: None until settled, otherwise exact binding.
+
+    Every new/rejected CAS attempt uses a fresh coherent cut. Unknown attempts
+    replay only their already frozen request through the existing journal. This
+    function never dispatches commands and never creates a retrospective ask.
+    """
+    _, owner, identity = _identity(job, home)
+    witness = _witness(job, identity)
+    if (job / 'terminal-enrollment-confirmed.json').exists():
+        binding = json.loads((job / 'terminal-enrollment-confirmed.json').read_text())
+        _check_binding(binding, identity, witness)
+        return binding
+    if (job / 'final.lock').exists() and not (job / 'terminal-enrollment.json').exists():
+        raise PermissionError('cannot enroll an unbound already-final terminal job')
+    cut = capture(owner, home)
+    origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
+    if (origin.get('status') == 'running' or origin.get('ended_at') is None
+            or cut.card.get('current_run_id') == owner['run_id']):
+        return None
+    if cut.card.get('current_run_id') is not None:
+        raise PermissionError('terminal enrollment superseded by another current run')
+    # Index exact returned IDs only: never select by prose or matching job text.
+    hold = {h['id']: h for h in cut.holds}.get(witness['hold_id'])
+    ask = {a['id']: a for a in cut.asks}.get(witness['ask_id'])
+    if (not hold or not ask or hold.get('ask_id') != witness['ask_id']
+            or hold.get('kind') != 'human_physical_step' or hold.get('state') != 'active'
+            or hold.get('cleared_at') is not None
+            or ask.get('ask_kind') != 'user_terminal' or ask.get('state') != 'open'
+            or (ask.get('context') or {}).get('job_id') != job.name):
+        raise PermissionError('exact terminal hold/ask is no longer active')
+    request = dict(card_id=owner['task_id'], job_id=job.name, hold_id=witness['hold_id'],
+        originating_run_id=owner['run_id'], expected_card_version=cut.revision,
+        expected_current_run_id=None)
+    prior_path = job / 'terminal-enrollment.json'
+    if prior_path.exists():
+        prior = json.loads(prior_path.read_text())
+        attempt_path = job / 'terminal-enrollment-attempt.json'
+        attempt = json.loads(attempt_path.read_text()) if attempt_path.exists() else None
+        if attempt != {'request': prior, 'state': 'rejected'}:
+            request = prior['enrollment']
+        for key in ('card_id', 'job_id', 'hold_id', 'originating_run_id'):
+            if request[key] != dict(card_id=owner['task_id'], job_id=job.name,
+                    hold_id=witness['hold_id'], originating_run_id=owner['run_id'])[key]:
+                raise PermissionError('enrollment intent does not match structural witness')
+    binding = enroll(job, home, request, save)
+    _check_binding(binding, identity, witness)
+    return binding
+
+
+def _check_binding(binding, identity, witness):
+    expected = dict(profile_name=identity['profile_name'], job_id=identity['job_id'],
+        card_id=identity['task_id'], originating_run_id=identity['run_id'],
+        hold_id=witness['hold_id'], ask_id=witness['ask_id'])
+    if any(binding.get(k) != v for k, v in expected.items()):
+        raise PermissionError('enrolled terminal binding differs from structural witness')

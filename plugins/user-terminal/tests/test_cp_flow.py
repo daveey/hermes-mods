@@ -1,0 +1,176 @@
+"""Real authenticated CP enrollment, live IPC, staged runner and final receipt.
+
+Benign disposable test commands only. No macOS GUI or product action.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+import pytest
+from cp_fixture import cp_home, cp_service
+from test_cp_card_lifecycle import live, ut
+
+pytestmark = pytest.mark.requires_core
+
+
+def stage(live):
+    from hermes_cli.control_plane import ControlPlaneClient
+    home, service, job, sid, card, run, token = live
+    assert ut.attach_job(job, sid)['attached']
+    flow = ut._cp_flow_module()
+    flow.stage(ut, job, cli=ControlPlaneClient(), env=dict(os.environ))
+    return flow
+
+
+def settle(live):
+    home, service, job, sid, card, run, token = live
+    service.sql(f"update card_runs set status='blocked',outcome='blocked',ended_at=now() where id='{run}'; "
+                f"update cards set current_run_id=NULL,status='blocked',version=version+1 where id='{card}'")
+
+
+def test_real_cp_enrolled_runner_once_and_receipt(live, monkeypatch, tmp_path):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    supervision = flow.module('cp_supervision')
+    # The normal flow has recorded the exact ask but no command has started.
+    assert not (job/'opened').exists() and not (job/'start.lock').exists()
+    settle(live)
+    binding = flow.module('structural_enrollment').enroll_when_settled(job, home,
+        save=ut._completion_module().save, capture=ut._card_lifecycle_module().capture,
+        enroll=ut._terminal_reconcile_module().enroll)
+    assert binding['job_id'] == job.name
+    import tempfile
+    import shutil
+    endpoint = Path(tempfile.mkdtemp(prefix='ut-', dir=os.environ['TMPDIR']))
+    expected = supervision.identity(job)
+    ut._completion_module().save(job/'supervision.json', {'identity':expected,'endpoint':str(endpoint/'s')})
+    meta, owner = ut._job_meta_owner(job)
+    ready = threading.Event()
+    server = threading.Thread(target=supervision.serve, args=(job,endpoint/'s',expected), kwargs={
+        'check':lambda:supervision.policy_check(job,expected,capture=ut._card_lifecycle_module().capture,
+             reason=ut._card_lifecycle_module().reason,read_attachment=ut.read_attachment),
+        'revoke':ut.withdraw_job,'ready':ready.set,'interval':.05})
+    server.start()
+    try:
+        assert ready.wait(10)
+        assert supervision.check_supervision(job)
+        env = supervision.runner_environment()
+        env['SHELL'] = '/bin/bash'
+        first = subprocess.run(['/bin/bash',str(job/'runner.sh'),str(job)],env=env,
+            input='\n',text=True,capture_output=True,timeout=20)
+        assert first.returncode == 0, first.stdout+first.stderr
+        assert ut.read_status(job) == {'status':'ran','exit_code':0}, first.stdout+first.stderr
+        second = subprocess.run(['/bin/bash',str(job/'runner.sh'),str(job)],env=env,
+            input='\n',text=True,capture_output=True,timeout=10)
+        assert second.returncode == 78
+        assert len((job/'cmd.pgid').read_text().split()) > 1
+    finally:
+        if not (job/'final.lock').exists():
+            ut.withdraw_job(job,'test cleanup')
+        server.join(10)
+    assert not server.is_alive()
+    # Retrying through the actual typed completion repository conserves receipt.
+    for k in tuple(os.environ):
+        if k.startswith(('HERMES_KANBAN','HERMES_CONTROL_PLANE_CARD','HERMES_CONTROL_PLANE_RUN','HERMES_CONTROL_PLANE_LEASE')):
+            monkeypatch.delenv(k,raising=False)
+    assert ut._reconcile_terminal(job,ut.read_status(job))
+    assert ut._reconcile_terminal(job,ut.read_status(job))
+    assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '1'
+    assert service.sql(f"select state from session_asks where id='{binding['ask_id']}'") == 'released'
+    assert token not in ''.join(p.read_text(errors='replace') for p in job.rglob('*') if p.is_file())
+    shutil.rmtree(endpoint)
+
+
+def test_normal_handler_real_ask_and_detached_supervisor(live, monkeypatch):
+    home, service, old_job, sid, card, run, token = live
+    supervision = ut._cp_flow_module().module('cp_supervision')
+    real = supervision.start_supervision
+    children = []
+    def start(*args, **kwargs):
+        children.append(real(*args, **kwargs))
+        return children[-1]
+    monkeypatch.setattr(supervision, 'start_supervision', start)
+    result = json.loads(ut.handle({'command':'true','reason':'benign isolated handler proof','cwd':str(home)}, session_id=sid))
+    try:
+        assert result['ok'], result
+        job = ut.jobs_dir()/result['job_id']
+        assert job != old_job and children
+        witness = result['structural_ask']
+        assert witness['identity']['job_id'] == job.name
+        assert service.sql(f"select count(*) from session_asks where id='{witness['ask_id']}' and ask_kind='user_terminal'") == '1'
+        assert not (job/'start.lock').exists()
+    finally:
+        for child in children: child.stop()
+
+
+def test_detached_supervisor_real_pending_origin_and_no_secret_persistence(live):
+    flow = stage(live)
+    home,service,job,sid,card,run,token=live
+    # Keep the origin active: the detached process must not open before settlement.
+    service.sql(f"update card_runs set status='running',ended_at=NULL where id='{run}'; "
+                f"update cards set current_run_id='{run}' where id='{card}'")
+    supervision=flow.module('cp_supervision')
+    supervisor=supervision.start_supervision(job,core_root=flow.core_root(),
+        observation_env={k:v for k,v in os.environ.items() if k in supervision.OBSERVATION_KEYS})
+    try:
+        assert supervisor.process.poll() is None
+        with pytest.raises(Exception): supervision.check_supervision(job)
+        assert not (job/'opened').exists() and not (job/'start.lock').exists()
+        assert token not in (job/'supervision.json').read_text()
+    finally:
+        supervisor.stop()
+
+
+def test_promoted_runner_without_live_supervisor_refuses_before_open(live):
+    flow=stage(live)
+    job=live[2]
+    (job/'cp-execution-unavailable').unlink(missing_ok=True)
+    result=subprocess.run(['/bin/bash',str(job/'runner.sh'),str(job)],input='\n',
+        text=True,capture_output=True,timeout=10,env=flow.module('cp_supervision').runner_environment())
+    assert result.returncode == 78
+    assert not (job/'opened').exists() and not (job/'start.lock').exists()
+
+
+def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    supervision = flow.module('cp_supervision')
+    settle(live)
+    import tempfile
+    import shutil
+    endpoint = Path(tempfile.mkdtemp(prefix='ut-', dir=os.environ['TMPDIR']))
+    expected = supervision.identity(job)
+    ut._completion_module().save(job/'supervision.json', {'identity':expected,'endpoint':str(endpoint/'s')})
+    processes = []
+    def opener(job, prefix):
+        processes.append(subprocess.Popen(['/bin/bash',str(job/'runner.sh'),str(job)],
+            stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            env=supervision.runner_environment()))
+        processes[-1].communicate(b'\n',timeout=20)
+        return 'isolated direct runner', None
+    monkeypatch.setattr(ut,'_open_or_fail',opener)
+    controller = flow.Controller(ut,job)
+    def check():
+        supervision.policy_check(job,expected,capture=ut._card_lifecycle_module().capture,
+            reason=ut._card_lifecycle_module().reason,read_attachment=ut.read_attachment)
+        controller.advance()
+    server = threading.Thread(target=supervision.serve,args=(job,endpoint/'s',expected),
+        kwargs={'check':check,'revoke':ut.withdraw_job,'interval':.05,
+                'admit':lambda:(job/'terminal-enrollment-confirmed.json').exists()})
+    server.start()
+    try:
+        server.join(30)
+        assert not server.is_alive()
+        assert ut.read_status(job) == {'status':'ran','exit_code':0}
+        assert len(processes)==1 and processes[0].returncode==0
+        assert (job/'terminal-enrollment-confirmed.json').is_file()
+    finally:
+        ut.withdraw_job(job,'test cleanup')
+        server.join(10)
+        for p in processes:
+            if p.poll() is None: p.kill(); p.wait()
+        shutil.rmtree(endpoint)
+
