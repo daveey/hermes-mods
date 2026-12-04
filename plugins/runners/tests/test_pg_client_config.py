@@ -5,7 +5,7 @@ from plugins.runners import pg_client
 
 ENV_KEYS = ('HERMES_AURORA_RUNNERS', 'HERMES_AURORA_STORES_FORCE', 'HERMES_AURORA_STORE_NAMESPACE',
             'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES', 'HERMES_AURORA_CP_URL', 'HERMES_AURORA_CP_TOKEN',
-            'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_HOME')
+            'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CONTROL_PLANE_URL', 'HERMES_HOME')
 
 
 @pytest.fixture
@@ -159,4 +159,34 @@ def test_primary_cannot_opt_back_into_retired_sqlite(home, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'offline-fixture')
     monkeypatch.setenv('HERMES_AURORA_RUNNERS', '0')
     assert pg_client.aurora_runners_config(live_path(home)) is not None
+
+
+@pytest.mark.parametrize('primary,stores,force', [('0', None, '1'), (None, None, '1'), ('0', '1', None)])
+def test_live_primary_requirement_composes_with_shared_flags(home, monkeypatch, primary, stores, force):
+    path = live_path(home)
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'offline-fixture')
+    for key, value in [('HERMES_AURORA_PRIMARY', primary), ('HERMES_AURORA_STORES', stores),
+                       ('HERMES_AURORA_STORES_FORCE', force)]:
+        if value is not None:
+            monkeypatch.setenv(key, value)
+    if stores == '1':
+        assert pg_client.aurora_runners_config(path) is not None
+    else:
+        with pytest.raises(pg_client.CPHTTPError, match='SQLite fallback refused'):
+            pg_client.aurora_runners_config(path)
+
+
+@pytest.mark.parametrize('env_primary', [None, '0'])
+def test_shared_cp_file_precedence_retains_live_refusal(home, monkeypatch, env_primary):
+    path = live_path(home)
+    (home / '.env').write_text('HERMES_AURORA_PRIMARY=0\nHERMES_AURORA_CP_TOKEN=dot-token\n')
+    (home / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_TOKEN=cp-token\n')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    if env_primary is not None:
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', env_primary)
+        with pytest.raises(pg_client.CPHTTPError, match='SQLite fallback refused'):
+            pg_client.aurora_runners_config(path)
+    else:
+        assert pg_client.aurora_runners_config(path) == ('http://127.0.0.1:1', 'cp-token', 'default')
 
