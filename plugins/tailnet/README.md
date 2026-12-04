@@ -44,6 +44,35 @@ Additional tailnet restrictions:
 - `swift build/test` and `cargo build/test` (including debug builds and Cargo `b`/`t`).
 - Unbounded transfer/archive commands: `rsync`, `scp`, recursive `cp` (`-r`, `-R`, `-a`, `--recursive`, `--archive`) or `cp` with glob/brace operands, `ditto`, `tar`, `bsdtar`, `unzip`, `dd`, `curl`, `wget`, `rclone`, `sftp`, and `install`. These conservatively redirect to bounded `tailnet_copy`; even a purported small-file command or `rsync --max-size` is refused, since it does not bound aggregate work. A non-recursive `cp` of named files (`cp ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak`) is bounded and allowed, so a backup before a small edit has a sanctioned route.
 
+## Bounded source-archive extraction (tailnet_exec only)
+
+A protected target permits a standalone `tar` or `bsdtar` command in exactly this shape:
+
+```
+tar -xzf /Users/you/.hermes/evidence/source.tar.gz -C /Users/you/.hermes/evidence/source
+```
+
+The permitted flag bundles are `-xf`, `-xzf`, `-xvf`, `-xzvf`, and `-xvzf`; one final
+`--strip-components=N` is optional (`N` is 0–999). Both paths must be literal absolute paths
+below the SSH user's `/Users/<user>/.hermes/`, `/home/<user>/.hermes/`, or, for root,
+`/root/.hermes/`. Create the destination separately, and verify the archive's SHA256 before
+extracting. No creation/listing modes, extra operands/options, glob/brace operands, dot/dot-dot
+segments, substitutions, assignments, wrappers, pipes, redirections, or command chains are allowed.
+Absolute `/usr/bin/` and `/bin/` tar/bsdtar spellings are accepted; execution pins `/usr/bin/<name>`.
+
+Immediately before extraction, a runner-owned remote prelude clears tar/compression option
+environment variables, requires a regular non-symlink archive, and checks the physical archive
+parent and existing destination against the actual remote `$HOME/.hermes` (including symlinked
+parent/destination escapes). Failed physical checks return rc 126 without extracting. This is not
+an archive-content sandbox or an expanded-size quota: use only verified source archives, retain
+tar's default member-path/symlink protections, and do not concurrently replace the checked paths.
+Other transfer denials are unchanged. Raw terminal SSH does not get this allowance: it cannot
+install the runner-owned prelude and continues to reject tar.
+
+Tests: `tests_tailnet.py` exercises the real broker/runner entry with allowed flag/binary forms,
+forbidden options/path forms/composition, malformed quoting and forged private decision fields;
+it executes the generated prelude with real tar for success and physical escape refusal.
+
 ## Terminal path (`ssh`/`scp`/`sftp`/`rsync`)
 
 The policy is per destination, not per tool: the plugin also registers a `pre_tool_call` hook (`terminal_guard.py`) for the `terminal` tool (and `terminal` calls batched through `tool_call`). It is registered even when `tailnet.enabled` is false, and does nothing without the policy file. For every `ssh`, `scp`, `sftp` or `rsync` in the command (compound commands, `bash -c` payloads, wrappers such as `env`/`timeout`/`nice`, command substitutions and heredocs included):
