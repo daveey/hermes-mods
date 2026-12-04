@@ -8436,7 +8436,7 @@ export function LoopsPage({ store }) {
               const missingLane = (loop.status || loop.lane_status) === 'missing_lane'
               const isPaused = Boolean(loop.paused) || (loop.status || loop.lane_status) === 'paused'
               const throttleReason = str(loop.max_concurrent_runs_reason || '')
-              const isThrottled = !missingLane && !isPaused && (Boolean(loop.concurrency_capped) || loop.limiter?.kind === 'concurrency' || (loop.max_concurrent_runs != null && running > maxR) || /throttle/i.test(throttleReason))
+              const isThrottled = !missingLane && !isPaused && (Boolean(loop.concurrency_capped) || loop.limiter?.kind === 'concurrency' || (loop.max_concurrent_runs != null && running > maxR))
               const burnSeries = Array.isArray(loop.burn_series) ? loop.burn_series : []
               const nextGate = loop.next_gate && typeof loop.next_gate === 'object' ? loop.next_gate : (loop.next_gate ? { title: str(loop.next_gate) } : null)
               const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
@@ -8446,6 +8446,8 @@ export function LoopsPage({ store }) {
               const groupsDone = Number(loop.groups_done ?? 0) || 0
               const passInfo = loop.pass && typeof loop.pass === 'object' ? loop.pass : null
               const r4Health = str(loop.r4_health || '')
+              const r4Degraded = Number.isFinite(Number(loop.r4_fail_timeout_ratio)) && Number(loop.r4_fail_timeout_ratio) > 0.1
+              const r4Color = r4Degraded ? '#f59e0b' : '#22c55e'
 
               return jsxs('button', {
                 type: 'button',
@@ -8481,7 +8483,7 @@ export function LoopsPage({ store }) {
                         : null,
                       !missingLane && r4Health
                         ? jsx('span', {
-                            style: { padding: '1px 6px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 10%, transparent)', color: '#22c55e', fontSize: '0.63rem', fontWeight: 650 },
+                            style: { padding: '1px 6px', borderRadius: 999, border: `1px solid color-mix(in srgb, ${r4Color} 45%, transparent)`, background: `color-mix(in srgb, ${r4Color} 10%, transparent)`, color: r4Color, fontSize: '0.63rem', fontWeight: 650 },
                             children: r4Health
                           })
                         : null,
@@ -8566,8 +8568,8 @@ export function LoopsPage({ store }) {
                     ]
                   }),
 
-                  // Row 5: Throttle reason callout if present
-                  throttleReason
+                  // Row 5: Throttle reason callout only when structurally throttled
+                  isThrottled && throttleReason
                     ? jsx('div', {
                         'data-slot': 'loop-throttle-reason',
                         title: throttleReason,

@@ -69,6 +69,7 @@ const SAMPLE_LOOPS = {
       cb_tripped: 2,
       r4_health: 'R4 OK',
       max_concurrent_runs: 16,
+      concurrency_capped: true,
       max_concurrent_runs_reason: 'Throttle red_main_cap=1',
       status: 'active',
       burn_series: [
