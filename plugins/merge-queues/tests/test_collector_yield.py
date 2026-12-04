@@ -20,6 +20,13 @@ def _configure_home(home):
     (home / 'merge-queues.yaml').write_text('repos: [acme/widgets]\npoll_interval_active_s: 60\npoll_interval_idle_s: 60\n')
 
 
+def _deploy_file(plugin_dir, name, content):
+    target = plugin_dir / name
+    staged = plugin_dir / f'{name}.new'
+    staged.write_text(content)
+    os.replace(staged, target)
+
+
 def test_collector_keeps_collecting_when_plugin_files_unchanged(tmp_path, monkeypatch):
     plugin_dir = _make_plugin_dir(tmp_path)
     monkeypatch.setattr(service_mod, 'PLUGIN_DIR', plugin_dir)
@@ -65,7 +72,6 @@ def test_collector_releases_lock_and_exits_when_watched_plugin_file_changes(tmp_
     _configure_home(home)
     gh = SimpleNamespace(rate=SimpleNamespace(lowest=lambda: None))
     svc1 = Service(home, github_factory=lambda: gh)
-    svc2 = Service(home, github_factory=lambda: gh)
 
     first_poll = threading.Event()
 
@@ -78,14 +84,12 @@ def test_collector_releases_lock_and_exits_when_watched_plugin_file_changes(tmp_
     assert svc1.ensure() is True
     assert first_poll.wait(timeout=3.0), 'svc1 did not complete initial poll'
     assert svc1.collecting is True
-    # While svc1 holds collector.lock, svc2 cannot acquire it.
-    assert svc2._acquire() is False
+    # While svc1 holds collector.lock, another Service cannot acquire it.
+    probe = Service(home, github_factory=lambda: gh)
+    assert probe._acquire() is False
 
     # Simulate an on-disk plugin deploy (atomic replace changes inode + size + mtime).
-    target = plugin_dir / 'store.py'
-    staged = plugin_dir / 'store.py.new'
-    staged.write_text('# store.py v2 (deployed)\n')
-    os.replace(staged, target)
+    _deploy_file(plugin_dir, 'store.py', '# store.py v2 (deployed)\n')
 
     # svc1 must detect the change during _sleep wake check, release collector.lock, and exit cleanly.
     svc1._thread.join(timeout=3.0)
@@ -95,8 +99,12 @@ def test_collector_releases_lock_and_exits_when_watched_plugin_file_changes(tmp_
     assert svc1._stale_code is True
     # Calling ensure() again on the stale process must not restart the stale collector.
     assert svc1.ensure() is False
+    # A stale process instantiated before the deploy must also refuse ensure() after deploy.
+    assert probe.ensure() is False
+    assert probe._stale_code is True
 
-    # A freshly started Service instance can now acquire collector.lock and poll immediately.
+    # A freshly restarted Service instantiated AFTER the deploy acquires collector.lock and polls immediately.
+    svc2 = Service(home, github_factory=lambda: gh)
     second_poll = threading.Event()
 
     def fake_poll_2(cfg):
@@ -110,3 +118,66 @@ def test_collector_releases_lock_and_exits_when_watched_plugin_file_changes(tmp_
     svc2._thread.join(timeout=3.0)
     assert not svc2._thread.is_alive()
     assert svc2._lockfile is None
+
+
+def test_stale_standby_refuses_to_steal_lock_after_plugin_deploy(tmp_path, monkeypatch):
+    plugin_dir = _make_plugin_dir(tmp_path)
+    monkeypatch.setattr(service_mod, 'PLUGIN_DIR', plugin_dir)
+    monkeypatch.setattr(service_mod, 'WAKE_SLICE_S', 0.02)
+    monkeypatch.setattr(service_mod, 'LOCK_RETRY_S', 0.02)
+
+    home = tmp_path / 'home'
+    _configure_home(home)
+    gh = SimpleNamespace(rate=SimpleNamespace(lowest=lambda: None))
+
+    # Both svc1 (active collector) and svc_standby (waiting in lock-retry loop) start on v1.
+    svc1 = Service(home, github_factory=lambda: gh)
+    svc_standby = Service(home, github_factory=lambda: gh)
+
+    first_poll = threading.Event()
+    standby_polled = threading.Event()
+
+    def fake_poll_1(cfg):
+        first_poll.set()
+        return False
+
+    def fake_poll_standby(cfg):
+        standby_polled.set()
+        svc_standby.stop()
+        return False
+
+    monkeypatch.setattr(svc1, 'poll_once', fake_poll_1)
+    monkeypatch.setattr(svc_standby, 'poll_once', fake_poll_standby)
+
+    assert svc1.ensure() is True
+    assert first_poll.wait(timeout=3.0), 'svc1 did not complete initial poll'
+    assert svc_standby.ensure() is True
+    assert svc_standby.collecting is False
+
+    # Deploy v2 on disk (also exercises newly watched github.py).
+    _deploy_file(plugin_dir, 'github.py', '# github.py v2 (deployed)\n')
+
+    # Both v1 processes (active holder and standby waiter) must exit without standby stealing the lock.
+    svc1._thread.join(timeout=3.0)
+    svc_standby._thread.join(timeout=3.0)
+    assert not svc1._thread.is_alive()
+    assert not svc_standby._thread.is_alive()
+    assert svc1._stale_code is True and svc1._lockfile is None
+    assert svc_standby._stale_code is True and svc_standby._lockfile is None
+    assert not standby_polled.is_set(), 'stale standby must not steal collector.lock and poll after deploy'
+
+    # Post-deploy v2 Service acquires collector.lock immediately.
+    svc_new = Service(home, github_factory=lambda: gh)
+    new_poll = threading.Event()
+
+    def fake_poll_new(cfg):
+        new_poll.set()
+        svc_new.stop()
+        return False
+
+    monkeypatch.setattr(svc_new, 'poll_once', fake_poll_new)
+    assert svc_new.ensure() is True
+    assert new_poll.wait(timeout=3.0), 'post-deploy svc_new did not acquire collector.lock'
+    svc_new._thread.join(timeout=3.0)
+    assert not svc_new._thread.is_alive()
+    assert svc_new._lockfile is None

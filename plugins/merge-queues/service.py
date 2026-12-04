@@ -46,6 +46,8 @@ WATCHED_MODULES = (
     'collector.py',
     'train_backlog.py',
     'config.py',
+    'bottlenecks.py',
+    'github.py',
 )
 
 
@@ -76,7 +78,7 @@ class Service:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lockfile = None
-        self._code_fp: Optional[tuple] = None
+        self._code_fp: tuple = _code_fingerprint()
         self._stale_code = False
         self.collecting = False
         self.interval_s: Optional[int] = None
@@ -110,7 +112,8 @@ class Service:
         if not self.config().configured:
             return False
         with self._lock:
-            if self._stale_code:
+            if self._stale_code or self._code_changed():
+                self._stale_code = True
                 return False
             if self._thread is not None and self._thread.is_alive():
                 return True
@@ -155,12 +158,15 @@ class Service:
             while not self._stop.is_set():
                 if not self.config().configured:
                     return  # unconfigured: no polling at all
+                if self._code_changed():
+                    self._stale_code = True
+                    log.info('merge-queues plugin code changed on disk; refusing to acquire collector.lock')
+                    return
                 if self._acquire():
                     break
                 self._stop.wait(LOCK_RETRY_S)  # another process on this root collects
             if self._stop.is_set():
                 return
-            self._code_fp = _code_fingerprint()
             self.collecting = True
             self.collector = Collector(self.github_factory())
             failures = 0
