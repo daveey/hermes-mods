@@ -226,11 +226,21 @@ def test_plugin_api_upgrades_sqlite_store_and_serves_sweeper_route(tmp_path: Pat
         "HERMES_AURORA_PRIMARY",
         "HERMES_AURORA_STORES",
         "HERMES_AURORA_KANBAN",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
     ):
         monkeypatch.delenv(k, raising=False)
 
-    # First _services() initializes SQLite store before aurora-cp.env exists.
-    api._services()
+    # Simulate an already-loaded pre-cutover backend using explicit nonlive
+    # fixtures. New live service construction no longer opens SQLite, even
+    # before aurora-cp.env exists.
+    p = api.pkg()
+    pkg_store = importlib.import_module(p.__name__ + ".store")
+    value_store = importlib.import_module(p.__name__ + ".value_store")
+    api._state.update(root=hermes_root, store=pkg_store.Store(tmp_path / "legacy-series.sqlite"),
+                      value_store=value_store.ValueStore(tmp_path / "legacy-value.sqlite"))
     assert getattr(api._state["store"], "_aurora", None) is None
 
     # Writing aurora-cp.env with HERMES_AURORA_PRIMARY=1 upgrades _state["store"] in place on next _services().
