@@ -354,6 +354,14 @@ finding. Re-read asks, linked cards and live turn state before acting.
 
 Scoped live rollout: `references/delayed-nudge-receipts.md`.
 
+## BS-model-provider-mismatch: persisted model conflicts with provider
+
+**Seen as:** every user turn fails immediately with HTTP 404 (`models/<model> is not found` or `model_not_found`) and the session stays stuck in `turn_failed` even after retries or gateway restarts.
+
+**Detection:** check non-archived Aurora sessions (`GET /v1/sessions`) where core's `hermes_cli.models_validate.static_model_provider_conflict(model, provider)` is non-None across `session.model` and any of `metadata.model_config.provider`, `metadata.model_provider`, or `metadata.billing_provider`.
+
+**Safe fix:** `PATCH /v1/sessions/<id>` to align `metadata.model_config` (`{model, provider}`), `metadata.model_provider`, `metadata.billing_provider`, and `metadata.billing_base_url` with the model's canonical native provider (core's `hermes_cli.models.detect_static_provider_for_model`), then verify via `session.resume` on `hermes-gateway` that `info.provider` matches. Core's `tui_gateway/agent_factory.py` also auto-heals conflicting stored routes on resume.
+
 ## Adding a pattern or example
 
 When the user shows a broken session (screenshot, chat id, "this one again"):
