@@ -53,21 +53,32 @@ fall back to SQLite. Explicit noncanonical fixture stores keep SQLite.
 Namespaces combine stable host identity and resolved home; preserve both when
 backfilling. `HERMES_SLACK_WORKSPACE_HOST` optionally pins the host label.
 
-Deploy CP migration `022_slack_workspace.sql` and the namespaced bridge first.
-Fence/drain old writers for EACH home, keeping them fenced through activation:
+Production stores fail closed when PRIMARY is absent as well as when CP fails;
+SQLite is retained only for isolated test fixtures and this one-shot importer.
+Deploy CP migration `033_slack_workspace.sql` and the namespaced bridge first.
+Use online backfill separately for EACH configured home, without stopping a gateway:
 
-    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home>
-    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --apply
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --online
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --online --apply
 
-The first invocation inserts in a real transaction, checks full-row/key/count
-parity, rolls back and reads the target counts back. The second explicitly
-commits. Both use `ON CONFLICT DO NOTHING`: retries require an identical target;
-partial targets or changed/deleted rows fail closed and require reconciliation,
-not a blind overwrite of post-cutover data. This is not an online synchronizer.
-Then activate the caller and release the writer fence. Observe main DB and
-WAL/journal for 24 hours with no new writes before moving originals to a
-14-day quarantine. This PR does not authorize deletion. Audit root AND profiles:
-an old/empty root store does not prove a named-profile store is dormant.
+The first invocation uses a real transaction, verifies full-row/key/count parity,
+rolls back and reads the target counts back. The second explicitly commits.
+Online mode preflights all ten tables before any DML, inserts only missing keys
+with `ON CONFLICT DO NOTHING`, and checks main/WAL/journal identity, mtime_ns and
+size throughout the copy and a quiet window (default two seconds). Source writes
+roll back the transaction so it can retry without a partially imported target.
+Changed overlapping rows or target-only keys fail closed, not a blind overwrite.
+The original strict snapshot mode remains available without `--online`.
+
+The importer is NOT writer activation or an ongoing synchronizer: a quiet-window
+fingerprint alone cannot exclude writes after it returns. Atomically activate the
+reviewed caller on each serving runtime, immediately repeat the online catch-up,
+and verify parity and all old writer handles. If mutable overlap differs, stop
+and reconcile; do not claim zero-gap cutover. Never stop the gateway or require a
+Desktop reconnect for exclusion. Observe main DB and WAL/journal for 24 hours
+with no new writes before moving originals to a 14-day quarantine. This PR does
+not authorize deletion. Audit root AND profiles: an old/empty root store does not
+prove a named-profile store is dormant.
 
 All ten tables include forced namespace RLS, including engagement failure,
 reply and courier claims. BEGIN IMMEDIATE uses a namespace advisory transaction

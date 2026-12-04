@@ -18,6 +18,12 @@ import sys
 TRUTHY = {'1', 'true', 'yes', 'on'}
 
 
+def test_sqlite_allowed():
+    # Some unittest fixtures deliberately clear os.environ while running under
+    # pytest, so environment markers alone are not an accurate test boundary.
+    return 'pytest' in sys.modules or _guard.pytest_live_aurora_blocked()
+
+
 def _load(path, name):
     name = f"{name}_{path.stat().st_mtime_ns}"
     if name not in sys.modules:
@@ -63,7 +69,9 @@ def config(home):
     canonical = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
     roots = {_root(canonical), (Path.home() / '.hermes').resolve()}
     if not any(home == r or (home.parent == r / 'profiles') for r in roots):
-        return None
+        if test_sqlite_allowed():
+            return None
+        raise sqlite3.OperationalError('Aurora canonical home is required for the live Slack workspace store')
     root = _root(home)
     sources = [os.environ, _env(home / 'aurora-cp.env'), _env(home / '.env')]
     if root != home:
@@ -73,7 +81,9 @@ def config(home):
         return next((s[k].strip() for s in sources for k in keys if s.get(k, '').strip()), '')
 
     if value('HERMES_AURORA_PRIMARY').lower() not in TRUTHY:
-        return None
+        if test_sqlite_allowed():
+            return None  # disposable test homes only; never a live runtime fallback
+        raise sqlite3.OperationalError('Aurora primary is required for the live Slack workspace store')
     url = (value('HERMES_AURORA_CP_URL') or 'http://127.0.0.1:8780').rstrip('/')
     token = value('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN')
     return url, token

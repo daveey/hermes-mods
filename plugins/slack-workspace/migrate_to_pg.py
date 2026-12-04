@@ -10,6 +10,8 @@ import importlib.util
 import json
 import sys
 import sqlite3
+import math
+import time
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('_slack_workspace_migration_bridge', Path(__file__).with_name('pg_bridge.py'))
@@ -33,7 +35,105 @@ def source_connection(path):
         return conn
 
 
-def backfill(home, *, apply=False):
+def data_fence(path):
+    """Main/WAL/journal identity, nanosecond mtime and size (SHM is reader churn)."""
+    out = {}
+    for suffix in ('', '-wal', '-journal'):
+        candidate = Path(str(path) + suffix)
+        try:
+            st = candidate.stat()
+            out[suffix or 'main'] = [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size]
+        except FileNotFoundError:
+            out[suffix or 'main'] = None
+    return out
+
+
+def online_backfill(home, *, apply=False, quiet_seconds=2.0):
+    """Additive online catch-up; mutable overlaps fail closed before any DML.
+
+    Does not activate a writer. The deployer must atomically activate the reviewed
+    caller and run this again, then verify no old writer remains. A quiet fence
+    proves the copied interval only, not exclusion after this function returns.
+    """
+    if not math.isfinite(quiet_seconds) or quiet_seconds < 0:
+        raise ValueError('quiet_seconds must be finite and nonnegative')
+    home = Path(home).expanduser().resolve()
+    source = home / 'slack-workspace' / 'observed.sqlite'
+    db = source_connection(source)
+    remote = None
+    try:
+        remote = bridge.open_connection(home)
+        if remote is None:
+            raise RuntimeError('Aurora primary is not selected for this canonical home')
+        remote.begin()  # same namespace advisory lock as live read/check/write calls
+        before_fence = data_fence(source)
+        db.execute('BEGIN')
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if set(TABLE_KEYS) - tables:
+            raise RuntimeError('missing source tables: ' + ', '.join(sorted(set(TABLE_KEYS) - tables)))
+        plans = {}
+        report = {'apply': apply, 'online': True, 'namespace': remote.namespace, 'tables': {}}
+        # Preflight ALL tables before DML. An overlapping key with changed data
+        # cannot be reconciled by DO NOTHING: report it, never silently skip it.
+        for table, keys in TABLE_KEYS.items():
+            cols = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
+            names = ','.join('"' + c + '"' for c in cols)
+            key_sql = ','.join('"' + k + '"' for k in keys)
+            query = f'SELECT {names} FROM {table} ORDER BY {key_sql}'
+            rows = [tuple(r) for r in db.execute(query)]
+            existing = [tuple(r) for r in remote.execute(query)]
+            indices = [cols.index(k) for k in keys]
+            key = lambda row: tuple(row[i] for i in indices)
+            wanted = {key(row): row for row in rows}
+            found = {key(row): row for row in existing}
+            if len(wanted) != len(rows) or len(found) != len(existing):
+                raise RuntimeError(f'{table}: duplicate source or target keys')
+            if found.keys() - wanted.keys():
+                raise RuntimeError(f'{table}: target contains keys absent from source; stop catch-up')
+            if any(wanted[k] != row for k, row in found.items()):
+                raise RuntimeError(f'{table}: overlapping key differs; mutable conflict requires reconciliation')
+            missing = [row for row in rows if key(row) not in found]
+            plans[table] = (names, query, rows, missing)
+            report['tables'][table] = {'source': len(rows), 'before': len(existing),
+                                      'inserted': len(missing), 'missing_keys': 0}
+        for table, (names, query, rows, missing) in plans.items():
+            sql = f'INSERT INTO {table} ({names}) VALUES ({",".join("?" for _ in names.split(","))}) ON CONFLICT DO NOTHING'
+            for offset in range(0, len(missing), 500):
+                remote.executemany(sql, missing[offset:offset+500])
+            actual = [tuple(r) for r in remote.execute(query)]
+            if actual != rows:
+                raise RuntimeError(f'{table}: full-row/key/count parity failed')
+            report['tables'][table]['after'] = len(actual)
+        if data_fence(source) != before_fence:
+            raise RuntimeError('source changed during copy; transaction rolled back, retry online')
+        time.sleep(quiet_seconds)
+        if data_fence(source) != before_fence:
+            raise RuntimeError('source changed during quiet window; transaction rolled back, retry online')
+        report['data_fence'] = {'before': before_fence, 'after': data_fence(source),
+                                'stable': True, 'quiet_seconds': quiet_seconds}
+        if apply:
+            remote.commit()
+        else:
+            remote.rollback()
+        report['committed'] = apply
+        for table, stats in report['tables'].items():
+            stats['readback'] = int(remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+            if stats['readback'] != (stats['after'] if apply else stats['before']):
+                raise RuntimeError(f'{table}: committed/rollback readback differs; inspect concurrent writers')
+        return report
+    except BaseException:
+        if remote is not None:
+            remote.rollback()
+        raise
+    finally:
+        if remote is not None:
+            remote.close()
+        db.close()
+
+
+def backfill(home, *, apply=False, online=False, quiet_seconds=2.0):
+    if online:
+        return online_backfill(home, apply=apply, quiet_seconds=quiet_seconds)
     home = Path(home).expanduser().resolve()
     source = home / 'slack-workspace' / 'observed.sqlite'
     # Existing helper handles missing WAL sidecars with mode=rw + query_only;
@@ -102,5 +202,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path, required=True)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--online', action='store_true', help='add missing keys with a main/WAL/journal quiet-window data fence')
+    parser.add_argument('--quiet-seconds', type=float, default=2.0)
     args = parser.parse_args()
-    print(json.dumps(backfill(args.home, apply=args.apply), indent=2))
+    print(json.dumps(backfill(args.home, apply=args.apply, online=args.online, quiet_seconds=args.quiet_seconds), indent=2))

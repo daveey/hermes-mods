@@ -183,6 +183,8 @@ class Store:
         remote = self._pg_bridge().open_connection(self.root.parent) if self.root.name == 'slack-workspace' else None
         if remote is not None:
             return remote
+        if not self._pg_bridge().test_sqlite_allowed():
+            raise sqlite3.OperationalError('SQLite Slack stores are restricted to isolated tests; Aurora is required')
         c = sqlite3.connect(self.db_path, timeout=10)
         c.execute("PRAGMA journal_mode=WAL").fetchone()
         c.row_factory = sqlite3.Row
