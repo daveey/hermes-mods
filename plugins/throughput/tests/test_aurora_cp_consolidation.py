@@ -134,32 +134,26 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     assert mac_store._aurora == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert api.check_storage_consistency(mac_root, mac_store) is True
 
-    # 3. ephemeral_worker archetype: HERMES_HOME under /hermes-work/run-1/hermes_home stays local unless forced
+    # 3. Canonical ephemeral homes now fail closed too; force cannot enroll
+    # arbitrary fixtures or recover a missing token from the host's home.
     _scrub_aurora_env(monkeypatch)
     worker_user_home = tmp_path / "worker_host_user"
     (worker_user_home / ".hermes").mkdir(parents=True)
     eph_root = tmp_path / "hermes-work" / "run-1" / "hermes_home"
     eph_root.mkdir(parents=True)
-    (eph_root / ".env").write_text("OPENROUTER_API_KEY=dummy\n", encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: worker_user_home))
     monkeypatch.setenv("HERMES_HOME", str(eph_root))
-    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
-    # Even if HERMES_AURORA_KANBAN=1 is inherited in os.environ for card CLI calls, ephemeral Store stays local:
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
-
     eph_series = sampler_mod.series_path(eph_root)
-    assert store_mod._is_live_throughput_path(eph_series) == (False, "default")
-    assert store_mod._aurora_throughput_config(eph_series) is None
-    eph_store = store_mod.Store(eph_series)
-    assert eph_store._aurora is None
+    assert store_mod.Store(eph_series)._aurora == ("http://127.0.0.1:8780", "", "default")
+    assert not eph_series.exists()
     isolated_store = store_mod.Store(tmp_path / "scratch_series.sqlite")
     assert isolated_store._aurora is None
-
-    # Explicit force still enables Aurora on isolated/ephemeral paths when requested in tests:
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18781")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-worker")
     monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
-    assert store_mod._aurora_throughput_config(eph_series) == ("http://127.0.0.1:18781", "", "default")
-
+    assert store_mod._aurora_throughput_config(eph_series) == ("http://127.0.0.1:18781", "tok-worker", "default")
+    assert store_mod._aurora_throughput_config(tmp_path / "scratch_series.sqlite") is None
 
 def test_env_precedence_os_environ_over_aurora_cp_env_over_dotenv(tmp_path: Path, monkeypatch):
     _scrub_aurora_env(monkeypatch)
@@ -254,17 +248,13 @@ def test_ephemeral_worker_force_never_leaks_host_default_hermes_env(tmp_path: Pa
 
     # 1) Under standard pytest guard (HERMES_AURORA_ALLOW_IN_PYTEST unset):
     monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
-    cfg_pytest = store_mod._aurora_throughput_config(tmp_path / "isolated_series.sqlite")
-    assert cfg_pytest == ("http://127.0.0.1:8780", "", "default")
-    # Even pointing directly at ~/.hermes/cache/throughput/series.sqlite under pytest blocks ~/.hermes env files!
-    cfg_host_pytest = store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes))
-    assert cfg_host_pytest == ("http://127.0.0.1:8780", "", "default")
+    assert store_mod._aurora_throughput_config(tmp_path / "isolated_series.sqlite") is None
+    # Protected default-home env files remain blocked under pytest; no token
+    # means fail closed rather than selecting SQLite or leaking host credentials.
+    assert store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes)) == ("http://127.0.0.1:8780", "", "default")
 
-    # 2) Outside pytest (HERMES_AURORA_ALLOW_IN_PYTEST=1): ephemeral worker home still NEVER reads host ~/.hermes!
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
-    cfg_prod = store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home))
-    assert cfg_prod == ("http://127.0.0.1:8780", "", "default")
-
+    assert store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home)) == ("http://127.0.0.1:8780", "", "default")
 
 def test_sampler_aurora_primary_blocks_protected_default_home_under_pytest(tmp_path: Path, monkeypatch):
     """P1 regression: sampler._aurora_primary_enabled_for must respect pytest env-file guard on ~/.hermes."""

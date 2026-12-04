@@ -60,9 +60,22 @@ def _is_live_throughput_path(path: Path) -> tuple[bool, str]:
     return _aurora_guard()["is_live_throughput_path"](path)
 
 
-def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
-    return _aurora_guard()["throughput_store_config"](path)
+_B5_CONFIG_HELPER: Optional[dict[str, Any]] = None
 
+
+def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
+    # Permanent cutover admission is shared with the other B5 stores; the
+    # shared Aurora helper still owns env parsing and the HTTP transport.
+    import os
+    global _B5_CONFIG_HELPER
+    if _B5_CONFIG_HELPER is None:
+        _B5_CONFIG_HELPER = _load_helper_vars(Path(__file__).with_name("sqlite_cp.py"))
+    relative = "cache/throughput/series.sqlite"
+    cfg = _B5_CONFIG_HELPER["config"](path, relative, "HERMES_AURORA_THROUGHPUT", require_token=False)
+    if cfg is None:
+        return None
+    namespace = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip() or _B5_CONFIG_HELPER["namespace"](path, relative)
+    return cfg[0], cfg[1], namespace
 
 def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=None, params=None, timeout: float = 15.0):
     return _aurora_guard()["request_json"](
