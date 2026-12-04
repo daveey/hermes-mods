@@ -58,6 +58,15 @@ semantics.
 
 ## How it stays current
 
+Lifecycle code is content-qualified separately from the producer. A cached
+pre-prune generation upgrades on registration while retaining the same custody
+ledger and mounted router. The `_close_replaced_memo` compatibility entry remains
+available to old lifecycle bytecode. Retained failed-resume readers and their
+memos are released only on their recorded owning thread; foreign-thread retries
+remain fail-closed. `tests/test_api_handoff.py` exercises a frozen pre-prune
+generation, owner/foreign retries and epoch preservation. This does not stop any
+agent turn or authorize restarting a busy backend.
+
 Native watch admission distinguishes source writes from inventory hints. An
 unrelated temporary-file or SQLite SHM lifecycle only rearms discovery; it does
 not wake either producer unless relevant source membership changed. Exact DB/WAL

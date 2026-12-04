@@ -1,18 +1,33 @@
 """session-panel (backend half): no hooks or tools. The feed lives in dashboard/ (plugin_api.py routes, feed.py)."""
 import sys
 import importlib.util
+import hashlib
+import threading
 from pathlib import Path
 
 
 def _generations():
     key = '_session_panel_generation'
-    if key not in sys.modules:
-        path = Path(__file__).parent / 'dashboard/generation.py'
+    path = Path(__file__).parent / 'dashboard/generation.py'
+    source = path.read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    # The pre-prune module was cached forever. Its replace() still calls the
+    # removed facts API even after the producer changes. Keep the shared custody
+    # ledger, but compile current lifecycle code before the next handoff.
+    old = sys.modules.get(key)
+    lock = old.state().handoff_lock if old is not None else sys.__dict__.setdefault(
+        '_session_panel_generation_load_lock', threading.RLock())
+    with lock:
+        old = sys.modules.get(key)
+        if old is not None and getattr(old, '_SOURCE_SHA', None) == digest:
+            return old
         spec = importlib.util.spec_from_file_location(key, path)
         module = importlib.util.module_from_spec(spec)
+        # Publish only after compilation; failure retains the predecessor.
+        exec(compile(source, str(path), 'exec'), module.__dict__)
+        module._SOURCE_SHA = digest
         sys.modules[key] = module
-        exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
-    return sys.modules[key]
+        return module
 
 
 def register(ctx) -> None:

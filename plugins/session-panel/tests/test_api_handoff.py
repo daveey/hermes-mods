@@ -47,6 +47,50 @@ def test_candidate_import_is_inert(isolated):
     assert api._load_feed() is core
 
 
+def test_register_upgrades_cached_pre_prune_generation(isolated, monkeypatch):
+    api, core, old = _held(isolated)
+    legacy = load('_session_panel_generation', ROOT / 'tests/fixtures/generation_pre_prune.py')
+    core.API_SHA = 'pre-prune'
+    api._LOADER.handoff_pending = True
+    releases = []
+    memo = types.SimpleNamespace(close=lambda: releases.append(('memo', threading.current_thread())))
+    reader = types.SimpleNamespace(
+        release=lambda: releases.append(('reader', threading.current_thread())), _describe_memo=memo)
+    old._resume_unused_readers = [(reader, threading.current_thread())]
+    # A retained candidate's owner must retry; foreign request threads cannot
+    # discard its custody merely because it has no live producer worker.
+    errors = []
+    plugin = load('_handoff_pre_prune_registration', isolated / '__init__.py')
+    def foreign():
+        try:
+            plugin.register(types.SimpleNamespace(on_unload=lambda cb: None))
+        except RuntimeError as error:
+            errors.append(str(error))
+    worker = threading.Thread(target=foreign)
+    worker.start()
+    worker.join(3)
+    assert not worker.is_alive() and errors
+    assert not releases and old._successor is None
+    _no_workers(types.SimpleNamespace(_GENERATIONS=plugin._generations()), monkeypatch)
+    plugin.register(types.SimpleNamespace(on_unload=lambda cb: None))
+    current = sys.modules['_session_panel_feed_core']
+    assert current is not core and old._successor is current.PROCESS_FEED
+    assert old.epoch == current.PROCESS_FEED.epoch
+    assert releases == [('reader', threading.current_thread()), ('memo', threading.current_thread())]
+    assert old._resume_unused_readers == []
+    assert sys.modules['_session_panel_generation'] is not legacy
+    assert not api._LOADER.handoff_pending
+
+
+def test_feed_keeps_legacy_memo_cleanup_contract(isolated):
+    core = load('_session_panel_compat_feed', isolated / 'dashboard/feed.py')
+    calls = []
+    reader = types.SimpleNamespace(_describe_memo=types.SimpleNamespace(close=lambda: calls.append(True)))
+    core._close_replaced_memo(reader)
+    core._close_replaced_memo(object())
+    assert calls == [True]
+
+
 def test_same_mtime_feed_bytes_are_compiled(isolated):
     api = load('_handoff_same_time', isolated / 'dashboard/plugin_api.py')
     old = api._load_feed()

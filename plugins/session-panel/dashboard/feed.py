@@ -256,6 +256,17 @@ class _Stop(threading.Event):
                 e.set()
 
 
+def _close_replaced_memo(readers) -> None:
+    """Compatibility for retained pre-prune lifecycle code, on the reader owner.
+
+    A retired reader permits release only; do not invoke its attribute hooks.
+    The memo can still belong to old bytecode even though new readers omit it.
+    """
+    memo = getattr(readers, '__dict__', {}).get('_describe_memo')
+    if memo is not None:
+        memo.close()
+
+
 class Feed:
     """One feed per gateway process (one profile: the process's own)."""
     decision_projection = staticmethod(decision_projection)
@@ -482,6 +493,7 @@ class Feed:
                 if owner_thread is not threading.current_thread():
                     raise RuntimeError('failed resume reader still belongs to another thread')
                 reader.release()
+                _close_replaced_memo(reader)
                 pending_readers.pop(0)
             # First: whatever follows, the old object pushes nothing more under the revision space handed over here.
             prev.emit = lambda payload: None
