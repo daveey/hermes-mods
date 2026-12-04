@@ -5,19 +5,8 @@ import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
-const GATEWAY_ALIASES_KEY = 'hermes.sessionPanel.gatewayAliases.v1'
-const GATEWAY_ALIAS_TTL_MS = 10 * 60_000
-const GATEWAY_ALIAS_RETRY_MS = 60_000
-const gatewayAliases = new Map() // connection id -> { at, ttl, gateway, names }
-let gatewayAliasesLoaded = false
-let gatewayDiscoveryInflight = null
-
 const gwStr = v => (v == null ? '' : String(v))
 const normGatewayName = v => gwStr(v).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-
-function gwStorage() {
-  try { return typeof window !== 'undefined' && window.localStorage ? window.localStorage : (typeof localStorage !== 'undefined' ? localStorage : null) } catch { return null }
-}
 
 function hostNamesFromUrl(rawUrl) {
   try {
@@ -27,41 +16,6 @@ function hostNamesFromUrl(rawUrl) {
   } catch {
     return []
   }
-}
-
-function loadGatewayAliases() {
-  if (gatewayAliasesLoaded) return
-  gatewayAliasesLoaded = true
-  try {
-    const raw = JSON.parse(gwStorage()?.getItem(GATEWAY_ALIASES_KEY) || '{}')
-    for (const [id, entry] of Object.entries(raw || {})) {
-      if (!id || !entry) continue
-      const arr = Array.isArray(entry) ? entry : entry.names
-      const gateway = !Array.isArray(entry) ? normGatewayName(entry.gateway) : ''
-      const names = [...new Set([...(gateway ? [gateway] : []), ...(Array.isArray(arr) ? arr : []).map(normGatewayName)].filter(Boolean))]
-      if (names.length) gatewayAliases.set(id, { at: 0, ttl: 0, gateway, names })
-    }
-  } catch {
-    // corrupt or unavailable: discover live
-  }
-}
-
-function saveGatewayAliases() {
-  try {
-    const out = {}
-    for (const [id, v] of gatewayAliases) {
-      if (v?.names?.length) out[id] = { ...(v.gateway ? { gateway: v.gateway } : {}), names: v.names }
-    }
-    gwStorage()?.setItem(GATEWAY_ALIASES_KEY, JSON.stringify(out))
-  } catch {
-    // quota or unavailable: memory map still serves this window
-  }
-}
-
-export function resetGatewayAliasesForTests() {
-  gatewayAliases.clear()
-  gatewayAliasesLoaded = false
-  gatewayDiscoveryInflight = null
 }
 
 function configuredGateways() {
@@ -78,11 +32,12 @@ function uniqueGatewayId(list, pred) {
   return hits.length === 1 ? hits[0].id : null
 }
 
-/** Registry connection id of a gateway name, resolved from Desktop's configured gateways and discovered backend aliases. */
+/** Registry connection id of a gateway name: delegates to Desktop core `host.resolveGateway` when available,
+ *  falling back to matching Desktop's configured gateways on older builds. */
 export function connectionForHubGateway(gateway, gateways) {
   const g = gwStr(gateway).trim()
   if (!g) return null
-  loadGatewayAliases()
+  if (typeof host?.resolveGateway === 'function') return host.resolveGateway(g, gateways)
   const rows = gateways === undefined ? configuredGateways() : gateways
   const list = Array.isArray(rows) ? rows.filter(x => x && x.id) : []
   if (!list.length) return null
@@ -93,13 +48,9 @@ export function connectionForHubGateway(gateway, gateways) {
   if (slug) {
     const slugId = uniqueGatewayId(list, x => normGatewayName(x.id) === slug)
     if (slugId) return slugId
-    const byRegistry = uniqueGatewayId(list, x => {
-      const reg = normGatewayName(x.gateway) || gatewayAliases.get(x.id)?.gateway || ''
-      return reg === slug
-    })
+    const byRegistry = uniqueGatewayId(list, x => normGatewayName(x.gateway) === slug)
     if (byRegistry) return byRegistry
     const byAlias = uniqueGatewayId(list, x => {
-      const entry = gatewayAliases.get(x.id)
       const inline = [
         x.gateway, x.device, x.hostname,
         ...(Array.isArray(x.aliases) ? x.aliases : []),
@@ -108,7 +59,7 @@ export function connectionForHubGateway(gateway, gateways) {
         const s = gwStr(v).trim()
         return s ? [normGatewayName(s.split('.')[0]), normGatewayName(s)] : []
       }).filter(Boolean)
-      return new Set([...(entry?.names || []), ...inline]).has(slug)
+      return new Set(inline).has(slug)
     })
     if (byAlias) return byAlias
   }
@@ -127,87 +78,6 @@ export function connectionForHubGateway(gateway, gateways) {
     return loc ? loc.id : null
   }
   return null
-}
-
-function needsGatewayDiscovery(conns = configuredGateways(), nowMs = Date.now()) {
-  if (!conns.length) return false
-  loadGatewayAliases()
-  return conns.some(c => {
-    const hit = gatewayAliases.get(c.id)
-    return !hit || !hit.at || nowMs - hit.at >= hit.ttl
-  })
-}
-
-async function gwApi(path, connectionId, timeoutMs = 3_000) {
-  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-  if (typeof bridge !== 'function') return null
-  try {
-    return await bridge({ method: 'GET', path, connectionId, timeoutMs })
-  } catch {
-    return null
-  }
-}
-
-export async function discoverGatewayAliases({ force = false } = {}) {
-  const conns = configuredGateways()
-  if (!conns.length) return false
-  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-  if (typeof bridge !== 'function') return false
-  if (!force && !needsGatewayDiscovery(conns)) return false
-  if (gatewayDiscoveryInflight) return gatewayDiscoveryInflight
-  gatewayDiscoveryInflight = (async () => {
-    loadGatewayAliases()
-    let registryRows = null
-    try { registryRows = await host.connections?.() } catch {}
-    const urlById = new Map(
-      (Array.isArray(registryRows) ? registryRows : [])
-        .filter(r => r && r.id && r.url)
-        .map(r => [r.id, r.url])
-    )
-    let learned = false
-    await Promise.all(conns.map(async c => {
-      const hit = gatewayAliases.get(c.id)
-      const now = Date.now()
-      if (!force && hit && hit.at && now - hit.at < hit.ttl) return
-      const ping = await gwApi('/api/plugins/session-mentions/ping', c.id, 3_000)
-      let stats = null
-      if (!ping || (!gwStr(ping.device).trim() && !gwStr(ping.gateway).trim())) {
-        stats = await gwApi('/api/system/stats', c.id, 3_000)
-      }
-      const hostRaw = gwStr(stats?.hostname).trim()
-      const hostShort = hostRaw ? hostRaw.split('.')[0] : ''
-      const urlNames = hostNamesFromUrl(c.url || urlById.get(c.id))
-      if (!ping && !stats) {
-        const fallback = [...new Set([...(hit?.names || []), ...urlNames])]
-        const prevNames = hit?.names || []
-        if (fallback.length !== prevNames.length || fallback.some((n, i) => n !== prevNames[i])) learned = true
-        gatewayAliases.set(c.id, { at: Date.now(), ttl: GATEWAY_ALIAS_RETRY_MS, gateway: hit?.gateway || '', names: fallback })
-        return
-      }
-      const gw = normGatewayName(ping?.gateway)
-      const discovered = [...new Set([
-        gw,
-        normGatewayName(ping?.device),
-        ...(Array.isArray(ping?.aliases) ? ping.aliases : []).map(normGatewayName),
-        normGatewayName(hostShort),
-        normGatewayName(hostRaw),
-        ...urlNames
-      ].filter(Boolean))]
-      const prevNames = hit?.names || []
-      if (gw !== (hit?.gateway || '') || discovered.length !== prevNames.length || discovered.some((n, i) => n !== prevNames[i])) {
-        learned = true
-      }
-      gatewayAliases.set(c.id, {
-        at: Date.now(),
-        ttl: discovered.length ? GATEWAY_ALIAS_TTL_MS : GATEWAY_ALIAS_RETRY_MS,
-        gateway: gw,
-        names: discovered
-      })
-    }))
-    if (learned) saveGatewayAliases()
-    return learned
-  })().finally(() => { gatewayDiscoveryInflight = null })
-  return gatewayDiscoveryInflight
 }
 
 // A card on another gateway opens in the Kanban drawer on its owner.
@@ -2484,9 +2354,9 @@ export default {
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null
     const offSidebar = watchSidebar()
-    const feedFirst = setTimeout(() => { void discoverGatewayAliases(); void feedPass() }, 1_000)
-    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) { void discoverGatewayAliases(); void feedPass() } }, FEED_CATCHUP_MS)
-    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) { void discoverGatewayAliases(); void feedPass() } }
+    const feedFirst = setTimeout(() => void feedPass(), 1_000)
+    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void feedPass() }, FEED_CATCHUP_MS)
+    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) void feedPass() }
     if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible)
     return () => {
       clearTimeout(feedFirst)
