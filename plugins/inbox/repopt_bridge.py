@@ -556,6 +556,193 @@ def _extract_portfolio_telemetry(
     return out, [w for w in workers if isinstance(w, dict)]
 
 
+def _normalize_role_mix(raw_rt: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Normalize Aurora CP `/v1/lanes/{lane}/role-telemetry` into per-role time/tokens/cost + sparkline series."""
+    if not isinstance(raw_rt, dict):
+        return None
+    raw_by_role = raw_rt.get("by_role")
+    if not isinstance(raw_by_role, list) or not raw_by_role:
+        return None
+    raw_series = raw_rt.get("role_series") if isinstance(raw_rt.get("role_series"), dict) else {}
+
+    agg: dict[str, dict[str, Any]] = {}
+    for row in raw_by_role:
+        if not isinstance(row, dict):
+            continue
+        rname = str(row.get("role") or "").strip()
+        if not rname:
+            continue
+        cur = agg.setdefault(
+            rname,
+            {
+                "role": rname,
+                "runs": 0,
+                "completed_runs": 0,
+                "active_seconds": 0.0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        cur["runs"] += int(row.get("runs") or 0)
+        cur["completed_runs"] += int(row.get("completed_runs") or 0)
+        cur["active_seconds"] += float(row.get("active_work_seconds") or 0.0)
+        cur["input_tokens"] += int(row.get("input_tokens") or 0)
+        cur["output_tokens"] += int(row.get("output_tokens") or 0)
+        cur["cost_usd"] += float(row.get("cost_usd") or 0.0)
+
+    if not agg:
+        return None
+
+    tot_sec = sum(r["active_seconds"] for r in agg.values())
+    tot_tok = sum(r["input_tokens"] + r["output_tokens"] for r in agg.values())
+    tot_cost = sum(r["cost_usd"] for r in agg.values())
+    tot_runs = sum(r["runs"] for r in agg.values())
+
+    by_role: list[dict[str, Any]] = []
+    for rname, r in agg.items():
+        tokens = r["input_tokens"] + r["output_tokens"]
+        pts_raw = raw_series.get(rname) if isinstance(raw_series.get(rname), list) else []
+        series = [
+            {
+                "bucket": int(p.get("bucket", idx)),
+                "runs": int(p.get("runs") or 0),
+                "active_minutes": round(float(p.get("active_work_seconds") or 0.0) / 60.0, 2),
+                "tokens": int(p.get("tokens") or 0),
+                "cost_usd": round(float(p.get("cost_usd") or 0.0), 4),
+            }
+            for idx, p in enumerate(pts_raw)
+            if isinstance(p, dict)
+        ]
+        by_role.append({
+            "role": rname,
+            "runs": r["runs"],
+            "completed_runs": r["completed_runs"],
+            "active_minutes": round(r["active_seconds"] / 60.0, 1),
+            "input_tokens": r["input_tokens"],
+            "output_tokens": r["output_tokens"],
+            "tokens": tokens,
+            "cost_usd": round(r["cost_usd"], 2),
+            "time_pct": round((r["active_seconds"] / tot_sec) * 100.0, 1) if tot_sec > 0 else 0.0,
+            "tokens_pct": round((tokens / tot_tok) * 100.0, 1) if tot_tok > 0 else 0.0,
+            "cost_pct": round((r["cost_usd"] / tot_cost) * 100.0, 1) if tot_cost > 0 else 0.0,
+            "series": series,
+        })
+
+    by_role.sort(key=lambda x: (-x["active_minutes"], -x["tokens"], -x["cost_usd"], -x["runs"], x["role"]))
+    return {
+        "window_days": int(raw_rt.get("window_days") or 7),
+        "totals": {
+            "runs": tot_runs,
+            "active_minutes": round(tot_sec / 60.0, 1),
+            "tokens": tot_tok,
+            "cost_usd": round(tot_cost, 2),
+        },
+        "by_role": by_role,
+    }
+
+
+def _aggregate_role_mix(mixes: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Aggregate per-lane `role_mix` dicts into a portfolio-wide role breakdown with summed sparklines."""
+    valid = [m for m in mixes if isinstance(m, dict) and isinstance(m.get("by_role"), list) and m["by_role"]]
+    if not valid:
+        return None
+    agg: dict[str, dict[str, Any]] = {}
+    series_agg: dict[str, list[dict[str, Any]]] = {}
+    for mix in valid:
+        for row in mix["by_role"]:
+            if not isinstance(row, dict):
+                continue
+            rname = str(row.get("role") or "").strip()
+            if not rname:
+                continue
+            cur = agg.setdefault(
+                rname,
+                {
+                    "role": rname,
+                    "runs": 0,
+                    "completed_runs": 0,
+                    "active_minutes": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "tokens": 0,
+                    "cost_usd": 0.0,
+                },
+            )
+            cur["runs"] += int(row.get("runs") or 0)
+            cur["completed_runs"] += int(row.get("completed_runs") or 0)
+            cur["active_minutes"] += float(row.get("active_minutes") or 0.0)
+            cur["input_tokens"] += int(row.get("input_tokens") or 0)
+            cur["output_tokens"] += int(row.get("output_tokens") or 0)
+            cur["tokens"] += int(row.get("tokens") or 0)
+            cur["cost_usd"] += float(row.get("cost_usd") or 0.0)
+
+            pts = row.get("series") if isinstance(row.get("series"), list) else []
+            if pts:
+                s_list = series_agg.setdefault(
+                    rname,
+                    [{"bucket": i, "runs": 0, "active_minutes": 0.0, "tokens": 0, "cost_usd": 0.0} for i in range(len(pts))],
+                )
+                for i, p in enumerate(pts):
+                    if i >= len(s_list) or not isinstance(p, dict):
+                        continue
+                    s_list[i]["runs"] += int(p.get("runs") or 0)
+                    s_list[i]["active_minutes"] = round(s_list[i]["active_minutes"] + float(p.get("active_minutes") or 0.0), 2)
+                    s_list[i]["tokens"] += int(p.get("tokens") or 0)
+                    s_list[i]["cost_usd"] = round(s_list[i]["cost_usd"] + float(p.get("cost_usd") or 0.0), 4)
+
+    if not agg:
+        return None
+
+    tot_min = sum(r["active_minutes"] for r in agg.values())
+    tot_tok = sum(r["tokens"] for r in agg.values())
+    tot_cost = sum(r["cost_usd"] for r in agg.values())
+    tot_runs = sum(r["runs"] for r in agg.values())
+
+    by_role: list[dict[str, Any]] = []
+    for rname, r in agg.items():
+        by_role.append({
+            "role": rname,
+            "runs": r["runs"],
+            "completed_runs": r["completed_runs"],
+            "active_minutes": round(r["active_minutes"], 1),
+            "input_tokens": r["input_tokens"],
+            "output_tokens": r["output_tokens"],
+            "tokens": r["tokens"],
+            "cost_usd": round(r["cost_usd"], 2),
+            "time_pct": round((r["active_minutes"] / tot_min) * 100.0, 1) if tot_min > 0 else 0.0,
+            "tokens_pct": round((r["tokens"] / tot_tok) * 100.0, 1) if tot_tok > 0 else 0.0,
+            "cost_pct": round((r["cost_usd"] / tot_cost) * 100.0, 1) if tot_cost > 0 else 0.0,
+            "series": series_agg.get(rname, []),
+        })
+    by_role.sort(key=lambda x: (-x["active_minutes"], -x["tokens"], -x["cost_usd"], -x["runs"], x["role"]))
+    return {
+        "window_days": int(valid[0].get("window_days") or 7),
+        "totals": {
+            "runs": tot_runs,
+            "active_minutes": round(tot_min, 1),
+            "tokens": tot_tok,
+            "cost_usd": round(tot_cost, 2),
+        },
+        "by_role": by_role,
+    }
+
+
+def _fetch_lane_role_mix(base_url: str, token: str, lane: str) -> Optional[dict[str, Any]]:
+    try:
+        raw = _aurora_cp().get(
+            base_url,
+            token,
+            f"/v1/lanes/{urllib.parse.quote(lane, safe='')}/role-telemetry",
+            params={"window_days": 7},
+            timeout=6.0,
+        )
+        return _normalize_role_mix(raw)
+    except Exception:
+        log.debug("repopt_bridge: role-telemetry fetch failed for %s", lane, exc_info=True)
+        return None
+
+
 def _detect_subsystems_fallback(repo_dir: Path) -> list[str]:
     found: list[str] = []
     if (repo_dir / "Cargo.toml").exists():
@@ -705,27 +892,38 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         })
 
     fleet_workers: list[dict[str, Any]] = []
+    lane_role_mixes: list[dict[str, Any]] = []
     if repopt is not None and loops:
-        def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], Optional[dict[str, Any]]]:
             lname = str(entry.get("lane") or "").strip()
+            patch: dict[str, Any] = {}
+            workers: list[dict[str, Any]] = []
             try:
                 view = get_loop_view(home, lname)
                 patch, workers = _extract_portfolio_telemetry(view, entry)
-                return lname, patch, workers
             except Exception:
                 log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
-                return lname, {}, []
+            role_mix: Optional[dict[str, Any]] = None
+            if cp_cfg is not None and entry.get("status") != "missing_lane":
+                role_mix = _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname)
+                if role_mix is not None:
+                    patch["role_mix"] = role_mix
+            return lname, patch, workers, role_mix
 
         with ThreadPoolExecutor(max_workers=min(6, len(loops))) as pool:
             enriched_results = list(pool.map(_enrich_one, loops))
-        by_lane_patch = {lname: patch for lname, patch, _ in enriched_results if patch}
-        for _, _, workers in enriched_results:
+        by_lane_patch = {lname: patch for lname, patch, _, _ in enriched_results if patch}
+        for _, _, workers, rmix in enriched_results:
             if workers and not fleet_workers:
                 fleet_workers = workers
+            if rmix is not None:
+                lane_role_mixes.append(rmix)
         for entry in loops:
             patch = by_lane_patch.get(str(entry.get("lane") or "").strip())
             if patch:
                 entry.update(patch)
+
+    portfolio_role_mix = _aggregate_role_mix(lane_role_mixes)
 
     aurora_lanes: dict[str, dict[str, Any]] = {}
     for name in sorted(raw_aurora_lanes):
@@ -757,6 +955,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         "cp_available": cp_available,
         "loops": loops,
         "workers": fleet_workers,
+        "role_mix": portfolio_role_mix,
         "lanes_without_loop": lanes_without_loop,
         "aurora_lanes": aurora_lanes,
         "unconfigured_repos": unconfigured_repos,
@@ -811,6 +1010,29 @@ def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = Non
         )
     except loop_view.LaneNotFound as exc:
         raise KeyError(f"unknown lane: {lane_name}") from exc
+
+    if base_url and token is not None and isinstance(view, dict):
+        role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
+        if role_mix is not None:
+            tel = view.setdefault("telemetry", {})
+            if isinstance(tel, dict):
+                tel["roleMix"] = role_mix
+                rr = tel.get("rolesAndRoi")
+                if isinstance(rr, dict):
+                    by_name = {r["role"]: r for r in role_mix.get("by_role", [])}
+                    for key in ("byRole", "roles"):
+                        raw_list = rr.get(key)
+                        if isinstance(raw_list, list):
+                            for row in raw_list:
+                                if isinstance(row, dict) and row.get("role") in by_name:
+                                    src = by_name[row["role"]]
+                                    row.setdefault("tokens", src["tokens"])
+                                    row.setdefault("active_minutes", src["active_minutes"])
+                                    row.setdefault("completed", src["completed_runs"])
+                                    row.setdefault("time_pct", src["time_pct"])
+                                    row.setdefault("tokens_pct", src["tokens_pct"])
+                                    row.setdefault("cost_pct", src["cost_pct"])
+                                    row.setdefault("series", src["series"])
 
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)

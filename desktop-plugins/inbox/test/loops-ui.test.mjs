@@ -52,6 +52,40 @@ const SAMPLE_LOOPS = {
   available: true,
   cp_available: true,
   workers: [{ name: 'worker-a2', active: 12, max: 16 }],
+  role_mix: {
+    window_days: 7,
+    totals: { runs: 120, active_minutes: 600, tokens: 25_000_000, cost_usd: 42.5 },
+    by_role: [
+      {
+        role: 'builder',
+        runs: 100,
+        active_minutes: 540,
+        tokens: 20_000_000,
+        cost_usd: 38.0,
+        time_pct: 90.0,
+        tokens_pct: 80.0,
+        cost_pct: 89.4,
+        series: [
+          { bucket: 0, active_minutes: 120, tokens: 5_000_000, cost_usd: 10.0, runs: 25 },
+          { bucket: 1, active_minutes: 420, tokens: 15_000_000, cost_usd: 28.0, runs: 75 }
+        ]
+      },
+      {
+        role: 'vetter',
+        runs: 20,
+        active_minutes: 60,
+        tokens: 5_000_000,
+        cost_usd: 4.5,
+        time_pct: 10.0,
+        tokens_pct: 20.0,
+        cost_pct: 10.6,
+        series: [
+          { bucket: 0, active_minutes: 20, tokens: 1_500_000, cost_usd: 1.5, runs: 6 },
+          { bucket: 1, active_minutes: 40, tokens: 3_500_000, cost_usd: 3.0, runs: 14 }
+        ]
+      }
+    ]
+  },
   loops: [
     {
       lane: 'babybear',
@@ -72,6 +106,14 @@ const SAMPLE_LOOPS = {
       concurrency_capped: true,
       max_concurrent_runs_reason: 'Throttle red_main_cap=1',
       status: 'active',
+      role_mix: {
+        window_days: 7,
+        totals: { runs: 120, active_minutes: 600, tokens: 25_000_000, cost_usd: 42.5 },
+        by_role: [
+          { role: 'builder', runs: 100, active_minutes: 540, tokens: 20_000_000, cost_usd: 38.0, time_pct: 90.0, tokens_pct: 80.0, cost_pct: 89.4 },
+          { role: 'vetter', runs: 20, active_minutes: 60, tokens: 5_000_000, cost_usd: 4.5, time_pct: 10.0, tokens_pct: 20.0, cost_pct: 10.6 }
+        ]
+      },
       burn_series: [
         { label: 'T-24h', scope: 100, done: 23, rem: 77 },
         { label: 'Now', scope: 100, done: 41, rem: 59 }
@@ -249,6 +291,16 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
 
     // Unconfigured repos must NOT clutter the main portfolio view
     assert.equal(slot(portTree, 'unconfigured-repo-row').length, 0)
+
+    // Work Mix by Role panel + sparklines + per-loop role bar render on portfolio
+    const roleMixPanel = slot(portTree, 'loops-role-mix-panel')
+    assert.equal(roleMixPanel.length, 1)
+    assert.equal(slot(roleMixPanel[0], 'role-mix-row').length, 2)
+    assert.equal(slot(roleMixPanel[0], 'role-mix-sparkline').length, 2)
+    assert.match(text(roleMixPanel[0]), /builder.*90\.0%.*9\.0h.*20\.0M tok.*\$38\.00/)
+    assert.match(text(roleMixPanel[0]), /vetter.*10\.0%.*1\.0h.*5\.0M tok.*\$4\.50/)
+    assert.equal(slot(cards[0], 'loop-card-role-mix').length, 1)
+    assert.match(text(slot(cards[0], 'loop-card-role-mix')[0]), /builder 90%.*vetter 10%/)
 
     // Cross-loop top root blockers table renders and jumps to DAG
     const portBlockers = slot(portTree, 'portfolio-blocker-row')
