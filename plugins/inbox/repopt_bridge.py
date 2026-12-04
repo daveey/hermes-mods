@@ -16,20 +16,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import importlib
 import importlib.util
-import inspect
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Optional
 import urllib.parse
-import uuid
 
 log = logging.getLogger("inbox.repopt_bridge")
 
@@ -403,40 +400,38 @@ def _extract_portfolio_telemetry(
     header = view.get("header") if isinstance(view.get("header"), dict) else {}
     queue = view.get("queue") if isinstance(view.get("queue"), dict) else {}
 
-    def _opt_int(d: dict[str, Any], *keys: str) -> Optional[int]:
-        for k in keys:
-            v = d.get(k)
-            if v is not None:
-                try:
-                    return int(v)
-                except (TypeError, ValueError):
-                    continue
+    def _opt_int(d: dict[str, Any], key: str) -> Optional[int]:
+        v = d.get(key)
+        if v is not None:
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
         return None
 
-    def _opt_float(d: dict[str, Any], *keys: str) -> Optional[float]:
-        for k in keys:
-            v = d.get(k)
-            if v is not None:
-                try:
-                    return float(v)
-                except (TypeError, ValueError):
-                    continue
+    def _opt_float(d: dict[str, Any], key: str) -> Optional[float]:
+        v = d.get(key)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
         return None
 
     m_total = _opt_int(metrics, "total")
-    m_done = _opt_int(metrics, "done", "settled")
+    m_done = _opt_int(metrics, "done")
     base_total = int(base.get("total") or 0)
     if m_total is not None and (m_total > 0 or base_total == 0):
         done_val = m_done if m_done is not None else 0
         total_val = max(done_val, m_total)
-        m_pct = _opt_float(metrics, "settledPct", "settled_pct")
+        m_pct = _opt_float(metrics, "settledPct")
         settled_pct = round(m_pct, 1) if m_pct is not None else (round((done_val / total_val) * 100.0, 1) if total_val > 0 else 0.0)
         out["settled"] = done_val
         out["done"] = done_val
         out["total"] = total_val
         out["settled_pct"] = settled_pct
         out["pct"] = settled_pct
-        m_built = _opt_float(metrics, "builtPct", "built_pct")
+        m_built = _opt_float(metrics, "builtPct")
         if m_built is not None:
             out["built_pct"] = round(m_built, 1)
         m_run = _opt_int(metrics, "running")
@@ -451,18 +446,18 @@ def _extract_portfolio_telemetry(
         m_rem = _opt_int(metrics, "remaining")
         out["remaining"] = m_rem if m_rem is not None else max(0, total_val - done_val)
 
-    for src_keys, dst_key, cast in (
-        (("closedToday", "closed_today"), "closed_today", int),
-        (("closed24h", "closed_24h"), "closed_24h", int),
-        (("closed72h", "closed_72h"), "closed_72h", int),
-        (("cbTrippedCount", "cb_tripped"), "cb_tripped", int),
-        (("soakDays", "soak_days"), "soak_days", int),
-        (("rollingRatePerDay", "rolling_rate_per_day"), "rolling_rate_per_day", float),
-        (("burstRatePerDay", "burst_rate_per_day"), "burst_rate_per_day", float),
-        (("rollingEtaDays", "rolling_eta_days"), "rolling_eta_days", float),
-        (("burstEtaDays", "burst_eta_days"), "burst_eta_days", float),
+    for src_key, dst_key, cast in (
+        ("closedToday", "closed_today", int),
+        ("closed24h", "closed_24h", int),
+        ("closed72h", "closed_72h", int),
+        ("cbTrippedCount", "cb_tripped", int),
+        ("soakDays", "soak_days", int),
+        ("rollingRatePerDay", "rolling_rate_per_day", float),
+        ("burstRatePerDay", "burst_rate_per_day", float),
+        ("rollingEtaDays", "rolling_eta_days", float),
+        ("burstEtaDays", "burst_eta_days", float),
     ):
-        val = _opt_int(metrics, *src_keys) if cast is int else _opt_float(metrics, *src_keys)
+        val = _opt_int(metrics, src_key) if cast is int else _opt_float(metrics, src_key)
         if val is not None:
             out[dst_key] = round(val, 2) if cast is float else val
 
@@ -764,28 +759,30 @@ _UNCONF_SCAN_TTL_S = 120.0
 _UNCONF_SCAN_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
-def _read_git_origin_slug(repo_dir: Path) -> Optional[str]:
-    """Read GitHub owner/repo directly from `.git/config` without spawning a git subprocess."""
-    git_entry = repo_dir / ".git"
-    cfg_path = git_entry / "config" if git_entry.is_dir() else None
-    if cfg_path is None or not cfg_path.is_file():
-        return None
+def _read_git_origin_url(repo_dir: Path) -> str:
+    """Read `[remote "origin"]` URL directly from `.git/config` without spawning git."""
     try:
+        git_entry = repo_dir / ".git"
+        cfg_path = git_entry / "config" if git_entry.is_dir() else None
+        if cfg_path is None or not cfg_path.is_file():
+            return ""
         in_origin = False
         for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             stripped = line.strip()
             if stripped.startswith("["):
                 in_origin = stripped.lower() == '[remote "origin"]'
                 continue
-            if in_origin:
-                m = _GIT_REMOTE_URL_RE.match(line)
-                if m:
-                    url = m.group(1).strip()
-                    sm = _GITHUB_SLUG_RE.search(url)
-                    return sm.group(1) if sm else None
+            if in_origin and (m := _GIT_REMOTE_URL_RE.match(line)):
+                return m.group(1).strip()
     except OSError:
-        return None
-    return None
+        pass
+    return ""
+
+
+def _read_git_origin_slug(repo_dir: Path) -> Optional[str]:
+    """Read GitHub owner/repo directly from `.git/config` without spawning a git subprocess."""
+    sm = _GITHUB_SLUG_RE.search(_read_git_origin_url(repo_dir))
+    return sm.group(1) if sm else None
 
 
 def _scan_unconfigured_repos(code_dir: Path, configured_paths: set[Path]) -> list[dict[str, Any]]:
@@ -1018,21 +1015,19 @@ def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = Non
             if isinstance(tel, dict):
                 tel["roleMix"] = role_mix
                 rr = tel.get("rolesAndRoi")
-                if isinstance(rr, dict):
+                raw_list = rr.get("byRole") if isinstance(rr, dict) else None
+                if isinstance(raw_list, list):
                     by_name = {r["role"]: r for r in role_mix.get("by_role", [])}
-                    for key in ("byRole", "roles"):
-                        raw_list = rr.get(key)
-                        if isinstance(raw_list, list):
-                            for row in raw_list:
-                                if isinstance(row, dict) and row.get("role") in by_name:
-                                    src = by_name[row["role"]]
-                                    row.setdefault("tokens", src["tokens"])
-                                    row.setdefault("active_minutes", src["active_minutes"])
-                                    row.setdefault("completed", src["completed_runs"])
-                                    row.setdefault("time_pct", src["time_pct"])
-                                    row.setdefault("tokens_pct", src["tokens_pct"])
-                                    row.setdefault("cost_pct", src["cost_pct"])
-                                    row.setdefault("series", src["series"])
+                    for row in raw_list:
+                        if isinstance(row, dict) and row.get("role") in by_name:
+                            src = by_name[row["role"]]
+                            row.setdefault("tokens", src["tokens"])
+                            row.setdefault("active_minutes", src["active_minutes"])
+                            row.setdefault("completed", src["completed_runs"])
+                            row.setdefault("time_pct", src["time_pct"])
+                            row.setdefault("tokens_pct", src["tokens_pct"])
+                            row.setdefault("cost_pct", src["cost_pct"])
+                            row.setdefault("series", src["series"])
 
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)
@@ -1116,22 +1111,6 @@ def _resolve_repo_dir(hermes_home: Path, payload: dict[str, Any]) -> tuple[Path,
     raise ValueError("repo_path or lane is required")
 
 
-def _read_origin_remote(repo_dir: Path) -> str:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if proc.returncode == 0:
-            return proc.stdout.strip()
-    except Exception:
-        pass
-    return ""
-
-
 def preview_bootstrap(repo_path: str) -> dict[str, Any]:
     """Inspect a repo under `~/code` and preview `.repopt/` bootstrap settings."""
     repo_dir = _validate_code_repo_dir(repo_path)
@@ -1140,7 +1119,7 @@ def preview_bootstrap(repo_path: str) -> dict[str, Any]:
         raise RuntimeError("repoptimizer is not available")
     init_cmd = _repopt_submod(repopt, "init_cmd")
 
-    remote_url = init_cmd.sanitize_remote_url(_read_origin_remote(repo_dir))
+    remote_url = init_cmd.sanitize_remote_url(_read_git_origin_url(repo_dir))
     repo_slug = init_cmd.detect_github_slug(repo_dir) or f"softmax-universe/{repo_dir.name}"
     repo_name = repo_slug.split("/", 1)[-1]
     lane = re.sub(r"[^a-z0-9_-]", "-", repo_name.lower()).strip("-_") or "default"
@@ -1182,28 +1161,6 @@ def preview_bootstrap(repo_path: str) -> dict[str, Any]:
     }
 
 
-def _invoke_run_doctor(
-    doctor_mod: Any,
-    repo_dir: Path,
-    *,
-    run_probes: bool,
-    run_quiz: bool,
-) -> dict[str, Any]:
-    """Invoke `doctor.run_doctor` passing `run_quiz` or `quiz` when supported by signature."""
-    kwargs: dict[str, Any] = {"run_probes": run_probes}
-    try:
-        params = inspect.signature(doctor_mod.run_doctor).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "run_quiz" in params:
-        kwargs["run_quiz"] = run_quiz
-    elif "quiz" in params:
-        kwargs["quiz"] = run_quiz
-    elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        kwargs["run_quiz"] = run_quiz
-    return doctor_mod.run_doctor(repo_dir, **kwargs)
-
-
 def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Initialize or migrate `.repopt/` in a repo under `~/code`, run doctor, and ensure Aurora lane."""
     if not isinstance(payload, dict):
@@ -1239,26 +1196,19 @@ def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
         eff_lane = str((manifest or {}).get("lane") or payload.get("lane") or preview["lane"])
     else:
         action = "init"
-        init_kwargs: dict[str, Any] = {
-            "repo_slug": payload.get("repo_slug") or None,
-            "lane": payload.get("lane") or None,
-            "merge_mode": payload.get("merge_mode") or None,
-            "merge_command": payload.get("merge_command") or None,
-            "force": bool(payload.get("force")),
-        }
-        try:
-            init_params = inspect.signature(init_cmd.init_repo).parameters
-        except (TypeError, ValueError):
-            init_params = {}
-        if "v2" in init_params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in init_params.values()
-        ):
-            init_kwargs["v2"] = bool(payload.get("v2", True))
-        init_res = init_cmd.init_repo(repo_dir, **init_kwargs)
+        init_res = init_cmd.init_repo(
+            repo_dir,
+            repo_slug=payload.get("repo_slug") or None,
+            lane=payload.get("lane") or None,
+            merge_mode=payload.get("merge_mode") or None,
+            merge_command=payload.get("merge_command") or None,
+            force=bool(payload.get("force")),
+            v2=bool(payload.get("v2", True)),
+        )
         eff_lane = str(init_res.get("lane") or payload.get("lane") or preview["lane"])
 
     has_quiz = (repo_dir / ".repopt" / "pop-quiz.jsonl").is_file()
-    doctor_res = _invoke_run_doctor(doctor, repo_dir, run_probes=False, run_quiz=has_quiz)
+    doctor_res = doctor.run_doctor(repo_dir, run_probes=False, quiz=has_quiz)
 
     cp_lane: Optional[dict[str, Any]] = None
     cp_lane_error: Optional[str] = None
@@ -1353,19 +1303,13 @@ def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
         if "run_quiz" in payload and payload["run_quiz"] is not None
         else (repo_dir / ".repopt" / "pop-quiz.jsonl").is_file()
     )
-    res = _invoke_run_doctor(
-        doctor_mod,
+    res = doctor_mod.run_doctor(
         repo_dir,
         run_probes=bool(payload.get("run_probes")),
-        run_quiz=has_quiz,
+        quiz=has_quiz,
     )
     invalidate_cache(res.get("lane") or lane)
     return res
-
-
-def _slugify_fallback(text: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
-    return s[:64] or "rejected-spec"
 
 
 def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1415,12 +1359,13 @@ def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str
     title = title_match.group(1).strip() if title_match else Path(spec_file).stem
     reason = str(payload.get("reason") or "").strip() or "Rejected during proposed spec review."
 
+    stem = Path(spec_file).stem
     repopt = _load_repoptimizer()
-    if repopt is not None:
-        idea_mod = _repopt_submod(repopt, "idea")
-        base_slug = idea_mod.slugify(Path(spec_file).stem)
-    else:
-        base_slug = _slugify_fallback(Path(spec_file).stem)
+    base_slug = (
+        _repopt_submod(repopt, "idea").slugify(stem)
+        if repopt is not None
+        else (re.sub(r"[^a-z0-9]+", "-", stem.strip().lower()).strip("-")[:64] or "rejected-spec")
+    )
 
     ideas_dir = repo_dir / "docs" / "ideas"
     ideas_dir.mkdir(parents=True, exist_ok=True)
