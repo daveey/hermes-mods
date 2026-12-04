@@ -13,11 +13,11 @@ owner (compression root) is resolved to the route that conversation is on now:
   committed human turn (as core's route wakes and process completions do),
   re-checked against today's adapter, profile and authorization.
 * Previously adopted legacy CLI/TUI history uses the same local receipt, even
-  with no connected viewer. Unadopted inline history enters core's trusted
-  producer ingress without a published gateway, including while an inline owner
-  is active. Core queues the notice for its owning runtime; this plugin neither
-  adopts the session nor executes its turn. Routed sessions retain the gateway
-  authority, and moved routes stay pending rather than being marked delivered.
+  with no connected viewer. Unrouted inline history requires the CP-only public
+  completion capability and an already-registered real inline consumer. This
+  plugin never registers a viewer, adopts a session, mints an epoch or executes
+  its turn. Unsupported backends and missing owners explicitly refuse.
+  Routed sessions retain gateway authority; moved routes stay pending.
 
 Retries are classified. ``Unavailable`` (process-local or transient) and
 ``Blocked`` (route/support) both leave the outbox pending; a job-specific failure
@@ -69,16 +69,25 @@ def runtime(home):
     authority = authority_for_home(runner, home)
     if authority is None:
         raise Unavailable('profile owner unavailable')
+    if Path(authority.persistence.scope.profile_dir).resolve() != Path(home).resolve():
+        raise Blocked('foreign_profile', 'gateway authority serves another profile store')
     return runner, authority
 
 
 def save(path, value):
     tmp = path.with_suffix('.tmp')
-    with tmp.open('w') as stream:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        os.fchmod(stream.fileno(), 0o600)
         json.dump(value, stream)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _read_json(path):
@@ -94,12 +103,20 @@ def classify(exc):
     if isinstance(exc, Unavailable):
         return exc
     try:
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence import AuthorityRefusal as RuntimeStoreError
     except ImportError:
         RuntimeStoreError = ()  # type: ignore[assignment]
     if RuntimeStoreError and isinstance(exc, RuntimeStoreError):
         detail = ' '.join(x for x in (exc.field, exc.detail) if x)
         return (Unavailable if exc.reason in TRANSIENT_REASONS else Blocked)('store_' + exc.reason, detail)
+    try:
+        from persistence import CapabilityUnsupported, TransientStoreError
+    except ImportError:
+        CapabilityUnsupported = TransientStoreError = ()
+    if TransientStoreError and isinstance(exc, TransientStoreError):
+        return Unavailable('storage_unavailable', str(exc)[:200])
+    if CapabilityUnsupported and isinstance(exc, CapabilityUnsupported):
+        return Blocked('capability_unsupported', str(exc)[:200])
     if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)):
         return Unavailable('admission_timeout', 'the gateway loop did not answer in time')
     if isinstance(exc, (concurrent.futures.CancelledError, asyncio.CancelledError)):
@@ -135,24 +152,19 @@ def _defer(job, err, cause=None):
 def _admitted_row(db, owner, identity):
     """This producer's admission on *owner*, whichever route principal admitted it (a route
     that moved after admission must not hide it and cause a second one)."""
-    try:
-        from hermes_state_runtime import list_session_admissions
-    except ImportError:
-        return None
-    for row in list_session_admissions(db, session_id=owner, pending_only=False):
-        if row['request_id'] == identity and str(row['principal_id']).startswith('automation:'):
+    for row in db.admissions.list(session_id=owner, pending_only=False):
+        if row.request_id == identity and row.principal_id.startswith('automation:'):
             return row
     return None
 
 
 def _has_local_receipt(db, sid):
     try:
-        from hermes_state_local import local_receipt
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence import AuthorityRefusal as RuntimeStoreError
     except ImportError:
         return False
     try:
-        local_receipt(db, sid)
+        db.bindings.receipt(sid)
     except RuntimeStoreError:
         return False
     return True
@@ -160,11 +172,11 @@ def _has_local_receipt(db, sid):
 
 def _recorded_route(db, sid):
     """The gateway route recorded on the conversation's transcript tip (or its root)."""
-    tip = db.get_compression_tip(sid) or sid
+    tip = db.lineage.tip(sid) or sid
     for candidate in dict.fromkeys((tip, sid)):
-        row = db.get_session(candidate) or {}
-        if row.get('session_key'):
-            return row['session_key']
+        row = db.sessions.get(candidate)
+        if row is not None and row.session_key:
+            return row.session_key
     return None
 
 
@@ -182,14 +194,13 @@ def resolve(runner, authority, sid):
     (a cold local restore publishes into the authority's live map)."""
     from gateway.config import Platform
     from gateway.session_detached import detached_route_of, route_entry
-    db = authority.db
+    db = authority.persistence
     live = authority.sessions.get(sid)
     if live is None and _has_local_receipt(db, sid):
         live = _live_local(authority, sid)
     route = live.route if live is not None and live.route else _recorded_route(db, sid)
     if not route:
-        raise Blocked('no_gateway_route', 'the session has no gateway route (legacy inline TUI or a '
-                      'non-gateway session); there is no durable producer admission path for it')
+        raise Blocked('producer_ingress_unavailable', 'current core has no atomic unadopted inline producer ingress')
     entry = route_entry(authority, route)
     if entry is None or entry.origin is None:
         raise Blocked('route_not_found', route)
@@ -266,31 +277,18 @@ async def _admit_native(runner, authority, target, payload, home):
 
 
 def _db_home(db) -> Path:
-    db_path = getattr(db, 'db_path', None)
-    if db_path:
-        return Path(db_path).parent
-    target = getattr(db, '_target', None)
-    profile_dir = getattr(target, 'profile_dir', None)
-    if profile_dir is not None:
-        return Path(profile_dir)
-    if isinstance(target, (str, Path)):
-        t = Path(target)
-        return t if t.is_dir() else t.parent
-    store = getattr(db, '_store', None)
-    store_path = getattr(store, 'store_path', None)
-    if store_path is not None:
-        return Path(store_path).parent
-    from hermes_constants import get_hermes_home
-    return Path(get_hermes_home())
+    # The authority's actual public handle is the sole store authority. Never
+    # guess from private holders or fall back to the ambient profile.
+    return Path(db.scope.profile_dir)
 
 
 async def admit(runner, authority, payload):
-    db = authority.db
+    db = authority.persistence
     home = _db_home(db)
     sid = await asyncio.to_thread(authority.logical_owner, payload['session_id'])
     identity = payload['identity']
     # Missing is terminal only after consulting the actual profile authority.
-    if await asyncio.to_thread(db.get_session, sid) is None:
+    if await asyncio.to_thread(db.sessions.get, sid) is None:
         return {'status': 'missing', 'session_id': sid}
     owner = sid
     row = await asyncio.to_thread(_admitted_row, db, sid, identity)
@@ -305,51 +303,76 @@ async def admit(runner, authority, payload):
             row = await asyncio.to_thread(_admitted_row, db, owner, identity)
     if row is None:
         raise Unavailable('admission_not_committed')
-    if row['payload'].get('text') != payload['text'] or row['request_id'] != identity:
+    if row.payload.get('text') != payload['text'] or row.request_id != identity:
         raise Blocked('admission_payload_mismatch')
-    return {'status': 'admitted', 'admission_id': row['admission_id'], 'session_id': owner}
+    return {'status': 'admitted', 'admission_id': row.admission_id, 'session_id': owner}
 
 
 def admit_producer(payload, home):
-    """Core owns legacy routing and durability; no gateway publication is needed to queue.
+    """Classify the exact profile read-only; gateway admission owns every write.
 
-    None means routed, not delivered. ``admit_producer_completion`` looks up this producer
-    inside its own write transaction and returns an existing row's receipt instead of
-    inserting, so a lost acknowledgment cannot create a second notice and no separate
-    read precedes it (each read is a full writable profile-store open, and a routed
-    completion with no live owner repeats this on every backoff retry). Its one
-    divergence, ValueError for an existing row with another payload (or invalid text),
-    falls back to that read, reproducing the read-first outcome exactly. A fresh
-    admission is still read back before it counts.
+    CP-only inline completion admission requires existing runtime ownership;
+    never auto-adopt, register a viewer, mint an epoch or append a fake receipt.
+    Missing is terminal only after a successful read of this profile's store.
     """
     try:
-        from hermes_state_producer_admission import (
-            admit_producer_completion, read_producer_admission, payload_digest)
+        identity = json.loads(payload['identity'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Blocked('invalid_payload', 'invalid producer identity') from exc
+    if (not isinstance(identity, list) or len(identity) != 3 or identity[0] != 'user-terminal'
+            or not isinstance(identity[1], str) or not identity[1] or identity[2] != 'final'
+            or not isinstance(payload.get('text'), str) or not payload['text'].strip()
+            or '\x00' in payload['text']):
+        raise Blocked('invalid_payload', 'invalid terminal completion identity or text')
+    try:
+        ensure = globals().get("_ensure_core")
+        if ensure is not None:
+            ensure()
+        from persistence_assembly import open_persistence_reader
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
-    args = {'producer': payload['identity'], 'profile_home': Path(home)}
-    try:
-        result = admit_producer_completion(**args, stored_session_id=payload['session_id'], text=payload['text'])
-    except ValueError:
-        result = read_producer_admission(**args)
-        if result['outcome'] == 'absent':
-            raise
-    else:
-        if result['outcome'] == 'admitted':
-            result = read_producer_admission(**args)
-    outcome = result['outcome']
-    if outcome == 'admitted':
-        if result.get('payload_digest') != payload_digest(payload['text']):
+    with open_persistence_reader(Path(home)) as db:
+        sid = payload['session_id']
+        if db.sessions.get(sid) is None:
+            return {'status': 'missing', 'session_id': sid}
+        root = db.lineage.conversation_root(sid)
+        row = _admitted_row(db, root, payload['identity'])
+        if row is not None:
+            if row.payload.get('text') != payload['text']:
+                raise Blocked('admission_payload_mismatch')
+            return {'status': 'admitted', 'admission_id': row.admission_id, 'session_id': root}
+        if _recorded_route(db, sid) or _has_local_receipt(db, root):
+            return None
+        try:
+            caps = db.completions.capabilities()
+        except Exception as exc:
+            from persistence import CapabilityUnsupported
+            if not isinstance(exc, CapabilityUnsupported):
+                raise
+            raise Blocked('producer_ingress_unavailable',
+                          'this backend has no inline completion authority') from exc
+        if not caps.producer_completions_v1:
+            raise Blocked('producer_ingress_unavailable', 'server has no producer completion capability')
+        scope = db.scope
+    # An explicit registered inline runtime, not this producer, owns consumption.
+    # The repository performs atomic ownership/digest admission and durable wake.
+    # Do not register a viewer, adopt history, acquire an epoch or execute here.
+    from persistence_assembly import open_persistence
+    with open_persistence(scope) as writer:
+        if writer.scope != scope or Path(writer.scope.profile_dir).resolve() != Path(home).resolve():
+            raise Blocked('foreign_profile')
+        receipt = writer.completions.admit(session_id=sid, producer_id=payload['identity'], payload=payload)
+        observed = writer.completions.get(producer_id=payload['identity'])
+        if observed is None or observed.receipt != receipt:
+            raise Unavailable('admission_not_committed')
+        import hashlib
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
+            ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
+        if (receipt.session_id != sid or receipt.conversation_id != root
+                or receipt.producer_id != payload['identity'] or receipt.profile_name != scope.name
+                or receipt.payload_digest != digest):
             raise Blocked('admission_payload_mismatch')
-        return {'status': 'admitted', 'session_id': result['owner'],
-                'producer': payload['identity'], 'ingress': 'producer_completion'}
-    if outcome == 'routed':
-        return None
-    if outcome == 'missing':
-        return {'status': 'missing', 'session_id': payload['session_id'], 'reason': result.get('reason')}
-    if outcome == 'retry':
-        raise Unavailable('producer_' + result.get('reason', 'retry'))
-    raise Unavailable('producer_admission_not_committed')
+        return {'status': 'admitted', 'admission_id': receipt.receipt_id, 'session_id': sid}
 
 
 def deliver(job, status, owner, home, clean_output):

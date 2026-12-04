@@ -12,7 +12,7 @@ import pytest
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
-from test_closed_asks import board, ut  # noqa: F401 -- fixture
+from idle_fixture import board, ut  # noqa: F401 -- fixture
 from test_idle_sweep import clear_sweep_cache, settled_card  # noqa: F401 -- autouse fixture
 
 
@@ -30,7 +30,7 @@ def _two_memoized_jobs(board):
 
 
 def test_busy_board_skips_quietly_once_per_pass_and_retries(board, caplog):
-    from hermes_cli.kanban_generation import BoardLifecycleBusy
+    from persistence import StoreContention as BoardLifecycleBusy
     job, second = _two_memoized_jobs(board)
     with caplog.at_level(logging.DEBUG, logger='user_terminal'), \
             patch.object(ut, '_sweep_db_stamp', side_effect=BoardLifecycleBusy()) as observe:
@@ -68,7 +68,7 @@ def test_other_board_errors_still_log_error(board, caplog):
 
 
 def test_reconcile_busy_is_quiet(board, caplog):
-    from hermes_cli.kanban_generation import BoardLifecycleBusy
+    from persistence import StoreContention as BoardLifecycleBusy
     _, job, _ = board
     with caplog.at_level(logging.DEBUG, logger='user_terminal'), \
             patch.object(ut, 'watch_once', side_effect=BoardLifecycleBusy()):
@@ -81,11 +81,10 @@ def test_reconcile_busy_is_quiet(board, caplog):
 
 
 def test_is_board_busy_without_core_helper(monkeypatch):
-    import hermes_cli.kanban_generation as generation
-    monkeypatch.delattr(generation, 'is_busy')
+    from persistence import DeletedWalGeneration
     locked = sqlite3.OperationalError('database table is locked')
     locked.sqlite_errorcode = sqlite3.SQLITE_LOCKED
     assert ut._is_board_busy(locked)
-    assert ut._is_board_busy(generation.DeletedWalGenerationError('retry'))
+    assert ut._is_board_busy(DeletedWalGeneration('retry'))
     assert not ut._is_board_busy(sqlite3.OperationalError('disk I/O error'))
     assert not ut._is_board_busy(ValueError('x'))

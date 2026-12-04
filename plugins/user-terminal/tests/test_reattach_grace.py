@@ -28,6 +28,8 @@ import types
 from pathlib import Path
 
 import pytest
+from cp_fixture import cp_home, cp_service
+from test_cp_card_lifecycle import live as cp_live, ut as cp_ut
 
 _spec = importlib.util.spec_from_file_location("user_terminal_reattach",
                                                Path(__file__).resolve().parents[1] / "__init__.py")
@@ -42,7 +44,12 @@ CFG: dict = {}
 
 
 @pytest.fixture(autouse=True)
-def _isolated(tmp_path, monkeypatch):
+def _isolated(tmp_path, monkeypatch, request):
+    if request.node.get_closest_marker('requires_core') is not None:
+        # The migrated acceptance case uses genuine CP authority, not this old
+        # file-only compatibility fixture or its injected module graph.
+        yield
+        return
     for k in list(os.environ):
         if k.startswith("HERMES_KANBAN") or k in ("HERMES_USER_TERMINAL_MAX_WAIT_MINUTES",
                                                   "HERMES_USER_TERMINAL_REATTACH_GRACE_MINUTES",
@@ -62,6 +69,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
     monkeypatch.setitem(sys.modules, "hermes_cli.config", cfg)
     monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", None)
+    yield
 
 
 # ---------------------------------------------------------------- board fixture (real core DDL)
@@ -323,25 +331,34 @@ def test_run_ending_before_attachment_lock_is_not_attached(tmp_path, monkeypatch
 
 # ---------------------------------------------------------------- attaching
 
-def test_resumed_run_attaches_and_keeps_job_past_grace(tmp_path, monkeypatch):
-    db = _board(tmp_path)
-    job = _owned_job(tmp_path, monkeypatch, db)
-    meta_before = (job / "meta.json").read_bytes()
-    owner_before = (job / "owner.json").read_bytes()
-    _block(db)
-    _unblock(db, ago=120)
-    _claim(db, 8, ago=100)
-    res = _resume(monkeypatch, job, db, "t_card", 8)
-    assert res["status"] == "pending" and res["attachment"]["attached"] is True and res["attachment"]["run_id"] == 8
-    att = json.loads((job / "attachment.json").read_text())
-    cursor = sqlite3.connect(db).execute("SELECT MAX(id) FROM task_events").fetchone()[0]
-    assert att["run_id"] == 8 and att["event_cursor"] == cursor and att["task_id"] == "t_card"
-    assert (job / "meta.json").read_bytes() == meta_before and (job / "owner.json").read_bytes() == owner_before
-    _age_events(db, GRACE_S * 3)
-    assert ut.watch_once(job, {}) is None  # acknowledged: no grace runs any more
-    (job / "status.json").write_text(json.dumps({"status": "ran", "exit_code": 0}))
-    out = _resume(monkeypatch, job, db, "t_card", 8)
-    assert out["status"] == "ran" and out["exit_code"] == 0  # the result reaches the resumed run
+@pytest.mark.requires_core
+def test_resumed_run_attaches_and_keeps_job_past_grace(cp_live, monkeypatch):
+    # Preserve the positive legacy acceptance through real authenticated CP,
+    # including the mandatory initial lease attachment before a prompt may open.
+    # This is intentionally NOT weakened to expect the new immutable refusal.
+    import uuid
+    home, service, job, sid, card, run, token = cp_live
+    assert cp_ut.attach_job(job, sid)['attached']
+    meta_before = (job / 'meta.json').read_bytes()
+    owner_before = (job / 'owner.json').read_bytes()
+    later, later_token = str(uuid.uuid4()), str(uuid.uuid4())
+    service.sql(f"""update card_runs set status='failed',outcome='continued',ended_at=now() where id='{run}';
+        insert into card_runs(id,card_id,worker_id,lease_token,status,session_id,lease_expires_at,max_runtime_at,started_at)
+        values ('{later}','{card}','test-worker','{later_token}','running','{sid}',now()+interval '1 hour',now()+interval '1 hour',now());
+        update cards set current_run_id='{later}',lease_token='{later_token}' where id='{card}';""")
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_RUN_ID', later)
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_LEASE_TOKEN', later_token)
+    res = json.loads(cp_ut.handle({'job_id': job.name, 'wait_s': 1}, session_id=sid))
+    assert res['status'] == 'pending' and res['attachment']['attached'] is True and res['attachment']['run_id'] == later, res
+    att = cp_ut.read_attachment(job)
+    assert att['run_id'] == later and att['task_id'] == card
+    assert (job / 'meta.json').read_bytes() == meta_before and (job / 'owner.json').read_bytes() == owner_before
+    meta, owner = cp_ut._job_meta_owner(job)
+    assert cp_ut._board_check(owner, meta['created'], att, now=time.time()+GRACE_S*3) is None
+    st = {'status': 'ran', 'exit_code': 0}
+    assert cp_ut._take_final(job, st)
+    out = json.loads(cp_ut.handle({'job_id': job.name, 'wait_s': 1}, session_id=sid))
+    assert out['status'] == 'ran' and out['exit_code'] == 0
 
 
 def test_attachment_is_recorded_before_the_sweep_and_check(tmp_path, monkeypatch):

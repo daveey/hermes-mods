@@ -8,9 +8,17 @@ from board_sqlite import connect, transaction
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
-from test_closed_asks import board, ut
+from idle_fixture import board, ut
 from pathlib import Path
-from test_completed_jobs import bind, end
+from test_completed_jobs import end
+
+
+def bind(path, job):
+    """Historical local locator is observation only, never enrollment authority."""
+    from persistence import CapabilityUnsupported
+    with pytest.raises(CapabilityUnsupported, match="explicit_terminal_enrollment_required"):
+        ut._terminal_reconcile_module().reconcile(
+            job, job.parent.parent, ut.read_status(job), ut._completion_module().save)
 
 
 @pytest.fixture(autouse=True)
@@ -95,8 +103,9 @@ def test_late_block_in_wal_is_reconciled_next_sweep(board):
         bind(path, job)
         assert path.stat().st_mtime_ns == before.st_mtime_ns
         ut.sweep_jobs()
-        assert writer.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
-        assert writer.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 1
+        assert writer.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
+        assert job not in ut._SWEEP_FINAL
+        assert writer.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 0
     finally:
         writer.close()
 
@@ -122,7 +131,8 @@ def test_data_version_detects_commit_when_file_signature_is_unchanged(board, mon
         writer.commit()
         bind(path, job)
         ut.sweep_jobs()
-        assert writer.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
+        assert writer.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
+        assert job not in ut._SWEEP_FINAL
     finally:
         writer.close()
 
@@ -144,7 +154,9 @@ def test_mutation_during_inspection_keeps_preinspection_key(board, monkeypatch):
     ut.sweep_jobs()
     assert calls == [False, True]
     with transaction(path) as con:
-        assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
+        assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
+        assert con.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 0
+    assert job not in ut._SWEEP_FINAL
 
 
 @pytest.mark.parametrize('failure', ['inspect', 'stat', 'database', 'malformed'])
@@ -213,6 +225,8 @@ def test_nonfinal_transition_checks_clock_even_when_old_owner_db_unavailable(boa
     (job / 'final.lock').rmdir()
     (job / 'status.json').write_text('{"status":"waiting_for_user"}')
     monkeypatch.setattr(ut, '_sweep_db_stamp', lambda *a: (_ for _ in ()).throw(OSError('old DB unavailable')))
+    meta = json.loads((job / 'meta.json').read_text())
+    monkeypatch.setattr(ut.time, 'time', lambda: meta['created'] + ut.LAUNCH_GRACE_S + 1)
     with patch.object(ut, '_runner_gone', return_value=False), patch.object(ut, 'watch_once', wraps=ut.watch_once) as watch:
         ut.sweep_jobs()
     assert watch.call_count == 1
@@ -239,7 +253,9 @@ def test_owner_db_replacement_invalidates_observer(board):
     ut.sweep_jobs()
     assert ut._SWEEP_DBS[str(path)][2] != old_generation
     with transaction(path) as con:
-        assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
+        assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
+        assert con.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 0
+    assert job not in ut._SWEEP_FINAL
 
 
 def test_missing_owner_db_does_not_cache_failed_check(board):

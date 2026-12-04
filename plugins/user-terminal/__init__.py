@@ -159,8 +159,11 @@ SCHEMA = {
         "needed, withdraw it immediately: action=withdraw with job_id and reason. A Kanban card's request "
         "survives the card being unblocked or moving to a new run for user_terminal.reattach_grace_minutes "
         "(default 10): the resumed run re-attaches by calling again with the job_id (put it in the block "
-        "reason); otherwise it is withdrawn. For a card blocked on this job, say: Authenticate in the window; "
-        "the card resumes by itself when the command finishes. Unblock = resume without the result; "
+        "reason); otherwise it is withdrawn. Card result publication requires explicit typed CP enrollment; "
+        "a job ID in prose is not authority. SQLite/in-memory completion mutation is unsupported. "
+        "CP new-command opening/execution is currently unavailable; do not promise a window or automatic "
+        "ask creation/enrollment. For an already running job with confirmed typed enrollment only, say: "
+        "Authenticate in the window; the card resumes by itself when the command finishes. Unblock = resume without the result; "
         "archive = abandon. A declined command leaves the card blocked. The user can type into the window if the "
         "command prompts. If it is still pending after `wait_s`, call again with only `job_id` to keep waiting. "
         "If the user can't find the window (it opened earlier and is now behind other windows), call "
@@ -177,14 +180,30 @@ SCHEMA = {
             "cwd": {"type": "string", "description": "Working directory (default: user's home)."},
             "wait_s": {"type": "integer", "description": f"Seconds to wait for the user + command (default {DEFAULT_WAIT}, max {MAX_WAIT})."},
             "job_id": {"type": "string", "description": "Resume waiting on an earlier pending job instead of starting a new one."},
-            "action": {"type": "string", "enum": ["run", "withdraw", "focus", "enter"], "description": "withdraw (with job_id and reason): take back a request that is no longer needed; the window says so and any running command is stopped. focus (with job_id): bring a pending/running job's window to the front of the user's screen; it changes nothing else. enter (with job_id): press Return once in a running job's window whose last output line asks for Enter/Return, after the user confirmed that step in chat; it types no text and is refused at any other prompt."},
+            "enrollment": {"type": "object", "description": "Only with action=enroll: exact CP job/hold/run binding; never infer these from prose.",
+                "required": ["card_id", "job_id", "hold_id", "originating_run_id", "expected_card_version", "expected_current_run_id"],
+                "additionalProperties": False,
+                "properties": {"card_id": {"type": "string"}, "job_id": {"type": "string"},
+                    "hold_id": {"type": "string"}, "originating_run_id": {"type": "string"},
+                    "expected_card_version": {"type": "integer"},
+                    "expected_current_run_id": {"type": ["string", "null"]}}},
+            "action": {"type": "string", "enum": ["run", "withdraw", "focus", "enter", "enroll"], "description": "enroll binds a pending card-owned job to an existing CP hold using all exact enrollment fields, without opening/running a window. withdraw (with job_id and reason): take back a request that is no longer needed; the window says so and any running command is stopped. focus (with job_id): bring a pending/running job's window to the front of the user's screen; it changes nothing else. enter (with job_id): press Return once in a running job's window whose last output line asks for Enter/Return, after the user confirmed that step in chat; it types no text and is refused at any other prompt."},
         },
     },
 }
 
 
+CP_REFUSAL_RUNNER = "#!/bin/bash\nprintf '%s\\n' 'CP terminal execution unavailable: live supervision handshake required.' >&2\nexit 78\n"
+
 RUNNER = r"""#!/bin/bash
 JOB="$1"
+# CP observations/attachments do not authorize unsupervised shell execution.
+# Until the runner has an authenticated live supervision handshake, even a
+# stale/directly invoked opener must refuse before advertising a window.
+if [ -e "$JOB/cp-execution-unavailable" ]; then
+  printf '%s\n' 'CP terminal execution unavailable: live supervision handshake required.' >&2
+  exit 78
+fi
 # identity before signals; LC_ALL=C TZ=UTC so it matches Python's _proc_start() whatever the window's locale/zone
 printf '%s %s\n' "$$" "$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$ 2>/dev/null | tr -s ' ')" >> "$JOB/runners"
 printf '%s\n' "$$" >> "$JOB/opened"   # evidence for the opener: a window exists (stops its fallback)
@@ -744,6 +763,12 @@ def _open_via_launchd(job: Path, python: Path, caller: dict) -> str:
 
 
 def open_window(job: Path) -> str:
+    _, owner = _job_meta_owner(job)
+    refusal = _card_lifecycle_refusal(owner)
+    if refusal:
+        raise RuntimeError(refusal)
+    if owner.get("board_backend") == "cp":
+        raise RuntimeError("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
     python = _signed_opener_python()
     if python is None:
         return _open_window_direct(job)
@@ -778,6 +803,12 @@ def _open_window_direct(job: Path) -> str:
     """Open one window running this job. An opener that raises after its window started (osascript timed out
     centring it, say) counts as opened: the next app is never tried, so the job never gets a second window.
     osascript errors get a bounded OPEN_GRACE_S watch for a late window; other errors are checked once."""
+    _, owner = _job_meta_owner(job)
+    refusal = _card_lifecycle_refusal(owner)
+    if refusal:
+        raise RuntimeError(refusal)
+    if owner.get("board_backend") == "cp":
+        raise RuntimeError("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
     run_cmd = f"/bin/bash {shlex.quote(str(job / 'runner.sh'))} {shlex.quote(str(job))}"
     shell_cmd = _unset_prefix() + run_cmd + "; exit"  # typed into an interactive shell (Terminal.app, cmux)
     errors, diagnosis, timed_out = [], None, False
@@ -979,13 +1010,33 @@ def _current_board() -> str:
 
 
 def job_owner(session_id: str | None = None) -> dict:
-    """Who asked: {kind: card, board, task_id, run_id} (HERMES_KANBAN_TASK, else HERMES_KANBAN_WORKER_TASK), else
-    {kind: session, session_id}. Read from os.environ before launch_env() strips the worker identity."""
-    task = (os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_KANBAN_WORKER_TASK") or "").strip()
+    """Capture exact worker identity before launch_env strips it.
+
+    CP-only workers are cards too. Conflicting aliases are not precedence hints:
+    refuse rather than selecting a different authority or downgrading to session.
+    """
+    tasks = {os.environ.get(key, "").strip() for key in (
+        "HERMES_CONTROL_PLANE_CARD_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK")}
+    tasks.discard("")
+    if len(tasks) > 1:
+        raise PermissionError("conflicting card identity aliases")
+    task = next(iter(tasks), "")
     if task:
-        run = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+        runs = {os.environ.get(key, "").strip() for key in (
+            "HERMES_CONTROL_PLANE_RUN_ID", "HERMES_KANBAN_RUN_ID")}
+        runs.discard("")
+        if len(runs) > 1:
+            raise PermissionError("conflicting run identity aliases")
+        run = next(iter(runs), "")
+        if run and not run.isdigit():
+            try:
+                uuid.UUID(run)
+            except ValueError:
+                run = ""
+        sid = str(session_id or _session_env("HERMES_SESSION_ID") or "")
         return {"kind": "card", "board": _current_board(), "task_id": task,
-                "run_id": int(run) if run.isdigit() else None}
+                "run_id": int(run) if run.isdigit() else (run or None),
+                **({"session_id": sid} if sid and run and not run.isdigit() else {})}
     return {"kind": "session", "session_id": str(session_id or _session_env("HERMES_SESSION_ID") or "")}
 
 
@@ -996,12 +1047,61 @@ def _legacy_owner(owner: dict, board_db: str | None) -> dict:
     return dict(owner)
 
 
+CP_CARD_LIFECYCLE_UNAVAILABLE = (
+    "CP card lifecycle unavailable: requires deployed exact-scope coherent "
+    "card snapshots and authenticated current-run attachment with bound scope. "
+    "Terminal completion enrollment is supported separately; it does not authorize "
+    "opening or re-attaching a card-owned prompt."
+)
+
+
+def _card_lifecycle_refusal(owner: dict) -> str | None:
+    """No SQLite fallback or healthy-empty lifecycle for a CP-owned card.
+
+    This is an explicit capability refusal, not an invented core adapter. Existing
+    terminal results may still reconcile through their saved exact enrollment.
+    """
+    if owner.get("kind") != "card":
+        return None
+    if owner.get("board_backend") == "cp":
+        try:
+            _card_lifecycle_module().capture(owner, _home().resolve())
+        except Exception as exc:
+            log.warning("user_terminal: CP card lifecycle unavailable (%s)", type(exc).__name__)
+            return CP_CARD_LIFECYCLE_UNAVAILABLE
+        return None
+    try:
+        from persistence_assembly import profile_scope, store_location
+    except ImportError:
+        return None  # file-only/no-core behavior, with no remote authority
+    if store_location(profile_scope(home=_home().resolve())) is None:
+        return CP_CARD_LIFECYCLE_UNAVAILABLE
+    return None
+
+
 def create_job(command: str, reason: str, cwd: str, origin: dict | None = None,
                confirm: bool | None = None, owner: dict | None = None) -> Path:
     if owner is None:
         owner = job_owner()
-    board_db = board_db_path(str(owner.get("board") or "default")) if owner.get("kind") == "card" else None
-    cursor = board_event_cursor(board_db) if board_db else None  # before the job exists: later events are newer
+    board_db = None
+    if owner.get("kind") == "card":
+        try:
+            from persistence_assembly import profile_scope, store_location
+        except ImportError:
+            # Pure job-file usage without core retains local read-only policy;
+            # no typed completion mutation is possible in that environment.
+            local_file = True
+        else:
+            local_file = store_location(profile_scope(home=_home().resolve())) is not None
+        # A CP profile has no local board authority. Never consult a leftover
+        # SQLite board for withdrawal/reattachment of its UUID-owned job.
+        if local_file:
+            board_db = board_db_path(str(owner.get("board") or "default"))
+        else:
+            owner = {**owner, "board_backend": "cp"}
+            if owner.get("session_id"):
+                owner = _card_lifecycle_module().prepare(owner, _home().resolve())
+    cursor = board_event_cursor(board_db) if board_db else owner.get("event_cursor")  # before job publication
     job = jobs_dir() / (time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
     job.mkdir(mode=0o700, parents=True)
 
@@ -1026,7 +1126,13 @@ def create_job(command: str, reason: str, cwd: str, origin: dict | None = None,
         confirm = mode == "all" or (mode == "remote" and bool(full))
     if confirm:
         write("confirm", "1\n")
-    write("runner.sh", RUNNER)
+    if owner.get("board_backend") == "cp":
+        write("cp-execution-unavailable", "live supervision handshake required\n")
+        # Do not emit an executable command runner for an unsupported authority
+        # path. Removing a marker cannot turn this stub into execution authority.
+        write("runner.sh", CP_REFUSAL_RUNNER)
+    else:
+        write("runner.sh", RUNNER)
     write("watchdog.sh", _watchdog_script())
     write("status.json", json.dumps({"status": "waiting_for_user"}))
     write("meta.json", json.dumps({"command": command, "reason": reason, "cwd": cwd,
@@ -1306,7 +1412,13 @@ def is_legacy_job(job: Path) -> bool:
     """The job's runner.sh predates the final gate/withdraw trap (it ignores the withdraw marker, start.lock and
     SIGUSR1, and records no identities)."""
     try:
-        return "final.lock" not in (job / "runner.sh").read_text(errors="replace")
+        runner = (job / "runner.sh").read_text(errors="replace")
+        # This exact refusal-only script cannot own a command or ignore a host
+        # withdrawal. Do not mistake it for an old executing runner merely
+        # because it has no final-gate implementation. Markers are irrelevant.
+        if runner == CP_REFUSAL_RUNNER:
+            return False
+        return "final.lock" not in runner
     except OSError:
         return False
 
@@ -1479,7 +1591,16 @@ def _ro_connect(path: Any, timeout: float = 2, *, check_same_thread: bool = True
         try:
             from hermes_cli.kanban_generation import open_ro
         except ImportError:
-            pass
+            # Current core's public tracked reader is thread-affine. The
+            # shared cache therefore owns it on a dedicated thread, including
+            # cursor fetch/close and synchronous cross-thread retirement.
+            try:
+                from hermes_cli.plugin_session import connect_tracked_readonly  # noqa: F401
+            except ImportError:
+                pass  # no-core compatibility: shared query-only opener below
+            else:
+                observer = _load_helper_vars(str(Path(__file__).with_name('tracked_observer.py')))['TrackedObserver']
+                return observer(path, timeout)
         else:
             return open_ro(Path(path), check_same_thread=check_same_thread)
     return _sqlite_ro_connect(path, timeout=timeout, check_same_thread=check_same_thread)
@@ -1528,6 +1649,18 @@ def _board_check(owner: dict, created: float, attachment: dict | None = None,
     grace, measured from the EARLIEST such board event, so polls can never extend it; past it -> withdrawn."""
     import sqlite3
 
+    if owner.get("board_backend") == "cp":
+        lifecycle = _card_lifecycle_module()
+        try:
+            snapshot = lifecycle.capture(owner, _home().resolve())
+        except Exception as exc:
+            raise RuntimeError(CP_CARD_LIFECYCLE_UNAVAILABLE) from exc
+        return lifecycle.reason(snapshot, owner, created,
+            attachment, _valid_minutes(grace_minutes) or reattach_grace_minutes(),
+            time.time() if now is None else now)
+    refusal = _card_lifecycle_refusal(owner)
+    if refusal:
+        raise RuntimeError(refusal)
     task, db = owner.get("task_id") or owner.get("task"), owner.get("db")
     if not task or not db:
         return None
@@ -1630,10 +1763,20 @@ def read_attachment(job: Path, owner: dict | None = None) -> dict | None:
         att = json.loads((job / "attachment.json").read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(att, dict) or _as_int(att.get("run_id")) is None:
+    if not isinstance(att, dict):
         return None
     if owner is None:
         _, owner = _job_meta_owner(job)
+    if owner.get("board_backend") == "cp":
+        exact = {"store_id": owner.get("store_id"), "session_id": owner.get("session_id"),
+                 "profile_name": owner.get("profile_name"), "card_id": owner.get("task_id"),
+                 "job_id": job.name}
+        if (any(not v or att.get(k) != v for k, v in exact.items())
+                or not isinstance(att.get("run_id"), str) or type(att.get("event_cursor")) is not int):
+            raise PermissionError("foreign or malformed CP terminal attachment")
+        return att
+    if _as_int(att.get("run_id")) is None:
+        return None
     task = owner.get("task_id") or owner.get("task")
     if not task or att.get("task_id") != task or not _same_db(att.get("board_db"), owner.get("db")):
         log.warning("user_terminal: ignoring attachment of %s: it names another card or board", job.name)
@@ -1702,6 +1845,29 @@ def attach_job(job: Path, session_id: str | None = None) -> dict:
     meta, owner = _job_meta_owner(job)
     if owner.get("kind") != "card":
         return {}
+    refusal = _card_lifecycle_refusal(owner)
+    if refusal:
+        return {"attached": False, "why": refusal}
+    if owner.get("board_backend") == "cp":
+        if not _attach_lock(job):
+            return {"attached": False, "why": "another attach is in progress"}
+        try:
+            intent_path = job / 'attachment-observation.json'
+            pending_intent = json.loads(intent_path.read_text()) if intent_path.exists() else None
+            rec = _card_lifecycle_module().attach(owner, _home().resolve(), job.name,
+                job_owner(session_id), created=float(meta["created"]),
+                previous=read_attachment(job, owner),
+                grace_minutes=_valid_minutes(meta.get("reattach_grace_minutes")) or reattach_grace_minutes(),
+                now=time.time(), pending_intent=pending_intent,
+                save_intent=lambda value: _completion_module().save(intent_path, value))
+            _completion_module().save(job / "attachment.json", rec)
+            return {"attached": True, "run_id": rec["run_id"], "event_cursor": rec["event_cursor"]}
+        except Exception as exc:
+            # Do not disclose credentials carried by an underlying HTTP error.
+            log.warning("user_terminal: CP attachment refused (%s)", type(exc).__name__)
+            return {"attached": False, "why": "CP authenticated attachment refused; original job binding retained"}
+        finally:
+            _attach_unlock(job)
     task, db = owner.get("task_id") or owner.get("task"), owner.get("db")
     caller = job_owner(session_id)
 
@@ -1794,7 +1960,7 @@ def _runner_gone(job: Path, st: dict, seen: dict, legacy: bool) -> bool:
     return True
 
 
-def _kanban_api():
+def _ensure_core():
     """Lazy core access for a bare-Python watchdog; never replace active modules.
 
     Detached launchers carry the parent's core root. Older jobs use the installed
@@ -1805,6 +1971,14 @@ def _kanban_api():
     import sys
 
     if "hermes_cli" not in sys.modules:
+        # An explicit opener/watchdog pin wins over a different installed core
+        # discoverable through .pth/site-packages. Never replace a loaded graph.
+        explicit = os.environ.get('HERMES_USER_TERMINAL_CORE_ROOT')
+        if explicit:
+            root = Path(explicit).resolve()
+            if not (root / 'hermes_cli' / '__init__.py').is_file():
+                raise ImportError('user-terminal watchdog selected core is unavailable')
+            sys.path.insert(0, str(root))
         spec = importlib.util.find_spec("hermes_cli")
         if spec is None:
             root = _home()
@@ -1824,271 +1998,100 @@ def _kanban_api():
         # Unlike hermes_bootstrap this does not relaunch or change the command.
         from pm.environments import activate_dependencies
         activate_dependencies(root)
-    from hermes_cli import kanban_db
-    try:
-        from hermes_cli.kanban_human_request_migration import classify_parked_request
-    except ImportError:
-        classify_parked_request = lambda *_a, **_k: None
-    return kanban_db, classify_parked_request
+    import hermes_cli  # Pin the graph; subsequent calls never replace it.
 
 
-def _ask_bound_to_job(con, task: str, meta: dict, owner: dict, ended: float) -> bool:
-    """The card's current ask was set while this job's window was live.
+def _kanban_api():
+    """Legacy local-board acquisition refuses; retained tests must port to CP.
 
-    The latest ``blocked`` event not written by this plugin is what set the current
-    ask (a block or another actor's metadata-only edit). It must fall between the
-    job's creation and its end, and come from the job's run when both are known.
-    An older job, or an ask set after the window closed, is unrelated: no write.
+    No private classifier import, schema restoration or production caller remains.
     """
+    _ensure_core()
+    from persistence import CapabilityUnsupported
+    raise CapabilityUnsupported('kanban.atomic_terminal_reconcile')
+
+
+def _card_lifecycle_module():
+    _ensure_core()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(__name__ + "._card_lifecycle",
+        Path(__file__).with_name("card_lifecycle.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _terminal_reconcile_module():
+    _ensure_core()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(__name__ + "._terminal_reconcile",
+        Path(__file__).with_name("terminal_reconcile.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def enroll_terminal_job(job: Path, enrollment: dict) -> dict:
+    """Explicit host attachment to an existing CP hold, never old-job inference.
+
+    Not window execution or hold creation. All six exact server CAS fields are
+    required; CP refuses live/newer runs or changed asks.
+    """
+    if not _attach_lock(job):
+        raise RuntimeError("another terminal attachment is in progress")
     try:
-        created = float(meta.get("created") or "")
-    except (TypeError, ValueError):
-        return False
-    for run_id, payload, at in con.execute(
-            "SELECT run_id, payload, created_at FROM task_events WHERE task_id=? AND kind='blocked' "
-            "ORDER BY id DESC", (task,)):
+        return _terminal_reconcile_module().enroll(job, _home().resolve(), enrollment,
+                                                  _completion_module().save)
+    finally:
+        _attach_unlock(job)
+
+
+def _reconcile_terminal(job: Path, st: dict) -> bool:
+    meta, owner = _job_meta_owner(job)
+    if owner.get("kind") != "card":
+        return True
+    if any(os.environ.get(key) for key in ("HERMES_KANBAN_TASK",
+            "HERMES_KANBAN_WORKER_TASK", "HERMES_CONTROL_PLANE_CARD_ID")):
+        return True
+    if (job / 'terminal-result-receipt.json').is_file():
         try:
-            data = json.loads(payload) if payload else {}
-        except ValueError:
-            data = {}
-        if isinstance(data, dict) and data.get("actor") == "user-terminal":
-            continue
-        # Event times are whole seconds; allow the truncation either side.
-        if not (int(created) - 1 <= int(at) <= ended + 1):
+            # Settled receipts validate the exact final/payload/scope read-only;
+            # no decision lock, network, or authority write is needed afterward.
+            _terminal_reconcile_module().reconcile(job, _home().resolve(), st,
+                                                  _completion_module().save)
+            return True
+        except Exception:
+            log.exception('user_terminal: settled terminal receipt validation failed for %s', job.name)
             return False
-        own = _as_int(owner.get("run_id"))
-        return run_id is None or own is None or int(run_id) == own
-    return False
-
-
-def _bound_block_id(con, task: str, meta: dict, owner: dict, ended: float) -> int | None:
-    """Id of the block event that set the card's current ask, when it was set during this job's window."""
-    if not _ask_bound_to_job(con, task, meta, owner, ended):
-        return None
-    for event_id, payload in con.execute(
-            "SELECT id, payload FROM task_events WHERE task_id=? AND kind='blocked' ORDER BY id DESC", (task,)):
-        try:
-            data = json.loads(payload) if payload else {}
-        except ValueError:
-            data = {}
-        if not (isinstance(data, dict) and data.get("actor") == "user-terminal"):
-            return int(event_id)
-    return None
+    if not _attach_lock(job):
+        return False
+    try:
+        att = read_attachment(job, owner)
+        if att and str(att.get("run_id")) != str(owner.get("run_id")):
+            return True
+        _terminal_reconcile_module().reconcile(job, _home().resolve(), st,
+                                              _completion_module().save)
+        return True
+    except Exception:
+        log.exception("user_terminal: typed terminal reconciliation failed for %s; will retry", job.name)
+        return False
+    finally:
+        _attach_unlock(job)
 
 
 def reconcile_closed_ask(job: Path, st: dict, busy_timeout: float = 2.0) -> bool:
-    """Amend only the action of a still-parked owner; errors never change job results.
-
-    Returns False only when an attempt raised (the watchdog retries those); True when the
-    ask is reconciled or the job/card is not eligible.
-
-    Core's classifier owns its own write transaction: it is never called inside one this
-    plugin opened, so the path composes with every core (older classifiers refuse nesting).
-    One plugin write_txn re-checks eligibility (blocked, no run, the same bound block event)
-    and writes the per-job audit comment; classify then runs in core's own transaction, and
-    a final check restores a newer ask if a block landed between the two (CLOSED-ASKS.md).
-    The attachment lock serializes against a resumed run's publication and other passes.
-    Core write_txn enforces descendant fences; no worker identity is removed here.
-    """
-    status = st.get("status")
-    if status not in ("failed", "abandoned") and not (
-            status == "withdrawn" and str(st.get("reason", "")).startswith("expired after ")):
-        return True
-    con = None
-    locked = False
-    try:
-        import sqlite3
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-
-        meta, owner = _job_meta_owner(job)
-        task, path = owner.get("task_id") or owner.get("task"), owner.get("db")
-        if owner.get("kind") != "card" or not task or not path:
-            return True
-        # Leave worker guards intact; the already-detached watchdog owns retries.
-        if os.environ.get("HERMES_KANBAN_TASK"):
-            return True
-        locked = _attach_lock(job)
-        if not locked:
-            return True
-        att = read_attachment(job, owner)
-        original_run = owner.get("run_id")
-        if att and (original_run is None or int(att["run_id"]) > int(original_run)):
-            return True
-        db, classify = _kanban_api()
-        db._assert_not_delegated_child_mutation(Path(path))
-        from hermes_cli.kanban_human_request import validate_human_request
-        # Never create or migrate a board merely to reconcile a job.
-        from hermes_cli.kanban_lockguard import connect
-        con = connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=busy_timeout)
-        con.row_factory = sqlite3.Row
-        # Use the genuine writer protocol without creating or migrating a board.
-        try:
-            from hermes_cli.kanban_usage_protocol import register
-        except ModuleNotFoundError as exc:
-            if exc.name != "hermes_cli.kanban_usage_protocol":
-                raise
-        else:
-            register(con, upgrade=False)
-        marker = f"[user-terminal:closed:{job.name}]"
-        # Final-file mtime also gives old jobs a stable end time across retries.
-        final = job / "final.lock" / "result.json"
-        ended = (final if final.exists() else job / "status.json").stat().st_mtime
-        local = datetime.fromtimestamp(ended, ZoneInfo("America/Los_Angeles"))
-        purpose = " ".join(str(meta.get("reason") or "").split())
-        if len(purpose) > 80:
-            purpose = purpose[:79].rstrip() + "…"
-        action = (f"window closed {local:%H:%M %Z}" + (f" (it was for: {purpose})" if purpose else "")
-                  + ". Unblock = agent reopens window; archive = drop request.")
-        cause = st.get("reason") or st.get("error") or status
-        reason = f"Terminal job {job.name} ended: {status}: {cause}; {local.isoformat()}"
-
-        def eligible():
-            """(request, bound block id) when this job's window still owns the card's ask, else None."""
-            row = con.execute("SELECT status, current_run_id, block_kind, human_request FROM tasks WHERE id=?",
-                              (task,)).fetchone()
-            if not row or row["status"] != "blocked" or row["current_run_id"] is not None:
-                return None
-            request = json.loads(row["human_request"]) if row["human_request"] else None
-            if not isinstance(request, dict) or not isinstance(request.get("action"), str):
-                return None
-            bound = _bound_block_id(con, task, meta, owner, ended)
-            if bound is None:
-                return None
-            # Core normalization must not change anything beyond the action (checked before any write).
-            if validate_human_request({**request, "action": action}, kind=row["block_kind"]) != {
-                    **request, "action": action}:
-                raise ValueError("classification would alter fields beyond human_request.action")
-            return request, bound
-
-        # 1. Plugin transaction (no core writer that opens its own): eligibility + the audit comment.
-        with db.write_txn(con):
-            found = eligible()
-            if found is None:
-                return True
-            request, bound = found
-            if request["action"] == action:
-                return True  # already amended by an earlier pass
-            if not con.execute("SELECT 1 FROM task_comments WHERE task_id=? AND instr(body, ?)>0",
-                               (task, marker)).fetchone():
-                db.add_comment(con, task, "user-terminal", f"{marker} {reason}. {action}")
-        # 2. Core's own transaction: classify re-checks blocked/no-run atomically with its write.
-        amended = {**request, "action": action}
-        if not classify(con, task, human_request=amended, actor="user-terminal", reason=reason):
-            return True  # the card left blocked meanwhile: nothing to amend
-        # 3. A block that landed between 1 and 2 set a newer ask, which 2 overwrote: put it back.
-        with db.write_txn(con):
-            mine = con.execute("SELECT max(id) FROM task_events WHERE task_id=? AND kind='blocked'",
-                               (task,)).fetchone()[0]
-            newer = [json.loads(p) if p else {} for (p,) in con.execute(
-                "SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' AND id>? AND id<? "
-                "ORDER BY id", (task, bound, mine))]
-            newer = [d for d in newer if isinstance(d, dict) and d.get("actor") != "user-terminal"]
-            stored = json.loads(con.execute("SELECT human_request FROM tasks WHERE id=?",
-                                            (task,)).fetchone()[0] or "null")
-        if newer:
-            restore = newer[-1].get("human_request")
-            log.error("user_terminal: a block landed while %s amended %s; restoring that newer ask",
-                      job.name, task)
-            if isinstance(restore, dict):
-                classify(con, task, human_request=restore, actor="user-terminal-restore",
-                         reason=f"Terminal job {job.name}: restore the ask set while amending")
-            return True
-        if stored != amended:
-            log.error("user_terminal: classification of %s altered fields beyond human_request.action", task)
-        return True
-    except Exception:
-        log.exception("user_terminal: blocked ask reconciliation failed for %s", job.name)
-        return False
-    finally:
-        try:
-            if con is not None:
-                con.close()
-            if locked:
-                _attach_unlock(job)
-        except Exception:
-            log.exception("user_terminal: reconciliation cleanup failed for %s", job.name)
+    if st.get("status") in {"failed", "abandoned"} or (
+            st.get("status") == "withdrawn" and str(st.get("reason", "")).startswith("expired after ")):
+        return _reconcile_terminal(job, st)
+    return True
 
 
-def reconcile_completed_card(job: Path, st: dict) -> None:
-    """Atomically comment/unblock only the still-blocked, explicitly named job.
-
-    The board transaction is the dedup record; a crash before/after it is safe to
-    retry. Keep the attachment lock and descendant fences of closed-ask handling.
-    """
-    if st.get("status") not in ("ran", "declined") or os.environ.get("HERMES_KANBAN_TASK"):
-        return
-    con = None
-    locked = False
-    try:
-        import sqlite3
-        from zoneinfo import ZoneInfo
-
-        _, owner = _job_meta_owner(job)
-        task, path = owner.get("task_id") or owner.get("task"), owner.get("db")
-        if owner.get("kind") != "card" or not task or not path:
-            return
-        locked = _attach_lock(job)
-        if not locked:
-            return
-        att = read_attachment(job, owner)
-        original = _as_int(owner.get("run_id"))
-        if att and (original is None or att["run_id"] > original):
-            return
-        db, _ = _kanban_api()
-        db._assert_not_delegated_child_mutation(Path(path))
-        from hermes_cli.kanban_lockguard import connect
-        con = connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=2)
-        con.row_factory = sqlite3.Row
-        # Use the genuine writer protocol without creating or migrating a board.
-        try:
-            from hermes_cli.kanban_usage_protocol import register
-        except ModuleNotFoundError as exc:
-            if exc.name != "hermes_cli.kanban_usage_protocol":
-                raise
-        else:
-            register(con, upgrade=False)
-        marker = f"[user-terminal:completed:{job.name}]"
-        pattern = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(job.name) + r"(?![A-Za-z0-9_-])")
-
-        def eligible(conn):
-            row = conn.execute("SELECT status, current_run_id, human_request FROM tasks WHERE id=?", (task,)).fetchone()
-            if not row or row["status"] != "blocked" or row["current_run_id"] is not None:
-                return "owner not blocked"
-            # unblock_task stages its reason comment before calling the precondition;
-            # that one pending row is not a previous delivery (and rolls back on refusal).
-            count = conn.execute("SELECT count(*) FROM task_comments WHERE task_id=? AND instr(body,?)>0", (task, marker)).fetchone()[0]
-            if count > (1 if st["status"] == "ran" else 0):
-                return "already reconciled"
-            # Only the current block reason counts, never historical mentions.
-            event = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' ORDER BY id DESC LIMIT 1", (task,)).fetchone()
-            payload = json.loads(event[0] or "{}") if event else {}
-            reason = payload.get("reason", "") if isinstance(payload, dict) else ""
-            if not pattern.search(str(row["human_request"] or "")) and not pattern.search(str(reason)):
-                return "block does not name job"
-            return None
-
-        final = job / "final.lock" / "result.json"
-        ended = (final if final.exists() else job / "status.json").stat().st_mtime
-        local = datetime.fromtimestamp(ended, ZoneInfo("America/Los_Angeles"))
-        comment = (f"{marker} Terminal job {job.name}: {st['status']}, exit_code={st.get('exit_code')}; "
-                   f"finished {local:%Y-%m-%d %H:%M:%S %Z}. "
-                   + ("Resuming automatically; re-attach with this job_id to read the result."
-                      if st["status"] == "ran" else "User declined; card remains blocked. Do not rerun unasked."))
-        if st["status"] == "ran":
-            db.unblock_task(con, task, precondition=eligible, comment=("user-terminal", comment),
-                            event_extra={"actor": "user-terminal", "job_id": job.name})
-        else:
-            with db.write_txn(con):
-                if eligible(con) is None:
-                    db.add_comment(con, task, "user-terminal", comment)
-    except Exception:
-        log.exception("user_terminal: completed-card reconciliation failed for %s; will retry on sweep", job.name)
-    finally:
-        if con is not None:
-            con.close()
-        if locked:
-            _attach_unlock(job)
+def reconcile_completed_card(job: Path, st: dict) -> bool:
+    if st.get("status") in {"ran", "declined"}:
+        return _reconcile_terminal(job, st)
+    return True
 
 
 _COMPLETION = None
@@ -2118,6 +2121,7 @@ def _completion_module():
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
                 # Publish only after execution. A new plugin generation gets its own module.
+                module.__dict__['_ensure_core'] = _ensure_core
                 _COMPLETION = module
     return _COMPLETION
 
@@ -2173,8 +2177,9 @@ def start_reconciler(ctx):
 def watch_once(job: Path, seen: dict) -> dict | None:
     result = _watch_once(job, seen)
     if result and result.get("status") in FINAL:
-        seen["reconciled"] = reconcile_closed_ask(job, result, seen.get("busy_timeout", 2.0))
-        reconcile_completed_card(job, result)
+        closed = reconcile_closed_ask(job, result, seen.get("busy_timeout", 2.0))
+        completed = reconcile_completed_card(job, result)
+        seen["reconciled"] = closed is not False and completed is not False
         reconcile_session(job, result)
     return result
 
@@ -2187,7 +2192,10 @@ def _retry_reconcile(job: Path, result: dict, seen: dict) -> None:
     deadline = time.time() + RECONCILE_RETRY_WINDOW_S
     while time.time() < deadline:
         time.sleep(RECONCILE_RETRY_INTERVAL_S)
-        if reconcile_closed_ask(job, result, seen.get("busy_timeout", 2.0)):
+        success = (reconcile_completed_card(job, result) if result.get("status") in {"ran", "declined"}
+                   else reconcile_closed_ask(job, result, seen.get("busy_timeout", 2.0)))
+        if success:
+            seen["reconciled"] = True
             log.info("user_terminal: blocked ask reconciliation for %s succeeded on retry", job.name)
             return
     log.error("user_terminal: blocked ask reconciliation for %s still failing after %g s; "
@@ -2251,6 +2259,10 @@ def _completed_card_needs_sweep(job: Path, st: dict) -> bool:
     if st.get("status") not in FINAL:
         return True
     _, owner = _job_meta_owner(job)
+    if owner.get('board_backend') == 'cp':
+        # A historical local path cannot certify absence of remote work. Only
+        # typed enrollment/receipt authority may settle this card's completion.
+        return True
     if owner.get("kind") != "card" or not owner.get("db"):
         return True
     con = _ro_connect(owner["db"])
@@ -2324,9 +2336,12 @@ def _sweep_evict(path: str) -> None:
     if not _SWEEP_DB_LOCK.acquire(blocking=False):
         try:
             from hermes_cli.kanban_generation import DeletedWalGenerationError as _Busy
-        except ImportError:  # pragma: no cover - only core with the registry calls this hook
-            import sqlite3
-            _Busy = sqlite3.OperationalError
+        except ImportError:
+            try:
+                from persistence import DeletedWalGeneration as _Busy
+            except ImportError:  # no-core caller retains retryable native error
+                import sqlite3
+                _Busy = sqlite3.OperationalError
         raise _Busy(f"user-terminal sweep observer of {path} is in use; retry")
     try:
         for key in [k for k in _SWEEP_DBS if os.path.realpath(k) == path]:
@@ -2372,17 +2387,12 @@ def _is_board_busy(exc) -> bool:
     reader waiting out a dead WAL generation): "retry next pass", not a broken board. Core re-raises
     these on purpose so callers can retry; logging them as ERROR files false self-heal defects."""
     try:
-        from hermes_cli.kanban_generation import DeletedWalGenerationError
+        from persistence import DeletedWalGeneration, StoreContention
     except ImportError:
-        DeletedWalGenerationError = None
-    if DeletedWalGenerationError is not None and isinstance(exc, DeletedWalGenerationError):
-        return True
-    try:
-        from hermes_cli.kanban_generation import is_busy
-    except ImportError:
-        is_busy = None
-    if is_busy is not None:
-        return bool(is_busy(exc))
+        pass  # no-core watchdog retains native SQLite busy detection
+    else:
+        if isinstance(exc, (DeletedWalGeneration, StoreContention)):
+            return True
     import sqlite3
     return (getattr(exc, 'sqlite_errorcode', 0) or 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
@@ -2468,7 +2478,9 @@ def _sweep_nondeliverable(owner: dict) -> bool:
     if kind == 'session':
         return False
     if kind == 'card':
-        return not ((owner.get('task_id') or owner.get('task')) and owner.get('db'))
+        # A CP card has no local board file. Absence of a SQLite path is not
+        # proof there is nothing to reconcile (old unbound jobs must refuse).
+        return not (owner.get('task_id') or owner.get('task'))
     return True
 
 
@@ -2575,6 +2587,11 @@ def sweep_jobs(skip: Path | None = None) -> None:
                     return any(files[_SWEEP_FILES.index(name)] is not None and _sweep_json_object(job / name) is None
                                for name in ('status.json', 'meta.json', 'owner.json', 'final.lock/result.json'))
 
+                if (job / 'terminal-enrollment.json').exists():
+                    # CP authority cannot be memoized by a local SQLite board's
+                    # stat or historical audit text. Pending attempts always retry.
+                    watch_once(job, {})
+                    continue
                 if _sweep_nondeliverable(owner):
                     # Structural no-action proof: for a final job, watch_once's reconcile
                     # pass reads only these job files and returns without any effect, so
@@ -2584,7 +2601,8 @@ def sweep_jobs(skip: Path | None = None) -> None:
                         continue
                     _sweep_remember(job, (files, None), '')
                     continue
-                db = str(owner.get('db') or '') if owner.get('kind') == 'card' else ''
+                db = (str(owner.get('db') or '')
+                      if owner.get('kind') == 'card' and owner.get('board_backend') != 'cp' else '')
                 stamp = (files, db_stamp(db))
                 # completion.deliver treats an existing receipt as terminal before any
                 # authority/route lookup. Pending/backoff/lock contention are NOT receipts.
@@ -2784,14 +2802,21 @@ def _card_note(job: Path) -> str:
         return ""
     if owner.get("kind") != "card":
         return ""
+    if owner.get('board_backend') == 'cp':
+        return (f"Card {owner.get('task_id')} completion requires explicit typed enrollment for job {job.name}. "
+                "A job ID in ask text is not authority and does not enable automatic resume. "
+                "After the matching originating run ends, an authorized host must enroll the exact "
+                "card/job/hold/originating-run tuple with fresh card-version and explicit current-run CAS. "
+                "Do not infer provenance, release a hold manually, or create a replacement job to bypass refusal. "
+                "CP command opening/execution remains unavailable until the supervised opener handoff is implemented. "
+                "For an already running job with confirmed typed enrollment only: Authenticate in the window; "
+                "the card resumes by itself when the command finishes. Unblock = resume without the result; archive = abandon.")
     grace = _valid_minutes(meta.get("reattach_grace_minutes")) or reattach_grace_minutes()
-    return (f"If card {owner.get('task_id') or owner.get('task')} blocks to wait for the user, put this job_id in "
-            f"the block reason. Tell the user: Authenticate in the window; the card resumes by itself when "
-            f"the command finishes. Unblock = resume without the result; archive = abandon. "
-            f"A declined command leaves the card blocked. Once the card resumes, that run must re-attach by calling "
-            f"run_in_user_terminal with this job_id within {grace:g} min (user_terminal.reattach_grace_minutes), "
-            f"or the request is withdrawn; a later unattached run ending as completed, blocked, scheduled or review_requested "
-            f"withdraws it at once. Infrastructure failures, continuation and unknown outcomes keep the same grace.")
+    return (f"Card {owner.get('task_id') or owner.get('task')} names a historical local board. "
+            "SQLite completion mutation is unsupported; putting a job ID in a block reason does not authorize "
+            "automatic resume or hold release. Read-only lifetime/grace observations remain available: "
+            f"a resumed run must re-attach within {grace:g} min or the request is withdrawn. "
+            "Do not retrospectively enroll this job by inferring CP provenance.")
 
 
 def wait_for(job: Path, wait_s: float, reconcile: bool = False) -> dict:
@@ -2872,6 +2897,12 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
         if refusal:
             return _err(refusal)
         attached: dict = {}
+        if args.get("action") == "enroll":
+            job_id = str(args.get("job_id") or "")
+            job = jobs_dir() / Path(job_id or "x").name
+            if not job_id or not job.is_dir() or not isinstance(args.get("enrollment"), dict):
+                return _err("enroll requires an existing pending job_id and all exact enrollment fences")
+            return json.dumps({"ok": True, "binding": enroll_terminal_job(job, args["enrollment"])})
         withdraw = str(args.get("action") or "").strip().lower() == "withdraw"
         if str(args.get("action") or "").strip().lower() == "focus":
             job_id = str(args.get("job_id") or "").strip()
@@ -2914,7 +2945,24 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
         cwd = os.path.expanduser(str(args.get("cwd") or "").strip() or "~")
         if not os.path.isdir(cwd):
             return _err(f"cwd does not exist: {cwd}")
-        job = create_job(command, str(args.get("reason") or ""), cwd, owner=job_owner(session_id))
+        owner = job_owner(session_id)
+        if owner.get("kind") == "card":
+            try:
+                from persistence_assembly import profile_scope, store_location
+            except ImportError:
+                pass
+            else:
+                if store_location(profile_scope(home=_home().resolve())) is None:
+                    try:
+                        owner = _card_lifecycle_module().prepare(owner, _home().resolve())
+                    except Exception:
+                        return _err(CP_CARD_LIFECYCLE_UNAVAILABLE)
+        refusal = _card_lifecycle_refusal(owner)
+        if refusal:
+            return _err(refusal)
+        if owner.get("board_backend") == "cp":
+            return _err("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
+        job = create_job(command, str(args.get("reason") or ""), cwd, owner=owner)
         spawn_watchdog(job)
         where, failed = _open_or_fail(job, "could not open a terminal window")
         if failed:
@@ -3214,14 +3262,12 @@ def caller_surfaces(session_id: str | None) -> list[str]:
            _session_env("HERMES_SESSION_SOURCE")]
     if session_id:
         try:
-            from hermes_state import SessionDB  # type: ignore
+            from persistence_assembly import open_persistence_reader
 
-            db = SessionDB(read_only=True)  # a read: writable opens run schema init + a system-wide fd scan
-            try:
-                row = db.get_session(session_id) or {}
-            finally:
-                db.close()
-            ids.append(str(row.get("source") or ""))
+            with open_persistence_reader(_home()) as store:
+                row = store.sessions.get(session_id)
+                if row is not None:
+                    ids.append(str(row.source or ""))
         except Exception:
             pass
     return sorted({str(i).strip().lower() for i in ids if str(i or "").strip()})
@@ -3330,13 +3376,10 @@ def _sender(session_id: str | None) -> dict:
     info: dict[str, Any] = {"session_id": session_id or "", "title": ""}
     if session_id:
         try:
-            from hermes_state import SessionDB  # type: ignore
+            from persistence_assembly import open_persistence_reader
 
-            db = SessionDB(read_only=True)
-            try:
-                info["title"] = db.get_session_title(session_id) or ""
-            finally:
-                db.close()
+            with open_persistence_reader(_home()) as store:
+                info["title"] = store.sessions.get_title(session_id) or ""
         except Exception:
             pass
     try:
@@ -3706,6 +3749,10 @@ def handle_remote(args: dict, session_id: str | None = None, **_kw: Any) -> str:
                                    "request_id": known.get("request_id"), "device": known.get("device"),
                                    "reason": known.get("withdraw_reason") or "",
                                    "note": "Withdrawn before any Mac claimed it; nothing ran."})
+        if not job_id:
+            refusal = _card_lifecycle_refusal(job_owner(session_id))
+            if refusal:
+                return _err(refusal)
         device, err = pick_courier(base)
         if err and not job_id:
             return _err(err)

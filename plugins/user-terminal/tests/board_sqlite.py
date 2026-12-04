@@ -8,14 +8,14 @@ import sqlite3
 
 
 def connect(path):
-    from hermes_cli.kanban_usage_protocol import register
+    from hermes_cli.kanban_db_connect import connect as core_connect
 
-    con = sqlite3.connect(path)
-    try:
-        register(con)
-    except BaseException:
-        con.close()
-        raise
+    # Real current-core opener owns initialization and legacy trigger UDFs.
+    # Retain tuple rows and sqlite3's implicit transaction behavior for the raw
+    # corruption/observer fixtures, not a copied registration protocol.
+    con = core_connect(path)
+    con.row_factory = None
+    con.isolation_level = ''
     return con
 
 
