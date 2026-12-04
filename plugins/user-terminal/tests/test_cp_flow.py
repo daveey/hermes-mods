@@ -57,6 +57,18 @@ def test_real_cp_enrolled_runner_once_and_receipt(live, monkeypatch, tmp_path):
     try:
         assert ready.wait(10)
         assert supervision.check_supervision(job)
+        import sys
+        code = ('import sys,importlib.util; from pathlib import Path; '
+            'sys.path.insert(0,sys.argv[1]); '
+            's=importlib.util.spec_from_file_location("ut_opener_probe",sys.argv[2]); '
+            'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
+            'm._cp_open_guard(Path(sys.argv[3]))')
+        opener_env = supervision.runner_environment()
+        opener_env['HERMES_HOME'] = str(home)
+        probe = subprocess.run([sys.executable,'-c',code,str(flow.core_root()),ut.__file__,str(job)],
+            env=opener_env,capture_output=True,text=True,timeout=10)
+        assert probe.returncode == 0, probe.stderr
+        assert not any(k in opener_env for k in supervision.OBSERVATION_KEYS)
         env = supervision.runner_environment()
         env['SHELL'] = '/bin/bash'
         first = subprocess.run(['/bin/bash',str(job/'runner.sh'),str(job)],env=env,
