@@ -222,7 +222,7 @@ _HOLD_REASON_ALIASES = {
 }
 _HOLD_GOVERNORS = frozenset({
     'llm_pool', 'llm_paced', 'refusal_fallback', 'refusal_exhausted',
-    'provider_walls', 'review_provider_wall', 'lane_paused',
+    'provider_walls', 'review_provider_wall',
     'spend_budget', 'no_progress', 'capsule', 'start_gate',
     'update_fence', 'disk_floor', 'worker_resources',
     'gateway_drain', 'core_update_drain',
@@ -325,17 +325,17 @@ def _format_wake_wait(wake_row, now_ms):
 
 
 def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
-                   board_statuses=None, paused_lanes=None, lane_of=None, holds=None, lane_for=None):
+                   board_statuses=None, holds=None):
     """Classify synced replica cards into ``{waiting, parked, held}`` (or None when unknown).
 
     Only cards a worker could claim *now* go into ``waiting``:
     - authoritative Board status is ``ready`` (not ``running``/``done``/``scheduled``/etc.)
     - no live lease across synced replicas or passed ``leases`` (and no active local ``claim_lock``)
     - parents in ``task_links`` are satisfied
-    - lane is not paused and no governor hold (``llm_paced``, ``refusal_exhausted``, quota wall, etc.)
+    - no governor hold (``llm_paced``, ``refusal_exhausted``, quota wall, etc.)
 
     Scheduled cards and dependency-blocked cards go into ``parked`` with ``label='parked'`` and
-    their ``wait`` description. Paced/quota/refusal/paused-lane cards go into ``held`` with
+    their ``wait`` description. Paced/quota/refusal cards go into ``held`` with
     ``hold_reason``.
     """
     if profile_dispatchable is None:
@@ -350,7 +350,6 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
             if l.get('board'):
                 leased_keys.add((l['board'], tid))
 
-    paused = set(paused_lanes or ())
     holds_map = holds or {}
     # Cross-replica reconciliation: collect any non-ready status or active lease seen in any synced replica
     # so a stale replica claiming 'ready' cannot override a fresher replica where the card is running/done.
@@ -459,17 +458,6 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
                 parked.append(dict(base, label='parked', wait='dependency_wait', unmet_parents=open_parents))
                 continue
 
-            # Paused lane holds the card out of waiting.
-            # lane_for supplies core's effective lane and pause exemptions (None).
-            # Keep the tenant-only hook for existing standalone callers.
-            if callable(lane_for):
-                lane = lane_for(card)
-            else:
-                lane = lane_of(card.get('tenant')) if callable(lane_of) else (card.get('tenant') or 'default')
-            if paused and lane in paused:
-                held.append(dict(base, hold_reason='lane_paused', lane=lane))
-                continue
-
             # Governor holds (llm_paced, refusal_exhausted, provider_walls, spend_budget, etc.).
             raw_hold = holds_map.get((board, tid))
             if raw_hold is None:
@@ -491,7 +479,7 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
 
 
 def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
-                  board_statuses=None, paused_lanes=None, lane_of=None, holds=None, lane_for=None):
+                  board_statuses=None, holds=None):
     """Unleased, claimable ready cards assigned to profiles the gateway dispatcher can spawn.
 
     Retain placement fields for the core's eligibility predicate. Old replicas
@@ -501,7 +489,7 @@ def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None,
     classified = classify_queue(
         shadow_dir, profile_dispatchable, boards=boards,
         now_ms=now_ms, leases=leases, board_statuses=board_statuses,
-        paused_lanes=paused_lanes, lane_of=lane_of, holds=holds, lane_for=lane_for,
+        holds=holds,
     )
     return None if classified is None else classified['waiting']
 
@@ -529,7 +517,7 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
     REGISTRY_STALE_S keeps its slots and labels but says nothing about who is up.
     waiting: profile-filtered claimable ``waiting_cards()``; counted once in the header.
     parked: optional list of scheduled / dependency-parked cards (not waiting for a slot).
-    held: optional list of governor/paused-lane held cards with ``hold_reason``.
+    held: optional list of governor held cards with ``hold_reason``.
     eligible: core ``kanban_worker_node.eligible`` (None means a card fits).
     A held machine is ``draining`` while the Board still sees it or it still holds a card, and
     ``stopped`` once it holds none and has been unseen for UNSEEN_MS.

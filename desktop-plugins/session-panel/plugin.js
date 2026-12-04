@@ -5,12 +5,226 @@ import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+const GATEWAY_ALIASES_KEY = 'hermes.sessionPanel.gatewayAliases.v1'
+const GATEWAY_ALIAS_TTL_MS = 10 * 60_000
+const GATEWAY_ALIAS_RETRY_MS = 60_000
+const gatewayAliases = new Map() // connection id -> { at, ttl, gateway, names }
+let gatewayAliasesLoaded = false
+let gatewayDiscoveryInflight = null
+
+const gwStr = v => (v == null ? '' : String(v))
+const normGatewayName = v => gwStr(v).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+
+function gwStorage() {
+  try { return typeof window !== 'undefined' && window.localStorage ? window.localStorage : (typeof localStorage !== 'undefined' ? localStorage : null) } catch { return null }
+}
+
+function hostNamesFromUrl(rawUrl) {
+  try {
+    const h = new URL(gwStr(rawUrl)).hostname.toLowerCase()
+    if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return []
+    return [...new Set([normGatewayName(h.split('.')[0]), normGatewayName(h)].filter(Boolean))]
+  } catch {
+    return []
+  }
+}
+
+function loadGatewayAliases() {
+  if (gatewayAliasesLoaded) return
+  gatewayAliasesLoaded = true
+  try {
+    const raw = JSON.parse(gwStorage()?.getItem(GATEWAY_ALIASES_KEY) || '{}')
+    for (const [id, entry] of Object.entries(raw || {})) {
+      if (!id || !entry) continue
+      const arr = Array.isArray(entry) ? entry : entry.names
+      const gateway = !Array.isArray(entry) ? normGatewayName(entry.gateway) : ''
+      const names = [...new Set([...(gateway ? [gateway] : []), ...(Array.isArray(arr) ? arr : []).map(normGatewayName)].filter(Boolean))]
+      if (names.length) gatewayAliases.set(id, { at: 0, ttl: 0, gateway, names })
+    }
+  } catch {
+    // corrupt or unavailable: discover live
+  }
+}
+
+function saveGatewayAliases() {
+  try {
+    const out = {}
+    for (const [id, v] of gatewayAliases) {
+      if (v?.names?.length) out[id] = { ...(v.gateway ? { gateway: v.gateway } : {}), names: v.names }
+    }
+    gwStorage()?.setItem(GATEWAY_ALIASES_KEY, JSON.stringify(out))
+  } catch {
+    // quota or unavailable: memory map still serves this window
+  }
+}
+
+export function resetGatewayAliasesForTests() {
+  gatewayAliases.clear()
+  gatewayAliasesLoaded = false
+  gatewayDiscoveryInflight = null
+}
+
+function configuredGateways() {
+  try {
+    const rows = host.state?.gateways?.get?.()
+    return Array.isArray(rows) ? rows.filter(x => x && x.id) : []
+  } catch {
+    return []
+  }
+}
+
+function uniqueGatewayId(list, pred) {
+  const hits = list.filter(pred)
+  return hits.length === 1 ? hits[0].id : null
+}
+
+/** Registry connection id of a gateway name, resolved from Desktop's configured gateways and discovered backend aliases. */
+export function connectionForHubGateway(gateway, gateways) {
+  const g = gwStr(gateway).trim()
+  if (!g) return null
+  loadGatewayAliases()
+  const rows = gateways === undefined ? configuredGateways() : gateways
+  const list = Array.isArray(rows) ? rows.filter(x => x && x.id) : []
+  if (!list.length) return null
+  const low = g.toLowerCase()
+  const slug = normGatewayName(g)
+  const exactId = list.find(x => String(x.id).toLowerCase() === low)
+  if (exactId) return exactId.id
+  if (slug) {
+    const slugId = uniqueGatewayId(list, x => normGatewayName(x.id) === slug)
+    if (slugId) return slugId
+    const byRegistry = uniqueGatewayId(list, x => {
+      const reg = normGatewayName(x.gateway) || gatewayAliases.get(x.id)?.gateway || ''
+      return reg === slug
+    })
+    if (byRegistry) return byRegistry
+    const byAlias = uniqueGatewayId(list, x => {
+      const entry = gatewayAliases.get(x.id)
+      const inline = [
+        x.gateway, x.device, x.hostname,
+        ...(Array.isArray(x.aliases) ? x.aliases : []),
+        ...hostNamesFromUrl(x.url)
+      ].flatMap(v => {
+        const s = gwStr(v).trim()
+        return s ? [normGatewayName(s.split('.')[0]), normGatewayName(s)] : []
+      }).filter(Boolean)
+      return new Set([...(entry?.names || []), ...inline]).has(slug)
+    })
+    if (byAlias) return byAlias
+  }
+  const byExactLabel = uniqueGatewayId(list, x => gwStr(x.label).trim().toLowerCase() === low)
+  if (byExactLabel) return byExactLabel
+  if (slug) {
+    const bySlugLabel = uniqueGatewayId(list, x => normGatewayName(x.label) === slug)
+    if (bySlugLabel) return bySlugLabel
+  }
+  if (low === 'hub' || low === 'hermes-hub') {
+    return list.find(x => x.id === 'hermes-hub')?.id ||
+      uniqueGatewayId(list, x => x.kind !== 'local' && /\bhub\b/i.test(`${x.id} ${x.label || ''}`))
+  }
+  if (low === 'local' || slug === 'this-device') {
+    const loc = list.find(x => x.kind === 'local')
+    return loc ? loc.id : null
+  }
+  return null
+}
+
+function needsGatewayDiscovery(conns = configuredGateways(), nowMs = Date.now()) {
+  if (!conns.length) return false
+  loadGatewayAliases()
+  return conns.some(c => {
+    const hit = gatewayAliases.get(c.id)
+    return !hit || !hit.at || nowMs - hit.at >= hit.ttl
+  })
+}
+
+async function gwApi(path, connectionId, timeoutMs = 3_000) {
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  if (typeof bridge !== 'function') return null
+  try {
+    return await bridge({ method: 'GET', path, connectionId, timeoutMs })
+  } catch {
+    return null
+  }
+}
+
+export async function discoverGatewayAliases({ force = false } = {}) {
+  const conns = configuredGateways()
+  if (!conns.length) return false
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  if (typeof bridge !== 'function') return false
+  if (!force && !needsGatewayDiscovery(conns)) return false
+  if (gatewayDiscoveryInflight) return gatewayDiscoveryInflight
+  gatewayDiscoveryInflight = (async () => {
+    loadGatewayAliases()
+    let registryRows = null
+    try { registryRows = await host.connections?.() } catch {}
+    const urlById = new Map(
+      (Array.isArray(registryRows) ? registryRows : [])
+        .filter(r => r && r.id && r.url)
+        .map(r => [r.id, r.url])
+    )
+    let learned = false
+    await Promise.all(conns.map(async c => {
+      const hit = gatewayAliases.get(c.id)
+      const now = Date.now()
+      if (!force && hit && hit.at && now - hit.at < hit.ttl) return
+      const ping = await gwApi('/api/plugins/session-mentions/ping', c.id, 3_000)
+      let stats = null
+      if (!ping || (!gwStr(ping.device).trim() && !gwStr(ping.gateway).trim())) {
+        stats = await gwApi('/api/system/stats', c.id, 3_000)
+      }
+      const hostRaw = gwStr(stats?.hostname).trim()
+      const hostShort = hostRaw ? hostRaw.split('.')[0] : ''
+      const urlNames = hostNamesFromUrl(c.url || urlById.get(c.id))
+      if (!ping && !stats) {
+        const fallback = [...new Set([...(hit?.names || []), ...urlNames])]
+        const prevNames = hit?.names || []
+        if (fallback.length !== prevNames.length || fallback.some((n, i) => n !== prevNames[i])) learned = true
+        gatewayAliases.set(c.id, { at: Date.now(), ttl: GATEWAY_ALIAS_RETRY_MS, gateway: hit?.gateway || '', names: fallback })
+        return
+      }
+      const gw = normGatewayName(ping?.gateway)
+      const discovered = [...new Set([
+        gw,
+        normGatewayName(ping?.device),
+        ...(Array.isArray(ping?.aliases) ? ping.aliases : []).map(normGatewayName),
+        normGatewayName(hostShort),
+        normGatewayName(hostRaw),
+        ...urlNames
+      ].filter(Boolean))]
+      const prevNames = hit?.names || []
+      if (gw !== (hit?.gateway || '') || discovered.length !== prevNames.length || discovered.some((n, i) => n !== prevNames[i])) {
+        learned = true
+      }
+      gatewayAliases.set(c.id, {
+        at: Date.now(),
+        ttl: discovered.length ? GATEWAY_ALIAS_TTL_MS : GATEWAY_ALIAS_RETRY_MS,
+        gateway: gw,
+        names: discovered
+      })
+    }))
+    if (learned) saveGatewayAliases()
+    return learned
+  })().finally(() => { gatewayDiscoveryInflight = null })
+  return gatewayDiscoveryInflight
+}
+
+// A card on another gateway opens in the Kanban drawer on its owner.
+export function openTaskChip(chip) {
+  const open = typeof window !== 'undefined' ? window.__hermesKanbanOpenTask : null
+  const gw = gwStr(chip?.gateway || chip?.gatewayId).trim()
+  const connection = chip?.connectionId || (gw ? connectionForHubGateway(gw) : null)
+  if (typeof open !== 'function' || !connection || !chip?.profile || !open.supportsQualifiedOwners) return false
+  return open(chip.id, chip.board, connection, chip.profile) !== false
+}
+
 // Desktop's runtime loader accepts only @hermes/plugin-sdk and react imports: a sibling module
 // (`./x.js`) fails the whole plugin load, so the process viewer lives here, not in its own file.
 /** Resolve once per explicit open. Never fall back to the active backend for a named owner. */
-export function processRoute(target, bridge, gateways) {
+export function processRoute(target, gateways = host.state?.gateways?.get?.(), resolveConnection = connectionForHubGateway) {
   if (!target?.id || !target.session || !target.gateway || !target.profile) throw Error('Process owner is unavailable.')
-  const connectionId = bridge?.connectionForHubGateway?.(target.gateway)
+  const connectionId = typeof resolveConnection === 'function' ? resolveConnection(target.gateway, gateways) : connectionForHubGateway(target.gateway, gateways)
   const gateway = gateways?.find(g => g?.id === connectionId)
   if (!connectionId || !gateway) throw Error('The gateway that holds this process is not connected.')
   return Object.freeze({ connectionId, mode: gateway.kind === 'local' ? 'local' : 'remote',
@@ -168,7 +382,6 @@ const connKey = (connectionId, profile) => JSON.stringify([connectionId || '', p
 // One desktop.log line per feed state change (registered, no backend half, pushes started), like open-timing:
 // `[panel-feed] <connection>/<profile> <state> ...`.
 const feedLog = msg => { try { window.hermesDesktop?.logLine?.(`[panel-feed] ${msg}`) } catch {} }
-const tasksBridge = () => (typeof window !== 'undefined' ? window.__sessionTasks : null)
 const unsupportedFeed = route => feeds.get(connKey(route?.connectionId, route?.profile))?.unsupported === true
 /** Model coverage is separate from mounted presentation ownership. */
 export function covers(route) {
@@ -211,9 +424,6 @@ export function ingestBundle(connectionId, profile, b, version = null) {
       if (healthCache.size > MODEL_CACHE_MAX) healthCache.delete(healthCache.keys().next().value)
     }
   }
-  // Card chips consume the same final display model; raw tasks provide identity only.
-  tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
-    lineage: b.lineage, tasks: b.tasks, model: b.model, trusted: true })
   modelChanged()
   return true
 }
@@ -1982,7 +2192,7 @@ export async function openSessionAction(action, panel = panelRoute()) {
   const t = action?.target
   if (!str(t?.session) || typeof host.openSession !== 'function') return false
   const profile = str(t.profile) || 'default'
-  const connectionId = t.gateway ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : panel.connectionId
+  const connectionId = t.gateway ? connectionForHubGateway(t.gateway) : panel.connectionId
   if (!connectionId) { host.notify?.({ kind: 'error', message: 'The gateway that holds this session is not connected.' }); return false }
   let kind = null
   try { kind = (host.state?.gateways?.get?.() || []).find(g => g?.id === connectionId)?.kind || null } catch {}
@@ -1997,7 +2207,7 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
   if (!cardId) return false
   const profile = str(t?.profile || panel?.profile || 'default')
   const isAurora = str(t?.gateway).toLowerCase() === 'aurora'
-  const connectionId = t?.gateway && !isAurora ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : panel?.connectionId
+  const connectionId = t?.gateway && !isAurora ? connectionForHubGateway(t.gateway) : panel?.connectionId
   if (!connectionId) { host.notify?.({ kind: 'error', message: 'The gateway that holds this working session is not connected.' }); return false }
   const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
   let sessionId = str(t?.session) || `card_sess_${cardId}`
@@ -2200,7 +2410,7 @@ export function Panel() {
         try {
           if (typeof host.requestProfile !== 'function' || !sdk.Dialog) throw Error('Opening processes requires a newer Desktop build.')
           const target = Object.freeze({...action.target, title: row.title, detail: row.detail})
-          const ownerRoute = processRoute(target, tasksBridge(), host.state?.gateways?.get?.())
+          const ownerRoute = processRoute(target, host.state?.gateways?.get?.())
           setProcess({target, route: ownerRoute, scope})
         } catch (e) { host.notify?.({kind: 'error', message: String(e?.message || e)}) }
         return
@@ -2209,7 +2419,7 @@ export function Panel() {
       if (!t?.id) return
       const isAuroraGateway = str(t.gateway).toLowerCase() === 'aurora'
       const connectionId = t.gateway && !isAuroraGateway
-        ? (tasksBridge()?.connectionForHubGateway?.(t.gateway) || null)
+        ? (connectionForHubGateway(t.gateway) || null)
         : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
       if (action.kind === 'operator_release' || action.kind === 'operator_archive' || action.kind === 'operator_undefer') {
@@ -2256,7 +2466,7 @@ export function Panel() {
         })
         return
       }
-      void tasksBridge()?.openTaskChip?.({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
+      void openTaskChip({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
     }
   })
   return jsxs('div', {children: [panel, process?.scope === scope && jsx(ProcessView, {
@@ -2274,9 +2484,9 @@ export default {
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null
     const offSidebar = watchSidebar()
-    const feedFirst = setTimeout(() => void feedPass(), 1_000)
-    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void feedPass() }, FEED_CATCHUP_MS)
-    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) void feedPass() }
+    const feedFirst = setTimeout(() => { void discoverGatewayAliases(); void feedPass() }, 1_000)
+    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) { void discoverGatewayAliases(); void feedPass() } }, FEED_CATCHUP_MS)
+    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) { void discoverGatewayAliases(); void feedPass() } }
     if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible)
     return () => {
       clearTimeout(feedFirst)
