@@ -29,8 +29,8 @@ except ImportError:  # pragma: no cover
     import train_backlog
 
 MAX_ENTRIES = 50
-MAX_OPEN = 30
-MAX_CONTEXTS = 60
+MAX_OPEN = 20
+MAX_CONTEXTS = 45
 MAX_JOB_RUNS = 8
 MAX_DONE_RUNS = 4
 MAX_TRAIN_FILES = 50
@@ -84,12 +84,16 @@ def build_query(repos, merged_since: Dict[str, float]) -> str:
                 f'pullRequest {{ number title url headRefName }} }} }} }}')
         rollup = ('statusCheckRollup { state }' if r.mode == 'native_mq' else
                   f'statusCheckRollup {{ state contexts(first: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }}')
-        extra_pr = (
-            ' body mergeable mergeStateStatus reviewDecision'
-            ' reviews(last: 10) { nodes { state body submittedAt commit { oid } } }'
-            ' comments(last: 10) { nodes { body createdAt } }'
-            if r.mode != 'native_mq' else ''
-        )
+        if r.mode in ('auto', 'pr_queue'):
+            extra_pr = (
+                ' body mergeable mergeStateStatus reviewDecision'
+                ' reviews(last: 5) { nodes { state body submittedAt commit { oid } } }'
+                ' comments(last: 5) { nodes { body createdAt } }'
+            )
+        elif r.mode == 'merge_train':
+            extra_pr = ' body'
+        else:
+            extra_pr = ''
         # Train PRs are the newest open PRs; pr_queue uses recently updated PRs so active ones aren't hidden by >MAX_OPEN stale PRs.
         order_by = '{field: CREATED_AT, direction: DESC}' if r.mode in ('auto', 'merge_train') else '{field: UPDATED_AT, direction: DESC}'
         fields.append(
