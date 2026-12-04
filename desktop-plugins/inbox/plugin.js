@@ -36,9 +36,14 @@ export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
 export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebar.nav'
+export const TITLEBAR_CENTER_AREA = sdk.TITLEBAR_AREAS?.center || 'titleBar.center'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
 export const ATTENTION_PATH = '/attention'
+export const SESSIONS_PANE_ID = 'sessions'
+export const BOTS_PANE_ID = 'hermes-bots:pane'
+const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
+const FALLBACK_BOOL_ATOM = atom(false)
 
 // A burst of pushes (a poster updating several cards) becomes one read per connection.
 const COALESCE_MS = 400
@@ -73,12 +78,37 @@ export const INBOX_SELECTION_CSS = [
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
+  '[data-slot="inbox-nav-tab"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
+  '[data-slot="inbox-nav-tab"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 6%,transparent)}',
+  '[data-slot="inbox-nav-tab"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="inbox-nav-new"]:hover{color:var(--foreground)!important;background:var(--ui-control-hover-background,color-mix(in srgb,var(--foreground) 8%,transparent))}',
   '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
 
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 const firstLine = v => str(v).split('\n').map(s => s.trim()).find(Boolean) || ''
 const log = (...a) => console.info(`[${ID}]`, ...a)
+
+export function currentHashPath() {
+  if (typeof window === 'undefined' || !window.location) return ''
+  const raw = str(window.location.hash || '').replace(/^#/, '')
+  const path = raw.split(/[?#]/)[0]
+  return path || '/'
+}
+
+export function isAuxiliaryDesktopWindow() {
+  if (typeof window === 'undefined' || !window.location) return false
+  try {
+    const win = new URLSearchParams(window.location.search || '').get('win')
+    return win === 'hud' || win === 'browser' || win === 'secondary'
+  } catch {
+    return false
+  }
+}
+
+export function isPortalShellActive() {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.shell === 'portal'
+}
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
@@ -1069,6 +1099,11 @@ export function createStore(ctx) {
   const $discussDrafts = atom({}) // { [uid]: string }
   const $resolvedInDiscuss = atom({}) // { [uid]: entry }
   const $onAttentionRoute = atom(false)
+  const $currentRoutePath = atom(currentHashPath())
+  const $lastSessionRoute = atom('/')
+  const $lastBotRoute = atom('/')
+  const $autoCollapsedSidebar = atom(false)
+  const $lastSidebarPane = atom(SESSIONS_PANE_ID)
 
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
@@ -1394,9 +1429,131 @@ export function createStore(ctx) {
     void patchSessionFenced(api, item, via, { unread: false }).catch(e => log('mark read failed', item.session_id, str(e && e.message ? e.message : e)))
   }
 
+  const paneVis = paneId => (typeof host.paneVisibility === 'function' ? host.paneVisibility(paneId) : null)
+  const isSidebarShown = () => Boolean(paneVis(SESSIONS_PANE_ID)?.get?.() || paneVis(BOTS_PANE_ID)?.get?.())
+  const isNarrowViewport = () => Boolean(host.state?.viewport?.get?.()?.narrow)
+
+  let cancelCollapseRetry = null
+  let collapseRetryToken = 0
+  const clearCollapseRetry = () => {
+    collapseRetryToken += 1
+    if (cancelCollapseRetry) {
+      cancelCollapseRetry()
+      cancelCollapseRetry = null
+    }
+  }
+
+  const collapseSidebarForAttention = () => {
+    clearCollapseRetry()
+    if (isAuxiliaryDesktopWindow() || isNarrowViewport() || isPortalShellActive()) return
+    const attemptCollapse = attempt => {
+      if (!$onAttentionRoute.get() && currentHashPath() !== ATTENTION_PATH) return
+      if (isNarrowViewport() || isPortalShellActive()) return
+      if (!isSidebarShown()) return
+      $lastSidebarPane.set(paneVis(BOTS_PANE_ID)?.get?.() ? BOTS_PANE_ID : SESSIONS_PANE_ID)
+      const res = ctx.runAction?.('view.toggleSidebar')
+      if (res && res.ok !== false) {
+        $autoCollapsedSidebar.set(true)
+        return
+      }
+      if (res && res.reason === 'unavailable' && attempt < 6) {
+        const token = collapseRetryToken
+        const delays = [50, 120, 250, 500, 800, 1200]
+        const delay = delays[attempt] || 800
+        const fire = () => {
+          cancelCollapseRetry = null
+          if (token === collapseRetryToken) attemptCollapse(attempt + 1)
+        }
+        if (typeof ctx.setTimeout === 'function') {
+          const disposer = ctx.setTimeout(fire, delay)
+          cancelCollapseRetry = typeof disposer === 'function' ? disposer : () => clearTimeout(disposer)
+        } else {
+          const id = setTimeout(fire, delay)
+          cancelCollapseRetry = () => clearTimeout(id)
+        }
+      }
+    }
+    attemptCollapse(0)
+  }
+
+  const restoreSidebarFromAttention = preferredPane => {
+    clearCollapseRetry()
+    $autoCollapsedSidebar.set(false)
+    host.revealPane?.(preferredPane || $lastSidebarPane.get() || SESSIONS_PANE_ID)
+  }
+
+  const ensureSessionSidebarForOpen = () => {
+    if ($onAttentionRoute.get() || $autoCollapsedSidebar.get() || !isSidebarShown()) {
+      restoreSidebarFromAttention(SESSIONS_PANE_ID)
+    }
+  }
+
+  const recordNonAttentionRoute = path => {
+    if (!path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) return
+    if (paneVis(BOTS_PANE_ID)?.get?.()) $lastBotRoute.set(path)
+    else $lastSessionRoute.set(path)
+  }
+
+  const syncRouteState = () => {
+    const path = currentHashPath()
+    if (path) $currentRoutePath.set(path)
+    if (path === ATTENTION_PATH) {
+      setOnAttentionRoute(true)
+      collapseSidebarForAttention()
+      return
+    }
+    if (path) {
+      setOnAttentionRoute(false)
+      if (!OVERLAY_PATH_RE.test(path)) {
+        recordNonAttentionRoute(path)
+        if ($autoCollapsedSidebar.get()) restoreSidebarFromAttention(SESSIONS_PANE_ID)
+      }
+    }
+  }
+
+  const openInboxTab = () => {
+    if (currentHashPath() === ATTENTION_PATH) {
+      setOnAttentionRoute(true)
+      collapseSidebarForAttention()
+      return
+    }
+    host.navigate?.(ATTENTION_PATH)
+  }
+
+  const openSessionTab = () => {
+    const fromBots = Boolean(paneVis(BOTS_PANE_ID)?.get?.())
+    const path = currentHashPath()
+    if (fromBots && path && path !== ATTENTION_PATH && !OVERLAY_PATH_RE.test(path)) {
+      $lastBotRoute.set(path)
+    }
+    restoreSidebarFromAttention(SESSIONS_PANE_ID)
+    if (fromBots || !path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) {
+      host.navigate?.($lastSessionRoute.get() || '/')
+    }
+  }
+
+  const openBotsTab = () => {
+    const fromSessions = !paneVis(BOTS_PANE_ID)?.get?.() && currentHashPath() !== ATTENTION_PATH
+    const path = currentHashPath()
+    if (fromSessions && path && path !== ATTENTION_PATH && !OVERLAY_PATH_RE.test(path)) {
+      $lastSessionRoute.set(path)
+    }
+    restoreSidebarFromAttention(BOTS_PANE_ID)
+    if (fromSessions || !path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) {
+      host.navigate?.($lastBotRoute.get() || '/')
+    }
+  }
+
+  const openNewSession = () => {
+    restoreSidebarFromAttention(SESSIONS_PANE_ID)
+    const res = ctx.runAction?.('session.new')
+    if (!res || res.ok === false) host.navigate?.('/')
+  }
+
   const open = item => {
     const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
     markRead(item)
+    ensureSessionSidebarForOpen()
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
   }
 
@@ -1405,6 +1562,7 @@ export function createStore(ctx) {
     const targetSid = str(entry.workerSessionId || entry.session_id).trim()
     if (!targetSid) return
     if (entry.kind === 'inbox' && entry.raw) markRead(entry.raw)
+    ensureSessionSidebarForOpen()
     const route = routeFor({ gateway: entry.gateway, profile: entry.profile }, routedGateway(), host.state.gateways?.get?.() ?? [])
     void host.openSession?.(targetSid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open working session'))
   }
@@ -2547,6 +2705,7 @@ export function createStore(ctx) {
   const openDiscussSession = entry => {
     const sid = knownDiscussSessionId(entry)
     if (!sid) return
+    ensureSessionSidebarForOpen()
     const route = routeFor(entry, routedGateway(), host.state.gateways?.get?.() ?? [])
     void host.openSession?.(sid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open discussion chat'))
   }
@@ -2629,6 +2788,7 @@ export function createStore(ctx) {
   }
 
   const dispose = () => {
+    clearCollapseRetry()
     if (flushTimer) {
       clearTimeout(flushTimer)
       flushTimer = null
@@ -2668,6 +2828,10 @@ export function createStore(ctx) {
     $discussDrafts,
     $resolvedInDiscuss,
     $onAttentionRoute,
+    $currentRoutePath,
+    $lastSessionRoute,
+    $lastBotRoute,
+    $autoCollapsedSidebar,
     $open,
     $busy,
     $selected,
@@ -2680,6 +2844,13 @@ export function createStore(ctx) {
     open,
     openWorkingSession,
     openInAttention,
+    openInboxTab,
+    openSessionTab,
+    openBotsTab,
+    openNewSession,
+    syncRouteState,
+    collapseSidebarForAttention,
+    restoreSidebarFromAttention,
     markRead,
     archive,
     archiveHotkey,
@@ -4837,10 +5008,26 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
               })
             : jsx('span', { 'data-slot': 'attention-origin', children: entry.origin }),
           ago(entry.updated_at || entry.created_at) ? jsx('span', { children: `· ${ago(entry.updated_at || entry.created_at)}` }) : null,
-          jsx('span', {
-            'data-slot': 'attention-impact',
-            style: { marginLeft: 'auto', padding: '1px 7px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
-            children: entry.impact
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 },
+            children: [
+              workingSid
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'open-in-session',
+                    title: `Open in Session (${workingSid})`,
+                    style: { height: 22, padding: '0 8px', fontSize: '0.6875rem', color: C.muted },
+                    onClick: () => store.openWorkingSession(entry),
+                    children: 'Open in Session ↗'
+                  })
+                : null,
+              jsx('span', {
+                'data-slot': 'attention-impact',
+                style: { padding: '1px 7px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
+                children: entry.impact
+              })
+            ]
           })
         ]
       }),
@@ -5129,6 +5316,7 @@ export function AttentionInboxPage({ store }) {
 
   useEffect(() => {
     store.setOnAttentionRoute?.(true)
+    store.collapseSidebarForAttention?.()
     return () => store.setOnAttentionRoute?.(false)
   }, [store])
 
@@ -5285,14 +5473,26 @@ export function AttentionInboxPage({ store }) {
                 children: [
                   jsx('div', { style: { fontSize: '0.95rem', fontWeight: 600, color: 'var(--foreground)' }, children: 'Nothing waiting on you right now' }),
                   jsx('div', { style: { fontSize: '0.8125rem' }, children: category === 'all' ? 'Workers, PRs, and social drafts are all clear.' : 'No items in this category.' }),
-                  category !== 'all'
-                    ? jsx('button', {
+                  jsxs('div', {
+                    style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 4 },
+                    children: [
+                      category !== 'all'
+                        ? jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            onClick: () => store.setCategory('all'),
+                            children: 'Show All Needs You'
+                          })
+                        : null,
+                      jsx('button', {
                         type: 'button',
                         className: BTN,
-                        onClick: () => store.setCategory('all'),
-                        children: 'Show All Needs You'
+                        'data-action': 'browse-sessions',
+                        onClick: () => store.openSessionTab?.(),
+                        children: 'Browse Sessions'
                       })
-                    : null
+                    ]
+                  })
                 ]
               })
             ]
@@ -5444,6 +5644,149 @@ export function CardVettingBadge({ store, entry }) {
   })
 }
 
+export function TitlebarNavTabs({ store }) {
+  const attention = useValue(store.$attention)
+  const onAttentionRoute = useValue(store.$onAttentionRoute)
+  const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
+  const botsAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(BOTS_PANE_ID) : null) || FALLBACK_BOOL_ATOM
+  const botsVisible = useValue(botsAtom)
+
+  if (isPortalShellActive()) return null
+
+  const onInbox = Boolean(onAttentionRoute || currentRoutePath === ATTENTION_PATH)
+  const activeTab = onInbox ? 'inbox' : botsVisible ? 'bots' : 'session'
+  const count = Array.isArray(attention) ? attention.length : 0
+
+  const tabStyle = active => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    height: 20,
+    padding: '0 8px',
+    borderRadius: 5,
+    fontSize: '0.75rem',
+    fontWeight: active ? 600 : 500,
+    lineHeight: 1,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    border: active
+      ? `1px solid color-mix(in srgb, var(--foreground) 16%, ${C.border})`
+      : '1px solid transparent',
+    background: active ? 'color-mix(in srgb, var(--foreground) 11%, transparent)' : 'transparent',
+    color: active ? 'var(--foreground)' : C.muted
+  })
+
+  return jsxs('div', {
+    'data-slot': 'inbox-titlebar-nav',
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 4,
+      marginLeft: 6,
+      WebkitAppRegion: 'no-drag'
+    },
+    children: [
+      jsxs('div', {
+        'data-slot': 'inbox-titlebar-tabs',
+        role: 'tablist',
+        'aria-label': 'Workspace views',
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 2,
+          height: 24,
+          padding: 2,
+          borderRadius: 7,
+          border: `1px solid ${C.border}`,
+          background: 'color-mix(in srgb, var(--foreground) 4%, transparent)'
+        },
+        children: [
+          jsxs('button', {
+            type: 'button',
+            'data-slot': 'inbox-nav-tab',
+            'data-tab': 'inbox',
+            'aria-pressed': activeTab === 'inbox' ? 'true' : 'false',
+            title: 'Attention Inbox (⌘⇧I)',
+            style: tabStyle(activeTab === 'inbox'),
+            onPointerDown: e => e?.stopPropagation?.(),
+            onClick: () => store.openInboxTab?.(),
+            children: [
+              jsx('span', { children: 'Inbox' }),
+              count > 0
+                ? jsx('span', {
+                    'data-slot': 'inbox-nav-badge',
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      minWidth: 15,
+                      height: 15,
+                      padding: '0 4px',
+                      borderRadius: 999,
+                      fontSize: '0.625rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      background: C.accent,
+                      color: 'var(--accent-foreground, white)'
+                    },
+                    children: String(count)
+                  })
+                : null
+            ]
+          }),
+          jsx('button', {
+            type: 'button',
+            'data-slot': 'inbox-nav-tab',
+            'data-tab': 'session',
+            'aria-pressed': activeTab === 'session' ? 'true' : 'false',
+            title: 'Session',
+            style: tabStyle(activeTab === 'session'),
+            onPointerDown: e => e?.stopPropagation?.(),
+            onClick: () => store.openSessionTab?.(),
+            children: 'Session'
+          }),
+          jsx('button', {
+            type: 'button',
+            'data-slot': 'inbox-nav-tab',
+            'data-tab': 'bots',
+            'aria-pressed': activeTab === 'bots' ? 'true' : 'false',
+            title: 'Bots',
+            style: tabStyle(activeTab === 'bots'),
+            onPointerDown: e => e?.stopPropagation?.(),
+            onClick: () => store.openBotsTab?.(),
+            children: 'Bots'
+          })
+        ]
+      }),
+      jsx('button', {
+        type: 'button',
+        'data-slot': 'inbox-nav-new',
+        'data-action': 'new-session-tab',
+        'aria-label': 'New Session',
+        title: 'New Session (⌘N)',
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          width: 24,
+          height: 24,
+          borderRadius: 6,
+          border: `1px solid ${C.border}`,
+          background: 'transparent',
+          color: C.muted,
+          fontSize: '0.875rem',
+          fontWeight: 500,
+          lineHeight: 1,
+          cursor: 'pointer'
+        },
+        onPointerDown: e => e?.stopPropagation?.(),
+        onClick: () => store.openNewSession?.(),
+        children: '+'
+      })
+    ]
+  })
+}
+
 export default {
   id: ID,
   name: 'Inbox',
@@ -5470,6 +5813,22 @@ export default {
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
+    // Sync route state + sidebar collapse/restore on hash navigation.
+    if (typeof window !== 'undefined') {
+      const onHashChange = () => store.syncRouteState()
+      if (typeof ctx.addEventListener === 'function') {
+        ctx.addEventListener(window, 'hashchange', onHashChange)
+      } else if (window.location && typeof window.addEventListener === 'function') {
+        if (window.__inboxHashChange) window.removeEventListener('hashchange', window.__inboxHashChange)
+        window.__inboxHashChange = onHashChange
+        window.addEventListener('hashchange', onHashChange)
+        ctx.onDispose?.(() => {
+          window.removeEventListener('hashchange', onHashChange)
+          if (window.__inboxHashChange === onHashChange) window.__inboxHashChange = null
+        })
+      }
+      store.syncRouteState()
+    }
     // Cross-plugin recall refresh (`hermes-inbox-refresh` from `vetter`).
     if (typeof window !== 'undefined' && window.addEventListener) {
       if (window.__inboxRefresh) window.removeEventListener(INBOX_REFRESH_EVENT, window.__inboxRefresh)
@@ -5484,22 +5843,53 @@ export default {
         if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
+    ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
     ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ATTENTION_PATH, label: 'Attention', codicon: 'inbox' } })
-    const openAttention = () => host.navigate?.(ATTENTION_PATH)
+    const openAttention = () => store.openInboxTab()
+    const openSession = () => store.openSessionTab()
+    const openBots = () => store.openBotsTab()
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
       data: { id: 'inbox.openAttention', action: 'inbox.openAttention', title: 'Open Attention Inbox', label: 'Open Attention Inbox', handler: openAttention, onSelect: openAttention, run: openAttention }
     })
     ctx.register({
+      id: 'open-session-tab',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.openSessionTab', action: 'inbox.openSessionTab', title: 'Switch to Session', label: 'Switch to Session', handler: openSession, onSelect: openSession, run: openSession }
+    })
+    ctx.register({
+      id: 'open-bots-tab',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.openBotsTab', action: 'inbox.openBotsTab', title: 'Switch to Bots', label: 'Switch to Bots', handler: openBots, onSelect: openBots, run: openBots }
+    })
+    ctx.register({
       id: 'keybind-attention',
       area: KEYBINDS_AREA,
       data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', defaults: ['mod+shift+i'], category: 'navigation', handler: openAttention, run: openAttention }
     })
+    ctx.register({
+      id: 'keybind-session-tab',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.openSessionTab', label: 'Switch to Session', defaults: [], category: 'navigation', handler: openSession, run: openSession }
+    })
+    ctx.register({
+      id: 'keybind-bots-tab',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.openBotsTab', label: 'Switch to Bots', defaults: [], category: 'navigation', handler: openBots, run: openBots }
+    })
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(LegacySocialCard, { ctx, ...props }) } })
+    }
+    // Cold-boot default view: open Attention Inbox full-screen on the main window.
+    if (!isAuxiliaryDesktopWindow() && typeof window !== 'undefined' && !window.__hermesInboxBootRouted) {
+      window.__hermesInboxBootRouted = true
+      const initialPath = currentHashPath()
+      if (initialPath === '' || initialPath === '/') {
+        host.navigate?.(ATTENTION_PATH)
+      }
     }
     log('registered')
   }

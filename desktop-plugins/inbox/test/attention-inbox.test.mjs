@@ -2429,3 +2429,215 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
 
   store.dispose()
 })
+
+test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNavTabs renders Inbox/Session/Bots, and sidebar collapses/restores cleanly', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevFocus = host.state.focusedStoredSessionId
+  const prevPaneVis = host.paneVisibility
+  const prevRevealPane = host.revealPane
+  const prevNavigate = host.navigate
+  const prevViewport = host.state.viewport
+  const prevOpenSession = host.openSession
+
+  const sessionsVisAtom = {
+    _v: true,
+    get() { return this._v },
+    set(v) { this._v = v }
+  }
+  const botsVisAtom = {
+    _v: false,
+    get() { return this._v },
+    set(v) { this._v = v }
+  }
+  const navCalls = []
+  const revealCalls = []
+  const runActionCalls = []
+  const openedSessions = []
+  const listeners = new Map()
+  const registrations = []
+  const disposers = []
+
+  const fakeWin = {
+    location: { hash: '#/', search: '' },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, [])
+      listeners.get(type).push(fn)
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners.get(type)
+      if (!arr) return
+      const i = arr.indexOf(fn)
+      if (i >= 0) arr.splice(i, 1)
+    }
+  }
+  const emitHash = newHash => {
+    fakeWin.location.hash = newHash
+    for (const fn of [...(listeners.get('hashchange') || [])]) fn()
+  }
+
+  try {
+    globalThis.window = fakeWin
+    globalThis.document = { hidden: false, documentElement: { dataset: {} } }
+    host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
+    host.state.viewport = { get: () => ({ width: 1440, height: 900, narrow: false }) }
+    host.paneVisibility = id => (id === 'sessions' ? sessionsVisAtom : id === 'hermes-bots:pane' ? botsVisAtom : null)
+    host.revealPane = id => {
+      revealCalls.push(id)
+      if (id === 'sessions') {
+        sessionsVisAtom.set(true)
+        botsVisAtom.set(false)
+      } else if (id === 'hermes-bots:pane') {
+        sessionsVisAtom.set(false)
+        botsVisAtom.set(true)
+      }
+    }
+    host.navigate = p => {
+      navCalls.push(p)
+      emitHash(`#${p}`)
+    }
+    host.openSession = async sid => {
+      openedSessions.push(sid)
+      emitHash(`#/${sid}`)
+    }
+
+    let toggleReady = false
+    const ctx = {
+      storage: { get: (_k, f) => f, set() {} },
+      rest: async () => ({
+        items: [],
+        asks: [
+          {
+            ask_id: 'ask-nav-1',
+            card_id: 'c_nav_1',
+            session_id: 'sess-worker-1',
+            ask_kind: 'decision',
+            title: 'Deploy canary?',
+            choices: [{ id: 'ship', label: 'Ship', recommended: true }]
+          }
+        ],
+        asks_ok: true,
+        social_sessions: []
+      }),
+      setInterval() {},
+      register: r => registrations.push(r),
+      onDispose: fn => disposers.push(fn),
+      addEventListener: (target, type, fn) => {
+        target.addEventListener(type, fn)
+        disposers.push(() => target.removeEventListener(type, fn))
+      },
+      runAction: id => {
+        runActionCalls.push(id)
+        if (id === 'view.toggleSidebar') {
+          if (!toggleReady) return { ok: false, reason: 'unavailable' }
+          const next = !(sessionsVisAtom.get() || botsVisAtom.get())
+          sessionsVisAtom.set(next)
+          botsVisAtom.set(false)
+          return { ok: true }
+        }
+        if (id === 'session.new') {
+          host.navigate('/')
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    }
+
+    // 1. Cold boot navigates '#/' -> '/attention' once and registers TitlebarNavTabs in titleBar.center
+    m.default.register(ctx)
+    await sleep(5)
+    assert.deepEqual(navCalls, ['/attention'])
+    const navTabReg = registrations.find(r => r.id === 'nav-tabs')
+    assert.ok(navTabReg, 'registers TitlebarNavTabs')
+    assert.equal(navTabReg.area, 'titleBar.center')
+    assert.ok(registrations.some(r => r.id === 'open-session-tab' && r.area === 'palette'))
+    assert.ok(registrations.some(r => r.id === 'open-bots-tab' && r.area === 'palette'))
+
+    // Retries view.toggleSidebar when initially unavailable on cold boot, then collapses sidebar
+    toggleReady = true
+    await sleep(80)
+    assert.equal(sessionsVisAtom.get(), false, 'sidebar collapsed once toggleSidebar became available')
+    assert.ok(runActionCalls.filter(x => x === 'view.toggleSidebar').length >= 2)
+
+    const store = fakeWin.__inbox.store
+    await store.refresh()
+
+    // 2. TitlebarNavTabs renders Inbox (with badge 1), Session, Bots, and +
+    const tabsOnInbox = render(navTabReg.render())
+    const tabBtns = slot(tabsOnInbox, 'inbox-nav-tab')
+    assert.deepEqual(tabBtns.map(b => b.props['data-tab']), ['inbox', 'session', 'bots'])
+    assert.equal(tabBtns[0].props['aria-pressed'], 'true')
+    assert.equal(tabBtns[1].props['aria-pressed'], 'false')
+    assert.equal(tabBtns[2].props['aria-pressed'], 'false')
+    assert.equal(text(slot(tabsOnInbox, 'inbox-nav-badge')[0]), '1')
+
+    // 3. AttentionCardDetail shows Open in Session ↗ button which opens the session and restores sidebar
+    const pageTree = render(m.AttentionInboxPage({ store }))
+    const openInSessBtn = all(pageTree, n => n.type === 'button' && n.props?.['data-action'] === 'open-in-session')[0]
+    assert.ok(openInSessBtn, 'card header renders Open in Session button')
+    openInSessBtn.props.onClick()
+    await sleep(5)
+    assert.deepEqual(openedSessions, ['sess-worker-1'])
+    assert.equal(sessionsVisAtom.get(), true, 'opening a session from Inbox restores sessions sidebar')
+
+    const tabsOnSession = render(navTabReg.render())
+    assert.equal(slot(tabsOnSession, 'inbox-nav-tab')[1].props['aria-pressed'], 'true', 'Session tab becomes active')
+
+    // 4. Switching to Bots reveals hermes-bots:pane and marks Bots tab active; switching back restores Session route
+    slot(tabsOnSession, 'inbox-nav-tab')[2].props.onClick()
+    assert.equal(revealCalls.at(-1), 'hermes-bots:pane')
+    assert.equal(botsVisAtom.get(), true)
+    assert.equal(fakeWin.location.hash, '#/')
+    const tabsOnBots = render(navTabReg.render())
+    assert.equal(slot(tabsOnBots, 'inbox-nav-tab')[2].props['aria-pressed'], 'true', 'Bots tab becomes active')
+
+    emitHash('#/bot-chat-1')
+    slot(render(navTabReg.render()), 'inbox-nav-tab')[1].props.onClick()
+    assert.equal(fakeWin.location.hash, '#/sess-worker-1', 'Session tab restores remembered session route from Bots')
+    assert.equal(sessionsVisAtom.get(), true)
+    slot(render(navTabReg.render()), 'inbox-nav-tab')[2].props.onClick()
+    assert.equal(fakeWin.location.hash, '#/bot-chat-1', 'Bots tab remembers its own route')
+
+    // 5. Switching back to Inbox collapses sidebar again; Inbox Zero offers Browse Sessions
+    slot(tabsOnBots, 'inbox-nav-tab')[0].props.onClick()
+    assert.equal(fakeWin.location.hash, '#/attention')
+    assert.equal(sessionsVisAtom.get(), false)
+    assert.equal(botsVisAtom.get(), false)
+
+    store.$asks.set([])
+    const emptyTree = render(m.AttentionInboxPage({ store }))
+    const browseBtn = all(emptyTree, n => n.type === 'button' && n.props?.['data-action'] === 'browse-sessions')[0]
+    assert.ok(browseBtn, 'Inbox Zero offers Browse Sessions button')
+    browseBtn.props.onClick()
+    assert.equal(fakeWin.location.hash, '#/sess-worker-1', 'Session tab restores remembered session route')
+    assert.equal(sessionsVisAtom.get(), true)
+
+    // 6. + New Session button reveals sessions and runs session.new
+    slot(render(navTabReg.render()), 'inbox-nav-tab')[0].props.onClick()
+    const newBtn = slot(render(navTabReg.render()), 'inbox-nav-new')[0]
+    newBtn.props.onClick()
+    assert.ok(runActionCalls.includes('session.new'))
+    assert.equal(fakeWin.location.hash, '#/')
+    assert.equal(sessionsVisAtom.get(), true)
+
+    // 7. Auxiliary windows (?win=hud) and Portal shell do not hijack route or render classic tabs
+    fakeWin.location.search = '?win=hud'
+    fakeWin.location.hash = '#/'
+    delete fakeWin.__hermesInboxBootRouted
+    const navBeforeAux = navCalls.length
+    m.default.register(ctx)
+    assert.equal(navCalls.length, navBeforeAux, 'HUD window skips Inbox boot redirect')
+    globalThis.document.documentElement.dataset.shell = 'portal'
+    assert.equal(render(navTabReg.render()), null, 'TitlebarNavTabs hides when Portal shell is active')
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    host.state.focusedStoredSessionId = prevFocus
+    host.paneVisibility = prevPaneVis
+    host.revealPane = prevRevealPane
+    host.navigate = prevNavigate
+    host.state.viewport = prevViewport
+    host.openSession = prevOpenSession
+  }
+})
