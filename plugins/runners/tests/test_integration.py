@@ -22,10 +22,18 @@ def test_default_store_path_and_durable_health_state(tmp_path,monkeypatch):
     from plugins.runners.health import State,Sample,advance
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
     s=advance(State(),Sample('a',100,'offline'),now=100)
-    with Store() as db:
+    import pytest
+    from plugins.runners.pg_client import CPHTTPError
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_STORES', raising=False)
+    with pytest.raises(CPHTTPError, match='SQLite fallback refused'):
+        Store()
+    assert not (tmp_path/'runners/state.sqlite').exists()
+    fixture = tmp_path/'offline.sqlite'
+    with Store(fixture) as db:
         db.save_health('runner_'+'1'*16,s)
-        assert db.path==tmp_path/'runners/state.sqlite'
-    with Store() as db:
+        assert db.path == fixture
+    with Store(fixture) as db:
         assert db.load_health('runner_'+'1'*16)==s
         recovered=advance(db.load_health('runner_'+'1'*16),Sample('b',130,'offline'),now=130)
         assert recovered.incident_open
