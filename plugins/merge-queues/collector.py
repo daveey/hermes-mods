@@ -409,11 +409,35 @@ class Collector:
         self.active_runs: Dict[str, Dict[int, str]] = {}
         self.done_runs: Dict[str, set] = {}
 
+    def _fetch_graphql(self, repos, since):
+        try:
+            return self.gh.graphql(build_query(repos, since))
+        except GitHubError as e:
+            if e.status not in (502, 504) or len(repos) <= 1:
+                raise
+        data, errors = {}, []
+        for i, r in enumerate(repos):
+            try:
+                d, errs = self.gh.graphql(build_query([r], since))
+                if 'r0' in d:
+                    data[f'r{i}'] = d['r0']
+                if 'm0' in d:
+                    data[f'm{i}'] = d['m0']
+                for err in errs:
+                    path = list(err.get('path') or [])
+                    if path and path[0] in ('r0', 'm0'):
+                        path[0] = f'{path[0][0]}{i}'
+                        err = dict(err, path=path)
+                    errors.append(err)
+            except GitHubError as err:
+                errors.append({'path': [f'r{i}'], 'type': str(err)[:160], 'message': str(err)[:160]})
+        return data, errors
+
     def collect(self, cfg) -> Dict:
         now = self.clock()
         since = {r.repo: max(now - MERGED_WINDOW_S, self.merged_since.get(r.repo, 0) - MERGED_OVERLAP_S)
                  for r in cfg.repos}
-        data, errors = self.gh.graphql(build_query(cfg.repos, since))
+        data, errors = self._fetch_graphql(cfg.repos, since)
         errs_by_alias = {}
         for e in errors:
             path = e.get('path') or []
