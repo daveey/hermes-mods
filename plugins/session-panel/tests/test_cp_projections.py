@@ -262,3 +262,107 @@ def test_aurora_asks_consumes_panel_bucket_and_passthrough_normalized_asks():
     norm = aa.normalize_attention_ask(panel_req)
     assert norm['archetype_label'] == 'Stuck Card'
     assert norm['recommendation']['why'] == 'Upstream API recovered 5 minutes ago.'
+
+
+def test_waiting_rows_preserve_effectively_deferred_and_transitively_stuck_and_wait_summary_treats_as_deferred():
+    model = _load('_sp_cp_proj_model_liveness', 'model.py')
+    hm = _load('_sp_cp_proj_hm_liveness', 'health_momentum.py')
+    now = 10_000.0
+    tasks = [
+        {
+            'id': 'c_eff_def',
+            'title': 'Blocked on deferred root',
+            'status': 'blocked',
+            'source': 'aurora',
+            'gateway': 'hub',
+            'profile': 'default',
+            'board': 'default',
+            'panel_bucket': 'waiting',
+            'effectively_deferred': True,
+            'transitively_stuck': False,
+        },
+        {
+            'id': 'c_trans_stuck',
+            'title': 'Blocked on stuck root',
+            'status': 'blocked',
+            'source': 'aurora',
+            'gateway': 'hub',
+            'profile': 'default',
+            'board': 'default',
+            'panel_bucket': 'waiting',
+            'effectively_deferred': False,
+            'transitively_stuck': True,
+        },
+        {
+            'id': 'c_plain_wait',
+            'title': 'Legacy card without flags',
+            'status': 'blocked',
+            'source': 'aurora',
+            'gateway': 'hub',
+            'profile': 'default',
+            'board': 'default',
+            'panel_bucket': 'waiting',
+        },
+        {
+            'id': 'c_running',
+            'title': 'Active worker',
+            'status': 'running',
+            'activity_at': now - 20,
+            'source': 'aurora',
+            'gateway': 'hub',
+            'profile': 'default',
+            'board': 'default',
+            'panel_bucket': 'running',
+            'effectively_deferred': False,
+            'transitively_stuck': False,
+        },
+    ]
+    bundle = {
+        'gateway': 'hub',
+        'profile': 'default',
+        'computed_at': now,
+        'tasks': tasks,
+        'done': [],
+        'cards': {},
+        'requests': [],
+    }
+    panel = model.reduce_panel(bundle, now=now)
+    by_id = {v['id']: v for v in panel['sections']['waiting']}
+    assert by_id['c_eff_def']['effectively_deferred'] is True
+    assert by_id['c_eff_def']['transitively_stuck'] is False
+    assert by_id['c_trans_stuck']['effectively_deferred'] is False
+    assert by_id['c_trans_stuck']['transitively_stuck'] is True
+    assert 'effectively_deferred' not in by_id['c_plain_wait']
+    assert 'transitively_stuck' not in by_id['c_plain_wait']
+    run_row = panel['sections']['running'][0]
+    assert 'effectively_deferred' not in run_row
+    assert 'transitively_stuck' not in run_row
+
+    # session_wait_summary treats effectively_deferred the same as is_deferred (deprioritized behind active waits)
+    sections = {
+        'needs_you': [],
+        'stuck': [],
+        'running': [],
+        'waiting': [
+            {
+                'key': 'card:c_eff_def',
+                'title': 'Deferred CI wait',
+                'effectively_deferred': True,
+                'waiting_since': now - 600,
+                'blocker': {'kind': 'CI', 'target': {'label': 'PR #42', 'number': 42}, 'status': {'word': 'pending'}},
+            },
+            {
+                'key': 'card:c_active',
+                'title': 'Active card wait',
+                'effectively_deferred': False,
+                'waiting_since': now - 60,
+                'blocker': {'kind': 'CARD', 'target': {'label': 'Upstream work'}, 'status': {'word': 'running'}},
+            },
+        ],
+        'ready': [],
+        'done': [],
+    }
+    summary = hm.session_wait_summary(sections, {}, ref_now=now)
+    assert summary is not None
+    assert summary['kind'] == 'CARD'
+    assert summary['label'] == 'Upstream work'

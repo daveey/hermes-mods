@@ -2396,6 +2396,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     # Additive waiting-row presentation only, after every classifier and hierarchy pass.
     # Include non-card fallbacks and shared waiting groups; never alter their custody/palette.
     # Running rows carry the same facts for a later client-side last-known demotion.
+    waiting_views = {id(v) for v in sections['waiting']}
     for view in sections['waiting'] + sections['running'] + [g for g in groups if g.get('section') == 'waiting']:
         source_row = rows_by_key.get(view['key'])
         if source_row is None and view['key'] in runtime_rows_by_key:
@@ -2404,6 +2405,11 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
             source_row = {**obj(detail.get('task')), **view}
         view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
+        if id(view) in waiting_views or view.get('section') == 'waiting':
+            if isinstance(source_row.get('effectively_deferred'), bool):
+                view['effectively_deferred'] = source_row['effectively_deferred']
+            if isinstance(source_row.get('transitively_stuck'), bool):
+                view['transitively_stuck'] = source_row['transitively_stuck']
     sections['needs_you'].extend(_control_asks.project(
         status, bundle, requests, now=now,
         matches_status_identity=_ownership.matches_status_identity,

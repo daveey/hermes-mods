@@ -344,7 +344,13 @@ def session_wait_summary(sections, rows_by_key, ref_now=None, *, clean_fn=_defau
         ws = seconds(v.get('waiting_since'))
         waiting_since = ws if ws > 0 else None
         base_clock = ref_now if (ref_now is not None and ref_now > 0) else waiting_since
-        deferred = bool(v.get('is_deferred')) or (
+        src = rows_by_key.get(v.get('key'), {})
+        deferred = bool(
+            v.get('is_deferred')
+            or v.get('effectively_deferred')
+            or src.get('is_deferred')
+            or src.get('effectively_deferred')
+        ) or (
             kind == 'TIMER' and eta_at is not None and base_clock is not None and (eta_at - base_clock) > 48 * 3600
         )
         raw_url = _text(b.get('url'))

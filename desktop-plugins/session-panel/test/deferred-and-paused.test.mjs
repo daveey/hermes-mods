@@ -98,6 +98,26 @@ test('isDeferredWait classifies >48h timers, is_deferred flag, and Deferred Trac
   assert.equal(P.isDeferredWait(timerRow('bracket', { now, dueInSeconds: 600, label: '[Deferred] waiting on Q3' }), now), true)
   assert.equal(P.isDeferredWait(timerRow('track', { now, dueInSeconds: 600, extra: { schedule_reason: 'Deferred Track 5 until ready' } }), now), true)
   assert.equal(P.isDeferredWait({ key: 'ci', blocker: { kind: 'CI', status: { since: now + 999999 } } }, now), false)
+  assert.equal(P.isDeferredWait({
+    key: 'card:blocked_on_deferred',
+    status: 'blocked',
+    wait_kind: 'card',
+    effectively_deferred: true,
+    blocker: { kind: 'CARD', target: { label: 'Deferred root' }, status: { word: 'scheduled' }, last_known: false }
+  }, now), true)
+  assert.equal(P.isDeferredWait({
+    key: 'card:blocker_eff_deferred',
+    status: 'blocked',
+    wait_kind: 'card',
+    blocker: { kind: 'CARD', effectively_deferred: true, target: { label: 'Deferred root' }, status: { word: 'scheduled' }, last_known: false }
+  }, now), true)
+  assert.equal(P.isDeferredWait({
+    key: 'card:blocked_not_deferred',
+    status: 'blocked',
+    wait_kind: 'card',
+    effectively_deferred: false,
+    blocker: { kind: 'CARD', target: { label: 'Active root' }, status: { word: 'running' }, last_known: false }
+  }, now), false)
 })
 
 test('renderModel renders DEFERRED badge, waiting tally, and Undefer button for >48h / deferred cards', async () => {
@@ -146,4 +166,136 @@ test('renderModel renders DEFERRED badge, waiting tally, and Undefer button for 
   assert.equal(actions[0].id, 't_def1')
   assert.equal(actions[0].action.kind, 'operator_undefer')
   assert.equal(actions[0].action.target.id, 't_def1')
+})
+
+test('rowAnomaly and renderModel handle effectively_deferred and transitively_stuck waiting cards', async () => {
+  const now = 1_800_000_000
+  const stuckDepRow = {
+    key: 'card:t_trans_stuck',
+    id: 't_trans_stuck',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    title: 'Downstream blocked on stuck root',
+    waiting_since: now - 600,
+    wait_kind: 'card',
+    effectively_deferred: false,
+    transitively_stuck: true,
+    actions: [],
+    options: [],
+    blocker: { kind: 'CARD', target: { label: 'Stuck root card' }, status: { word: 'blocked' }, last_known: false }
+  }
+  const deferredDepRow = {
+    key: 'card:t_eff_def',
+    id: 't_eff_def',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    title: 'Downstream blocked on deferred root',
+    waiting_since: now - 300,
+    wait_kind: 'card',
+    effectively_deferred: true,
+    transitively_stuck: true,
+    actions: [],
+    options: [],
+    blocker: { kind: 'CARD', target: { label: 'Deferred root card' }, status: { word: 'scheduled' }, last_known: false }
+  }
+  const healthyDepRow = {
+    key: 'card:t_healthy_dep',
+    id: 't_healthy_dep',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    title: 'Downstream blocked on running root',
+    waiting_since: now - 120,
+    wait_kind: 'card',
+    effectively_deferred: false,
+    transitively_stuck: false,
+    actions: [],
+    options: [],
+    blocker: { kind: 'CARD', target: { label: 'Running root card' }, status: { word: 'running' }, last_known: false }
+  }
+
+  const stuckAnom = P.rowAnomaly(stuckDepRow, 'waiting', now, P.isDeferredWait(stuckDepRow, now))
+  assert.equal(stuckAnom.state, 'warn')
+  assert.equal(stuckAnom.severity, 'warning')
+  assert.match(stuckAnom.label, /stuck prerequisite/i)
+
+  // Effectively deferred takes precedence over transitively_stuck warning
+  const deferredAnom = P.rowAnomaly(deferredDepRow, 'waiting', now, P.isDeferredWait(deferredDepRow, now))
+  assert.equal(deferredAnom.state, 'ok')
+
+  const healthyAnom = P.rowAnomaly(healthyDepRow, 'waiting', now, P.isDeferredWait(healthyDepRow, now))
+  assert.equal(healthyAnom.state, 'ok')
+
+  const { model } = makeModel([stuckDepRow, deferredDepRow, healthyDepRow])
+  await paint(P.renderModel(model, { now }))
+
+  const heading = document.querySelector('[data-section="waiting"]').textContent
+  assert.equal(heading, 'Waiting · 3 · 2 card · 1 deferred')
+
+  const stuckEl = document.querySelector('[data-panel-row="card:t_trans_stuck"]')
+  assert.equal(stuckEl.hasAttribute('data-deferred'), false)
+  const warnBadge = stuckEl.querySelector('[data-health-badge="warn"]')
+  assert.ok(warnBadge, 'transitively_stuck waiting card renders warning badge')
+  assert.match(warnBadge.textContent, /Blocked on stuck prerequisite/)
+
+  const effDefEl = document.querySelector('[data-panel-row="card:t_eff_def"]')
+  assert.equal(effDefEl.hasAttribute('data-deferred'), true)
+  assert.equal(effDefEl.querySelector('[data-blocker-kind]').textContent, 'DEFERRED')
+  assert.equal(effDefEl.querySelector('[data-health-badge="warn"]'), null)
+
+  const healthyEl = document.querySelector('[data-panel-row="card:t_healthy_dep"]')
+  assert.equal(healthyEl.hasAttribute('data-deferred'), false)
+  assert.equal(healthyEl.querySelector('[data-health-badge]'), null)
+})
+
+test('transitively-deferred blocked card shows DEFERRED badge without Undefer button and keeps Release to ready in drawer', async () => {
+  const now = 1_800_000_000
+  const transitivelyDeferred = {
+    key: 'card:t_trans_def',
+    id: 't_trans_def',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    title: 'Blocked behind deferred root',
+    waiting_since: now - 300,
+    wait_kind: 'card',
+    is_deferred: false,
+    effectively_deferred: true,
+    actions: [],
+    options: [],
+    blocker: { kind: 'CARD', target: { label: 'Deferred root' }, status: { word: 'scheduled' }, last_known: false }
+  }
+  const directlyDeferred = timerRow('t_direct_def', { now, dueInSeconds: 72 * 3600, extra: { is_deferred: true, effectively_deferred: true } })
+
+  assert.equal(P.isDeferredWait(transitivelyDeferred, now), true)
+  assert.equal(P.isDirectlyDeferred(transitivelyDeferred, now), false)
+  assert.equal(P.isDeferredWait(directlyDeferred, now), true)
+  assert.equal(P.isDirectlyDeferred(directlyDeferred, now), true)
+
+  const { model } = makeModel([transitivelyDeferred, directlyDeferred])
+  const actions = []
+  await paint(P.renderModel(model, {
+    now,
+    expandedKeys: new Set(['card:t_trans_def', 'card:t_direct_def']),
+    onToggleExpand: () => {},
+    onAction: (row, action) => actions.push({ id: row.id, action })
+  }))
+
+  const transEl = document.querySelector('[data-panel-row="card:t_trans_def"]')
+  assert.equal(transEl.hasAttribute('data-deferred'), true)
+  assert.equal(transEl.querySelector('[data-blocker-kind]').textContent, 'DEFERRED')
+  assert.equal(transEl.querySelector('[data-operator-undefer="t_trans_def"]'), null, 'no inline Undefer on blocked transitively-deferred card')
+
+  const transDrawer = document.querySelector('[data-row-drawer="card:t_trans_def"]')
+  assert.ok(transDrawer, 'drawer renders for expanded transitively-deferred card')
+  assert.equal(transDrawer.querySelector('[data-drawer-undefer="t_trans_def"]'), null, 'no drawer Undefer on blocked transitively-deferred card')
+  const releaseBtn = transDrawer.querySelector('[data-drawer-release="t_trans_def"]')
+  assert.ok(releaseBtn, 'drawer keeps Release to ready on blocked transitively-deferred card')
+  assert.equal(releaseBtn.textContent, 'Release to ready')
+
+  const directDrawer = document.querySelector('[data-row-drawer="card:t_direct_def"]')
+  assert.ok(directDrawer.querySelector('[data-drawer-undefer="t_direct_def"]'), 'directly-deferred scheduled card still exposes drawer Undefer')
+  assert.equal(directDrawer.querySelector('[data-drawer-release="t_direct_def"]'), null)
 })
