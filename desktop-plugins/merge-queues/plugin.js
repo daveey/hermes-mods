@@ -13,7 +13,7 @@ import {
   PopoverContent,
   StatusDot
 } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useEffect, useMemo } from 'react'
+import { createElement as h, useState, useEffect, useMemo, useSyncExternalStore } from 'react'
 
 const BAR =
   'inline-flex h-full items-center gap-1.5 px-1.5 text-[0.6875rem] text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
@@ -610,9 +610,28 @@ export function onPush(ctx, type, fn) {
   return subscribe ? subscribe(type, fn) : null
 }
 
+// Open state lives per plugin ctx, not per mount: the status bar wraps each contribution in a fresh component
+// whenever its area's contribution list changes, and a remount must not close an open panel.
+const openStores = new WeakMap()
+function openStoreFor(ctx) {
+  const k = ctx || openStores
+  let s = openStores.get(k)
+  if (!s) {
+    let v = false
+    const subs = new Set()
+    s = { get: () => v, set: (x) => { if (v !== !!x) { v = !!x; for (const f of subs) f() } }, subscribe: (f) => { subs.add(f); return () => subs.delete(f) } }
+    openStores.set(k, s)
+  }
+  return s
+}
+function useOpen(ctx) {
+  const s = openStoreFor(ctx)
+  return [useSyncExternalStore(s.subscribe, s.get, s.get), s.set]
+}
+
 // Closed popover: the chip still needs fresh numbers, but the transport skips requests while pushes arrive.
 export function MergeQueues({ ctx }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useOpen(ctx)
   const [range, setRange] = useState('24h')
   const [expanded, setExpanded] = useState({})
   const [expandedWaiting, setExpandedWaiting] = useState({})
@@ -663,6 +682,8 @@ export function MergeQueues({ ctx }) {
         h(Chip, { model: chip }))),
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Merge queues', className: 'hermes-mq-popover',
+      // Close on an outside click, Escape or the chip, never because focus moved away (e.g. back to the composer).
+      onFocusOutside: (e) => e.preventDefault(),
       'data-selectable-text': 'true',
       style: { width: '780px', maxWidth: 'calc(100vw - 24px)', maxHeight: '76vh', overflowY: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
     }, h(Panel, { v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting, showWhere, setShowWhere })))
@@ -816,7 +837,7 @@ export default {
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)
-    ctx.onDispose?.(() => style.remove())
+    ctx.onDispose?.(() => { style.remove(); openStores.delete(ctx) })
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 7.5, render: () => h(MergeQueues, { ctx }) })
     ctx.register({ id: 'show-merge-queues', area: PALETTE_AREA, data: {
       id: 'show-merge-queues', label: 'Show merge queues', keywords: ['merge', 'queue', 'mq', 'train', 'pr', 'ci'],

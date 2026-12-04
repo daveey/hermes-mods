@@ -289,3 +289,25 @@ test('registers the chip beside CI and a palette action', () => {
   assert.equal(P.PUSH_TRUST_MS, 120000)
   assert.equal(P.SAFETY_MS, 240000)
 })
+
+test('open panel stays open when focus moves elsewhere or the status bar remounts the chip', async () => {
+  const ctx = { rest: async () => status() }
+  const outside = document.createElement('textarea')
+  document.body.append(outside)
+  const isOpen = () => Boolean(document.querySelector('.hermes-mq-popover'))
+  let ui = await mount(React.createElement(P.MergeQueues, { ctx }))
+  await ui.click(ui.container.querySelector('[data-slot="merge-queues-chip"]'))
+  assert.ok(isOpen(), 'chip click opens the panel')
+  // The composer (or any other control) taking focus must not dismiss it: only a click outside or Escape does.
+  await React.act(async () => outside.focus())
+  await ui.flush()
+  assert.ok(isOpen(), 'focus moving outside closed the panel')
+  // The status bar wraps contributions in a fresh component whenever its area changes, remounting the chip.
+  await ui.close()
+  ui = await mount(React.createElement(P.MergeQueues, { ctx }))
+  assert.ok(isOpen(), 'remounting the chip closed the panel')
+  await ui.key(document.querySelector('.hermes-mq-popover'), 'Escape')
+  assert.ok(!isOpen(), 'Escape closes the panel')
+  await ui.close()
+  outside.remove()
+})
