@@ -48,8 +48,14 @@ _actionability = _load_panel_part('_panel_actionability', 'actionability.py')
 _ownership = _load_panel_part('_panel_ownership', 'ownership.py')
 _failure_rows = _load_panel_part('_panel_failure_rows', 'failure_rows.py')
 _control_asks = _load_panel_part('_panel_control_asks', 'control_asks.py')
+_health_momentum = _load_panel_part('_panel_health_momentum', 'health_momentum.py')
 
-SECTIONS = ('needs_you', 'stuck', 'running', 'waiting', 'ready', 'done')
+SECTIONS = _health_momentum.SECTIONS
+number = _health_momentum.number
+seconds = _health_momentum.seconds
+parse_epoch = _health_momentum.parse_epoch
+_epoch = _health_momentum.parse_epoch
+_first_epoch = _health_momentum.first_epoch
 TERMINAL = {'done', 'archived', 'cancelled', 'canceled', 'resolved', 'withdrawn'}
 ACTIVE = {'running', 'review', 'ready', 'todo', 'blocked', 'scheduled', 'triage'}
 STUCK_S = 7200
@@ -107,16 +113,7 @@ def flat(value):
     return ' '.join(text(value).split())
 
 
-def number(value):
-    try:
-        return float(value or 0)
-    except (ValueError, TypeError):
-        return 0
-
-
-def seconds(value):
-    n = number(value)
-    return n / 1000 if n > 1e11 else n
+# Timestamp / numeric helpers (`number`, `seconds`, `parse_epoch`, `_epoch`, `_first_epoch`) live in `health_momentum.py`.
 
 
 # Emoji-presentation symbols the Desktop fonts draw as tofu (a Hermes-bug title carried "⛔"). Plain text symbols
@@ -648,350 +645,43 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
     return result, since
 
 
-_HEALTH_SKIP_EVENTS = frozenset({'heartbeat', 'run_route', 'model_tier', 'lease_renewed'})
-_HEALTH_FAIL_EVENTS = frozenset({'failed', 'run_failed', 'error', 'run_error', 'timed_out', 'timeout'})
-_HEALTH_WARN_EVENTS = frozenset({'blocked', 'triage', 'spend_budget_triaged', 'decision_retained', 'decision_requested'})
-_HEALTH_START_EVENTS = frozenset({'claimed', 'run_started', 'started'})
-
-
-def _event_summary(event):
-    kind = text(event.get('kind')).lower()
-    payload = obj(event.get('payload'))
-    detail = clean(
-        payload.get('reason')
-        or payload.get('error')
-        or payload.get('message')
-        or payload.get('summary')
-        or payload.get('note')
-        or payload.get('body')
-        or event.get('summary')
-        or event.get('detail')
-    )
-    label = kind.replace('_', ' ') if kind else 'event'
-    if detail:
-        clipped = detail if len(detail) <= 120 else detail[:119].rstrip() + '…'
-        return f'{label}: {clipped}' if kind and not clipped.lower().startswith(label) else clipped
-    return label
-
-
-def row_health(row, view, bundle, section):
-    """Additive structural health, loop, attempt and recent-event projection.
-    Reads only already-hydrated row fields and clipped card events; never alters
-    classification, custody, palette or hierarchy."""
-    events = [e for e in card_events(row, bundle) if isinstance(e, dict)]
-    attempts = []
-    fail_events = 0
-    start_events = 0
-    ci_cycles = 0
-    blocker = obj(view.get('blocker'))
-    is_ci_or_deploy = (
-        view.get('wait_kind') in ('ci', 'deploy')
-        or blocker.get('kind') in ('CI', 'PR', 'DEPLOY')
-    )
-    recent = []
-    for ev in events:
-        kind = text(ev.get('kind')).lower()
-        if not kind or kind in _HEALTH_SKIP_EVENTS:
-            continue
-        if kind in _HEALTH_FAIL_EVENTS:
-            fail_events += 1
-            attempts.append('fail')
-        elif kind in _HEALTH_WARN_EVENTS:
-            attempts.append('warn')
-        elif kind == 'scheduled':
-            if is_ci_or_deploy:
-                ci_cycles += 1
-            attempts.append('wait')
-        elif kind == 'completed':
-            attempts.append('ok')
-        elif kind in _HEALTH_START_EVENTS:
-            start_events += 1
-        at = seconds(ev.get('created_at') or ev.get('at') or ev.get('ts'))
-        recent.append({
-            'at': at if at > 0 else None,
-            'kind': 'warn' if kind in (_HEALTH_FAIL_EVENTS | _HEALTH_WARN_EVENTS) else ('ok' if kind in ('completed', 'unblocked', 'released', 'promoted') else 'info'),
-            'summary': _event_summary(ev),
-        })
-    failed_runs = max(int(number(row.get('failed_runs'))), fail_events)
-    run_stats = obj(row.get('run_stats'))
-    run_count = max(int(number(run_stats.get('runs'))), start_events, failed_runs)
-    if not attempts and failed_runs > 0:
-        attempts = ['fail'] * min(6, failed_runs)
-        if section == 'waiting':
-            attempts.append('wait')
-        elif section == 'running':
-            attempts.append('ok')
-    attempts = attempts[-8:]
-    recent_events = list(reversed(recent[-3:]))
-    blocker_status = obj(blocker.get('status'))
-    probe_unknown = (
-        section == 'waiting'
-        and blocker_status.get('word') == 'unknown'
-        and not blocker.get('last_known')
-    )
-    state, label = 'ok', None
-    if section != 'done':
-        if failed_runs >= 2:
-            state, label = 'looping', f'Looping · {failed_runs} failed'
-        elif ci_cycles >= 3:
-            state, label = 'looping', f'Looping · {ci_cycles} cycles'
-        elif run_count >= 4:
-            state, label = 'looping', f'Looping · {run_count} runs'
-        elif view.get('quiet'):
-            state, label = 'quiet', 'Quiet run'
-        elif probe_unknown:
-            state, label = 'unknown', 'Probe unknown'
-        elif view.get('attention') == 'triage_overdue':
-            state, label = 'stuck', 'Overdue triage'
-        elif section == 'stuck':
-            state, label = 'stuck', 'Stuck'
-    return {
-        'state': state,
-        'label': label,
-        'run_count': run_count,
-        'failed_runs': failed_runs,
-        'ci_cycles': ci_cycles,
-        'attempts': attempts,
-        'recent_events': recent_events,
-    }
-
-
-def _first_epoch(*values):
-    """Return the first valid finite positive epoch (normalizing ms) from numeric or ISO 8601 values."""
-    for value in values:
-        ts = _epoch(value)
-        if ts is not None:
-            return ts / 1000 if ts > 1e11 else ts
-    return 0
-
-
-def _dependency_progress_timestamps(v, rows_by_key, bundle):
-    """Collect real execution/escalation timestamps from a waiting card's upstream CARD dependency."""
-    b = obj(v.get('blocker'))
-    if b.get('kind') != 'CARD':
-        return []
-    card_ref = obj(obj(b.get('target')).get('card'))
-    dep_id = card_ref.get('id')
-    if not dep_id:
-        return []
-    rec = owned_card(
-        {
-            'id': dep_id,
-            'gateway': card_ref.get('gateway'),
-            'board': card_ref.get('board'),
-            'profile': card_ref.get('profile'),
-        },
-        bundle,
-    )
-    detail = obj(rec.get('detail'))
-    task = obj(detail.get('task'))
-    if not task:
-        return []
-    out = []
-    if task.get('status') == 'running':
-        ts = _first_epoch(task.get('activity_at'), task.get('current_run_started_at'), task.get('updated_at'))
-        if ts > 0:
-            out.append(ts)
-    elif task.get('status') == 'blocked' and (
-        task.get('red') is True or task.get('block_kind') in ('human', 'needs_input')
-    ):
-        ts = _first_epoch(task.get('blocked_at'), task.get('updated_at'))
-        if ts > 0:
-            out.append(ts)
-    ts_done = _first_epoch(task.get('completed_at'))
-    if ts_done > 0:
-        out.append(ts_done)
-    for run in detail.get('runs') or []:
-        if isinstance(run, dict):
-            ts_run = _first_epoch(run.get('ended_at'), run.get('started_at'))
-            if ts_run > 0:
-                out.append(ts_run)
-    return out
-
-
-def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
-    """Additive session-level progress & health summary for the panel header."""
-    done_count = len(sections['done'])
-    open_sections = ('needs_you', 'stuck', 'running', 'waiting', 'ready')
-    open_rows = [v for s in open_sections for v in sections[s]]
-    open_count = len(open_rows)
-    hmap = row_health_map or {}
-    looping = sum(1 for v in open_rows if obj(hmap.get(v['key']) or v.get('health')).get('state') == 'looping')
-    stalled = sum(1 for v in open_rows if obj(hmap.get(v['key']) or v.get('health')).get('state') in ('quiet', 'unknown', 'stuck'))
-    timestamps = []
-    for row in bundle.get('done') or []:
-        if isinstance(row, dict):
-            ts = seconds(row.get('completed_at'))
-            if ts > 0:
-                timestamps.append(ts)
-    for v in sections['running']:
-        src = rows_by_key.get(v['key'], {})
-        ts = seconds(src.get('activity_at') or src.get('current_run_started_at'))
-        if ts > 0:
-            timestamps.append(ts)
-    for v in sections['waiting']:
-        timestamps.extend(_dependency_progress_timestamps(v, rows_by_key, bundle))
-    return {
-        'done': done_count,
-        'open': open_count,
-        'total': done_count + open_count,
-        'last_progress_at': max(timestamps) if timestamps else None,
-        'looping': looping,
-        'stalled': stalled,
-        'needs_you': len(sections['needs_you']),
-        'running': len(sections['running']),
-    }
-
-
-_WAIT_SUMMARY_ORDER = {'DEPLOY': 0, 'PR': 1, 'CI': 2, 'READY': 3, 'TIMER': 4, 'AGENT': 5, 'CARD': 6, 'UNKNOWN': 7}
+_HEALTH_SKIP_EVENTS = _health_momentum._HEALTH_SKIP_EVENTS
+_HEALTH_FAIL_EVENTS = _health_momentum._HEALTH_FAIL_EVENTS
+_HEALTH_WARN_EVENTS = _health_momentum._HEALTH_WARN_EVENTS
+_HEALTH_START_EVENTS = _health_momentum._HEALTH_START_EVENTS
+_WAIT_SUMMARY_ORDER = _health_momentum._WAIT_SUMMARY_ORDER
 
 
 def _short_phrase(value, limit=42):
-    s = clean(value)
-    if not s:
-        return ''
-    return s if len(s) <= limit else s[:limit - 1].rstrip() + '…'
+    return _health_momentum._short_phrase(value, limit=limit, clean_fn=clean)
+
+
+def _event_summary(event):
+    return _health_momentum.event_summary(event, clean_fn=clean)
+
+
+def row_health(row, view, bundle, section):
+    return _health_momentum.row_health(row, view, bundle, section, card_events_fn=card_events, clean_fn=clean)
+
+
+def _dependency_progress_timestamps(v, rows_by_key, bundle):
+    return _health_momentum.dependency_progress_timestamps(v, rows_by_key, bundle, owned_card_fn=owned_card)
+
+
+def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
+    return _health_momentum.session_momentum(
+        sections, rows_by_key, bundle, row_health_map, owned_card_fn=owned_card
+    )
 
 
 def session_wait_summary(sections, rows_by_key, ref_now=None):
-    """Additive at-a-glance wait summary + shortest next-wake ETA across root waiting/ready tasks.
-    Strictly structural (reads blocker, wait_eta, ready_since, parent); zero prose regex."""
-    all_keys = {v.get('key') for s in SECTIONS for v in sections.get(s) or [] if isinstance(v, dict) and v.get('key')}
-    waiting = [v for v in sections.get('waiting') or [] if isinstance(v, dict)]
-    ready = [v for v in sections.get('ready') or [] if isinstance(v, dict)]
-    pool = [('waiting', v) for v in waiting] + [('ready', v) for v in ready]
-    if not pool:
-        return None
-    roots = [(sec, v) for sec, v in pool if not v.get('parent') or v.get('parent') not in all_keys]
-    if not roots:
-        roots = pool
-    candidates = []
-    for sec, v in roots:
-        short_title = _short_phrase(v.get('title'), 38)
-        if sec == 'ready':
-            src = rows_by_key.get(v.get('key'), {})
-            ws = seconds(src.get('ready_since'))
-            candidates.append({
-                'kind': 'READY',
-                'phrase': f'free worker ({short_title})' if short_title else 'free worker',
-                'eta_at': None,
-                'eta_exact': False,
-                'waiting_since': ws if ws > 0 else None,
-                'deferred': False,
-                'url': None,
-            })
-            continue
-        b = obj(v.get('blocker'))
-        then = obj(b.get('then'))
-        if b.get('kind') == 'CARD' and then.get('kind'):
-            kind = str(then.get('kind')).upper()
-            target_label = clean(then.get('label'))
-            target = {}
-            status = obj(then.get('status'))
-        else:
-            kind = str(b.get('kind') or 'UNKNOWN').upper()
-            target = obj(b.get('target'))
-            target_label = clean(target.get('label'))
-            status = obj(b.get('status'))
-        pr_num = target.get('number')
-        if kind == 'DEPLOY':
-            base = _short_phrase(target_label, 32) or 'hub'
-            phrase = base if 'deploy' in base.lower() else f'{base} deploy'
-        elif kind == 'PR':
-            phrase = f'PR #{pr_num}' if pr_num else (_short_phrase(target_label, 36) or 'PR')
-        elif kind == 'CI':
-            if pr_num:
-                phrase = f'CI · PR #{pr_num}'
-            elif short_title:
-                phrase = f'CI · {short_title}'
-            else:
-                phrase = _short_phrase(target_label, 36) or 'CI'
-        elif kind == 'TIMER':
-            phrase = short_title or _short_phrase(target_label, 36) or 'timer'
-        elif kind == 'AGENT':
-            phrase = _short_phrase(v.get('wait_next_actor') or target_label, 38) or 'agent decision'
-        elif kind == 'CARD':
-            phrase = _short_phrase(target_label or short_title, 38) or 'upstream card'
-        else:
-            phrase = short_title or _short_phrase(target_label, 38) or 'external wait'
-        eta_at, eta_exact = None, False
-        # Never resurrect withdrawn/last_known ETAs when source evidence is stale or expired.
-        if not b.get('last_known'):
-            if kind == 'TIMER':
-                deadline = seconds(status.get('since'))
-                if deadline > 0:
-                    eta_at, eta_exact = deadline, True
-            else:
-                weta = obj(v.get('wait_eta'))
-                src_wait = obj(rows_by_key.get(v.get('key'), {}).get('wait'))
-                ws_eta = seconds(weta.get('waited_since')) or seconds(v.get('waiting_since')) or seconds(src_wait.get('waited_since'))
-                exp_s = number(weta.get('expected_s')) or number(src_wait.get('expected_s'))
-                if ws_eta > 0 and exp_s > 0:
-                    eta_at, eta_exact = ws_eta + exp_s, False
-        ws = seconds(v.get('waiting_since'))
-        waiting_since = ws if ws > 0 else None
-        base_clock = ref_now if (ref_now is not None and ref_now > 0) else waiting_since
-        deferred = bool(v.get('is_deferred')) or (
-            kind == 'TIMER' and eta_at is not None and base_clock is not None and (eta_at - base_clock) > 48 * 3600
-        )
-        raw_url = text(b.get('url'))
-        url = raw_url if raw_url.startswith(('http://', 'https://')) else None
-        candidates.append({
-            'kind': kind,
-            'phrase': phrase,
-            'eta_at': eta_at,
-            'eta_exact': eta_exact,
-            'waiting_since': waiting_since,
-            'deferred': deferred,
-            'url': url,
-        })
-    active = [c for c in candidates if not c['deferred']] or candidates
-    with_eta = [c for c in active if c['eta_at'] is not None]
-    if with_eta:
-        best = min(with_eta, key=lambda c: (c['eta_at'], _WAIT_SUMMARY_ORDER.get(c['kind'], 9)))
-    else:
-        best = min(active, key=lambda c: (_WAIT_SUMMARY_ORDER.get(c['kind'], 9), c['waiting_since'] if c['waiting_since'] is not None else float('inf')))
-    others = [c['phrase'] for c in candidates if c is not best][:5]
-    return {
-        'kind': best['kind'],
-        'label': best['phrase'],
-        'eta_at': best['eta_at'],
-        'eta_exact': best['eta_exact'],
-        'waiting_since': best['waiting_since'],
-        'more_count': max(0, len(candidates) - 1),
-        'others': others,
-        'url': best['url'],
-    }
+    return _health_momentum.session_wait_summary(sections, rows_by_key, ref_now=ref_now, clean_fn=clean)
 
 
 def panel_health(bundle, reduced):
-    """Compute additive sidecar health & momentum from a bundle and its reduced PanelModel v1.
-    Kept outside PanelModel v1's frozen wire shape so shadow/golden parity is untouched."""
-    bundle = obj(bundle)
-    sections = obj(obj(reduced).get('sections'))
-    rows_by_key = {}
-    for row in bundle.get('tasks') or []:
-        if isinstance(row, dict) and row.get('id'):
-            r = dict(row)
-            r.setdefault('gateway', bundle.get('gateway') if not r.get('remote') and r.get('source') != 'replica' else None)
-            r.setdefault('profile', bundle.get('profile'))
-            r.setdefault('board', 'default')
-            rows_by_key[key(r)] = r
-    health_by_key = {}
-    for sec in ('needs_you', 'stuck', 'running', 'waiting', 'ready'):
-        for view in sections.get(sec) or []:
-            if not isinstance(view, dict) or not view.get('key'):
-                continue
-            src = rows_by_key.get(view['key']) or view
-            health_by_key[view['key']] = row_health(src, view, bundle, sec)
-    norm_sections = {s: list(sections.get(s) or []) for s in SECTIONS}
-    ref_now = seconds(bundle.get('computed_at')) or seconds(obj(obj(reduced).get('freshness')).get('computed_at')) or None
-    return {
-        'rows': health_by_key,
-        'momentum': session_momentum(norm_sections, rows_by_key, bundle, health_by_key),
-        'wait_summary': session_wait_summary(norm_sections, rows_by_key, ref_now=ref_now),
-    }
-
+    return _health_momentum.panel_health(
+        bundle, reduced, card_key_fn=key, card_events_fn=card_events, owned_card_fn=owned_card, clean_fn=clean
+    )
 
 def wait_target(row, bundle, detail):
     """Resolve the named dependency from already-hydrated evidence, never a new read."""
@@ -1992,17 +1682,7 @@ def diagnostic(row, now):
     return select(row.get('execution_observations'), row, now=now)
 
 
-def _epoch(value):
-    if type(value) in (int, float) and math.isfinite(value) and value > 0:
-        return float(value)
-    if isinstance(value, str) and value.strip():
-        try:
-            ts = datetime.fromisoformat(value.strip().replace('Z', '+00:00')).timestamp()
-            if math.isfinite(ts) and ts > 0:
-                return float(ts)
-        except ValueError:
-            return None
-    return None
+# `_epoch` is aliased to `_health_momentum.parse_epoch` above.
 
 
 def ready_entry(row, bundle, now):
