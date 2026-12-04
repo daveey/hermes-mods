@@ -92,4 +92,3 @@ REAL timestamp precision and the `user` column without rewriting literal text.
 precision, event IDs, atomic rollback and profile isolation over a real local CP.
 It skips unless `HERMES_TEST_SLACK_CP_URL` names a disposable loopback non-8780
 endpoint, with the fixture token; never point it at production Aurora.
-
