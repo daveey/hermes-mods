@@ -240,13 +240,39 @@ test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-pl
   assert.equal(slot(streamTree, 'attention-stream-view').length, 1)
   assert.equal(slot(streamTree, 'attention-recommended').length, 2)
 
-  // 3. Peek working session loads worker_session_id (card_sess_c_1), NOT empty project_inbox_acme!
+  // 3. Header origin renders as a clickable working-session link (opening worker_session_id card_sess_c_1, NOT project_inbox_acme), with no Peek drawer/button!
   const askEntry = store.$attention.get().find(e => e.ask_id === 'ask-1')
-  store.togglePeek(askEntry)
-  await sleep(20)
-  assert.ok(restCalls.some(([p]) => p === '/peek?session=card_sess_c_1'))
-  store.openWorkingSession(askEntry)
+  assert.equal(store.$peekOpen, undefined, 'legacy $peekOpen atom removed')
+  assert.equal(store.togglePeek, undefined, 'legacy togglePeek method removed')
+  const askCardTree = render(m.AttentionCardDetail({ store, entry: askEntry }))
+  assert.equal(all(askCardTree, n => n?.props?.['data-action'] === 'peek-session').length, 0, 'Peek Session (p) button removed')
+  assert.equal(all(askCardTree, n => n?.props?.['data-slot'] === 'attention-peek').length, 0, 'Transcript Peek drawer removed')
+  const originLink = all(askCardTree, n => n?.type === 'a' && n?.props?.['data-slot'] === 'attention-origin' && n?.props?.['data-action'] === 'open-working-session')[0]
+  assert.ok(originLink, 'header origin renders as clickable working-session link')
+  let preventedOriginClick = false
+  originLink.props.onClick({ preventDefault: () => { preventedOriginClick = true } })
+  assert.equal(preventedOriginClick, true)
   assert.equal(openedSessions[0][0], 'card_sess_c_1')
+
+  // Pressing 'p' on AttentionInboxPage is now a no-op (does not preventDefault or open any drawer)
+  let preventedP = false
+  streamTree.props.onKeyDown({
+    key: 'p',
+    target: { tagName: 'DIV' },
+    currentTarget: {},
+    preventDefault: () => { preventedP = true }
+  })
+  assert.equal(preventedP, false, "'p' key is no longer claimed by AttentionInboxPage")
+
+  // Background fetchPeek still loads worker_session_id for weekly-drafts fallback & discuss seed context
+  await store.fetchPeek(askEntry)
+  assert.ok(restCalls.some(([p]) => p === '/peek?session=card_sess_c_1'))
+
+  // Card without workerSessionId or session_id renders plain span origin (no broken link)
+  const bareOriginEntry = { ...askEntry, workerSessionId: null, session_id: '' }
+  const bareCardTree = render(m.AttentionCardDetail({ store, entry: bareOriginEntry }))
+  const bareOriginSpan = all(bareCardTree, n => n?.type === 'span' && n?.props?.['data-slot'] === 'attention-origin')[0]
+  assert.ok(bareOriginSpan && !bareOriginSpan.props?.['data-action'], 'sessionless entry renders plain origin span')
 
   // 4. Inline decideAsk resolves ask via POST /decide
   serverAsks.length = 0
