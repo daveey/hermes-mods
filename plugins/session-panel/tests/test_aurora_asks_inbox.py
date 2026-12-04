@@ -284,3 +284,41 @@ def test_extension_rationale_propagation_and_unvetted_retry_guard():
     assert justified["recommendation"]["what_changes"].startswith("Next run addresses")
 
 
+def test_normalize_aurora_ask_derives_ask_source_provenance():
+    aa = _load_aurora_asks()
+
+    vetter_ask = aa.normalize_attention_ask(
+        {
+            "id": "ask_vetter_1",
+            "card_id": "t_vet1",
+            "title": "Vetter escalated",
+            "question": "Approve rollout?",
+            "context": {"vetter_rationale": "Checked PR and tests; needs human go-ahead."},
+        }
+    )
+    assert vetter_ask["ask_source"] == "vetter"
+
+    system_ask = aa.normalize_attention_ask(
+        {
+            "id": "turn_failed:sess_1",
+            "session_id": "sess_1",
+            "ask_kind": "turn_failed",
+            "title": "Failed turn",
+            "question": "Acknowledge?",
+            "context": {"materialized": True},
+        }
+    )
+    assert system_ask["ask_source"] == "system"
+
+    worker_ask = aa.normalize_attention_ask(
+        {
+            "id": "ask_worker_1",
+            "card_id": "t_work1",
+            "title": "Worker decision",
+            "question": "Pick option A or B?",
+        }
+    )
+    assert worker_ask["ask_source"] == "worker"
+
+
+
