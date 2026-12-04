@@ -78,12 +78,6 @@ _MISSING_SESSION_CACHE: 'OrderedDict[tuple[str, str], float]' = OrderedDict()
 _VALID_EFFECTS = frozenset({'approve', 'answer', 'revise', 'decline'})
 
 
-def is_synthetic_owner_session(session_id: Any) -> bool:
-    """Return True for synthetic daemon/owner sessions that never hold user-facing asks in Aurora."""
-    sid = str(session_id or '').strip()
-    return sid.startswith('kanban_owner_') and sid != 'kanban_owner_needs_you'
-
-
 def _is_session_not_found_404(exc: 'AuroraAsksError') -> bool:
     """Return True when a 404 specifically names a missing session (not an unmounted route or unsupported query)."""
     if exc.status != 404:
@@ -1453,7 +1447,7 @@ class AuroraAsksClient:
     def get_session_state(self, session_id: str, *, include_lineage: bool = True) -> Optional[dict[str, Any]]:
         """Fetch session state from Aurora CP with clean endpoint fallback and negative 404 caching."""
         sid = str(session_id or '').strip()
-        if not sid or is_synthetic_owner_session(sid):
+        if not sid:
             return None
         if _missing_session_cached(self.base_url, sid):
             return None
@@ -1682,7 +1676,7 @@ class AuroraAsksClient:
 
         missing_sids = [
             sid for sid in lineages
-            if not (snapshot_ok and sid in by_sid) and not is_synthetic_owner_session(sid)
+            if not (snapshot_ok and sid in by_sid)
         ]
         asks_by_sid: Optional[dict[str, list[dict[str, Any]]]] = None
         asks_exhaustive = False
@@ -1728,8 +1722,6 @@ class AuroraAsksClient:
                             ),
                         )
                 result[session_id] = collected
-            elif is_synthetic_owner_session(session_id):
-                result[session_id] = []
             elif asks_by_sid is not None and asks_exhaustive:
                 for member_id in ids:
                     for ask in asks_by_sid.get(member_id, ()):

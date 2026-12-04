@@ -658,7 +658,7 @@ def _board_dbs(home: Path) -> list[tuple[str, Path]]:
 
 def _is_daemon_or_inbox_session(session_id: str) -> bool:
     s = str(session_id or "").strip()
-    return s.startswith(("project_inbox_", "kanban_owner_", "hub:gw:", "bb-bridge", "bb-tuner", "bb-stall"))
+    return s.startswith(("project_inbox_", "hub:gw:", "bb-bridge", "bb-tuner", "bb-stall"))
 
 
 def _is_synthetic_local_id(session_id: str) -> bool:

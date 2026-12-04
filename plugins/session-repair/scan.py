@@ -1775,8 +1775,6 @@ def quiet_chat_findings(src: Sources, only: Optional[str] = None) -> list[Findin
             status = row.get('status') or {}
             if (isinstance(status, dict) and (status.get('coverage') or {}).get('state') == 'unknown'):
                 continue  # a failed source read is not evidence of unfinished cardless work
-            if sid.startswith('kanban_owner_') and row.get('reason') == 'no_summary':
-                continue  # synthetic service custody, not a person's unanswered chat
             if (isinstance(status, dict) and status.get('kind') == 'done'
                     and (status.get('coverage') or {}).get('state') == 'complete'):
                 continue  # canonical settled work overrides legacy no_summary/unresolved

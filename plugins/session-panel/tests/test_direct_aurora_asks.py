@@ -795,18 +795,13 @@ def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(fake_cp, 
     assert kh.sessions({}, 'default') == set()
 
 
-def test_synthetic_kanban_owner_skip_and_negative_404_cache(fake_cp):
+def test_negative_404_cache(fake_cp):
     aa = _load('_sp_direct_aa_negcache', 'aurora_asks.py')
     aa.invalidate_missing_session_cache()
     client = aa.AuroraAsksClient()
     fake_cp.requests_log.clear()
 
-    # 1. Synthetic kanban_owner_* sessions fire ZERO HTTP requests (except kanban_owner_needs_you).
-    for synth in ('kanban_owner_hermes_hub', 'kanban_owner_hub_gw_worker_1', 'kanban_owner_bb_device', 'kanban_owner_cron_daily'):
-        assert client.get_session_asks(synth)['asks'] == []
-    assert fake_cp.requests_log == []
-
-    # 2. Missing regular session fires ONLY 1 GET (short-circuits on session-not-found 404 instead of 3 sequential GETs)
+    # 1. Missing regular session fires ONLY 1 GET (short-circuits on session-not-found 404 instead of 3 sequential GETs)
     #    and subsequent polls within TTL fire ZERO GETs!
     assert client.get_session_asks('unmigrated-sqlite-sess-1')['asks'] == []
     assert len(fake_cp.requests_log) == 1
@@ -816,7 +811,7 @@ def test_synthetic_kanban_owner_skip_and_negative_404_cache(fake_cp):
         assert client.get_session_asks('unmigrated-sqlite-sess-1')['asks'] == []
     assert len(fake_cp.requests_log) == 1
 
-    # 3. Write invalidates the negative cache so newly created asks on that session become visible immediately.
+    # 2. Write invalidates the negative cache so newly created asks on that session become visible immediately.
     fake_cp.sessions['unmigrated-sqlite-sess-1'] = _sample_session_state('unmigrated-sqlite-sess-1')
     client.card_action(card_id='t_deadbeef01', action='release', session_id='unmigrated-sqlite-sess-1')
     res_after = client.get_session_asks('unmigrated-sqlite-sess-1')

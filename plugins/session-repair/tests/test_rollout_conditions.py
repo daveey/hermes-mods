@@ -111,16 +111,6 @@ def test_unknown_coverage_is_not_positive_unfinished_work(env, monkeypatch, unkn
     monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
     assert bool(env.findings(rule='BS-quiet-chat')) != unknown
 
-@pytest.mark.parametrize('placeholder', [True, False])
-def test_owner_placeholder_no_summary_is_not_a_persons_stalled_chat(env, monkeypatch, placeholder):
-    sid='kanban_owner_service' if placeholder else 'ordinary'
-    row={'id':sid,'kind':'unresolved','reason':'no_summary','on':[],'items':[]}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',(sid,'Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',(sid,'assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
-    assert bool(env.findings(rule='BS-quiet-chat')) != placeholder
-
 @pytest.mark.parametrize('recent', [True, False])
 @pytest.mark.parametrize('wake', ['continuation_woken','condition_met'])
 def test_ready_age_fenced_by_new_wake_even_when_ready_since_old(env, recent, wake):
