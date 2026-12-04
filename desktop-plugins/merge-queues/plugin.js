@@ -461,6 +461,7 @@ function waitingMetaText(sum) {
 function WaitingRow({ e, nowMs }) {
   const wait = liveWait(e, nowMs)
   const line = checkLine(e)
+  const st = pipState(e)
   const pos = e.lane_position != null ? `${e.lane || ''} #${e.lane_position}`.trim() : e.train_state ? (e.lane || '—') : `#${e.position}`
   return h('div', { className: 'hermes-mq-entry hermes-mq-entry-compact is-muted', 'data-entry': e.number ?? '', 'data-state': 'queued' },
     h('span', { className: 'hermes-mq-pos', ...tip(e.position_text) }, pos),

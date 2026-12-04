@@ -352,3 +352,19 @@ test('panel renders needs review state and hold_reason distinctly from mergeable
     assert.ok(ui.container.querySelector('.hermes-mq-check.is-failed'))
   } finally { await ui.close() }
 })
+
+test('WaitingRow renders hold_reason without crashing', async () => {
+  const s = status({
+    repos: [{
+      repo: 'acme/widgets', branch: 'main', mode: 'pr_queue', depth: 1, severity: 'ok',
+      entries: [entry({ number: 88, state: 'QUEUED', hold_reason: 'branch behind base', slowest: null, segments: null })]
+    }]
+  })
+  const ui = await mount(React.createElement(P.Panel, {
+    v: { status: s }, range: '24h', setRange: () => {}, nowMs: NOW, expanded: {}, setExpanded: () => {}
+  }))
+  try {
+    await ui.click(ui.container.querySelector('[data-waiting-toggle="acme/widgets"]'))
+    assert.ok(ui.container.textContent.includes('branch behind base'))
+  } finally { await ui.close() }
+})
