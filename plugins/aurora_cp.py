@@ -79,6 +79,10 @@ URL_KEYS = (
     "HERMES_AURORA_CP_URL",
     "HERMES_CONTROL_PLANE_URL",
 )
+# Host-only terminal observers retain this exact transport configuration, never
+# worker lease credentials. Product command environments are scrubbed separately.
+TERMINAL_OBSERVER_ENV_KEYS = (*URL_KEYS, *TOKEN_KEYS,
+                             "HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS")
 
 
 def pytest_live_aurora_blocked(env: Optional[Mapping[str, str]] = None) -> bool:

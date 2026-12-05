@@ -321,9 +321,7 @@ def launch_argv(argv: list[str]) -> list[str]:
 
 def watchdog_environment() -> dict[str, str]:
     """Host-only completion observer config; never pass this to a terminal app."""
-    allowed = ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL',
-        'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN',
-        'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_SESSIONS')
+    allowed = _load_helper_vars(Path(__file__).resolve().parents[1] / 'aurora_cp.py')['TERMINAL_OBSERVER_ENV_KEYS']
     return {**launch_env(), **{k: os.environ[k] for k in allowed if k in os.environ}}
 
 
@@ -1580,8 +1578,8 @@ def expiry_reason(minutes: float) -> str:
     return f"expired after {minutes:g} min; ask again if still needed"
 
 
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+def _load_helper_module(path):
+    """Load a sibling helper module without touching ``sys.argv``.
 
     ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
     which corrupts concurrent readers (gateway publication). importlib has no such side effect.
@@ -1604,7 +1602,11 @@ def _load_helper_vars(path):
         spec.loader.exec_module(module)
     finally:
         sys.modules.pop(name, None)
-    return vars(module)
+    return module
+
+
+def _load_helper_vars(path):
+    return vars(_load_helper_module(path))
 
 
 _sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
@@ -2040,24 +2042,12 @@ def _kanban_api():
 
 def _card_lifecycle_module():
     _ensure_core()
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(__name__ + "._card_lifecycle",
-        Path(__file__).with_name("card_lifecycle.py"))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_helper_module(Path(__file__).with_name("card_lifecycle.py"))
 
 
 def _terminal_reconcile_module():
     _ensure_core()
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(__name__ + "._terminal_reconcile",
-        Path(__file__).with_name("terminal_reconcile.py"))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_helper_module(Path(__file__).with_name("terminal_reconcile.py"))
 
 
 def _cp_flow_module():

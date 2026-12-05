@@ -112,10 +112,17 @@ def test_remote_outcome_single_many_runtime_initial_and_copy(remote):
     many = reader.decision_inputs_many({'chat': ['chat']})
     assert many['chat']['outcome_json'] == expected
     assert reader.runtime_inputs('chat', ['chat']) == {'outcome_json': expected, 'processes': []}
-    assert reader.panel_inputs('chat', ['chat'])['outcome_json'] == expected
+    initial = reader.panel_inputs('chat', ['chat'])
+    assert initial['outcome_json'] == expected
+    # Composite capture also asks the current rental ledger. This session-only
+    # CP fixture has no rental store: preserve its explicit unavailable result,
+    # rather than hiding the authenticated request or fabricating an inventory.
+    assert initial['rentals'] == []
+    assert 'rentals unavailable' in initial['input_errors']
     many['chat']['outcome_json']['status']['kind'] = 'corrupted'
     assert reader.decision_inputs('chat', ['chat'])['outcome_json'] == expected
-    assert seen == [('POST', '/v1/sessions/batch', 'Bearer ' + token[0])]
+    assert seen == [('POST', '/v1/sessions/batch', 'Bearer ' + token[0]),
+                    ('POST', '/v1/stores/pg-schema/compute_rentals/tx/begin', 'Bearer ' + token[0])]
     assert cp.requests[0][2] == {'session_ids': ['chat'], 'profile_name': 'default'}
 
 

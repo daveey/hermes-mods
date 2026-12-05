@@ -22,9 +22,6 @@ import tempfile
 import time
 
 
-OBSERVATION_KEYS = frozenset(('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL',
-    'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN',
-    'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_SESSIONS'))
 BIND_FILES = ('meta.json', 'owner.json', 'cmd.sh', 'cwd.txt', 'runner.sh')
 
 
@@ -72,6 +69,11 @@ def _load(path, name):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+OBSERVATION_KEYS = frozenset(_load(
+    Path(__file__).resolve().parents[1] / 'aurora_cp.py',
+    '_terminal_observer_shared_cp').TERMINAL_OBSERVER_ENV_KEYS)
 
 
 class RequestExpired(PermissionError):
