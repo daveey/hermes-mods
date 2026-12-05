@@ -3003,20 +3003,20 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
             job = jobs_dir() / Path(job_id).name
             if not job.is_dir():
                 return _err(f"unknown job_id {job_id}")
-            flow = _cp_flow_module()
-            structural = flow.module('structural_enrollment')
-            if ((job / structural.CANCEL).exists() or
-                    ((job / structural.REQUEST).exists() and (job / 'final.lock').exists()
-                     and not (job / 'terminal-enrollment-confirmed.json').exists())):
-                structural.compensate_setup(job, _home().resolve(), save=_completion_module().save)
-            elif ((job / structural.REQUEST).exists() and not (job / 'final.lock').exists()
-                    and not (job / 'supervision.json').exists()):
-                from types import SimpleNamespace
-                try:
-                    flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
-                except flow.StructuralRequestPending:
-                    return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
-                        'error': 'Structural request outcome requires exact public recovery; retry this job_id only.'})
+            if (job / 'terminal-structural-request.json').exists():
+                flow = _cp_flow_module()
+                structural = flow.module('structural_enrollment')
+                if ((job / structural.CANCEL).exists() or
+                        ((job / 'final.lock').exists()
+                         and not (job / 'terminal-enrollment-confirmed.json').exists())):
+                    structural.compensate_setup(job, _home().resolve(), save=_completion_module().save)
+                elif (not (job / 'final.lock').exists() and not (job / 'supervision.json').exists()):
+                    from types import SimpleNamespace
+                    try:
+                        flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
+                    except flow.StructuralRequestPending:
+                        return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
+                            'error': 'Structural request outcome requires exact public recovery; retry this job_id only.'})
             res = wait_for(job, wait_s, reconcile=True)
             if attached:
                 res["attachment"] = attached
