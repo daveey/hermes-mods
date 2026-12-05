@@ -86,6 +86,34 @@ const SAMPLE_LOOPS = {
       }
     ]
   },
+  project_role_mixes: [
+    {
+      lane: 'babybear',
+      title: 'babybear',
+      has_loop: true,
+      status: 'active',
+      window_days: 7,
+      totals: { runs: 120, active_minutes: 600, tokens: 25_000_000, cost_usd: 42.5 },
+      by_role: [
+        { role: 'builder', runs: 100, active_minutes: 540, tokens: 20_000_000, cost_usd: 38.0, time_pct: 90.0, tokens_pct: 80.0, cost_pct: 89.4 },
+        { role: 'vetter', runs: 20, active_minutes: 60, tokens: 5_000_000, cost_usd: 4.5, time_pct: 10.0, tokens_pct: 20.0, cost_pct: 10.6 }
+      ],
+      series: Array.from({ length: 14 }, (_, i) => ({ bucket: i, runs: 8 + (i % 3), active_minutes: 40 + i, tokens: 1_700_000, cost_usd: 3.0 }))
+    },
+    {
+      lane: 'hermes',
+      title: 'hermes',
+      has_loop: false,
+      status: 'active',
+      window_days: 7,
+      totals: { runs: 45, active_minutes: 200, tokens: 30_000_000, cost_usd: 12.0 },
+      by_role: [
+        { role: 'accelerate', runs: 30, active_minutes: 150, tokens: 24_000_000, cost_usd: 9.0, time_pct: 75.0, tokens_pct: 80.0, cost_pct: 75.0 },
+        { role: 'retro', runs: 15, active_minutes: 50, tokens: 6_000_000, cost_usd: 3.0, time_pct: 25.0, tokens_pct: 20.0, cost_pct: 25.0 }
+      ],
+      series: Array.from({ length: 14 }, (_, i) => ({ bucket: i, runs: 3, active_minutes: 14, tokens: 2_100_000, cost_usd: 0.85 }))
+    }
+  ],
   loops: [
     {
       lane: 'babybear',
@@ -304,7 +332,35 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     // Unconfigured repos must NOT clutter the main portfolio view
     assert.equal(slot(portTree, 'unconfigured-repo-row').length, 0)
 
-    // Work Mix by Role panel + sparklines + per-loop role bar render on portfolio
+    // Work Mix by Project panel + Work Mix by Role panel + sparklines + per-loop role bar render on portfolio
+    const projMixPanel = slot(portTree, 'loops-project-work-mix-panel')
+    assert.equal(projMixPanel.length, 1)
+    assert.match(text(projMixPanel[0]), /Work Mix by Project \(7d\).*13h · 55\.0M tok · \$54\.50 · 165 runs/)
+    const projRows = slot(projMixPanel[0], 'project-work-mix-row')
+    assert.equal(projRows.length, 2)
+    assert.equal(projRows[0].props['data-lane'], 'babybear')
+    assert.equal(projRows[1].props['data-lane'], 'hermes')
+    assert.match(text(projRows[0]), /babybear.*75\.0%.*builder 90% · vetter 10%.*10h.*25\.0M tok.*\$42\.50.*120 runs/)
+    assert.match(text(projRows[1]), /hermes.*lane.*25\.0%.*accelerate 75% · retro 25%.*3\.3h.*30\.0M tok.*\$12\.00.*45 runs/)
+    assert.equal(slot(projRows[0], 'project-role-stacked-bar').length, 1)
+    assert.equal(slot(projRows[1], 'project-lane-badge').length, 1)
+    assert.equal(slot(projMixPanel[0], 'role-mix-sparkline').length, 2)
+    // Verify accelerate (#f97316) & retro (#10b981) stacked bar colors + sparkline color
+    const hermesSegs = all(slot(projRows[1], 'project-role-stacked-bar')[0], n => n.props && n.props['data-role'])
+    assert.equal(hermesSegs[0].props.style.background, '#f97316')
+    assert.equal(hermesSegs[1].props.style.background, '#10b981')
+    const hermesSparkPoly = all(slot(projRows[1], 'role-mix-sparkline')[0], n => n.type === 'polyline')[0]
+    assert.equal(hermesSparkPoly.props.stroke, '#f97316')
+    // Clicking configured loop project jumps straight to Loop Detail `roles` tab
+    const openProjBtns = byAction(projMixPanel[0], 'open-project-mix')
+    assert.equal(openProjBtns.length, 1)
+    assert.equal(openProjBtns[0].props['data-lane'], 'babybear')
+    openProjBtns[0].props.onClick()
+    assert.equal(store.$loopsMode.get(), 'detail')
+    assert.equal(store.$selectedLoopLane.get(), 'babybear')
+    assert.equal(store.$selectedLoopTab.get(), 'roles')
+    store.$loopsMode.set('portfolio')
+
     const roleMixPanel = slot(portTree, 'loops-role-mix-panel')
     assert.equal(roleMixPanel.length, 1)
     assert.equal(slot(roleMixPanel[0], 'role-mix-row').length, 2)
@@ -506,5 +562,91 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   } finally {
     host.navigate = prevNav
     store.dispose()
+  }
+})
+
+test('ProjectWorkMixPanel sorts by metric (time/tokens/cost with runs tie-break), bolds active metric, and maps accelerate/retro colors', () => {
+  assert.equal(m.ROLE_COLOR_MAP.accelerate, '#f97316')
+  assert.equal(m.ROLE_COLOR_MAP.retro, '#10b981')
+  assert.equal(m.roleColor('accelerate'), '#f97316')
+  assert.equal(m.roleColor('RETRO'), '#10b981')
+
+  const projects = [
+    ...SAMPLE_LOOPS.project_role_mixes,
+    {
+      lane: 'craftmax',
+      title: 'craftmax',
+      has_loop: true,
+      status: 'active',
+      window_days: 7,
+      totals: { runs: 90, active_minutes: 100, tokens: 10_000_000, cost_usd: 0 },
+      by_role: [{ role: 'builder', runs: 90, active_minutes: 100, tokens: 10_000_000, cost_usd: 0, time_pct: 100, tokens_pct: 100, cost_pct: 0 }],
+      series: []
+    },
+    {
+      lane: 'askeve',
+      title: 'askeve',
+      has_loop: false,
+      status: 'paused',
+      window_days: 7,
+      totals: { runs: 15, active_minutes: 80, tokens: 0, cost_usd: 0 },
+      by_role: [{ role: 'builder', runs: 15, active_minutes: 80, tokens: 0, cost_usd: 0, time_pct: 100, tokens_pct: 0, cost_pct: 0 }],
+      series: []
+    }
+  ]
+
+  // By tokens: hermes (30M) > babybear (25M) > craftmax (10M) > askeve (0)
+  let switchedMetric = null
+  const tokTree = render(m.ProjectWorkMixPanel({ projects, metric: 'tokens', onMetricChange: v => { switchedMetric = v } }))
+  const tokRows = slot(tokTree, 'project-work-mix-row')
+  assert.deepEqual(tokRows.map(r => r.props['data-lane']), ['hermes', 'babybear', 'craftmax', 'askeve'])
+  assert.equal(slot(tokRows[0], 'project-total-tokens')[0].props.style.fontWeight, 650)
+  assert.equal(slot(tokRows[0], 'project-total-time')[0].props.style.fontWeight, 400)
+
+  // By cost: babybear ($42.50) > hermes ($12.00) > craftmax ($0, 90 runs) > askeve ($0, 15 runs)
+  const costTree = render(m.ProjectWorkMixPanel({ projects, metric: 'cost' }))
+  const costRows = slot(costTree, 'project-work-mix-row')
+  assert.deepEqual(costRows.map(r => r.props['data-lane']), ['babybear', 'hermes', 'craftmax', 'askeve'])
+  assert.equal(slot(costRows[0], 'project-total-cost')[0].props.style.fontWeight, 650)
+  // Even with $0 cost, craftmax still renders its role bar via fallback to time/runs
+  assert.match(text(costRows[2]), /craftmax.*builder 100%/)
+
+  // Metric toggle button invokes onMetricChange
+  const costBtn = all(tokTree, n => n.props && n.props['data-project-metric'] === 'cost')[0]
+  costBtn.props.onClick()
+  assert.equal(switchedMetric, 'cost')
+})
+
+test('fetchLoops does not short-circuit on non-repopt gateway that only has project_role_mixes when hub gateway has loops', async () => {
+  const prevState = host.state
+  const prevActive = host.activeConnectionId
+  host.activeConnectionId = () => 'local-mac'
+  host.state = {
+    gateways: { get: () => [{ id: 'local-mac' }, { id: 'hermes-hub' }] }
+  }
+  const store = m.createStore({
+    rest: async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local-mac'
+      if (gw === 'local-mac') {
+        return {
+          available: false,
+          cp_available: true,
+          loops: [],
+          project_role_mixes: [{ lane: 'babybear', has_loop: false, totals: { runs: 10, active_minutes: 30, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 10 }] }]
+        }
+      }
+      return SAMPLE_LOOPS
+    }
+  })
+  try {
+    const data = await store.fetchLoops()
+    assert.equal(data.available, true)
+    assert.equal(data.loops.length, SAMPLE_LOOPS.loops.length)
+    assert.equal(data.project_role_mixes[0].has_loop, true)
+    assert.equal(store.$loopsGateway.get(), 'hermes-hub')
+  } finally {
+    store.dispose()
+    host.state = prevState
+    host.activeConnectionId = prevActive
   }
 })

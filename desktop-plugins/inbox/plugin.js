@@ -1190,7 +1190,7 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, loops: [], lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, loops: [], workers: [], role_mix: null, project_role_mixes: [], lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
   const $loopsError = atom('')
@@ -1727,8 +1727,13 @@ export function createStore(ctx) {
         const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
         const res = await ctx.rest('/loops', opts)
         if (res && typeof res === 'object') {
-          if (!chosen) { chosen = res; chosenGw = gw }
           const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
+          const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
+          const chosenHasProjMix = Array.isArray(chosen?.project_role_mixes) && chosen.project_role_mixes.length > 0
+          if (!chosen || (!chosen.available && !chosenHasProjMix && hasProjMix)) {
+            chosen = res
+            chosenGw = gw
+          }
           if (res.available || hasLoops) {
             chosen = res
             chosenGw = gw
@@ -1747,6 +1752,7 @@ export function createStore(ctx) {
         loops: Array.isArray(chosen.loops) ? chosen.loops : [],
         workers: Array.isArray(chosen.workers) ? chosen.workers : [],
         role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
+        project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
         aurora_lanes: Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : [],
         unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
@@ -6673,7 +6679,7 @@ function loopToneColor(status) {
   return LOOP_STATUS_COLOR[str(status).toLowerCase()] || C.muted
 }
 
-const ROLE_COLOR_MAP = {
+export const ROLE_COLOR_MAP = {
   builder: '#3b82f6',
   vetter: '#a855f7',
   shepherd: '#06b6d4',
@@ -6681,10 +6687,12 @@ const ROLE_COLOR_MAP = {
   scout: '#22c55e',
   critic: '#ec4899',
   promoter: '#14b8a6',
-  intake: '#6366f1'
+  intake: '#6366f1',
+  accelerate: '#f97316',
+  retro: '#10b981'
 }
 
-function roleColor(role) {
+export function roleColor(role) {
   return ROLE_COLOR_MAP[str(role).toLowerCase()] || '#71717a'
 }
 
@@ -6856,6 +6864,218 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
               })
             ]
           }, rName)
+        })
+      })
+    ]
+  })
+}
+
+export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, windowDays = 7 }) {
+  const list = Array.isArray(projects) ? projects : []
+  if (!list.length) return null
+
+  const projectMetricVal = (p, m) => {
+    const tot = p?.totals || p || {}
+    if (m === 'tokens') return Number(tot.tokens ?? 0) || 0
+    if (m === 'cost') return Number(tot.cost_usd ?? tot.costUsd ?? 0) || 0
+    return Number(tot.active_minutes ?? tot.activeMinutes ?? 0) || 0
+  }
+
+  const totMinutes = list.reduce((s, p) => s + (Number(p?.totals?.active_minutes ?? 0) || 0), 0)
+  const totTokens = list.reduce((s, p) => s + (Number(p?.totals?.tokens ?? 0) || 0), 0)
+  const totCost = list.reduce((s, p) => s + (Number(p?.totals?.cost_usd ?? 0) || 0), 0)
+  const totRuns = list.reduce((s, p) => s + (Number(p?.totals?.runs ?? 0) || 0), 0)
+  const fleetMetricTotal = list.reduce((s, p) => s + projectMetricVal(p, metric), 0)
+
+  const sortedProjects = [...list].sort((a, b) => {
+    const diff = projectMetricVal(b, metric) - projectMetricVal(a, metric)
+    if (diff !== 0) return diff
+    const runDiff = (Number(b?.totals?.runs) || 0) - (Number(a?.totals?.runs) || 0)
+    if (runDiff !== 0) return runDiff
+    return str(a?.lane).localeCompare(str(b?.lane))
+  })
+
+  return jsxs('div', {
+    'data-slot': 'loops-project-work-mix-panel',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 10,
+      padding: 12,
+      borderRadius: 10,
+      border: `1px solid ${C.border}`,
+      background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
+        children: [
+          jsx('strong', { style: { fontSize: '0.82rem' }, children: `Work Mix by Project (${Number(windowDays) || 7}d)` }),
+          jsx('span', {
+            style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+            children: `${fmtRoleMinutes(totMinutes)} · ${fmtRoleTokens(totTokens)} tok · $${totCost.toFixed(2)} · ${totRuns} runs`
+          }),
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'inline-flex', gap: 4 },
+            children: [
+              { id: 'time', label: 'Time' },
+              { id: 'tokens', label: 'Tokens' },
+              { id: 'cost', label: 'Cost' }
+            ].map(opt =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-project-metric': opt.id,
+                'aria-pressed': metric === opt.id ? 'true' : 'false',
+                style: {
+                  height: 22,
+                  padding: '0 8px',
+                  fontSize: '0.7rem',
+                  ...(metric === opt.id ? ACCENT : {})
+                },
+                onClick: () => onMetricChange?.(opt.id),
+                children: opt.label
+              }, opt.id)
+            )
+          })
+        ]
+      }),
+
+      jsx('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 7 },
+        children: sortedProjects.map(p => {
+          const laneName = str(p?.lane || '')
+          const label = str(p?.title || laneName)
+          const hasLoop = Boolean(p?.has_loop)
+          const pTotals = p?.totals || {}
+          const sharePct = fleetMetricTotal > 0
+            ? (projectMetricVal(p, metric) / fleetMetricTotal) * 100
+            : (totRuns > 0 ? ((Number(pTotals.runs) || 0) / totRuns) * 100 : 0)
+
+          const pRoles = Array.isArray(p?.by_role) ? p.by_role : []
+          const pRoleMetricTot = pRoles.reduce((s, r) => s + roleMetricVal(r, metric), 0)
+          const pRoleTimeTot = pRoles.reduce((s, r) => s + roleMetricVal(r, 'time'), 0)
+          const pRoleRunsTot = pRoles.reduce((s, r) => s + (Number(r?.runs) || 0), 0)
+          const roleShareForProject = r => {
+            if (pRoleMetricTot > 0) return roleMetricPct(r, metric, pRoleMetricTot)
+            if (pRoleTimeTot > 0) return roleMetricPct(r, 'time', pRoleTimeTot)
+            if (pRoleRunsTot > 0) return ((Number(r?.runs) || 0) / pRoleRunsTot) * 100
+            return 0
+          }
+          const activeRoles = [...pRoles]
+            .filter(r => (Number(r?.runs) || 0) > 0 || roleMetricVal(r, metric) > 0 || roleMetricVal(r, 'time') > 0)
+            .sort((a, b) => {
+              const dm = roleMetricVal(b, metric) - roleMetricVal(a, metric)
+              if (dm !== 0) return dm
+              const dt = roleMetricVal(b, 'time') - roleMetricVal(a, 'time')
+              if (dt !== 0) return dt
+              const dr = (Number(b?.runs) || 0) - (Number(a?.runs) || 0)
+              if (dr !== 0) return dr
+              return str(a?.role).localeCompare(str(b?.role))
+            })
+          const shownRoles = activeRoles.filter(r => roleShareForProject(r) > 0)
+          const effectiveRoles = shownRoles.length ? shownRoles : activeRoles
+          const topRole = str(effectiveRoles[0]?.role || pRoles[0]?.role || 'builder')
+          const hasSpark = Array.isArray(p?.series) && p.series.length >= 2
+
+          return jsxs('div', {
+            'data-slot': 'project-work-mix-row',
+            'data-lane': laneName,
+            style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' },
+            children: [
+              jsxs('div', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 132 },
+                children: [
+                  hasLoop
+                    ? jsx('button', {
+                        type: 'button',
+                        'data-action': 'open-project-mix',
+                        'data-lane': laneName,
+                        onClick: () => onOpenProject?.(laneName),
+                        style: {
+                          background: 'transparent',
+                          border: 'none',
+                          padding: 0,
+                          color: 'var(--foreground)',
+                          fontWeight: 700,
+                          fontSize: '0.78rem',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          textDecoration: 'underline',
+                          textDecorationColor: 'color-mix(in srgb, var(--foreground) 32%, transparent)',
+                          textUnderlineOffset: 2
+                        },
+                        children: label
+                      })
+                    : jsxs('span', {
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
+                        children: [
+                          jsx('strong', { style: { fontWeight: 700, fontSize: '0.78rem' }, children: label }),
+                          jsx('span', {
+                            'data-slot': 'project-lane-badge',
+                            style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6rem', color: C.muted, fontWeight: 500 },
+                            children: 'lane'
+                          })
+                        ]
+                      }),
+                  p?.status === 'paused'
+                    ? jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: '1px solid #f59e0b', fontSize: '0.6rem', color: '#f59e0b', fontWeight: 600 }, children: 'paused' })
+                    : null
+                ]
+              }),
+              jsx('span', {
+                'data-slot': 'project-work-mix-pct',
+                style: { minWidth: 44, textAlign: 'right', fontWeight: 700, color: sharePct > 0 ? 'var(--foreground)' : C.muted },
+                children: `${sharePct.toFixed(1)}%`
+              }),
+              jsxs('div', {
+                'data-slot': 'project-role-stacked-bar',
+                style: { display: 'flex', width: 140, height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1, flexShrink: 0 },
+                children: effectiveRoles.map(r => {
+                  const rName = str(r.role)
+                  const rPct = roleShareForProject(r)
+                  if (rPct <= 0) return null
+                  return jsx('div', {
+                    'data-role': rName,
+                    title: `${rName}: ${rPct.toFixed(1)}%`,
+                    style: { width: `${rPct}%`, minWidth: 2, height: '100%', background: roleColor(rName) }
+                  }, rName)
+                })
+              }),
+              jsxs('div', {
+                'data-slot': 'project-role-pills',
+                style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 4, fontSize: '0.69rem', color: C.muted, minWidth: 120 },
+                children: effectiveRoles.flatMap((r, idx) => {
+                  const rName = str(r.role)
+                  const rPct = roleShareForProject(r)
+                  const pctTxt = rPct >= 1 ? `${Math.round(rPct)}%` : `${rPct.toFixed(1)}%`
+                  const pill = jsxs('span', {
+                    'data-role': rName,
+                    style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                    children: [
+                      jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(rName), flexShrink: 0 } }),
+                      jsx('span', { children: `${rName} ${pctTxt}` })
+                    ]
+                  }, rName)
+                  return idx > 0
+                    ? [jsx('span', { style: { color: C.muted, opacity: 0.6 }, children: ' · ' }, `sep-${rName}`), pill]
+                    : [pill]
+                })
+              }),
+              hasSpark
+                ? jsx(RoleMixSparkline, { series: p.series, metric, color: roleColor(topRole), width: 92, height: 22 })
+                : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center', flexShrink: 0 }, children: '—' }),
+              jsxs('div', {
+                style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: '0.72rem', color: C.muted },
+                children: [
+                  jsx('span', { 'data-slot': 'project-total-time', style: { color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400 }, children: fmtRoleMinutes(pTotals.active_minutes) }),
+                  jsx('span', { 'data-slot': 'project-total-tokens', style: { color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400 }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
+                  jsx('span', { 'data-slot': 'project-total-cost', style: { color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400 }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
+                  jsx('span', { 'data-slot': 'project-total-runs', children: `${Number(pTotals.runs) || 0} runs` })
+                ]
+              })
+            ]
+          }, laneName)
         })
       })
     ]
@@ -7224,6 +7444,7 @@ export function LoopsPage({ store }) {
   const loops = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const portfolioWorkers = Array.isArray(loopsData?.workers) ? loopsData.workers : []
   const portfolioRoleMix = loopsData?.role_mix && typeof loopsData.role_mix === 'object' ? loopsData.role_mix : null
+  const projectRoleMixes = Array.isArray(loopsData?.project_role_mixes) ? loopsData.project_role_mixes : []
   const unconfigured = Array.isArray(loopsData?.unconfigured_repos) ? loopsData.unconfigured_repos : []
 
   // ── 1-Click Repo Loop Setup Wizard (`mode === 'setup'`) ──────────────────
@@ -8678,7 +8899,17 @@ export function LoopsPage({ store }) {
           })
         : null,
 
-      // Portfolio-Wide Work Mix by Role (Time / Tokens / Cost + per-role sparklines)
+      // Portfolio-Wide Work Mix by Project & by Role (Time / Tokens / Cost + sparklines)
+      projectRoleMixes.length > 0
+        ? jsx(ProjectWorkMixPanel, {
+            projects: projectRoleMixes,
+            metric: roleMetric,
+            onMetricChange: setRoleMetric,
+            onOpenProject: lane => store.openLoopDetail?.(lane, 'roles'),
+            windowDays: Number(projectRoleMixes[0]?.window_days ?? portfolioRoleMix?.window_days) || 7
+          })
+        : null,
+
       portfolioRoleMix
         ? jsx(RoleMixPanel, {
             roleMix: portfolioRoleMix,

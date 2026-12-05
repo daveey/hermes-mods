@@ -562,6 +562,8 @@ def _finalize_role_mix(
     tot_tok = sum(r["tokens"] for r in agg.values())
     tot_cost = sum(r["cost_usd"] for r in agg.values())
     tot_runs = sum(r["runs"] for r in agg.values())
+    if tot_runs <= 0 and tot_min <= 0 and tot_tok <= 0 and tot_cost <= 0:
+        return None
 
     by_role = [
         {
@@ -574,13 +576,36 @@ def _finalize_role_mix(
             "tokens": r["tokens"],
             "cost_usd": round(r["cost_usd"], 2),
             "time_pct": round((r["active_minutes"] / tot_min) * 100.0, 1) if tot_min > 0 else 0.0,
-            "tokens_pct": round((r["tokens"] / tot_tok) * 100.0, 1) if tot_tok > 0 else 0.0,
+            "tokens_pct": round((tokens := r["tokens"]) / tot_tok * 100.0, 1) if tot_tok > 0 else 0.0,
             "cost_pct": round((r["cost_usd"] / tot_cost) * 100.0, 1) if tot_cost > 0 else 0.0,
             "series": series_by_role.get(rname, []),
         }
         for rname, r in agg.items()
     ]
     by_role.sort(key=lambda x: (-x["active_minutes"], -x["tokens"], -x["cost_usd"], -x["runs"], x["role"]))
+
+    max_buckets = max((len(r["series"]) for r in by_role if r.get("series")), default=0)
+    project_series: list[dict[str, Any]] = []
+    if max_buckets > 0:
+        project_series = [
+            {"bucket": i, "runs": 0, "active_minutes": 0.0, "tokens": 0, "cost_usd": 0.0}
+            for i in range(max_buckets)
+        ]
+        for r in by_role:
+            for i, pt in enumerate(r.get("series") or ()):
+                if i >= max_buckets or not isinstance(pt, dict):
+                    continue
+                if "bucket" in pt:
+                    project_series[i]["bucket"] = int(pt["bucket"])
+                project_series[i]["runs"] += int(pt.get("runs") or 0)
+                project_series[i]["active_minutes"] = round(
+                    project_series[i]["active_minutes"] + float(pt.get("active_minutes") or 0.0), 2
+                )
+                project_series[i]["tokens"] += int(pt.get("tokens") or 0)
+                project_series[i]["cost_usd"] = round(
+                    project_series[i]["cost_usd"] + float(pt.get("cost_usd") or 0.0), 4
+                )
+
     return {
         "window_days": window_days,
         "totals": {
@@ -590,6 +615,7 @@ def _finalize_role_mix(
             "cost_usd": round(tot_cost, 2),
         },
         "by_role": by_role,
+        "series": project_series,
     }
 
 
@@ -849,8 +875,31 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         })
 
     fleet_workers: list[dict[str, Any]] = []
-    lane_role_mixes: list[dict[str, Any]] = []
-    if repopt is not None and loops:
+    enrich_loops = repopt is not None and bool(loops)
+    enriched_lanes: set[str] = set()
+    if enrich_loops:
+        for entry in loops:
+            lname = str(entry.get("lane") or "").strip()
+            if lname:
+                enriched_lanes.add(lname)
+
+    extra_rm_lanes: list[str] = []
+    seen_extra: set[str] = set()
+    if not enrich_loops:
+        for entry in loops:
+            lname = str(entry.get("lane") or "").strip()
+            if lname and entry.get("status") != "missing_lane" and lname not in seen_extra:
+                seen_extra.add(lname)
+                extra_rm_lanes.append(lname)
+    for lname in sorted(raw_aurora_lanes):
+        if lname and lname not in enriched_lanes and lname not in seen_extra:
+            seen_extra.add(lname)
+            extra_rm_lanes.append(lname)
+
+    fetch_extra_rmixes = cp_cfg is not None and bool(extra_rm_lanes)
+    role_mix_by_lane: dict[str, dict[str, Any]] = {}
+
+    if enrich_loops or fetch_extra_rmixes:
         def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], Optional[dict[str, Any]]]:
             lname = str(entry.get("lane") or "").strip()
             patch: dict[str, Any] = {}
@@ -866,36 +915,61 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
                 log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
             if role_mix is None and cp_cfg is not None and entry.get("status") != "missing_lane":
                 role_mix = _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname)
-            if role_mix is not None:
+            if isinstance(role_mix, dict) and role_mix.get("by_role"):
                 patch["role_mix"] = role_mix
+            else:
+                role_mix = None
             return lname, patch, workers, role_mix
 
-        with ThreadPoolExecutor(max_workers=min(6, len(loops))) as pool:
-            enriched_results = list(pool.map(_enrich_one, loops))
-        by_lane_patch = {lname: patch for lname, patch, _, _ in enriched_results if patch}
-        for _, _, workers, rmix in enriched_results:
-            if workers and not fleet_workers:
-                fleet_workers = workers
-            if rmix is not None:
-                lane_role_mixes.append(rmix)
-        for entry in loops:
-            patch = by_lane_patch.get(str(entry.get("lane") or "").strip())
-            if patch:
-                entry.update(patch)
+        def _fetch_one_rmix(lname: str) -> tuple[str, Optional[dict[str, Any]]]:
+            assert cp_cfg is not None
+            return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname)
 
-    portfolio_role_mix = _aggregate_role_mix(lane_role_mixes)
+        total_tasks = (len(loops) if enrich_loops else 0) + (len(extra_rm_lanes) if fetch_extra_rmixes else 0)
+        with ThreadPoolExecutor(max_workers=min(8, max(1, total_tasks))) as pool:
+            enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
+            rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
+            enriched_results = [f.result() for f in enrich_futs]
+            rmix_results = [f.result() for f in rmix_futs]
+
+        if enriched_results:
+            by_lane_patch = {lname: patch for lname, patch, _, _ in enriched_results if patch}
+            for lname, _, workers, rmix in enriched_results:
+                if workers and not fleet_workers:
+                    fleet_workers = workers
+                if lname and isinstance(rmix, dict) and rmix.get("by_role"):
+                    role_mix_by_lane[lname] = rmix
+            for entry in loops:
+                patch = by_lane_patch.get(str(entry.get("lane") or "").strip())
+                if patch:
+                    entry.update(patch)
+
+        for lname, rmix in rmix_results:
+            if isinstance(rmix, dict) and rmix.get("by_role"):
+                role_mix_by_lane[lname] = rmix
+
+    loops_by_lane: dict[str, dict[str, Any]] = {}
+    for entry in loops:
+        lname = str(entry.get("lane") or "").strip()
+        if lname:
+            loops_by_lane[lname] = entry
+            if lname in role_mix_by_lane:
+                entry["role_mix"] = role_mix_by_lane[lname]
 
     aurora_lanes: dict[str, dict[str, Any]] = {}
     for name in sorted(raw_aurora_lanes):
         raw_ln = raw_aurora_lanes[name]
         summary = _lane_summary(raw_ln)
-        aurora_lanes[name] = {
+        aurora_entry: dict[str, Any] = {
             **raw_ln,
             **summary,
             "name": name,
             "lane": name,
             "has_loop": name in configured_lanes,
         }
+        if name in role_mix_by_lane:
+            aurora_entry["role_mix"] = role_mix_by_lane[name]
+        aurora_lanes[name] = aurora_entry
 
     lanes_without_loop = [
         {
@@ -907,6 +981,40 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         if name not in configured_lanes
     ]
 
+    project_role_mixes: list[dict[str, Any]] = []
+    for lname, rmix in role_mix_by_lane.items():
+        loop_entry = loops_by_lane.get(lname)
+        aurora_entry = aurora_lanes.get(lname)
+        title = str(
+            (loop_entry or {}).get("title")
+            or (aurora_entry or {}).get("title")
+            or lname
+        )
+        raw_status = str(
+            (loop_entry or {}).get("status")
+            or (aurora_entry or {}).get("status")
+            or "active"
+        )
+        entry_status = "paused" if raw_status == "paused" else "active"
+        project_role_mixes.append({
+            "lane": lname,
+            "title": title,
+            "has_loop": lname in configured_lanes,
+            "status": entry_status,
+            **rmix,
+        })
+
+    project_role_mixes.sort(
+        key=lambda p: (
+            -float((p.get("totals") or {}).get("active_minutes") or 0.0),
+            -int((p.get("totals") or {}).get("tokens") or 0),
+            -float((p.get("totals") or {}).get("cost_usd") or 0.0),
+            -int((p.get("totals") or {}).get("runs") or 0),
+            str(p.get("lane") or ""),
+        )
+    )
+    portfolio_role_mix = _aggregate_role_mix(list(role_mix_by_lane.values()))
+
     code_dir = _code_root()
     unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths)
 
@@ -916,6 +1024,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         "loops": loops,
         "workers": fleet_workers,
         "role_mix": portfolio_role_mix,
+        "project_role_mixes": project_role_mixes,
         "lanes_without_loop": lanes_without_loop,
         "aurora_lanes": aurora_lanes,
         "unconfigured_repos": unconfigured_repos,
