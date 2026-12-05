@@ -49,9 +49,10 @@ def test_caps_validation(cli, payload):
     (0, {'cap_default': True, 'slots': []}, 503),
     (0, {'cap_default': 16, 'slots': [{'slot': 'worker-a2', 'cap': 12, 'override': 1}]}, 503)])
 def test_caps_errors(cli, code, body, status):
-    client, _, answer = cli
+    client, calls, answer = cli
     answer.returncode, answer.stdout = code, json.dumps(body)
     assert client.get(PREFIX + '/scaler/caps', headers=TOKEN).status_code == status
+    assert len(calls) == 1, 'even an unsupported host must reach the CLI, not a missing route'
 
 
 def test_partial_failure_is_400_with_slot_errors(cli):
