@@ -536,13 +536,14 @@ def _extract_portfolio_telemetry(
     if isinstance(burn_series, list) and burn_series:
         out["burn_series"] = [
             {
+                **({"t": p.get("t")} if p.get("t") is not None else {}),
                 "label": p.get("label"),
                 "scope": p.get("scope"),
                 "done": p.get("done"),
                 "rem": p.get("rem"),
                 "closedWindow": p.get("closedWindow"),
             }
-            for p in burn_series[-14:]
+            for p in burn_series[-60:]
             if isinstance(p, dict)
         ]
 

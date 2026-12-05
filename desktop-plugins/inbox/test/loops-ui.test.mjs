@@ -917,3 +917,94 @@ test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBa
     store.dispose()
   }
 })
+
+test('Portfolio table renders fixed traffic-light Status column and updates Throughput KPI + burnup filter across time windows', async () => {
+  const now = 1_800_000_000_000
+  const HOUR = 3_600_000
+  const DAY = 86_400_000
+  const stampedBurn = [
+    { t: now - 25 * DAY, label: 'D-25', scope: 10, done: 1, rem: 9 },
+    { t: now - 5 * DAY, label: 'D-5', scope: 50, done: 20, rem: 30 },
+    { t: now - 12 * HOUR, label: 'H-12', scope: 80, done: 40, rem: 40 },
+    { t: now - 30 * 60_000, label: 'M-30', scope: 100, done: 60, rem: 40 },
+    { t: now, label: 'Now', scope: 100, done: 65, rem: 35 }
+  ]
+  assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '1h').length, 2)
+  assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '1d').length, 3)
+  assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '7d').length, 4)
+  assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '30d').length, 5)
+
+  const makePayload = win => ({
+    ...SAMPLE_LOOPS,
+    window: win,
+    role_mix: {
+      ...SAMPLE_LOOPS.role_mix,
+      totals: win === '1h'
+        ? { runs: 14, active_minutes: 45, tokens: 1_200_000, cost_usd: 1.8 }
+        : SAMPLE_LOOPS.role_mix.totals,
+      series: [
+        { bucket: 0, runs: win === '1h' ? 4 : 40, active_minutes: win === '1h' ? 15 : 200, tokens: 500_000, cost_usd: 0.6 },
+        { bucket: 1, runs: win === '1h' ? 10 : 80, active_minutes: win === '1h' ? 30 : 400, tokens: 700_000, cost_usd: 1.2 }
+      ]
+    },
+    loops: [
+      ...SAMPLE_LOOPS.loops,
+      {
+        lane: 'idle-blocked',
+        repo_name: 'idle-blocked',
+        done: 4,
+        total: 10,
+        pct: 40,
+        running: 0,
+        blocked: 3,
+        max_concurrent_runs: 4,
+        status: 'active'
+      }
+    ]
+  })
+
+  const store = m.createStore({
+    rest: async path => (path.includes('window=1h') ? makePayload('1h') : makePayload('7d'))
+  })
+
+  try {
+    await store.fetchLoops()
+    const tree7d = render(m.LoopsPage({ store }))
+
+    // Header has separate Project + Status columns
+    const hdr = slot(tree7d, 'loops-portfolio-header')[0]
+    const hdrLabels = hdr.props.children.map(c => text(c))
+    assert.equal(hdrLabels[0], 'Project')
+    assert.equal(hdrLabels[1], 'Status')
+    assert.equal(hdrLabels.length, 11)
+
+    // Traffic-light status tones: red (throttled), yellow (no lane, blocked), green (running, lane)
+    const rows = slot(tree7d, 'loop-portfolio-row')
+    const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+    const statusOf = lane => {
+      const cell = slot(byLane[lane], 'project-status-cell')[0]
+      const pill = cell.props.children
+      return { tone: pill.props['data-status-tone'], label: text(pill) }
+    }
+    assert.deepEqual(statusOf('babybear'), { tone: 'red', label: 'throttled' })
+    assert.deepEqual(statusOf('unreg-repo'), { tone: 'yellow', label: 'no lane' })
+    assert.deepEqual(statusOf('idle-blocked'), { tone: 'yellow', label: 'blocked' })
+    assert.deepEqual(statusOf('healthy-prose'), { tone: 'green', label: 'running' })
+    assert.deepEqual(statusOf('hermes'), { tone: 'green', label: 'lane' })
+
+    // Throughput KPI reflects 7d window + inline sparkline
+    const kpi7d = slot(tree7d, 'portfolio-kpi-throughput')[0]
+    assert.equal(kpi7d.props['data-window'], '7d')
+    assert.match(text(kpi7d), /Throughput \(7d\).*120 runs · 10h/)
+    assert.equal(slot(kpi7d, 'role-mix-sparkline').length, 1)
+
+    // Switching window to 1h updates Throughput KPI headline + data-window
+    await store.setLoopsWindow('1h')
+    const tree1h = render(m.LoopsPage({ store }))
+    const kpi1h = slot(tree1h, 'portfolio-kpi-throughput')[0]
+    assert.equal(kpi1h.props['data-window'], '1h')
+    assert.match(text(kpi1h), /Throughput \(1h\).*14 runs · 45m/)
+  } finally {
+    store.dispose()
+  }
+})
