@@ -795,8 +795,20 @@ def wait_parents(dep, bundle, *, primary=True):
         detail = obj(rec.get('detail'))
         # A parent only listed in this bundle (no link_tasks, no hydration) still
         # carries its title, status, wait and upstream edge: keep walking it.
-        listed = listed_task({'id': pid, **obj(linked.get(pid))}, bundle)
-        task = {**listed, **obj(linked.get(pid)), **obj(detail.get('task'))}
+        # The listed row must agree with every owner coordinate hydration knows.
+        hyd = obj(detail.get('task'))
+        owner = detail.get('owner')
+        fence = {'id': pid, **obj(linked.get(pid))}
+        for coord, value in (('gateway', hyd.get('home_gateway') or hyd.get('gateway') or
+                              (owner if isinstance(owner, str) else None)),
+                             ('profile', hyd.get('profile') or rec.get('profile')),
+                             ('board', hyd.get('board') or rec.get('board'))):
+            if value:
+                fence[coord] = value
+                if coord == 'gateway':
+                    fence['home_gateway'] = value
+        listed = listed_task(fence, bundle)
+        task = {**listed, **obj(linked.get(pid)), **hyd}
         if detail.get('source') and not task.get('source'):
             task['source'] = detail['source']
         if not task.get('title') or task.get('status') in TERMINAL:

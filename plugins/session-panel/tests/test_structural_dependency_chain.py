@@ -5,6 +5,8 @@ blocked rows carry the worker's free-text block note as `wait.waiting_on`, an
 `upstream` graph ref, and no hydrated `cards` entry; the parents are ordinary
 listed rows in the same bundle with their own canonical waits.
 """
+import pytest
+
 from test_model import NOW, model, project
 
 DAY = 86400
@@ -181,6 +183,30 @@ def test_unprojectable_root_is_still_named_as_a_card():
     r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
     assert r['kind'] == 'CARD'
     assert r.get('then') == {'kind': 'CARD', 'label': 'Factory C verifier', 'status': {'word': 'blocked'}}, r
+
+
+@pytest.mark.parametrize('coordinate', ['gateway', 'profile', 'board'])
+def test_links_path_never_borrows_listed_wait_under_foreign_hydration(coordinate):
+    # Reviewer reproducer (PR #902): hydrated parent owned elsewhere must not
+    # inherit the same-id listed row's clock wait or deferral.
+    root = clock_root(11)
+    mid = dependent('t_mid01', root, 'note')
+    mid['wait'] = {'wait_state': 'waiting'}
+    leaf = dependent('t_leaf01', mid, 'note')
+    b = bundle(leaf, mid, root)
+    foreign = {k: root[k] for k in ('id', 'title', 'status', 'gateway', 'home_gateway', 'profile', 'board')}
+    foreign[coordinate] = 'elsewhere'
+    if coordinate == 'gateway':
+        foreign['home_gateway'] = 'elsewhere'
+    b['cards'] = {
+        't_mid01': {'detail': {'source': 'aurora', 'links': {'parents': ['t_clock01']},
+                               'task': {'id': 't_mid01', 'title': mid['title'], 'status': 'blocked'}}},
+        't_clock01': {'detail': {'source': 'remote', 'task': foreign}}}
+    for parent in model.wait_parents(mid, b):
+        assert 'wait' not in parent, parent
+    r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
+    assert 'effectively_deferred' not in r
+    assert r.get('then', {}).get('kind') != 'TIMER', r
 
 
 def test_revision_deterministic_and_sensitive():
