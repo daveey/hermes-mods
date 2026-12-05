@@ -1,7 +1,8 @@
 """Public runtime consumer proofs; no native window or product command execution.
 
-Signal producers are core test-only seams, not plugin runtime imports. The full
-private import inventory deliberately includes these test imports, without waiver.
+Signal producers are core test-only seams, not plugin runtime imports. Core's
+production scanner excludes tests subdirectories; these test-only imports are
+reviewed separately and do not waive any production private-boundary finding.
 """
 import importlib.util
 import json
