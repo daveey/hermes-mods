@@ -668,6 +668,25 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   assert.equal(m.ROLE_COLOR_MAP.manager, '#6366f1')
   assert.equal(m.roleColor('manager'), '#6366f1')
 
+  // Exact parity with Aurora CP & repoptimizer preset dial tables
+  const presetMap = Object.fromEntries(m.ROLE_POLICY_PRESETS.map(p => [p.id, p.dials]))
+  assert.deepEqual(presetMap, {
+    blitz_build: { build: 'high', accelerate: 'high', retro_hygiene: 'med', judge: 'low', discover: 'off' },
+    balanced: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' },
+    harden_simplify: { build: 'med', accelerate: 'med', retro_hygiene: 'high', judge: 'high', discover: 'off' },
+    explore_ideate: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' }
+  })
+
+  // Aurora CP default balanced policy (discover: 'low') must resolve as Balanced, NOT Custom
+  const cpDefault = { preset: 'balanced', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' } }
+  const defaultResolved = m.resolveRolePolicyState(null, cpDefault)
+  assert.equal(defaultResolved.activePreset, 'balanced')
+  assert.equal(defaultResolved.isCustom, false)
+  const defaultBarTree = render(m.RolePolicyControlBar({ lane: 'babybear', policy: null, effectivePolicy: cpDefault }))
+  assert.equal(slot(defaultBarTree, 'role-policy-custom-badge').length, 0)
+  const defaultBalancedBtn = byAction(defaultBarTree, 'role-policy-preset').find(b => b.props['data-preset'] === 'balanced')
+  assert.equal(defaultBalancedBtn.props['aria-pressed'], 'true')
+
   const savedCalls = []
   const onSave = async (lane, payload) => {
     savedCalls.push({ lane, payload })
@@ -704,8 +723,7 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   presetBtns[0].props.onClick()
   assert.equal(savedCalls[0].lane, 'babybear')
   assert.equal(savedCalls[0].payload.preset, 'blitz_build')
-  assert.equal(savedCalls[0].payload.dials.build, 'high')
-  assert.equal(savedCalls[0].payload.dials.discover, 'off')
+  assert.deepEqual(savedCalls[0].payload.dials, presetMap.blitz_build)
 
   // Clicking a dial level saves updated dials
   const discoverHigh = all(barTree, n => n.props && n.props['data-action'] === 'role-policy-dial-level' && n.props['data-dial'] === 'discover' && n.props['data-level'] === 'high')[0]
@@ -721,7 +739,7 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   const restCalls = []
   const updatedPolicy = {
     preset: 'harden_simplify',
-    dials: { build: 'low', accelerate: 'low', retro_hygiene: 'high', judge: 'high', discover: 'off' }
+    dials: { ...presetMap.harden_simplify }
   }
   const store = m.createStore({
     rest: async (path, opts = {}) => {

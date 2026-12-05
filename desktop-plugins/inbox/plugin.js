@@ -6973,22 +6973,22 @@ export const ROLE_POLICY_PRESETS = [
   {
     id: 'blitz_build',
     label: 'Blitz',
-    dials: { build: 'high', accelerate: 'high', retro_hygiene: 'low', judge: 'low', discover: 'off' }
+    dials: { build: 'high', accelerate: 'high', retro_hygiene: 'med', judge: 'low', discover: 'off' }
   },
   {
     id: 'balanced',
     label: 'Balanced',
-    dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'med' }
+    dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' }
   },
   {
     id: 'harden_simplify',
     label: 'Harden',
-    dials: { build: 'low', accelerate: 'low', retro_hygiene: 'high', judge: 'high', discover: 'off' }
+    dials: { build: 'med', accelerate: 'med', retro_hygiene: 'high', judge: 'high', discover: 'off' }
   },
   {
     id: 'explore_ideate',
     label: 'Explore',
-    dials: { build: 'low', accelerate: 'med', retro_hygiene: 'low', judge: 'med', discover: 'high' }
+    dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' }
   }
 ]
 
@@ -9096,7 +9096,7 @@ export function LoopsPage({ store }) {
                     expiresAt: laneExpiresAt,
                     onSave: (laneName, payload) => store.updateLaneRolePolicy?.(laneName, payload),
                     compact: false
-                  })
+                  }, selectedLane)
                 })(),
                 // KPI Strip
                 jsxs('div', {
