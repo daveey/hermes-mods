@@ -1578,8 +1578,8 @@ def expiry_reason(minutes: float) -> str:
     return f"expired after {minutes:g} min; ask again if still needed"
 
 
-def _load_helper_module(path):
-    """Load a sibling helper module without touching ``sys.argv``.
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
 
     ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
     which corrupts concurrent readers (gateway publication). importlib has no such side effect.
@@ -1602,11 +1602,13 @@ def _load_helper_module(path):
         spec.loader.exec_module(module)
     finally:
         sys.modules.pop(name, None)
-    return module
+    return vars(module)
 
 
-def _load_helper_vars(path):
-    return vars(_load_helper_module(path))
+def _load_helper_module(path):
+    """Attribute access for authority helpers; execution uses the canonical loader."""
+    from types import SimpleNamespace
+    return SimpleNamespace(**_load_helper_vars(path))
 
 
 _sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
