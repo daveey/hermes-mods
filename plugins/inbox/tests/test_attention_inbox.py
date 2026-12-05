@@ -125,8 +125,11 @@ class FakeSessionDB:
 
 
 @pytest.fixture
-def inbox_env(tmp_path, monkeypatch):
+def inbox_env(tmp_path, monkeypatch, no_inbox_watcher_leaks):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # This API module is shared across tests; its feeds and threads must not be.
+    monkeypatch.setattr(api_mod, "WATCH", api_mod._Watch())
+    monkeypatch.setattr(api_mod, "WATCHES", {})
     types_dir = tmp_path / "inbox" / "types"
     types_dir.mkdir(parents=True)
     (types_dir / "x-reply-draft.yaml").write_text(SOCIAL_REPLY_SPEC)
@@ -149,7 +152,13 @@ def inbox_env(tmp_path, monkeypatch):
     fake_db = FakeSessionDB(tmp_path / "state.db")
     monkeypatch.setattr(store_mod.Inbox, "_sessions", lambda self: fake_db)
     monkeypatch.setattr(store_mod.Inbox, "_reader", lambda self: fake_db)
-    return tmp_path, fake_db, pr_dir
+    yield tmp_path, fake_db, pr_dir
+    for watcher in api_mod.WATCHES.values():
+        watcher.stop.set()
+    for watcher in api_mod.WATCHES.values():
+        if watcher.thread is not None:
+            watcher.thread.join(timeout=2)
+            assert not watcher.thread.is_alive()
 
 
 def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env):

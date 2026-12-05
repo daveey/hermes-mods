@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def api(tmp_path, monkeypatch):
+def api(tmp_path, monkeypatch, no_inbox_watcher_leaks):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     pytest.importorskip("fastapi")
     spec = importlib.util.spec_from_file_location("_inbox_push_test", HERE / "dashboard" / "plugin_api.py")
@@ -26,7 +26,12 @@ def api(tmp_path, monkeypatch):
     from ask_fixtures import register_test_posters
     register_test_posters(tmp_path)
     yield mod, sent, tmp_path
-    mod.WATCH.stop.set()
+    for watcher in mod.WATCHES.values():
+        watcher.stop.set()
+    for watcher in mod.WATCHES.values():
+        if watcher.thread is not None:
+            watcher.thread.join(timeout=2)
+            assert not watcher.thread.is_alive()
 
 
 def test_store_writes_push_and_reads_do_not(api):
@@ -103,6 +108,8 @@ def test_watcher_thread_pushes_a_write_on_its_own_tick_and_nothing_otherwise(api
         assert len(sent) == 1
     finally:
         w.stop.set()
+        w.thread.join(timeout=2)
+        assert not w.thread.is_alive()
 
 
 def test_ticks_and_requests_resolve_paths_in_the_start_context(api, monkeypatch, tmp_path):
@@ -130,6 +137,8 @@ def test_ticks_and_requests_resolve_paths_in_the_start_context(api, monkeypatch,
         assert w.check() is True
     finally:
         w.stop.set()
+        w.thread.join(timeout=2)
+        assert not w.thread.is_alive()
 
 
 def test_a_sidecar_that_never_settles_still_pushes_every_two_ticks(api, tmp_path):
