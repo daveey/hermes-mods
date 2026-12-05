@@ -670,9 +670,8 @@ def _shared_gateway_section():
     return _cached(_gateway_cache, lambda: _section(_gateway_section))
 
 
-def _workers_command(args, *, caps=False):
-    """The scaler CLI owns host detection, locking, validation and all writes."""
-    import json
+def _run_workers(args, timeout=45):
+    """Run the scaler CLI once: (returncode, stdout). Missing CLI -> 404, timeout/OS error -> 503."""
     import os
     import shutil
     import subprocess
@@ -688,9 +687,18 @@ def _workers_command(args, *, caps=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
     try:
         result = subprocess.run([command, *args, '--json'], capture_output=True,
-                                text=True, timeout=45, check=False, env=env)
+                                text=True, timeout=timeout, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired):
         raise HTTPException(503, 'scaler_unavailable') from None
+    return result.returncode, result.stdout
+
+
+def _workers_command(args, *, caps=False):
+    """The scaler CLI owns host detection, locking, validation and all writes."""
+    import json
+    from types import SimpleNamespace
+    returncode, stdout = _run_workers(args)
+    result = SimpleNamespace(returncode=returncode, stdout=stdout)
     if result.returncode == 3:
         raise HTTPException(404, 'scaler_unsupported')
     try:
@@ -768,13 +776,75 @@ def _caps_response(body, *, mutation=False, ok=True):
     return dict(contract_version=1, ok=True, default=default, overrides=overrides, slots=slots)
 
 
+CAPS_APPLY_TIMEOUT_S = 600   # the CLI applies to each live worker over SSM in turn, ~25 s each
+CAPS_POST_WAIT_S = 2.0        # a quick refusal (unknown slot, no-op) still answers in the POST itself
+_caps_job_lock = threading.Lock()
+_caps_job: dict = {'job': None, 'thread': None}
+
+
+def _caps_apply_rows(body):
+    """Per-slot outcome rows of a cap mutation envelope, or None when it is not one."""
+    if type(body.get('ok')) is not bool:
+        return None
+    try:
+        _caps_response(body, mutation=True, ok=body.get('ok'))
+    except HTTPException:
+        return None
+    return [{key: row[key] for key in ('slot', 'cap', 'applied', 'error')} for row in body['slots']]
+
+
+def _caps_run_job(job, args):
+    """Background: one `hermes-workers cap` run. Records the outcome; never raises, never retries."""
+    import json
+    state, error, rows = 'failed', None, None
+    try:
+        code, stdout = _run_workers(['cap', *args], timeout=CAPS_APPLY_TIMEOUT_S)
+        try:
+            body = json.loads(stdout)
+        except (ValueError, TypeError):
+            body = None
+        if code == 3:
+            error = 'scaler_unsupported'
+        elif not isinstance(body, dict):
+            error = 'invalid_scaler_response'
+        else:
+            rows = _caps_apply_rows(body) if code in (0, 2) else None
+            if code == 0 and body.get('ok') is True and rows is not None:
+                state = 'done'
+            elif rows:
+                failed = [r for r in rows if r['error']]
+                error = '; '.join(f"{r['slot']}: {r['error']}" for r in failed) or _text_error(body)
+            else:
+                error = (body['error'] if isinstance(body.get('error'), str)
+                         else 'invalid_scaler_response' if code in (0, 2) else 'scaler_unavailable')
+    except HTTPException as e:
+        error = str(e.detail)
+    except Exception as e:  # noqa: BLE001 -- the job record is the only place this surfaces
+        error = f'{type(e).__name__}: {e}'
+    with _caps_job_lock:
+        job.update(state=state, error=error, slots=rows, finished_at=time.time())
+
+
+def _text_error(body):
+    return body.get('error') if isinstance(body.get('error'), str) else 'scaler_unavailable'
+
+
+def _caps_apply_view():
+    with _caps_job_lock:
+        job = _caps_job['job']
+        return deepcopy(job) if job else None
+
+
 @router.get('/scaler/caps')
 def scaler_caps():
-    return _caps_response(_workers_command(['status'], caps=True))
+    return {**_caps_response(_workers_command(['status'], caps=True)), 'apply': _caps_apply_view()}
 
 
 @router.post('/scaler/caps')
 def set_scaler_caps(payload: dict):
+    """Starts the change and answers at once: applying to every live worker takes minutes, far past
+    any request timeout. The CLI writes the desired config first, so a GET right after shows it;
+    ``apply`` on GET reports the run (running/done/failed with per-worker errors)."""
     keys = set(payload)
     if keys == {'all'} and _cap(payload['all']):
         args = ['--all', str(payload['all'])]
@@ -784,7 +854,18 @@ def set_scaler_caps(payload: dict):
         args = ['--slot', payload['slot'], '--clear']
     else:
         raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
-    return _caps_response(_workers_command(['cap', *args], caps=True), mutation=True)
+    with _caps_job_lock:
+        running = _caps_job['job']
+        if running and running['state'] == 'running':
+            raise HTTPException(409, 'still applying the previous slot change')
+        job = dict(state='running', request=dict(payload), started_at=time.time(),
+                   finished_at=None, error=None, slots=None)
+        thread = threading.Thread(target=_caps_run_job, args=(job, args),
+                                  name='runners-caps-apply', daemon=True)
+        _caps_job.update(job=job, thread=thread)
+        thread.start()
+    thread.join(CAPS_POST_WAIT_S)
+    return dict(contract_version=1, ok=True, apply=_caps_apply_view())
 
 
 @router.get('/scaler/limits')

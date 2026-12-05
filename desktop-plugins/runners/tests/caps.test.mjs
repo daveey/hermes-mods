@@ -12,21 +12,27 @@ async function input(el, value) {
   })
 }
 const click = el => React.act(async () => { assert.ok(el, 'button exists'); el.click() })
-function fixture(fail = false) {
+// The gateway's contract: POST starts the apply and answers at once; GET carries the run as `apply`.
+function fixture(fail = false, { slow = false } = {}) {
   const calls = []
-  let cap = 16, override = false, def = 16
+  let cap = 16, override = false, def = 16, apply = null
   const body = () => ({ contract_version: 1, ok: true, default: def, overrides: override ? { 'worker-a2': cap } : {},
-    slots: [{ slot: 'worker-a2', cap, override }] })
+    slots: [{ slot: 'worker-a2', cap, override }], apply })
+  const f = { calls, finish: () => { apply = { ...apply, state: 'done' } } }
   const ctx = { rest: async (path, opts) => {
     calls.push({ path, ...opts })
     if (opts.method === 'POST') {
       if ('all' in opts.body) { def = opts.body.all; if (!override) cap = def }
       else { override = !opts.body.clear; cap = override ? opts.body.cap : def }
-      if (fail) throw Error('worker unavailable')
+      apply = slow ? { state: 'running', request: opts.body, error: null, slots: null }
+        : fail ? { state: 'failed', request: opts.body, error: 'worker-a2: worker unavailable', slots: null }
+        : { state: 'done', request: opts.body, error: null, slots: null }
+      return { contract_version: 1, ok: true, apply }
     }
     return body()
   } }
-  return { calls, client: () => (P.createCapsClient || P.createScalerClient)(ctx, { profileRoutes: async () => [route] }) }
+  f.client = () => (P.createCapsClient || P.createScalerClient)(ctx, { profileRoutes: async () => [route] })
+  return f
 }
 const machine = name => ({ name, state: 'active', slots: 16, running: [], load: null })
 const view = { at: Date.now(), gateways: { state: 'ready', machines: ['worker-a2', 'worker-a99', 'mini', 'macbook', 'vetter-hub'].map(machine) }, ci: { state: 'ready', machines: [] } }
@@ -137,4 +143,26 @@ test('a pending row POST disables slider and other writes; unmount fences late r
   } finally { await ui.close() }
   await React.act(async () => finish())
   assert.equal(reads, 0, 'no post-unmount refresh')
+})
+
+test('a slow apply never leaves "Saving…" stuck: POST returns, panel shows applying, polls, then re-enables', async () => {
+  const f = fixture(false, { slow: true })
+  const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), capsClient: f.client() }))
+  try {
+    const slider = () => ui.container.querySelector('[aria-label="Slots per worker"]')
+    await input(slider(), 18)
+    await React.act(async () => slider().dispatchEvent(new window.Event('pointerup', { bubbles: true })))
+    await wait()
+    assert.deepEqual(f.calls.filter(c => c.method === 'POST').map(c => c.body), [{ all: 18 }])
+    assert.equal(f.calls.find(c => c.method === 'POST').timeoutMs <= 20000, true, 'POST is short; the work is in the background')
+    assert.match(ui.container.querySelector('[role="status"]').textContent, /Applying to workers/)
+    assert.equal(slider().disabled, true, 'no second change while the first is still applying')
+    assert.equal(slider().value, '18', 'desired default is already read back')
+    f.finish()
+    await React.act(async () => { await new Promise(r => setTimeout(r, P.CAPS_APPLY_POLL_MS + 100)) })
+    assert.equal(ui.container.querySelector('[role="status"]'), null)
+    assert.equal(slider().disabled, false)
+    assert.equal(ui.container.querySelector('[role="alert"]'), null)
+    assert.equal(f.calls.filter(c => c.method === 'POST').length, 1, 'never repeated')
+  } finally { await ui.close() }
 })

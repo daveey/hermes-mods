@@ -108,21 +108,32 @@ returned by the scaler are editable; unrelated gateways have no editor. The BUSY
 and pips remain fleet-observed capacity, not a guess that a desired change applied.
 
 The authenticated `/api/plugins/runners/v1/scaler/caps` GET runs `status --json` and returns
-`{contract_version:1, ok:true, default:16, overrides:{}, slots:[{slot,cap,override}]}`.
+`{contract_version:1, ok:true, default:16, overrides:{}, slots:[{slot,cap,override}], apply}`.
 POST accepts exactly `{"all":12}`, `{"slot":"worker-a2","cap":12}` or
-`{"slot":"worker-a2","clear":true}`, invoking `hermes-workers cap --all N --json`,
-`cap --slot S N --json` or `cap --slot S --clear --json`. Slot names are `worker-aN`;
-the CLI checks configured membership. Booleans/floats/extra fields and values outside
-1–32 are rejected. Auth, Origin checks, connection discovery and HTTP error mapping
-match the limits endpoint. Successful POSTs retain the CLI's versioned readback including
-per-slot `applied` and `error`. A partial failure is HTTP 400 with slot error text: desired
-state may already be committed. The panel always GETs the pinned owner afterward, shows
-the error without automatically retrying, and disables writes until readback succeeds.
-Changes do not restart a worker or cancel its running cards.
+`{"slot":"worker-a2","clear":true}` (booleans/floats/extra fields and values outside 1–32 are
+rejected with 400; slot names are `worker-aN`, the CLI checks membership). Auth, Origin checks and
+connection discovery match the limits endpoint.
 
-Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth,
-validation, CLI argv and partial/error mapping; `tests/caps.test.mjs` exercises the real
-panel slider/row-editor-to-POST paths, readback, managed membership and unmount cleanup.
+**POST only starts the change.** `hermes-workers cap` writes the desired config first, then applies it to
+each live worker over SSM in turn (about 25 s per worker), which is minutes for a full pool: far past any
+request timeout. So the gateway runs `cap --all N --json` / `cap --slot S N --json` / `cap --slot S --clear
+--json` in a background thread (up to 10 min), waits at most 2 s, and answers
+`{contract_version:1, ok:true, apply}`. `apply` (also on every GET; `null` before the first change since the
+gateway started) is `{state: running|done|failed, request, started_at, finished_at, error, slots}`, where
+`slots` are the CLI's per-worker `{slot, cap, applied, error}` rows and `error` joins the failed ones
+(`worker-a1: …`). Only one change runs at a time: a POST while one runs is 409. Nothing is retried.
+
+The panel GETs the pinned owner right after the POST, so the new desired value shows at once. While
+`apply.state` is `running` it shows **Applying to workers…**, disables every slots control and re-reads every
+3 s; a `failed` apply shows `Not applied on every worker: …` until the next change. Requests time out
+after 20 s, so "Saving…" can never outlive the request. Changes do not restart a worker or cancel its
+running cards; a worker whose daemon predates live cap reload reports its slot as not applied.
+
+Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth, validation, CLI
+argv, the background apply (POST answers before a slow apply ends, GET progress, 409 while running,
+per-worker failures, refusals and broken output); `tests/caps.test.mjs` exercises the real panel
+slider/row-editor-to-POST paths, readback, the applying state and its re-enable, managed membership
+and unmount cleanup.
 
 ## Token throttle and crossed-out slots
 
