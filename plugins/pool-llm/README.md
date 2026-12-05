@@ -86,6 +86,30 @@ vet budget entry point is called. It checks rejection of incomplete/failed/unkno
 responses, completed empty output and later errors, plus completed final and
 shell-tool continuation controls. It is not a full-target vet or live-route proof.
 
+The probe deliberately retains its `terminal-replay-*` directory beside the
+receipt, including each isolated `synthetic-codex-*` home, raw stdout/stderr and
+per-case `replay.json`. Paths are printed to stderr before execution, including
+on failure. `retention.json` records lifecycle (`running`, `retained`, `failed`),
+not a verdict. Only a newly created final receipt with `all_passed: true`, after
+all assertions, is a passing run; existing receipt paths are refused. Timeouts
+and malformed output remain errors and retain available partial output.
+
+Reclamation is manual: archive needed diagnostics, verify the harness and all
+descendants/writers have exited and no process holds files/cwd in the retained
+tree, then remove that exact tree. Do not delete by age or just after the Codex
+parent exits, and do not treat a free startup lock as proof of quiescence.
+Codex 0.173.0's `core-plugins/src/manager.rs` starts curated sync in a background
+thread; `startup_sync.rs` holds `.tmp/plugins.sync.lock` in that parent while
+spawning Git under `.tmp/plugins-clone-*/.git`. Disposable Linux syscall traces
+show Git fetch/index-pack writing there after the Codex process exits. The
+parent's lock does not fence surviving Git writers. This explains a reproducible
+cleanup race mechanism, not attribution of any historical failed run. Retention
+avoids racing writers without retries, lock-file removal, exclusions, or weaker
+completion/schema validation. Reserve disk space for retained homes. This is an
+offline inference test, not a network sandbox: Codex may fetch public plugins;
+never supply real credentials. `tests/test_terminal_replay.py` exercises cleanup
+faults, late writes, malformed output, timeout evidence and nonzero exits.
+
 ### Local request boundary
 
 `serve` accepts only non-browser clients. Every request must carry exactly one `Host`
