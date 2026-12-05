@@ -5,6 +5,12 @@ Per-minute tokens, sessions and cards for each gateway, shown by the Desktop thr
 
 ## Aurora auxiliary ledger
 
+If CP is already authoritative and value backfill refuses a divergent item, do
+not weaken that guard or inject historical deltas. Use the separately reviewed
+[historical source-generation custody operator](VALUE_SOURCE_CUSTODY.md) for
+complete immutable bytes/rows and a no-import reconciliation report. Historical
+custody is not operational parity or retirement authorization.
+
 On every exact live default/profile home, `value.sqlite` is a legacy filename only:
 `ValueStore` uses the CP `throughput_value` schema, including events, item
 metadata and calibration examples. Multi-statement overrides are transactional;
