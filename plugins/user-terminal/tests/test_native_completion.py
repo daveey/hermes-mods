@@ -246,14 +246,15 @@ def test_transient_refusal_retries_quietly_and_admits_once(env, monkeypatch, cap
             await _sweep(2)  # inside the backoff window: nothing is attempted or logged
             _expire_backoff(job)
         assert reasons == [('transient', 'store_runtime_draining'), ('transient', 'admission_timeout'),
-                           ('blocked', 'unexpected_ValueError')]
+                           ('blocked', 'storage_unavailable')]
         await _sweep()
         assert json.loads((job / 'completion-receipt.json').read_text())['status'] == 'admitted'
         assert len(_producer_rows(c.authority, c.root, job)) == 1
         mine = [r for r in caplog.records if job.name in r.getMessage()]
-        # One line per distinct reason plus the recovery line; only the unexpected one has a traceback.
+        # Core sanitizes owner errors; one bounded code per reason, plus recovery.
+        # No connector/store exception text or traceback crosses the public boundary.
         assert [r.levelno for r in mine] == [logging.INFO, logging.INFO, logging.WARNING, logging.INFO]
-        assert [bool(r.exc_info) for r in mine] == [False, False, True, False]
+        assert [bool(r.exc_info) for r in mine] == [False, False, False, False]
         # The plugin's generic reconciler never logged an exception for these retries.
         assert not [r for r in caplog.records if 'session completion pending' in r.getMessage()]
     run(env, monkeypatch, body)

@@ -36,11 +36,12 @@ async def scenario(tmp_path, monkeypatch, surface, final, compressed):
     from typed_storage import list_session_admissions
 
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    # Real owner policy/profile checks are part of the public routed API.
+    runner = run.GatewayRunner(GatewayConfig())
+    store = runner.session_store
     assert str(store_location(store.persistence.scope)).startswith(str(tmp_path))
-    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, persistence=store.persistence, adapters={}, _draining=False,
-        _running=True, _gateway_loop=asyncio.get_running_loop(), _cached_agent_for=lambda route: None)
-    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    runner._running = True
+    runner._gateway_loop = asyncio.get_running_loop()
     authority = await initialize_session_authority(runner, profile_id=str(get_hermes_home()), instance_id='owner')
     monkeypatch.setattr(authority, '_schedule_admitted', lambda *args: None)
     @asynccontextmanager
@@ -49,6 +50,14 @@ async def scenario(tmp_path, monkeypatch, surface, final, compressed):
         yield
     runner._plugin_injection_scope = scope
     monkeypatch.setattr(plugins, '_published_gateway_message_injector', (runner, None))
+    from hermes_cli import plugin_completions as api
+    calls = []
+    for name in ('read_routed_completion', 'admit_routed_completion'):
+        real = getattr(api, name)
+        def observed(*, _real=real, _name=name, **kwargs):
+            calls.append((_name, dict(kwargs)))
+            return _real(**kwargs)
+        monkeypatch.setattr(api, name, observed)
     viewer = AuthorityConnection(authority, object(), {'user_id': 'human', 'profile_id': authority.profile_id})
     ref = create_local_session(authority, viewer.actor, {'request_id': 'create', 'source': surface,
         'cwd': str(tmp_path), 'model': 'm', 'toolsets': []})
@@ -82,8 +91,34 @@ async def scenario(tmp_path, monkeypatch, surface, final, compressed):
         # Lost receipt / restarted producer must read back the same admission.
         (job / 'completion-receipt.json').unlink()
         (job / 'output.log').write_text('late mutation must not change payload')
-        await asyncio.to_thread(ut.sweep_jobs)
+        # Durable public readback succeeds without a published execution owner.
+        with monkeypatch.context() as offline:
+            offline.setattr(plugins, '_published_gateway_message_injector', None)
+            await asyncio.to_thread(ut.sweep_jobs)
         assert len(list_session_admissions(authority.persistence, session_id=ref.session_id, pending_only=False)) == 1
+        assert json.loads((job / 'completion-receipt.json').read_text()) == receipt
+        payload = json.loads((job / 'completion-payload.json').read_text())
+        assert {name for name, _ in calls} == {'read_routed_completion', 'admit_routed_completion'}
+        for _, kwargs in calls:
+            assert kwargs['home'] == tmp_path
+            assert kwargs['session_id'] == owner_sid
+            assert kwargs['producer_id'] == payload['identity']
+            assert kwargs['text'] == payload['text']
+        assert sum(name == 'admit_routed_completion' for name, _ in calls) == 1
+        # Same identity with a changed outbox is a real owner readback refusal,
+        # never another admission or a successful empty/missing observation.
+        (job / 'completion-receipt.json').unlink()
+        changed = {**payload, 'text': payload['text'] + 'changed'}
+        (job / 'completion-payload.json').write_text(json.dumps(changed))
+        await asyncio.to_thread(ut.sweep_jobs)
+        assert not (job / 'completion-receipt.json').exists()
+        pending = json.loads((job / 'completion-pending.json').read_text())
+        assert (pending['kind'], pending['reason']) == ('blocked', 'admission_payload_mismatch')
+        assert len(list_session_admissions(authority.persistence, session_id=ref.session_id, pending_only=False)) == 1
+        (job / 'completion-payload.json').write_text(json.dumps(payload))
+        pending['next_at'] = 0
+        (job / 'completion-pending.json').write_text(json.dumps(pending))
+        await asyncio.to_thread(ut.sweep_jobs)
         assert json.loads((job / 'completion-receipt.json').read_text()) == receipt
         missing = ut.create_job('true', 'missing fixture', str(tmp_path),
                                 owner={'kind': 'session', 'session_id': 'missing-session'})

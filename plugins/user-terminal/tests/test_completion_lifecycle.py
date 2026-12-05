@@ -7,7 +7,7 @@ from test_closed_asks import ut
 
 
 @pytest.mark.requires_core  # tests/conftest.py: hermes_cli.plugins injectors
-def test_reconciler_waits_for_host_then_sweeps_and_stops(monkeypatch):
+def test_reconciler_sweeps_without_private_readiness_and_stops(monkeypatch):
     # Unload is terminal for a module scope; do not retire the shared test loader.
     import importlib.util
     from pathlib import Path
@@ -29,9 +29,8 @@ def _check_reconciler(monkeypatch, ut):
     monkeypatch.setattr(ut, 'sweep_jobs', swept.set)
     ut.start_reconciler(SimpleNamespace(on_unload=stopped.append))
     try:
-        assert not swept.wait(.05)
-        # TUI-only hosts still reconcile card outcomes; session delivery can defer.
-        monkeypatch.setattr(plugins, '_published_tui_message_injector', (object(), None))
+        # No published gateway/TUI is required to sweep: public read/admit owns
+        # readiness, and terminal reconciliation retains transient outboxes.
         assert swept.wait(2)
         stopped[0]()
         swept.clear()

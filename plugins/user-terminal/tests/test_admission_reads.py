@@ -1,4 +1,4 @@
-"""Routed retry makes one owned read-only store open, and no producer write.
+"""Routed retries use bounded read-only supported APIs, and no producer write.
 
 The removed inline-ingress equivalence oracle is retained in the baseline evidence;
 current core has no inline admission implementation against which to run it.
@@ -57,6 +57,8 @@ def count_opens(monkeypatch):
             opens.append(str(profile_home))
             yield reader
     monkeypatch.setattr(assembly, 'open_persistence_reader', counted)
+    from hermes_cli import plugin_completions
+    monkeypatch.setattr(plugin_completions, 'open_persistence_reader', counted)
     return opens
 
 
@@ -68,7 +70,7 @@ def expire_backoff(job):
 
 
 @pytest.mark.parametrize('entry', ['sweep', 'watch_once'])
-def test_routed_retry_opens_core_store_once_per_attempt(home, monkeypatch, entry):
+def test_routed_retry_bounds_supported_store_reads_per_attempt(home, monkeypatch, entry):
     make_store(home)
     job = ut.create_job('true', 'routed fixture', str(home), owner={'kind': 'session', 'session_id': SID_ROUTED})
     (job / 'output.log').write_text('routed result')
@@ -80,11 +82,13 @@ def test_routed_retry_opens_core_store_once_per_attempt(home, monkeypatch, entry
         pending = json.loads((job / 'completion-pending.json').read_text())
         # Every attempt still reaches core and still fails/backs off as before.
         assert pending['attempts'] == attempt
-        assert (pending['kind'], pending['reason']) == ('transient', 'gateway owner unavailable')
+        assert (pending['kind'], pending['reason']) == ('transient', 'gateway_unavailable')
         assert not (job / 'completion-receipt.json').exists()
-        assert len(opens) == attempt  # one profile-store open per attempt, not two
+        # Public readback, inline/routed classification, public admission readback.
+        # Each is read-only and explicitly scoped; the plugin cannot borrow owner internals.
+        assert len(opens) == 3 * attempt
         run()  # inside the backoff: no core access at all
-        assert len(opens) == attempt
+        assert len(opens) == 3 * attempt
         expire_backoff(job)
 
 
@@ -107,11 +111,11 @@ def test_profile_classification_is_read_only_and_exact(home, monkeypatch, sid, e
         result = comp.admit_producer(payload, home)
         assert result is None if expected is None else result['status'] == expected
     assert snapshot() == before
-    assert opens == [str(home)]
+    assert opens == [str(home)] * (1 if expected == 'missing' else 2)
 
 def test_unavailable_store_is_not_missing_and_does_not_create(home):
-    from persistence import StoreUnavailable
+    from hermes_cli.plugin_completions import RoutedCompletionRefusal
     payload = {'session_id': 'absent', 'identity': '["user-terminal","j","final"]', 'text': 'result'}
-    with pytest.raises(StoreUnavailable):
+    with pytest.raises(RoutedCompletionRefusal, match='storage_unavailable'):
         comp.admit_producer(payload, home)
     assert not (home / 'state.db').exists()

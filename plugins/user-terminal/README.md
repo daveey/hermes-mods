@@ -80,6 +80,19 @@ for public runtime custody. Suggested mechanism: use the three named helpers and
 exercise the registry-bound consumer tests. These helpers are not authorization,
 a sandbox or permission to bypass existing placement/approval/spend checks.
 
+Routed completion requires the supported `hermes_cli.plugin_completions` API
+(Core PR5409, public revision `30c675674c5e540d65977b8f8a44bd5c303f1c08`).
+The producer calls `read_routed_completion` and `admit_routed_completion` with
+its exact profile home, session ID, stable producer ID and frozen text. Core owns
+routing, current authorization, cold recovery and durable FIFO receipts. A timeout
+is uncertain, never permission to mint a new identity. Transient and blocked
+refusals retain the outbox with the existing backoff; `missing` is terminal only
+when a qualified profile-store read proves absence. The reconciler does not inspect
+private gateway/TUI publication state. It sweeps normally and lets the public
+capability refuse unavailable owners. Managed-worker lifecycle exclusions remain.
+Inline completion continues through the separate public typed repository; no
+viewer adoption, second ledger or scheduling-boolean fallback is introduced.
+
 ## Tests
 
 From the repository root, run the complete suite and repository guards:

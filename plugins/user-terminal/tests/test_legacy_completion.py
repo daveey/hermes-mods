@@ -36,11 +36,12 @@ async def make_owner(home, monkeypatch, surface='tui'):
     from hermes_cli import plugins
 
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'tui': [], 'cli': []}})
-    store = SessionStore(home / 'sessions', GatewayConfig())
+    # Real owner policy/profile checks are part of the public routed API.
+    runner = run.GatewayRunner(GatewayConfig())
+    store = runner.session_store
     assert str(store_location(store.persistence.scope)).startswith(str(home))
-    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, persistence=store.persistence, adapters={}, _draining=False,
-        _running=True, _gateway_loop=asyncio.get_running_loop(), _cached_agent_for=lambda route: None)
-    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    runner._running = True
+    runner._gateway_loop = asyncio.get_running_loop()
     authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='fixture')
     monkeypatch.setattr(authority, '_schedule_admitted', lambda *args: None)
     @asynccontextmanager
@@ -375,23 +376,20 @@ def test_legacy_admission_fails_closed_until_recovered(legacy_home, monkeypatch,
         comp = ut._completion_module()
         try:
             job = legacy_job(legacy_home, sid)
-            real_read = comp._admitted_row
-            calls = []
-            def flaky_read(*args):
-                calls.append(args)
-                row = real_read(*args)
-                if row is not None:
-                    if fault == 'readback_retry':
-                        raise TimeoutError('readback not available')
-                    return replace(row, payload={**row.payload, 'text': 'wrong payload'})
-                return row
+            from hermes_cli import plugin_completions as api
+            real_admit = api.admit_routed_completion
+            def uncertain_admit(**kwargs):
+                # Exercise the genuine owner and durable write first. Observer
+                # failure must retain the outbox; replay reads the same receipt.
+                result = real_admit(**kwargs)
+                if fault == 'readback_retry':
+                    raise api.RoutedCompletionRefusal('admission_timeout', kind='transient')
+                raise api.RoutedCompletionRefusal('admission_payload_mismatch')
             with monkeypatch.context() as patcher:
                 if fault == 'missing_api':
-                    async def unavailable(*args):
-                        raise comp.Unavailable('producer_ingress_unavailable')
-                    patcher.setattr(authority, 'admit_automation', unavailable)
+                    patcher.delattr(api, 'admit_routed_completion')
                 else:
-                    patcher.setattr(comp, '_admitted_row', flaky_read)
+                    patcher.setattr(api, 'admit_routed_completion', uncertain_admit)
                 await asyncio.to_thread(ut.sweep_jobs)
             assert not (job / 'completion-receipt.json').exists()
             state = json.loads((job / 'completion-pending.json').read_text())
@@ -426,7 +424,7 @@ def test_queued_legacy_reroutes_same_identity_after_adoption(legacy_home, monkey
                 await asyncio.to_thread(ut.sweep_jobs)
             assert not (job / 'completion-receipt.json').exists()
             assert list_session_admissions(authority.persistence, session_id=sid, pending_only=False) == []
-            assert json.loads((job / 'completion-pending.json').read_text())['reason'] == 'gateway owner unavailable'
+            assert json.loads((job / 'completion-pending.json').read_text())['reason'] == 'gateway_unavailable'
             expire_backoff(job)
             await asyncio.to_thread(ut.sweep_jobs)
             receipt = json.loads((job / 'completion-receipt.json').read_text())
