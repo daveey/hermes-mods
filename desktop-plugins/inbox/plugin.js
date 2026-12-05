@@ -8142,9 +8142,12 @@ export function filterBurnSeriesByWindow(series, win = '7d') {
   if (pts.length < 2) return pts
   const windowMs = LOOP_WINDOW_MS[str(win)]
   if (!windowMs) return pts
-  const stamped = pts.filter(p => p && Number.isFinite(Number(p.t)))
+  const isValidT = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v))
+  const stamped = pts
+    .filter(p => p && typeof p === 'object' && isValidT(p.t))
+    .sort((a, b) => Number(a.t) - Number(b.t))
   if (stamped.length < 2) return pts
-  const latestT = Math.max(...stamped.map(p => Number(p.t)))
+  const latestT = Number(stamped[stamped.length - 1].t)
   const cutoff = latestT - windowMs
   const inWin = stamped.filter(p => Number(p.t) >= cutoff)
   if (inWin.length >= 2) return inWin

@@ -933,6 +933,15 @@ test('Portfolio table renders fixed traffic-light Status column and updates Thro
   assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '1d').length, 3)
   assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '7d').length, 4)
   assert.equal(m.filterBurnSeriesByWindow(stampedBurn, '30d').length, 5)
+  // Unsorted input is sorted ascending and null/empty/boolean t values are not coerced to epoch 0
+  const reversed = [...stampedBurn].reverse()
+  assert.deepEqual(m.filterBurnSeriesByWindow(reversed, '1h').map(p => p.label), ['M-30', 'Now'])
+  const nullStamped = [
+    { t: null, label: 'A', scope: 10, done: 2, rem: 8 },
+    { t: '', label: 'B', scope: 10, done: 5, rem: 5 },
+    { t: false, label: 'C', scope: 10, done: 8, rem: 2 }
+  ]
+  assert.equal(m.filterBurnSeriesByWindow(nullStamped, '1h').length, 3)
 
   const makePayload = win => ({
     ...SAMPLE_LOOPS,
