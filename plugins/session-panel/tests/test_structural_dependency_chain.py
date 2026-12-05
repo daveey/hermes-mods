@@ -132,6 +132,30 @@ def test_foreign_owner_listed_row_is_not_merged():
     assert 'then' not in b
 
 
+def test_hydrated_aurora_middle_parent_still_continues_the_chain():
+    # Served shape: the middle parent is hydrated from Aurora, whose card detail
+    # task carries no `upstream`/`block_kind` and no links; the listed row does.
+    root = ci_root()
+    mid = dependent('t_mid01', root, 'Full native QA remains OPEN; no partial completion.')
+    leaf = dependent('t_leaf01', mid, 'Implementation source is PR1305, review APPROVED', unmet=2)
+    b = bundle(leaf, mid, root)
+    b['cards'] = {'t_mid01': {'detail': {'source': 'aurora', 'task': {
+        'id': 't_mid01', 'title': mid['title'], 'status': 'blocked', 'wait': dict(mid['wait'])}}}}
+    r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
+    assert r['kind'] == 'CARD' and r['target']['card']['id'] == 't_mid01'
+    assert r.get('then', {}).get('kind') == 'CI', r
+
+
+def test_hydrated_parent_from_foreign_owner_does_not_borrow_listed_edge():
+    root = ci_root()
+    mid = dependent('t_mid01', root, 'note')
+    leaf = dependent('t_leaf01', mid, 'note')
+    leaf['upstream'].update(gateway='worker-a3', home_gateway='worker-a3')
+    b = bundle(leaf, mid, root)
+    r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
+    assert r['kind'] == 'CARD' and 'then' not in r
+
+
 def test_revision_deterministic_and_sensitive():
     root = clock_root(11)
     a = reduce(bundle(dependent('t_dep01', root, 'x'), root), wire=True)

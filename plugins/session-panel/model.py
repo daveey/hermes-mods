@@ -751,9 +751,10 @@ def wait_target(row, bundle, detail):
         rec = owned_card({**linked, **ref}, bundle)
         hydration = obj(rec.get('detail'))
         task = obj(hydration.get('task'))
-        # An unhydrated parent listed in this same bundle still carries its own
-        # canonical wait and upstream edge: that is what makes the chain transitive.
-        listed = {} if task else listed_task(ref, bundle)
+        # The owner-compatible listed row in this same bundle carries the card's
+        # canonical wait and Aurora upstream edge; hydration (whose Aurora detail
+        # task omits both) only overrides the fields it actually has.
+        listed = listed_task(ref, bundle)
         dep = {**listed, **linked, **task, **ref}
         if hydration.get('source') and not dep.get('source'):
             dep['source'] = hydration['source']
