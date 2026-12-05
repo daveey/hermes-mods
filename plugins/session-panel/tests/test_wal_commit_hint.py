@@ -28,4 +28,3 @@ def test_commit_visibility_invalidates_even_when_file_stat_is_unchanged(api, boa
     finally:
         r.release()
         conn.close()
-
