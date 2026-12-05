@@ -1808,6 +1808,64 @@ export function createStore(ctx) {
     }
   }
 
+  const updateLaneRolePolicy = async (lane, payload = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) return null
+    $loopActionBusy.set(`role-policy:${laneKey}`)
+    try {
+      const res = await ctx.rest(`/loops/lanes/${encodeURIComponent(laneKey)}/role-policy`, loopsRestOpts({
+        method: 'PUT',
+        timeoutMs: 12_000,
+        body: payload
+      }))
+      const laneObj = (res && typeof res.lane === 'object' && res.lane) ? res.lane : (res && typeof res === 'object' ? res : {})
+      const policyPatch = {}
+      for (const k of ['role_policy', 'effective_role_policy', 'role_policy_set_by', 'role_policy_set_at', 'role_policy_expires_at']) {
+        if (k in laneObj) policyPatch[k] = laneObj[k]
+        else if (res && typeof res === 'object' && k in res) policyPatch[k] = res[k]
+      }
+      if (Object.keys(policyPatch).length > 0) {
+        const curData = $loopsData.get() || {}
+        const patchLaneList = arr => Array.isArray(arr)
+          ? arr.map(item => (item && str(item.lane || item.name) === laneKey ? { ...item, ...policyPatch } : item))
+          : []
+        $loopsData.set({
+          ...curData,
+          loops: patchLaneList(curData.loops),
+          project_role_mixes: patchLaneList(curData.project_role_mixes),
+          lanes_without_loop: patchLaneList(curData.lanes_without_loop)
+        })
+        const curViews = $loopViewByLane.get() || {}
+        if (curViews[laneKey] && typeof curViews[laneKey] === 'object') {
+          const prevView = curViews[laneKey]
+          const prevTel = (prevView.telemetry && typeof prevView.telemetry === 'object') ? prevView.telemetry : {}
+          const prevRr = (prevTel.rolesAndRoi && typeof prevTel.rolesAndRoi === 'object') ? prevTel.rolesAndRoi : {}
+          $loopViewByLane.set({
+            ...curViews,
+            [laneKey]: {
+              ...prevView,
+              telemetry: {
+                ...prevTel,
+                rolesAndRoi: { ...prevRr, ...policyPatch }
+              }
+            }
+          })
+        }
+      }
+      const refreshes = [fetchLoops({ silent: true })]
+      if ($selectedLoopLane.get() === laneKey) {
+        refreshes.push(fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }))
+      }
+      void Promise.allSettled(refreshes)
+      return res
+    } catch (e) {
+      host.notifyError?.(e, 'Could not update role policy')
+      throw e
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
   const previewLoopBootstrap = async repoPath => {
     const rp = str(repoPath).trim()
     if (!rp) return null
@@ -3334,6 +3392,7 @@ export function createStore(ctx) {
     fetchLoops,
     fetchLoopView,
     updateLoopGovernor,
+    updateLaneRolePolicy,
     previewLoopBootstrap,
     runLoopBootstrap,
     submitLoopIdea,
@@ -6688,6 +6747,7 @@ export const ROLE_COLOR_MAP = {
   critic: '#ec4899',
   promoter: '#14b8a6',
   intake: '#6366f1',
+  manager: '#6366f1',
   accelerate: '#f97316',
   retro: '#10b981'
 }
@@ -6909,7 +6969,445 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
   })
 }
 
-export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, windowDays = 7 }) {
+export const ROLE_POLICY_PRESETS = [
+  {
+    id: 'blitz_build',
+    label: 'Blitz',
+    dials: { build: 'high', accelerate: 'high', retro_hygiene: 'low', judge: 'low', discover: 'off' }
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced',
+    dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'med' }
+  },
+  {
+    id: 'harden_simplify',
+    label: 'Harden',
+    dials: { build: 'low', accelerate: 'low', retro_hygiene: 'high', judge: 'high', discover: 'off' }
+  },
+  {
+    id: 'explore_ideate',
+    label: 'Explore',
+    dials: { build: 'low', accelerate: 'med', retro_hygiene: 'low', judge: 'med', discover: 'high' }
+  }
+]
+
+export const ROLE_POLICY_DIALS = [
+  { key: 'build', label: 'Build', hint: 'Feature & bugfix builder dispatch share & throughput' },
+  { key: 'accelerate', label: 'Accelerate', hint: 'Critical-path unblocking, CI/MQ triage & graph speed' },
+  { key: 'retro_hygiene', label: 'Retro & Hygiene', hint: 'Commit cadence (Off/15/10/5) + session-gotchas' },
+  { key: 'judge', label: 'Judge', hint: 'Independent verification, vet & adversarial review depth' },
+  { key: 'discover', label: 'Discover', hint: 'New-feature scouts & proposals cap (0/10/20/30%)' }
+]
+
+export const ROLE_POLICY_LEVELS = [
+  { id: 'off', label: 'Off' },
+  { id: 'low', label: 'Low' },
+  { id: 'med', label: 'Med' },
+  { id: 'high', label: 'High' }
+]
+
+export const ROLE_POLICY_TTLS = [
+  { id: '', label: 'Always', seconds: null },
+  { id: '21600', label: '6h', seconds: 21600 },
+  { id: '86400', label: '24h', seconds: 86400 },
+  { id: '259200', label: '72h', seconds: 259200 }
+]
+
+const ROLE_POLICY_PRESET_BY_ID = Object.fromEntries(ROLE_POLICY_PRESETS.map(p => [p.id, p]))
+const DEFAULT_ROLE_POLICY_DIALS = ROLE_POLICY_PRESET_BY_ID.balanced.dials
+
+function matchRolePolicyPreset(dials) {
+  for (const preset of ROLE_POLICY_PRESETS) {
+    if (ROLE_POLICY_DIALS.every(d => str(dials?.[d.key] || 'med').toLowerCase() === preset.dials[d.key])) {
+      return preset.id
+    }
+  }
+  return null
+}
+
+export function resolveRolePolicyState(policy, effectivePolicy) {
+  const src = (effectivePolicy && typeof effectivePolicy === 'object')
+    ? effectivePolicy
+    : ((policy && typeof policy === 'object') ? policy : null)
+  const rawPreset = str(src?.preset || '').trim().toLowerCase()
+  const basePreset = ROLE_POLICY_PRESET_BY_ID[rawPreset] || null
+  const mergedDials = {
+    ...DEFAULT_ROLE_POLICY_DIALS,
+    ...(basePreset ? basePreset.dials : {})
+  }
+  if (src?.dials && typeof src.dials === 'object') {
+    for (const d of ROLE_POLICY_DIALS) {
+      const lv = str(src.dials[d.key] || '').trim().toLowerCase()
+      if (lv === 'off' || lv === 'low' || lv === 'med' || lv === 'high') {
+        mergedDials[d.key] = lv
+      }
+    }
+  }
+  const matchedPreset = matchRolePolicyPreset(mergedDials)
+  const hasExplicit = Boolean(policy && typeof policy === 'object' && (policy.preset || (policy.dials && Object.keys(policy.dials).length)))
+  const isCustom = Boolean(src) && (rawPreset === 'custom' || !matchedPreset || (basePreset && matchedPreset !== basePreset.id))
+  const activePreset = isCustom ? 'custom' : (matchedPreset || rawPreset || 'balanced')
+  return {
+    activePreset,
+    dials: mergedDials,
+    isCustom,
+    hasExplicit
+  }
+}
+
+function fmtPolicyExpiry(expiresAt) {
+  const raw = str(expiresAt).trim()
+  if (!raw) return ''
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) return raw
+  const remMin = Math.round((ms - Date.now()) / 60000)
+  if (remMin <= 0) return 'expired'
+  if (remMin < 60) return `${remMin}m left`
+  const remH = Math.round(remMin / 60)
+  if (remH < 48) return `${remH}h left`
+  return `${Math.round(remH / 24)}d left`
+}
+
+export function RolePolicyControlBar({
+  lane,
+  policy = null,
+  effectivePolicy = null,
+  setBy = null,
+  setAt = null,
+  expiresAt = null,
+  onSave,
+  compact = false,
+  defaultExpanded = false
+}) {
+  const laneKey = str(lane).trim()
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded))
+  const [ttlId, setTtlId] = useState('')
+  const [optimistic, setOptimistic] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [errMsg, setErrMsg] = useState('')
+
+  const baseState = resolveRolePolicyState(policy, effectivePolicy)
+  const activePreset = optimistic ? optimistic.activePreset : baseState.activePreset
+  const activeDials = optimistic ? optimistic.dials : baseState.dials
+  const isCustom = optimistic ? optimistic.isCustom : baseState.isCustom
+  const hasExplicit = optimistic ? !optimistic.cleared : baseState.hasExplicit
+  const expiryTxt = optimistic?.cleared ? '' : fmtPolicyExpiry(expiresAt)
+
+  const currentTtlSeconds = () => {
+    const found = ROLE_POLICY_TTLS.find(t => t.id === ttlId)
+    return found ? found.seconds : null
+  }
+
+  const commitPolicy = async (nextOptimistic, payload) => {
+    if (!laneKey || typeof onSave !== 'function' || saving) return
+    setOptimistic(nextOptimistic)
+    setSaving(true)
+    setErrMsg('')
+    try {
+      await onSave(laneKey, payload)
+      setOptimistic(null)
+    } catch (e) {
+      setOptimistic(null)
+      setErrMsg(str(e?.message || e || 'Failed to save role policy'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handlePresetClick = presetObj => {
+    const nextDials = { ...presetObj.dials }
+    const ttlSeconds = currentTtlSeconds()
+    const payload = {
+      preset: presetObj.id,
+      dials: nextDials,
+      ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {})
+    }
+    void commitPolicy(
+      { activePreset: presetObj.id, dials: nextDials, isCustom: false, cleared: false },
+      payload
+    )
+  }
+
+  const handleDialClick = (dialKey, levelId) => {
+    const nextDials = { ...activeDials, [dialKey]: levelId }
+    const matched = matchRolePolicyPreset(nextDials)
+    const nextPreset = matched || 'custom'
+    const ttlSeconds = currentTtlSeconds()
+    const payload = {
+      preset: nextPreset,
+      dials: nextDials,
+      ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {})
+    }
+    void commitPolicy(
+      { activePreset: nextPreset, dials: nextDials, isCustom: !matched, cleared: false },
+      payload
+    )
+  }
+
+  const handleResetClick = () => {
+    void commitPolicy(
+      { activePreset: 'balanced', dials: { ...DEFAULT_ROLE_POLICY_DIALS }, isCustom: false, cleared: true },
+      { clear: true }
+    )
+  }
+
+  return jsxs('div', {
+    'data-slot': 'role-policy-control-bar',
+    'data-lane': laneKey,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 6,
+      padding: compact ? '4px 0 2px' : '10px 12px',
+      ...(compact
+        ? {}
+        : {
+            borderRadius: 10,
+            border: `1px solid ${C.border}`,
+            background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+          })
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
+        children: [
+          jsx('span', {
+            style: {
+              fontSize: compact ? '0.64rem' : '0.72rem',
+              fontWeight: 650,
+              color: C.muted,
+              textTransform: 'uppercase',
+              letterSpacing: '0.03em'
+            },
+            children: 'Policy'
+          }),
+          jsxs('div', {
+            'data-slot': 'role-policy-presets',
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 2,
+              padding: 2,
+              borderRadius: 7,
+              border: `1px solid ${C.border}`,
+              background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+            },
+            children: ROLE_POLICY_PRESETS.map(p => {
+              const selected = !isCustom && activePreset === p.id
+              return jsx('button', {
+                type: 'button',
+                className: BTN,
+                disabled: saving,
+                'data-action': 'role-policy-preset',
+                'data-preset': p.id,
+                'data-lane': laneKey,
+                'aria-pressed': selected ? 'true' : 'false',
+                title: `Set ${laneKey} role policy preset to ${p.label}`,
+                style: {
+                  height: 20,
+                  padding: '0 7px',
+                  fontSize: '0.66rem',
+                  border: 'none',
+                  borderRadius: 5,
+                  opacity: saving ? 0.7 : 1,
+                  ...(selected
+                    ? ACCENT
+                    : { background: 'transparent', color: C.muted })
+                },
+                onClick: () => handlePresetClick(p),
+                children: p.label
+              }, p.id)
+            })
+          }),
+          isCustom
+            ? jsx('span', {
+                'data-slot': 'role-policy-custom-badge',
+                style: {
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  border: '1px solid #6366f1',
+                  color: '#818cf8',
+                  fontSize: '0.62rem',
+                  fontWeight: 700
+                },
+                children: 'Custom'
+              })
+            : null,
+          jsxs('select', {
+            'data-slot': 'role-policy-ttl',
+            'data-lane': laneKey,
+            'aria-label': `Role policy TTL for ${laneKey}`,
+            disabled: saving,
+            value: ttlId,
+            onChange: e => setTtlId(str(e?.target?.value ?? '')),
+            style: {
+              height: 22,
+              padding: '0 6px',
+              borderRadius: 6,
+              border: `1px solid ${C.border}`,
+              background: 'var(--background)',
+              color: C.muted,
+              fontSize: '0.66rem',
+              cursor: 'pointer'
+            },
+            children: ROLE_POLICY_TTLS.map(t =>
+              jsx('option', { value: t.id, children: t.label }, t.id || 'always')
+            )
+          }),
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'role-policy-tune-toggle',
+            'data-lane': laneKey,
+            'aria-expanded': expanded ? 'true' : 'false',
+            style: {
+              height: 22,
+              padding: '0 7px',
+              fontSize: '0.66rem',
+              ...(expanded ? ACCENT : {})
+            },
+            onClick: () => setExpanded(v => !v),
+            children: expanded ? 'Tune ▴' : 'Tune ▾'
+          }),
+          expiryTxt
+            ? jsx('span', {
+                'data-slot': 'role-policy-expiry',
+                title: `Expires at ${str(expiresAt)}`,
+                style: { fontSize: '0.64rem', color: C.muted },
+                children: expiryTxt
+              })
+            : null,
+          !compact && setBy
+            ? jsx('span', {
+                style: { fontSize: '0.64rem', color: C.muted },
+                title: setAt ? `Updated ${str(setAt)}` : undefined,
+                children: `by ${str(setBy)}`
+              })
+            : null,
+          saving
+            ? jsx('span', {
+                'data-slot': 'role-policy-saving',
+                style: { fontSize: '0.64rem', color: '#818cf8', fontWeight: 600 },
+                children: 'Saving…'
+              })
+            : null,
+          errMsg
+            ? jsx('span', {
+                'data-slot': 'role-policy-error',
+                role: 'alert',
+                style: { fontSize: '0.66rem', color: '#ef4444' },
+                children: errMsg
+              })
+            : null
+        ]
+      }),
+
+      expanded
+        ? jsxs('div', {
+            'data-slot': 'role-policy-dials-panel',
+            'data-lane': laneKey,
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: `1px solid color-mix(in srgb, ${C.border} 80%, transparent)`,
+              background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+            },
+            children: [
+              jsx('div', {
+                style: {
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
+                  gap: 8
+                },
+                children: ROLE_POLICY_DIALS.map(dial => {
+                  const curLv = activeDials[dial.key] || 'med'
+                  return jsxs('div', {
+                    'data-slot': 'role-policy-dial',
+                    'data-dial': dial.key,
+                    title: `${dial.label}: ${dial.hint}`,
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: `1px solid color-mix(in srgb, ${C.border} 70%, transparent)`,
+                      background: 'color-mix(in srgb, var(--background) 65%, transparent)'
+                    },
+                    children: [
+                      jsx('span', { style: { fontSize: '0.7rem', fontWeight: 650 }, children: dial.label }),
+                      jsxs('div', {
+                        style: { display: 'inline-flex', gap: 2 },
+                        children: ROLE_POLICY_LEVELS.map(lv => {
+                          const isSel = curLv === lv.id
+                          return jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            disabled: saving,
+                            'data-action': 'role-policy-dial-level',
+                            'data-lane': laneKey,
+                            'data-dial': dial.key,
+                            'data-level': lv.id,
+                            'aria-pressed': isSel ? 'true' : 'false',
+                            style: {
+                              flex: 1,
+                              height: 20,
+                              padding: '0 4px',
+                              fontSize: '0.64rem',
+                              ...(isSel ? ACCENT : { color: C.muted })
+                            },
+                            onClick: () => handleDialClick(dial.key, lv.id),
+                            children: lv.label
+                          }, lv.id)
+                        })
+                      }),
+                      jsx('span', {
+                        'data-slot': 'role-policy-dial-hint',
+                        style: { fontSize: '0.62rem', color: C.muted, lineHeight: 1.25 },
+                        children: dial.hint
+                      })
+                    ]
+                  }, dial.key)
+                })
+              }),
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+                children: [
+                  jsx('span', {
+                    style: { fontSize: '0.64rem', color: C.muted },
+                    children: hasExplicit ? 'Active lane override' : 'Using default balanced policy'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    'data-action': 'role-policy-reset',
+                    'data-lane': laneKey,
+                    disabled: saving,
+                    onClick: handleResetClick,
+                    style: {
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      fontSize: '0.66rem',
+                      color: C.muted,
+                      textDecoration: 'underline',
+                      cursor: saving ? 'default' : 'pointer'
+                    },
+                    children: 'Reset to Default'
+                  })
+                ]
+              })
+            ]
+          })
+        : null
+    ]
+  })
+}
+
+export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, onUpdateRolePolicy, windowDays = 7 }) {
   const list = Array.isArray(projects) ? projects : []
   if (!list.length) return null
 
@@ -7059,6 +7557,7 @@ export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange,
                     gridTemplateColumns: PROJECT_GRID_COLS,
                     alignItems: 'center',
                     columnGap: 10,
+                    rowGap: 4,
                     padding: '6px 0',
                     borderBottom: `1px solid color-mix(in srgb, ${C.border} 45%, transparent)`,
                     fontSize: '0.75rem',
@@ -7153,7 +7652,20 @@ export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange,
                     jsx('span', { 'data-slot': 'project-total-time', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400, whiteSpace: 'nowrap' }, children: fmtRoleMinutes(pTotals.active_minutes) }),
                     jsx('span', { 'data-slot': 'project-total-tokens', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
                     jsx('span', { 'data-slot': 'project-total-cost', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
-                    jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(pTotals.runs) || 0} runs` })
+                    jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(pTotals.runs) || 0} runs` }),
+                    jsx('div', {
+                      style: { gridColumn: '1 / -1' },
+                      children: jsx(RolePolicyControlBar, {
+                        lane: laneName,
+                        policy: p?.role_policy ?? null,
+                        effectivePolicy: p?.effective_role_policy ?? null,
+                        setBy: p?.role_policy_set_by ?? null,
+                        setAt: p?.role_policy_set_at ?? null,
+                        expiresAt: p?.role_policy_expires_at ?? null,
+                        onSave: onUpdateRolePolicy,
+                        compact: true
+                      })
+                    })
                   ]
                 }, laneName)
               })
@@ -8567,6 +9079,25 @@ export function LoopsPage({ store }) {
               'data-slot': 'loops-tab-roles',
               style: { display: 'flex', flexDirection: 'column', gap: 14 },
               children: [
+                (() => {
+                  const laneLoop = loops.find(l => str(l?.lane) === selectedLane)
+                  const laneMix = projectRoleMixes.find(p => str(p?.lane) === selectedLane)
+                  const lanePolicy = rolesRoi.role_policy ?? laneLoop?.role_policy ?? laneMix?.role_policy ?? null
+                  const laneEffPolicy = rolesRoi.effective_role_policy ?? laneLoop?.effective_role_policy ?? laneMix?.effective_role_policy ?? null
+                  const laneSetBy = rolesRoi.role_policy_set_by ?? laneLoop?.role_policy_set_by ?? laneMix?.role_policy_set_by ?? null
+                  const laneSetAt = rolesRoi.role_policy_set_at ?? laneLoop?.role_policy_set_at ?? laneMix?.role_policy_set_at ?? null
+                  const laneExpiresAt = rolesRoi.role_policy_expires_at ?? laneLoop?.role_policy_expires_at ?? laneMix?.role_policy_expires_at ?? null
+                  return jsx(RolePolicyControlBar, {
+                    lane: selectedLane,
+                    policy: lanePolicy,
+                    effectivePolicy: laneEffPolicy,
+                    setBy: laneSetBy,
+                    setAt: laneSetAt,
+                    expiresAt: laneExpiresAt,
+                    onSave: (laneName, payload) => store.updateLaneRolePolicy?.(laneName, payload),
+                    compact: false
+                  })
+                })(),
                 // KPI Strip
                 jsxs('div', {
                   'data-slot': 'roles-kpi-strip',
@@ -8989,6 +9520,7 @@ export function LoopsPage({ store }) {
             metric: roleMetric,
             onMetricChange: setRoleMetric,
             onOpenProject: lane => store.openLoopDetail?.(lane, 'roles'),
+            onUpdateRolePolicy: (lane, payload) => store.updateLaneRolePolicy?.(lane, payload),
             windowDays: Number(projectRoleMixes[0]?.window_days ?? portfolioRoleMix?.window_days) || 7
           })
         : null,

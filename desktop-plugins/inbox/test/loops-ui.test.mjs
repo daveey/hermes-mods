@@ -663,3 +663,103 @@ test('fetchLoops does not short-circuit on non-repopt gateway that only has proj
     host.activeConnectionId = prevActive
   }
 })
+
+test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and store.updateLaneRolePolicy saves via PUT', async () => {
+  assert.equal(m.ROLE_COLOR_MAP.manager, '#6366f1')
+  assert.equal(m.roleColor('manager'), '#6366f1')
+
+  const savedCalls = []
+  const onSave = async (lane, payload) => {
+    savedCalls.push({ lane, payload })
+    return { ok: true, lane, role_policy: payload }
+  }
+
+  // Custom dials trigger Custom badge and render all 5 dials when expanded
+  const customPolicy = {
+    preset: 'custom',
+    dials: { build: 'high', accelerate: 'med', retro_hygiene: 'high', judge: 'low', discover: 'off' }
+  }
+  const barTree = render(m.RolePolicyControlBar({
+    lane: 'babybear',
+    policy: customPolicy,
+    effectivePolicy: customPolicy,
+    onSave,
+    defaultExpanded: true
+  }))
+
+  const presetBtns = byAction(barTree, 'role-policy-preset')
+  assert.deepEqual(presetBtns.map(b => b.props['data-preset']), ['blitz_build', 'balanced', 'harden_simplify', 'explore_ideate'])
+  assert.deepEqual(presetBtns.map(b => text(b)), ['Blitz', 'Balanced', 'Harden', 'Explore'])
+  assert.equal(slot(barTree, 'role-policy-custom-badge').length, 1)
+
+  const ttlSel = slot(barTree, 'role-policy-ttl')[0]
+  assert.deepEqual(ttlSel.props.children.map(o => text(o)), ['Always', '6h', '24h', '72h'])
+
+  const dials = slot(barTree, 'role-policy-dial')
+  assert.deepEqual(dials.map(d => d.props['data-dial']), ['build', 'accelerate', 'retro_hygiene', 'judge', 'discover'])
+  assert.match(text(dials[2]), /Retro & Hygiene.*Commit cadence \(Off\/15\/10\/5\)/)
+  assert.match(text(dials[4]), /Discover.*proposals cap \(0\/10\/20\/30%\)/)
+
+  // Clicking Blitz preset saves blitz_build + dials
+  presetBtns[0].props.onClick()
+  assert.equal(savedCalls[0].lane, 'babybear')
+  assert.equal(savedCalls[0].payload.preset, 'blitz_build')
+  assert.equal(savedCalls[0].payload.dials.build, 'high')
+  assert.equal(savedCalls[0].payload.dials.discover, 'off')
+
+  // Clicking a dial level saves updated dials
+  const discoverHigh = all(barTree, n => n.props && n.props['data-action'] === 'role-policy-dial-level' && n.props['data-dial'] === 'discover' && n.props['data-level'] === 'high')[0]
+  discoverHigh.props.onClick()
+  assert.equal(savedCalls[1].lane, 'babybear')
+  assert.equal(savedCalls[1].payload.dials.discover, 'high')
+
+  // Clicking Reset to Default sends clear: true
+  byAction(barTree, 'role-policy-reset')[0].props.onClick()
+  assert.deepEqual(savedCalls[2], { lane: 'babybear', payload: { clear: true } })
+
+  // Store updateLaneRolePolicy calls PUT /loops/lanes/{lane}/role-policy and patches state
+  const restCalls = []
+  const updatedPolicy = {
+    preset: 'harden_simplify',
+    dials: { build: 'low', accelerate: 'low', retro_hygiene: 'high', judge: 'high', discover: 'off' }
+  }
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
+      if (path === '/loops/lanes/babybear/role-policy') {
+        return {
+          ok: true,
+          lane: 'babybear',
+          role_policy: updatedPolicy,
+          effective_role_policy: updatedPolicy,
+          role_policy_set_by: 'david:inbox-ui',
+          role_policy_set_at: '2026-12-05T05:00:00Z',
+          role_policy_expires_at: null
+        }
+      }
+      if (path === '/loops') {
+        return {
+          ...SAMPLE_LOOPS,
+          project_role_mixes: SAMPLE_LOOPS.project_role_mixes.map(p =>
+            p.lane === 'babybear' ? { ...p, role_policy: updatedPolicy, effective_role_policy: updatedPolicy } : p
+          )
+        }
+      }
+      return SAMPLE_VIEW
+    }
+  })
+  try {
+    store.$loopsData.set({ ...SAMPLE_LOOPS })
+    store.$loopViewByLane.set({ babybear: structuredClone(SAMPLE_VIEW) })
+    await store.updateLaneRolePolicy('babybear', { preset: 'harden_simplify' })
+    const putCall = restCalls.find(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT')
+    assert.ok(putCall, 'expected PUT /loops/lanes/babybear/role-policy')
+    assert.deepEqual(putCall.body, { preset: 'harden_simplify' })
+    const patchedProj = store.$loopsData.get().project_role_mixes.find(p => p.lane === 'babybear')
+    assert.equal(patchedProj.effective_role_policy.preset, 'harden_simplify')
+    const patchedViewRr = store.$loopViewByLane.get().babybear.telemetry.rolesAndRoi
+    assert.equal(patchedViewRr.effective_role_policy.preset, 'harden_simplify')
+  } finally {
+    store.dispose()
+  }
+})
