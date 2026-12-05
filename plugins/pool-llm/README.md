@@ -63,6 +63,29 @@ as `text-embedding-3-large` becomes `openai/text-embedding-3-large` and the repl
 errors keep their status; the key is never logged). Each reply carries an `x-hermes-pool-route` header
 (provider, model, account). Only models the managed routing registry lists as subscription routes are accepted.
 
+### Responses terminal status
+
+Buffered `/v1/responses` SSE emits `response.completed`, `response.incomplete`, or
+`response.failed` according to the actual terminal status. Missing, unknown and
+nonterminal statuses fail closed as `failed` in both HTTP JSON and SSE. Incomplete
+metadata is retained; translated chat `length` supplies reason `max_output_tokens`.
+Only chat `stop`/`tool_calls` and Anthropic `end_turn`/`stop_sequence`/`tool_use`
+represent completion; unsupported stop reasons are not silently promoted.
+This does not increase output limits, retry incomplete generations, synthesize a
+final answer, or establish that a completed tool step is a final verdict.
+Consumers must still require a final assistant message and their result schema.
+
+`tests/test_responses_sse.py` covers translation and real loopback HTTP JSON/SSE
+with synthetic upstream replies (completed/incomplete/failed/unknown/missing),
+partial valid-looking JSON, empty output, metadata and tool event controls.
+For an opt-in offline integration probe, run `bin/check-responses-terminal.py`
+with the installed vet Python and explicit `--source`, `--baseline-source`,
+`--adapter` and `--receipt` paths. It uses actual Codex plus the installed strict
+adapter/schema parser, but every Responses byte is synthetic and no inference or
+vet budget entry point is called. It checks rejection of incomplete/failed/unknown
+responses, completed empty output and later errors, plus completed final and
+shell-tool continuation controls. It is not a full-target vet or live-route proof.
+
 ### Local request boundary
 
 `serve` accepts only non-browser clients. Every request must carry exactly one `Host`
