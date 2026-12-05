@@ -1067,8 +1067,10 @@ class CoreReaders:
     @staticmethod
     def _session_credential(url):
         from hermes_cli import aurora_env
+        # Keep the session producer's two-key credential scope and precedence;
+        # do not widen it to the general control-plane token group.
         return (aurora_env.resolve_cp_token(
-            os.environ, keys=('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'), read_file=False)
+            os.environ, keys=aurora_env.PRIMARY_TOKEN_ENV_KEYS[:2], read_file=False)
             or aurora_env.resolve_local_cp_env_token(
                 url, home_raw=os.environ.get('HERMES_HOME', '').strip()))
 
