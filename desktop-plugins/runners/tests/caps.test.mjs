@@ -106,6 +106,20 @@ test('caps discovery validates response and refuses ambiguous owners', async () 
   assert.equal(await unsupported.read(), null)
 })
 
+test('unknown observed capacity stays unknown; desired cap is only in editor tooltip', async () => {
+  const response = { contract_version: 1, ok: true, default: 16, overrides: { 'worker-a2': 12 },
+    slots: [{ slot: 'worker-a2', cap: 12, override: true }] }
+  const client = { read: async () => ({ route, limits: response }) }
+  const unknown = structuredClone(view); unknown.gateways.machines[0].slots = null
+  const ui = await mount(React.createElement(P.Panel, { view: unknown, now: Date.now(), capsClient: client }))
+  try {
+    const button = ui.container.querySelector('[aria-label="Edit slots for worker-a2"]')
+    assert.ok(button)
+    assert.equal(button.textContent, '0 ·')
+    assert.equal(button.dataset.tip, '16 default · 12 for this worker', 'painted CSS tooltip, not native title only')
+  } finally { await ui.close() }
+})
+
 test('a pending row POST disables slider and other writes; unmount fences late result/readback', async () => {
   const f = fixture()
   let finish, writes = 0, reads = 0

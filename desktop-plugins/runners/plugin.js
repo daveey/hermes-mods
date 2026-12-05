@@ -1166,9 +1166,9 @@ function CapEditor({ m, caps, row }) {
   const [open, setOpen] = useState(false), [value, setValue] = useState(String(row.cap))
   const title = `${caps.source.limits.default} default · ${row.cap} for this worker`
   return h('span', { className: 'hermes-fleet-cap' },
-    h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title,
+    h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title, 'data-tip': title,
       disabled: caps.saving, onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
-      `${m.running.length}/${m.slots ?? row.cap}${row.override ? ' ·' : ''}`),
+      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`),
     open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },
       h('input', { type: 'number', min: 1, max: 32, step: 1, value,
         'aria-label': `Slots for ${m.name}`, disabled: caps.saving, onChange: e => setValue(e.target.value) }),
@@ -1471,6 +1471,7 @@ export const CSS = `
 .hermes-fleet-scaler-group{display:flex;gap:16px;flex-wrap:wrap}
 .hermes-fleet-cap{position:relative}
 .hermes-fleet-cap>button{background:none;border:0;color:inherit;cursor:pointer;font:inherit;padding:0}
+.hermes-fleet-cap>button:hover::after,.hermes-fleet-cap>button:focus-visible::after{content:attr(data-tip);position:absolute;right:0;bottom:100%;padding:5px 8px;background:var(--ui-bg-primary,#222);border:1px solid var(--ui-border,#555);border-radius:4px;white-space:nowrap;z-index:11;font-size:11px}
 .hermes-fleet-cap-editor{position:absolute;right:0;top:100%;z-index:10;display:flex;gap:6px;padding:8px;background:var(--ui-bg-primary,#222);border:1px solid var(--ui-border,#555);border-radius:6px;white-space:nowrap}
 .hermes-fleet-cap-editor input{width:52px}
 .hermes-fleet-scaler{display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:11px;color:var(--ui-text-secondary);margin:6px 0 10px}

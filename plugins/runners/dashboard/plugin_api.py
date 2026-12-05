@@ -739,15 +739,18 @@ def _caps_response(body, *, mutation=False, ok=True):
     default = body.get('default') if mutation else body.get('cap_default')
     rows = body.get('slots')
     if (not _cap(default) or not isinstance(rows, list)
-            or (mutation and (body.get('contract_version') != 1 or body.get('ok') is not ok))):
+            or (mutation and (type(body.get('contract_version')) is not int
+                or body['contract_version'] != 1 or body.get('ok') is not ok))):
         raise HTTPException(503, 'invalid_scaler_response')
     seen, slots, overrides = set(), [], {}
     for row in rows:
         if (not isinstance(row, dict) or not _cap_slot(row.get('slot'))
                 or row['slot'] in seen or not _cap(row.get('cap'))
                 or type(row.get('override')) is not bool
-                or (mutation and (type(row.get('applied')) is not bool
-                    or (row.get('error') is not None and not isinstance(row['error'], str))))):
+                or (not row['override'] and row['cap'] != default)
+                or (mutation and (type(row.get('applied')) is not bool or 'error' not in row
+                    or (row['error'] is not None and (not isinstance(row['error'], str)
+                        or row['applied'] or ok))))):
             raise HTTPException(503, 'invalid_scaler_response')
         seen.add(row['slot'])
         slots.append({key: row[key] for key in ('slot', 'cap', 'override')})
@@ -757,6 +760,10 @@ def _caps_response(body, *, mutation=False, ok=True):
         if not isinstance(body.get('overrides'), dict) or not all(
                 _cap_slot(key) and _cap(value) for key, value in body['overrides'].items()):
             raise HTTPException(503, 'invalid_scaler_response')
+        for row in rows:
+            if ((row['override'] and body['overrides'].get(row['slot']) != row['cap'])
+                    or (not row['override'] and row['slot'] in body['overrides'])):
+                raise HTTPException(503, 'invalid_scaler_response')
         return body
     return dict(contract_version=1, ok=True, default=default, overrides=overrides, slots=slots)
 
