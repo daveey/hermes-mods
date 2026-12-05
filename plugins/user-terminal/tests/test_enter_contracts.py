@@ -14,6 +14,7 @@ def ent(tmp_path, monkeypatch):
     spec.loader.exec_module(ut)
     monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ut, "_tool_control", lambda **_: "continue")  # direct unit fixture, not runtime dispatch
     monkeypatch.setattr(ut, "_proc_start", lambda pid, **kw: "current-birth")
     monkeypatch.setattr(ut, "_tty_of", lambda pid: "/dev/ttys001")
     monkeypatch.setattr(ut, "_osascript_out", lambda script: pytest.fail("unexpected GUI call"))

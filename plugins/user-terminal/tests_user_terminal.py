@@ -654,6 +654,9 @@ def test_dashboard_routes_start_and_status(remote, monkeypatch, tmp_path):
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     mod = api._ut()  # the route's own fresh copy of the plugin module
+    # REST transport fixture does not prove launch environment policy.
+    if importlib.util.find_spec('hermes_cli') is None:
+        monkeypatch.setattr(mod, 'launch_env', lambda: dict(os.environ))
     monkeypatch.setattr(mod, "open_window", lambda job: "fake")
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/user-terminal")
@@ -1244,7 +1247,12 @@ def test_owner_is_the_worker_card_and_run(tmp_path, monkeypatch, key):
     owner = json.loads(owner_file.read_text())
     assert owner == {"kind": "kanban", "task": "t_card", "run_id": 42, "board": "default",
                      "db": str(tmp_path / "kanban.db")}
-    assert key not in seen["env"]  # the launched window still gets the scrubbed env
+    if importlib.util.find_spec('hermes_cli') is not None:
+        assert key not in seen["env"]  # actual public runtime scrubs the window
+    else:
+        # The no-core collaborator is explicitly identity-only. Owner projection
+        # above still runs; this lane cannot qualify runtime scrubbing.
+        assert seen['env'] == dict(os.environ) and seen['env'][key] == 't_card'
 
 
 def test_owner_is_the_chat_session_without_a_card(tmp_path, monkeypatch):
