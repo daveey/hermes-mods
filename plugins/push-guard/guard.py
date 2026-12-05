@@ -817,7 +817,7 @@ def _policy_entry_present(path):
     return True
 
 
-def landing_repos(home=None):
+def _policy_repo_list(key, home=None):
     """PR-only policy, inherited by profiles; never redirects core/state ship paths.
 
     No override environment variable: this is host policy, not command input.
@@ -829,13 +829,22 @@ def landing_repos(home=None):
     if not _policy_entry_present(policy) and home.parent.name == "profiles":
         policy = home.parent.parent / "ship-only-guard.json"
     if not _policy_entry_present(policy):
-        return {MODS_REPO}
+        return set()
     data = json.loads(policy.read_text())
-    repos = data.get("pr_landing_repos", []) if isinstance(data, dict) else None
+    repos = data.get(key, []) if isinstance(data, dict) else None
     if (not isinstance(repos, list) or any(not isinstance(r, str) or
             not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in repos)):
         raise ValueError("Invalid ship-only-guard.json repos list")
-    return {MODS_REPO, *(r.lower() for r in repos)}
+    return {r.lower() for r in repos}
+
+
+def landing_repos(home=None):
+    return {MODS_REPO, *_policy_repo_list("pr_landing_repos", home)}
+
+
+def strict_review_repos(home=None):
+    """Optional host policy forbidding routine review waivers for named repos."""
+    return _policy_repo_list("strict_review_repos", home)
 
 
 MODS_LANDING = (

@@ -17,7 +17,7 @@ REPO = os.environ.get('LANDING_TEST_REPO', 'example/service')
 def configured(monkeypatch, safe_validator_home):
     tmp_path = safe_validator_home
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    (tmp_path / 'ship-only-guard.json').write_text(json.dumps({'pr_landing_repos': [REPO]}))
+    (tmp_path / 'ship-only-guard.json').write_text(json.dumps({'pr_landing_repos': [REPO], 'strict_review_repos': [REPO]}))
     return tmp_path
 
 
@@ -45,6 +45,37 @@ def test_configured_actual_land_boundary(configured, case):
             land.land(7, HEAD, read=api, repo=REPO)
         assert not api.writes
     assert all(p in ('user', 'graphql') or p.startswith(f'repos/{REPO}/') for p in api.reads)
+
+
+@pytest.mark.parametrize('profile', [False, True])
+def test_strict_repo_requires_review_even_for_routine_files(configured, monkeypatch, profile):
+    (configured / 'ship-only-guard.json').write_text(json.dumps({
+        'pr_landing_repos': [REPO], 'strict_review_repos': [REPO]}))
+    if profile:
+        monkeypatch.setenv('HERMES_HOME', str(configured / 'profiles/reviewer'))
+    api = GitHub()
+    api.pr['base']['repo']['full_name'] = REPO
+    api.files = [{'filename': 'docs/usage.md'}]
+    api.reviews = []
+    with pytest.raises(land.Refused, match='independent review'):
+        land.land(7, HEAD, read=api, repo=REPO)
+    assert not api.writes
+    # Removing the stricter policy preserves the existing routine path.
+    (configured / 'ship-only-guard.json').write_text(json.dumps({'pr_landing_repos': [REPO]}))
+    assert land.land(7, HEAD, read=api, repo=REPO)['review']['source'] == 'routine-waived'
+
+
+@pytest.mark.parametrize('strict', ['example/service', [None], ['bad slug']])
+def test_malformed_strict_policy_cannot_waive_review(configured, strict):
+    (configured / 'ship-only-guard.json').write_text(json.dumps({
+        'pr_landing_repos': [REPO], 'strict_review_repos': strict}))
+    api = GitHub()
+    api.pr['base']['repo']['full_name'] = REPO
+    api.files = [{'filename': 'docs/usage.md'}]
+    api.reviews = []
+    with pytest.raises((ValueError, land.Refused)):
+        land.land(7, HEAD, read=api, repo=REPO)
+    assert not api.writes
 
 
 @pytest.mark.parametrize('template', [
