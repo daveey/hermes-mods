@@ -719,11 +719,10 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   assert.match(text(dials[2]), /Retro & Hygiene.*Commit cadence \(Off\/15\/10\/5\)/)
   assert.match(text(dials[4]), /Discover.*proposals cap \(0\/10\/20\/30%\)/)
 
-  // Clicking Blitz preset saves blitz_build + dials
+  // Clicking Blitz preset sends only preset (omits dials so Aurora CP is canonical expander)
   presetBtns[0].props.onClick()
   assert.equal(savedCalls[0].lane, 'babybear')
-  assert.equal(savedCalls[0].payload.preset, 'blitz_build')
-  assert.deepEqual(savedCalls[0].payload.dials, presetMap.blitz_build)
+  assert.deepEqual(savedCalls[0].payload, { preset: 'blitz_build' })
 
   // Clicking a dial level saves updated dials
   const discoverHigh = all(barTree, n => n.props && n.props['data-action'] === 'role-policy-dial-level' && n.props['data-dial'] === 'discover' && n.props['data-level'] === 'high')[0]
