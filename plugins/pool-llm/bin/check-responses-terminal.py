@@ -7,6 +7,7 @@ source under test and optional baseline source. Never supply real credentials.
 """
 import argparse
 import ast
+from contextlib import contextmanager
 import hashlib
 import http.server
 import importlib.util
@@ -17,6 +18,37 @@ import sys
 import subprocess
 import tempfile
 import threading
+
+
+@contextmanager
+def retained_directory(prefix, parent):
+    """Never race surviving runtime writers or delete failure diagnostics.
+
+    A returned subprocess is not proof that its descendants have exited. Keep
+    these opt-in fixtures on both success and failure; reclamation is explicit
+    and external, after the operator verifies writer quiescence (see README).
+    """
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
+    state_path = directory / "retention.json"
+    state = {"state": "running", "cleanup": "manual-after-writer-quiescence",
+             "directory": str(directory)}
+    state_path.write_text(json.dumps(state, indent=2))
+    print("Retained synthetic evidence: " + str(directory), file=sys.stderr)
+    try:
+        yield str(directory)
+    except BaseException as exc:
+        state.update(state="failed", error_type=type(exc).__name__)
+        state_path.write_text(json.dumps(state, indent=2))
+        raise
+    else:
+        # Retained is a lifecycle state, NOT a validation verdict.
+        state["state"] = "retained"
+        state_path.write_text(json.dumps(state, indent=2))
+
+
+def save_output(home, stdout, stderr):
+    for name, value in (("codex.stdout.jsonl", stdout), ("codex.stderr.txt", stderr)):
+        Path(home, name).write_bytes(value if isinstance(value, bytes) else (value or "").encode())
 
 
 def load_translation(path):
@@ -67,28 +99,35 @@ def replay(translate, adapter, codex, directory, status, output, tool=False):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="synthetic-codex-", dir=directory) as home:
+        with retained_directory("synthetic-codex-", directory) as home:
             Path(home, "config.toml").write_text(
                 'model="auto"\nmodel_provider="offline"\n[model_providers.offline]\n'
                 'name="Synthetic offline replay"\nbase_url="http://127.0.0.1:'
                 + str(server.server_port) + '/v1"\nwire_api="responses"\n'
                 'request_max_retries=0\nstream_max_retries=0\n')
             env = dict(os.environ, CODEX_HOME=home)
-            result = subprocess.run([codex, "exec", "--sandbox", "read-only",
-                "--skip-git-repo-check", "--json", "-"],
-                input="Synthetic offline terminal test; no provider call.", text=True,
-                capture_output=True, cwd=directory, env=env, timeout=30)
+            try:
+                result = subprocess.run([codex, "exec", "--sandbox", "read-only",
+                    "--skip-git-repo-check", "--json", "-"],
+                    input="Synthetic offline terminal test; no provider call.", text=True,
+                    capture_output=True, cwd=directory, env=env, timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                save_output(home, exc.stdout, exc.stderr)
+                raise
+            save_output(home, result.stdout, result.stderr)
             events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             try:
                 text = adapter["final_text"](events)
                 from vet.issue_identifiers import common
                 list(common.generate_issues_from_response_texts([text]))
-                accepted = True
+                accepted = result.returncode == 0
             except Exception:
                 accepted = False
-            return {"status": status, "empty_output": not output, "tool_continuation": tool,
+            row = {"status": status, "empty_output": not output, "tool_continuation": tool,
                     "codex_exit": result.returncode, "accepted": accepted, "requests": count,
-                    "terminals": terminals, "events": events}
+                    "terminals": terminals, "events": events, "evidence_directory": home}
+            Path(home, "replay.json").write_text(json.dumps(row, indent=2))
+            return row
     finally:
         server.shutdown()
         server.server_close()
@@ -103,6 +142,8 @@ def main():
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
+    if args.receipt.exists():
+        parser.error("--receipt must be a new path; never reuse a previous verdict")
     spec = importlib.util.spec_from_file_location("offline_vet_adapter", args.adapter)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -117,7 +158,8 @@ def main():
                "source_sha256": hashlib.sha256(args.source.read_bytes()).hexdigest(),
                "adapter_sha256": hashlib.sha256(args.adapter.read_bytes()).hexdigest(),
                "codex_version": subprocess.check_output([args.codex, "--version"], text=True).strip()}
-    with tempfile.TemporaryDirectory(prefix="terminal-replay-", dir=args.receipt.parent) as directory:
+    with retained_directory("terminal-replay-", args.receipt.parent) as directory:
+        receipt["evidence_directory"] = directory
         if args.baseline_source:
             baseline = replay(load_translation(args.baseline_source), adapter, args.codex,
                               directory, "incomplete", output)
@@ -146,7 +188,9 @@ def main():
             receipt["late_error_rejected"] = True
         else:
             raise AssertionError("installed adapter accepted a later error")
-    args.receipt.write_text(json.dumps(receipt, indent=2))
+    receipt["all_passed"] = True
+    with args.receipt.open("x") as stream:
+        stream.write(json.dumps(receipt, indent=2))
     print(json.dumps({"synthetic": True, "corrected_cases": len(cases),
                       "all_passed": True, "receipt": str(args.receipt)}))
 
