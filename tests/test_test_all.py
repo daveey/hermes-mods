@@ -84,7 +84,10 @@ class TestRunnersHarness(unittest.TestCase):
             poison.mkdir()
             (poison / 'hermes_constants.py').write_text('POISONED_CORE = True\n')
             (site / '__editable__.foreign_core.pth').write_text(str(poison) + '\n')
-            subprocess.run([py, '-c', 'import hermes_constants; assert hermes_constants.POISONED_CORE'], check=True)
+            # The premise observes this venv's editable .pth, not the enclosing
+            # core-backed suite's PYTHONPATH. The actual runner below still gets
+            # the deliberately contaminated environment and must scrub it.
+            subprocess.run([py, '-I', '-c', 'import hermes_constants; assert hermes_constants.POISONED_CORE'], check=True)
             tests = root / 'plugins/runners/tests'
             tests.mkdir(parents=True)
             (tests / 'test_harness_probe.py').write_text(textwrap.dedent(f'''
