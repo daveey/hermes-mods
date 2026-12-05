@@ -23,6 +23,7 @@ def pytest_configure(config):
         raise pytest.UsageError(f'Invalid UT_TEST_CP_LANE: {lane!r}')
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     lane = config.getoption('--terminal-cp-lane')
     selected, excluded = [], []
@@ -43,6 +44,23 @@ def pytest_collection_modifyitems(config, items):
         items[:] = selected
     if lane == 'trusted-private' and not private_ids:
         raise pytest.UsageError('trusted-private CP lane collected no genuine CP tests')
+    if lane == 'trusted-private' and not config.getoption('collectonly'):
+        skipped = [item.nodeid for item in selected if item.get_closest_marker('skip')]
+        if skipped:
+            raise pytest.UsageError('trusted-private CP lane requires execution, not skips: ' + ', '.join(skipped))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    result = yield
+    report = result.get_result()
+    if (item.config.getoption('--terminal-cp-lane') == 'trusted-private'
+            and item.get_closest_marker('cp_integration') is not None
+            and report.skipped):
+        report.outcome = 'failed'
+        if hasattr(report, 'wasxfail'):
+            del report.wasxfail
+        report.longrepr = 'trusted-private CP integration must execute, not skip: ' + str(report.longrepr)
 
 
 def pytest_terminal_summary(terminalreporter, config):

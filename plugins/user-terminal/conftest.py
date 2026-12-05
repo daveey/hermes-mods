@@ -13,7 +13,7 @@ from types import ModuleType
 import pytest
 
 from cp_test_lane import (pytest_addoption, pytest_collection_modifyitems,
-                          pytest_terminal_summary)
+                          pytest_runtest_makereport, pytest_terminal_summary)
 from cp_test_lane import pytest_configure as configure_cp_lane
 
 
