@@ -1954,8 +1954,13 @@ def maybe_trigger_proposal_decompose(
 
     rel_spec = resolved_spec.relative_to(repo_dir).as_posix()
     cp_cfg = _cp_config(home)
-    cp_url = cp_cfg[0] if cp_cfg else str(ask_context.get("cp_url") or os.environ.get("HERMES_AURORA_CP_URL") or "").strip()
-    cp_token = cp_cfg[1] if cp_cfg else str(os.environ.get("HERMES_AURORA_CP_TOKEN") or "").strip()
+    if cp_cfg:
+        cp_url, cp_token = cp_cfg
+    else:
+        cp = _aurora_cp()
+        # Keep the fallback process-env-only; do not enable file or alias lookup.
+        cp_url = str(ask_context.get("cp_url") or cp.env_value(cp.URL_KEYS[0]) or "").strip()
+        cp_token = cp.env_value(cp.TOKEN_KEYS[0])
 
     cmd: list[str] = [_find_repopt_bin(), "decompose", rel_spec]
     if cp_url:
@@ -1968,10 +1973,11 @@ def maybe_trigger_proposal_decompose(
                 res = runner(cmd, repo_dir)
             else:
                 env = os.environ.copy()
+                cp = _aurora_cp()
                 if cp_url:
-                    env["HERMES_AURORA_CP_URL"] = cp_url
+                    env[cp.URL_KEYS[0]] = cp_url
                 if cp_token:
-                    env["HERMES_AURORA_CP_TOKEN"] = cp_token
+                    env[cp.TOKEN_KEYS[0]] = cp_token
                 res = subprocess.run(
                     cmd,
                     cwd=str(repo_dir),
