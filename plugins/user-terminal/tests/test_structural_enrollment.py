@@ -57,22 +57,43 @@ def test_public_structural_ask_exact_witness_and_enrollment(live, monkeypatch):
 
 
 def test_witness_saved_before_exit_envelope_and_no_duplicate_hold(live, monkeypatch):
-    from hermes_cli import aurora_structural
     from hermes_cli.control_plane import ControlPlaneClient
     home, service, job, sid, card, run, token = live
     assert ut.attach_job(job, sid)['attached']
     seen = []
-    real = aurora_structural.write_run_exit_envelope
-    def envelope(*args, **kwargs):
-        seen.append(json.loads((job / structural.WITNESS).read_text()))
-        return real(*args, **kwargs)
-    monkeypatch.setattr(aurora_structural, 'write_run_exit_envelope', envelope)
-    kwargs = dict(cli=ControlPlaneClient(), env=dict(os.environ),
-        save=ut._completion_module().save, capture=ut._card_lifecycle_module().capture)
+    real = ControlPlaneClient.request
+    def wire(self, method, path, **options):
+        if method == 'POST' and path.endswith('/structural-ask-requests'):
+            frozen = json.loads((job / structural.REQUEST).read_text())
+            assert frozen['payload_json'] == options['body']['payload_json']
+            assert frozen['request_key'] == options['body']['request_key']
+            assert not (job / structural.WITNESS).exists()
+        value = real(self, method, path, **options)
+        if method == 'POST' and path.endswith('/structural-ask-requests'):
+            # The public API commits the server witness, not the worker's exit.
+            # Parking the run is not a worker exit envelope or execution receipt.
+            assert service.sql(f"select exit_envelope is null from card_runs where id='{run}'") == 't'
+            assert service.sql(f"select status from card_runs where id='{run}'") == 'blocked'
+            seen.append(value)
+        return value
+    monkeypatch.setattr(ControlPlaneClient, 'request', wire)
+    real_save = ut._completion_module().save
+    saved = []
+    def save(path, value):
+        if path.name == structural.WITNESS:
+            assert seen and value['public_witness'] == seen[0]
+            saved.append(value)
+        return real_save(path, value)
+    kwargs = dict(env=dict(os.environ), save=save, capture=ut._card_lifecycle_module().capture)
     witness = structural.request_ask(job, home, **kwargs)
-    assert seen == [witness]
+    assert seen == [witness['public_witness']] and saved == [witness]
+    assert json.loads((job / structural.WITNESS).read_text()) == witness
     assert structural.request_ask(job, home, **kwargs) == witness
+    assert len(seen) == 1
     assert service.sql(f"select count(*) from card_holds where card_id='{card}'") == '1'
+    assert service.sql(f"select count(*) from structural_ask_requests where card_id='{card}'") == '1'
+    from test_structural_witness_api import no_execution
+    no_execution(live)
 
 
 @pytest.mark.parametrize('fault', ['final', 'missing_witness', 'wrong_job', 'closed_hold'])
@@ -96,21 +117,32 @@ def test_no_retrospective_or_foreign_binding(live, monkeypatch, fault):
 
 
 def test_lost_ask_response_never_scans_or_creates_second_hold(live, monkeypatch):
-    from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+    from hermes_cli.control_plane import ControlPlaneClient
+    from test_structural_witness_api import cold, no_execution
     home, service, job, sid, card, run, token = live
     assert ut.attach_job(job, sid)['attached']
-    cli = ControlPlaneClient()
-    real = cli.create_hold
-    def lose(*args, **kwargs):
-        real(*args, **kwargs)
-        raise ControlPlaneError('injected post-commit response loss', status=None)
-    monkeypatch.setattr(cli, 'create_hold', lose)
-    kwargs = dict(cli=cli, env=dict(os.environ), save=ut._completion_module().save,
+    real = ControlPlaneClient.request
+    posts = []
+    def lose(self, method, path, **options):
+        # Historical hold-list scans are never an exact recovery API.
+        assert not path.endswith('/holds')
+        value = real(self, method, path, **options)
+        if method == 'POST' and path.endswith('/structural-ask-requests'):
+            posts.append(value)
+            raise TimeoutError('injected post-commit response loss')
+        return value
+    monkeypatch.setattr(ControlPlaneClient, 'request', lose)
+    kwargs = dict(env=dict(os.environ), save=ut._completion_module().save,
                   capture=ut._card_lifecycle_module().capture)
-    with pytest.raises(ControlPlaneError):
+    with pytest.raises(TimeoutError):
         structural.request_ask(job, home, **kwargs)
     assert not (job / structural.WITNESS).exists()
-    with pytest.raises(PermissionError, match='unknown'):
-        structural.request_ask(job, home, **kwargs)
+    frozen = (job / structural.REQUEST).read_bytes()
+    recovered = structural.request_ask(job, home, **{**kwargs, 'env': {},
+        'capture': lambda *_: pytest.fail('recovery must not scan card history')})
+    assert len(posts) == 1 and recovered['public_witness'] == posts[0]
+    assert cold(job, home, 'read') == recovered
+    assert (job / structural.REQUEST).read_bytes() == frozen
     assert service.sql(f"select count(*) from card_holds where card_id='{card}'") == '1'
-    assert not (job / 'opened').exists() and not (job / 'start.lock').exists()
+    assert service.sql(f"select count(*) from structural_ask_requests where card_id='{card}'") == '1'
+    no_execution(live)

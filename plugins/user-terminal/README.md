@@ -56,6 +56,30 @@ installation pin. Linux authenticated disposable CP/PostgreSQL tests do not prov
 native Mac opener/UI behavior. Retained original tests and the public-boundary
 audit remain qualification gates, not waived by this implementation.
 
+## Public interactive runtime
+
+Interactive launches require the named `hermes_cli.plugin_runtime` exports
+`interactive_launch_env`, `interactive_launch_argv`, and `poll_tool_control`
+(Core PR5401). Missing capability or an unbound/unsupported control invocation
+refuses explicitly; there is no private interrupt or identity-scrub fallback.
+Sender environments and destination argv both use the public scrub, so credentials
+held only by a pre-existing terminal/cmux server are removed too. A watchdog may
+retain its explicitly allowed observer credentials in its own environment; that
+capability must never enter the product command environment.
+
+Control polling is for a bound synchronous tool invocation. A Stop interrupts the
+wait, not the job: it does not withdraw, kill, clear a hold or synthesize a final
+result. Yield hands back a pending job and adds resume guidance. Stop persists and
+wins; a consumed yield during a non-yieldable courier start is retained only for
+that handler call, until the remote job identity is known. The bounded REST/courier
+status observer has no tool invocation and deliberately does not poll control.
+Lifetime reconciliation and start/final gates remain active on that path.
+
+Required invariant: no private authority or unsupported fallback may substitute
+for public runtime custody. Suggested mechanism: use the three named helpers and
+exercise the registry-bound consumer tests. These helpers are not authorization,
+a sandbox or permission to bypass existing placement/approval/spend checks.
+
 ## Tests
 
 From the repository root, run the complete suite and repository guards:
@@ -71,3 +95,21 @@ installed core explicitly. Linux skips tests requiring the macOS `script` syntax
 `tests/test_source_review_boundaries.py` covers default-deny local operations,
 accepted owner surfaces, private modes under multiple umasks and a hostile sibling
 module that must never execute during take-back.
+
+`tests/test_plugin_runtime.py` exercises actual synchronous registry dispatch,
+Stop/yield conservation, unbound refusal, observer-only waiting, environment
+separation and all three captured transport payloads against destination-only
+contamination. It executes only a benign disposable environment probe, not a
+product command or native window. `tests/test_structural_enrollment.py` observes
+frozen request-before-POST, committed server witness-before-local-save, exact cold
+recovery, and no duplicate hold; the old private exit-envelope observer is retired.
+`tests/test_structural_preflight.py` injects public wire/capability unavailability
+rather than assuming the implemented contract is always absent.
+
+Direct-handler unit fixtures inject control observation because they do not enter
+the runtime registry. Without core, transport unit fixtures use identity argv/env
+collaborators and do not prove scrubbing; the seven existing scrub test cases and
+the new real-runtime cases explicitly require core. Missing-core refusal remains
+an executing no-core test. These fixtures do not install a runtime fallback,
+replace core modules or qualify native Mac behavior. The full public-import audit
+must still be reported, including inherited completion/board-reader findings.

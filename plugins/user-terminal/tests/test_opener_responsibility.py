@@ -46,6 +46,7 @@ def test_relay_failure_keeps_diagnosis_and_does_not_try_untrusted_direct(tmp_pat
     direct.assert_not_called()
 
 
+@pytest.mark.requires_core
 def test_launchd_is_one_shot_scrubbed_and_removed(tmp_path, monkeypatch):
     import json
     import plistlib

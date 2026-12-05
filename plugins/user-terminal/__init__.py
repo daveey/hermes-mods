@@ -301,30 +301,12 @@ def terminal_order() -> list[str]:
     return order
 
 
-# A terminal app launched from a Kanban worker keeps the worker's identity for ever (cmux ran for days as a
-# dead card), and every tab it opens inherits it. Plugin subprocesses skip the tool-env scrub, so scrub here.
-_FALLBACK_KANBAN_KEYS = (
-    "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
-    "HERMES_KANBAN_GOAL_MODE", "HERMES_KANBAN_GOAL_MAX_TURNS",
-)
-_EXTRA_IDENTITY_KEYS = ("HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKER_TASK")
-
-
-def worker_identity_keys() -> tuple[str, ...]:
-    try:
-        from agent.delegation_context import KANBAN_ENV_KEYS  # type: ignore
-
-        base = tuple(KANBAN_ENV_KEYS)
-    except Exception:
-        base = _FALLBACK_KANBAN_KEYS
-    return tuple(dict.fromkeys(base + _FALLBACK_KANBAN_KEYS + _EXTRA_IDENTITY_KEYS))
-
-
+# Explicit human launches use the supported runtime policy, at both ends of
+# persistent-terminal transports. Missing core capability is a refusal, not an
+# identity-only fallback.
 def launch_env() -> dict[str, str]:
-    """os.environ without the Kanban worker identity: the environment for every app this plugin launches."""
-    drop = set(worker_identity_keys())
-    drop.update(k for k in os.environ if k.startswith(('HERMES_CONTROL_PLANE_', 'HERMES_CP_', 'HERMES_AURORA_')))
-    env = {k: v for k, v in os.environ.items() if k not in drop}
+    from hermes_cli.plugin_runtime import interactive_launch_env
+    env = interactive_launch_env(os.environ)
     import sys
     core = getattr(sys.modules.get("hermes_cli"), "__file__", None)
     if core:
@@ -332,9 +314,9 @@ def launch_env() -> dict[str, str]:
     return env
 
 
-def _unset_prefix() -> str:
-    """Shell prefix for a command typed into a terminal that may itself carry a stale worker identity."""
-    return "unset " + " ".join(worker_identity_keys()) + "; "
+def launch_argv(argv: list[str]) -> list[str]:
+    from hermes_cli.plugin_runtime import interactive_launch_argv
+    return interactive_launch_argv(argv)
 
 
 def watchdog_environment() -> dict[str, str]:
@@ -343,11 +325,6 @@ def watchdog_environment() -> dict[str, str]:
         'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN',
         'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_SESSIONS')
     return {**launch_env(), **{k: os.environ[k] for k in allowed if k in os.environ}}
-
-
-def _env_unset_prefix() -> str:
-    """Same, for a command exec'd without a shell (iTerm): env -u KEY ..."""
-    return "/usr/bin/env " + " ".join(f"-u {k}" for k in worker_identity_keys()) + " "
 
 
 def _cmux(*args: str, timeout: float = 5) -> subprocess.CompletedProcess:
@@ -820,8 +797,9 @@ def _open_window_direct(job: Path) -> str:
         refusal = _card_lifecycle_refusal(owner)
         if refusal:
             raise RuntimeError(refusal)
-    run_cmd = f"/bin/bash {shlex.quote(str(job / 'runner.sh'))} {shlex.quote(str(job))}"
-    shell_cmd = _unset_prefix() + run_cmd + "; exit"  # typed into an interactive shell (Terminal.app, cmux)
+    run_cmd = shlex.join(launch_argv(
+        ["/bin/bash", str(job / "runner.sh"), str(job)]))
+    shell_cmd = run_cmd + "; exit"  # established shell-only transport quoting
     errors, diagnosis, timed_out = [], None, False
     names = {"cmux": "cmux", "iterm": "iTerm", "terminal": "Terminal"}
     for k in terminal_order():
@@ -829,7 +807,7 @@ def _open_window_direct(job: Path) -> str:
             if k == "cmux":
                 return _open_cmux(shell_cmd, "Hermes: confirm command")
             if k == "iterm":
-                return _open_iterm(_env_unset_prefix() + run_cmd)  # iTerm execs it directly, no shell
+                return _open_iterm(run_cmd)  # iTerm execs it directly, no shell
             if k == "terminal":
                 return _open_terminal_app(shell_cmd)
         except Exception as e:  # fall through to the next terminal, unless this one's window started anyway
@@ -1174,31 +1152,46 @@ def read_status(job: Path) -> dict:
         return {"status": "unknown"}
 
 
-def _interrupted() -> bool:
-    try:
-        from tools.interrupt import is_interrupted  # type: ignore
+from contextvars import ContextVar
+from functools import wraps
 
-        return bool(is_interrupted())
-    except Exception:
-        return False
+# A non-yieldable courier start must finish learning the remote job identity.
+# Retain a consumed coalesced yield only within this handler call, never globally
+# or across resumptions. Every observation still validates the public invocation.
+_control_wait: ContextVar[dict | None] = ContextVar('user_terminal_control_wait', default=None)
 
 
-def _yield_requested() -> bool:
-    """Core's yield contract (tools.interrupt.request_yield): the user sent a chat message while this tool
-    waits, so hand control back now. Unlike Stop the job is never killed or withdrawn; the agent answers
-    and resumes with job_id. Consumes the request (one message = one early return)."""
-    try:
-        import threading
+def _control_scope(fn):
+    @wraps(fn)
+    def invoke(*args, **kwargs):
+        if _control_wait.get() is not None:
+            return fn(*args, **kwargs)
+        token = _control_wait.set({'yield': False})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _control_wait.reset(token)
+    return invoke
 
-        from tools import interrupt as _ti  # type: ignore
 
-        tids = {threading.current_thread().ident}
-        acting = getattr(_ti, "acting_for_tid", None)
-        if acting is not None:
-            tids.add(acting.get())
-        return any(_ti.consume_yield(t) for t in tids if t is not None)
-    except Exception:
-        return False
+def _tool_control(yieldable: bool = True) -> str:
+    """Stop interrupts waiting, not the job; yield preserves the pending job.
+
+    Missing/unbound runtime fails closed. Stop persists and wins over a deferred
+    yield; this local handoff bit grants no runtime/execution authority.
+    """
+    from hermes_cli.plugin_runtime import poll_tool_control
+    control = poll_tool_control()
+    if control == 'stop':
+        return control
+    state = _control_wait.get()
+    if state is None:
+        return control
+    state['yield'] = state['yield'] or control == 'yield'
+    if yieldable and state['yield']:
+        state['yield'] = False
+        return 'yield'
+    return 'continue'
 
 
 YIELD_NOTE = ("The user sent a message while this was waiting. Read it and answer; the window is still open, so "
@@ -2887,17 +2880,24 @@ def _card_note(job: Path) -> str:
             "Do not retrospectively enroll this job by inferring CP provenance.")
 
 
-def wait_for(job: Path, wait_s: float, reconcile: bool = False) -> dict:
+@_control_scope
+def wait_for(job: Path, wait_s: float, reconcile: bool = False, *, tool_control: bool = True) -> dict:
     """Wait for a final status. reconcile=True (poll/resume) also runs a watchdog pass now and every
-    WATCH_INTERVAL_S, so a job whose watchdog never started (or died) still ends."""
+    WATCH_INTERVAL_S, so a job whose watchdog never started (or died) still ends.
+    tool_control=False is only the bounded REST/courier observation path: it has
+    no tool invocation and must not inspect or consume another turn's signals.
+    It does not authorize execution or suppress lifetime/final-gate checks."""
     deadline = time.time() + wait_s
     if reconcile:
         _reconcile(job)
     next_check = time.time() + WATCH_INTERVAL_S
     st = read_status(job)
     yielded = False
-    while st.get("status") not in FINAL and time.time() < deadline and not _interrupted():
-        if _yield_requested():
+    while st.get("status") not in FINAL and time.time() < deadline:
+        control = _tool_control() if tool_control else "continue"
+        if control == "stop":
+            break
+        if control == "yield":
             yielded = True
             break
         time.sleep(0.5)
@@ -2959,6 +2959,7 @@ def wait_for(job: Path, wait_s: float, reconcile: bool = False) -> dict:
     return result
 
 
+@_control_scope
 def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
     try:
         refusal = owner_refusal(session_id, local_card_worker=True)
@@ -3221,7 +3222,7 @@ def relayed_status(job_id: str, gateway: str, wait_s: float) -> dict:
                     "note": "withdrawn before a window opened on this Mac; nothing ran"}
         return {"ok": False, "code": "job_not_found",
                 "error": f"no job {job_id} on this Mac for gateway {gateway or '(none)'}"}
-    return wait_for(job, max(0.0, min(float(wait_s or 0), 25.0)), reconcile=True)
+    return wait_for(job, max(0.0, min(float(wait_s or 0), 25.0)), reconcile=True, tool_control=False)
 
 
 def relayed_focus(job_id: str, gateway: str) -> dict:
@@ -3514,6 +3515,7 @@ def _withdrawn_unclaimed(base: Path, rid: str) -> bool:
     return entry.get("state") == "withdrawn" and entry.get("withdrawn_where") == "gateway outbox"
 
 
+@_control_scope
 def relay_once(base: Path, device: str, args: dict, sender: dict, result_wait: float,
                yieldable: bool = False, rid: str | None = None) -> dict:
     """One request to the Mac's courier. Errors (never a hang) when nobody claims it within PICKUP_S.
@@ -3548,9 +3550,10 @@ def relay_once(base: Path, device: str, args: dict, sender: dict, result_wait: f
         if rid_given and _withdrawn_unclaimed(base, rid):  # withdraw_remote took it back: answer at once
             return {"ok": False, "status": "withdrawn", "code": "withdrawn", "request_id": rid,
                     "error": f"withdrawn before `{device}` claimed it (action=withdraw); nothing ran."}
-        if _interrupted():
+        control = _tool_control(yieldable=yieldable)
+        if control == "stop":
             return {"ok": False, "error": "interrupted"}
-        if yieldable and _yield_requested():  # a chat message: hand control back; the Mac's job keeps waiting
+        if yieldable and control == "yield":  # a chat message: hand control back; the Mac's job keeps waiting
             _take_back(outbox)  # unclaimed status poll: nobody needs its answer now
             return {"ok": True, "status": "pending", "yielded": True}
         time.sleep(0.3)
@@ -3822,6 +3825,7 @@ def enter_remote(base: Path, job_id: str, session_id: str | None = None) -> dict
     return {**res, "job_id": res.get("job_id") or job_id, "device": device}
 
 
+@_control_scope
 def handle_remote(args: dict, session_id: str | None = None, **_kw: Any) -> str:
     try:
         refusal = owner_refusal(session_id)
@@ -3905,9 +3909,10 @@ def handle_remote(args: dict, session_id: str | None = None, **_kw: Any) -> str:
                 seen = res
             if yielded or not res.get("ok") or res.get("status") in FINAL or time.time() >= deadline:
                 break
-            if _interrupted():
+            control = _tool_control()
+            if control == "stop":
                 break
-            if _yield_requested():
+            if control == "yield":
                 yielded = True
                 break
         res = {**res, "job_id": res.get("job_id") or job_id, "device": device}
