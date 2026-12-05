@@ -44,6 +44,25 @@ payload closure. The supervisor must retain the exact native generation/attempt
 binding when creating the channel and may not share it between attempts. No
 production provisioning/manager restart is part of this implementation.
 
+Implementation refinement after review: `SubscriptionChannel` runs only from a
+dedicated single-threaded Linux supervisor with default SIGCHLD/reaping custody.
+Its exact child has a retained pidfd and waitpid-based join; channel EOF is never
+used as an exit witness. The child resets/unblocks its alarm and termination
+signals, enforces the invocation's remaining wall lifetime and a fixed 1 GiB
+RLIMIT_AS, and closes unrelated inherited descriptors. Revocation signals only
+that retained child, joins it, and refuses unknown closure. A caller using the
+lower-level `serve` API must supply equivalent process/deadline/resource custody.
+The wire byte budgets count JSON payloads (each four-byte prefix is separate).
+Responses are buffered before their wire-output budget check; the address-space
+limit bounds owner allocation, not the provider's token generation.
+
+Explicit client: `agent.class_routing.channel.ChannelBinding` and
+`VetterChannelClient(binding, fd=0).responses(body)`. Explicit helper:
+`native_vetter_channel.SubscriptionChannel(binding)` exposes `payload` only for
+the supervisor's native launch; close that supervisor copy with
+`release_payload()` after duplication, and call `revoke_and_join()` before any
+auxiliary closure claim. No environment or base_url override is installed.
+
 Native integration: a trusted constructor-only channel factory receives the exact
 NativeRef and owner, returns a connected socket for stdin, and is never selected
 by RPC argv/env. The root native broker closes its copy immediately after launch.
