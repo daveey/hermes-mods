@@ -33,14 +33,15 @@ def test_real_store_contention_is_pending_not_missing(home, monkeypatch):
     import persistence_assembly as assembly
     make_store(home)
     comp = ut._completion_module()
-    from persistence import StoreContention
+    from hermes_cli import plugin_completions as api
     real = assembly.open_persistence_reader
     monkeypatch.setattr(assembly, 'open_persistence_reader', lambda target: real(target, patience_s=0.03))
+    monkeypatch.setattr(api, 'open_persistence_reader', lambda target: real(target, patience_s=0.03))
     with closing(sqlite3.connect(home / 'state.db')) as lock:
         assert lock.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
         lock.execute('BEGIN EXCLUSIVE')
         try:
-            with pytest.raises(StoreContention) as caught:
+            with pytest.raises(api.RoutedCompletionRefusal, match='storage_unavailable') as caught:
                 comp.admit_producer({'session_id': SID_ROUTED,
                     'identity': '["user-terminal","j","final"]', 'text': 'result'}, home)
             err = comp.classify(caught.value)

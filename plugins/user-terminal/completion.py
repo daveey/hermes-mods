@@ -3,8 +3,10 @@
 The job directory is a producer outbox; the authority's admission receipt is the
 exactly-once boundary. Never synthesize viewer input or execute from a watchdog.
 
-Routing (``resolve``): the job records only the owning session id. Its logical
-owner (compression root) is resolved to the route that conversation is on now:
+Routing is owned by the supported core ``hermes_cli.plugin_completions`` API,
+not a plugin copy of gateway internals. The job records only the owning session
+id, stable producer identity and immutable text; the core resolves its logical
+owner to the route that conversation is on now:
 
 * LOCAL gateway chats (Desktop/CLI/GUI over the gateway) and messaging
   conversations a chat moved past (detached) ride ``local_automation_v1`` on the
@@ -32,7 +34,6 @@ import logging
 import os
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 log = logging.getLogger('user_terminal.completion')
 
@@ -59,19 +60,23 @@ class Blocked(Unavailable):
     kind = 'blocked'
 
 
-def runtime(home):
-    from hermes_cli import plugins
-    from gateway.session_authorities import authority_for_home
-    published = plugins._published_gateway_message_injector
-    if published is None:
-        raise Unavailable('gateway owner unavailable')
-    runner = published[0]
-    authority = authority_for_home(runner, home)
-    if authority is None:
-        raise Unavailable('profile owner unavailable')
-    if Path(authority.persistence.scope.profile_dir).resolve() != Path(home).resolve():
-        raise Blocked('foreign_profile', 'gateway authority serves another profile store')
-    return runner, authority
+def _routed_api():
+    ensure = globals().get("_ensure_core")
+    if ensure is not None:
+        ensure()
+    try:
+        from hermes_cli import plugin_completions
+    except ImportError as exc:
+        raise Unavailable('producer_ingress_unavailable') from exc
+    if not all(callable(getattr(plugin_completions, name, None)) for name in
+               ('read_routed_completion', 'admit_routed_completion')):
+        raise Unavailable('producer_ingress_unavailable')
+    return plugin_completions
+
+
+def _receipt(receipt):
+    return {'status': receipt.status, 'session_id': receipt.session_id,
+            **({'admission_id': receipt.admission_id} if receipt.admission_id is not None else {})}
 
 
 def save(path, value):
@@ -102,6 +107,12 @@ def classify(exc):
     """The retry class of a failed attempt, as an ``Unavailable``."""
     if isinstance(exc, Unavailable):
         return exc
+    try:
+        from hermes_cli.plugin_completions import RoutedCompletionRefusal
+    except ImportError:
+        RoutedCompletionRefusal = ()
+    if RoutedCompletionRefusal and isinstance(exc, RoutedCompletionRefusal):
+        return (Unavailable if exc.kind == 'transient' else Blocked)(exc.reason)
     try:
         from persistence import AuthorityRefusal as RuntimeStoreError
     except ImportError:
@@ -149,15 +160,6 @@ def _defer(job, err, cause=None):
                 'logged': logged})
 
 
-def _admitted_row(db, owner, identity):
-    """This producer's admission on *owner*, whichever route principal admitted it (a route
-    that moved after admission must not hide it and cause a second one)."""
-    for row in db.admissions.list(session_id=owner, pending_only=False):
-        if row.request_id == identity and row.principal_id.startswith('automation:'):
-            return row
-    return None
-
-
 def _has_local_receipt(db, sid):
     try:
         from persistence import AuthorityRefusal as RuntimeStoreError
@@ -178,134 +180,6 @@ def _recorded_route(db, sid):
         if row is not None and row.session_key:
             return row.session_key
     return None
-
-
-def _live_local(authority, sid):
-    from gateway.session_local_recovery import restore_local_session
-    live = authority.sessions.get(sid)
-    if live is None:
-        restore_local_session(authority, sid)
-        live = authority.sessions[sid]
-    return live
-
-
-def resolve(runner, authority, sid):
-    """Where the logical conversation *sid* takes a producer turn now. Runs on the gateway loop
-    (a cold local restore publishes into the authority's live map)."""
-    from gateway.config import Platform
-    from gateway.session_detached import detached_route_of, route_entry
-    db = authority.persistence
-    live = authority.sessions.get(sid)
-    if live is None and _has_local_receipt(db, sid):
-        live = _live_local(authority, sid)
-    route = live.route if live is not None and live.route else _recorded_route(db, sid)
-    if not route:
-        raise Blocked('producer_ingress_unavailable', 'current core has no atomic unadopted inline producer ingress')
-    entry = route_entry(authority, route)
-    if entry is None or entry.origin is None:
-        raise Blocked('route_not_found', route)
-    if entry.suspended:
-        raise Blocked('route_suspended', route)
-    if authority.logical_owner(entry.session_id) != sid:
-        # /new, /resume or a handoff moved the route on; the closed conversation fails closed,
-        # as core's own pinned completions do.
-        raise Blocked('route_moved', 'the route now names another conversation')
-    if live is not None and detached_route_of(live.source):
-        return SimpleNamespace(kind='local', owner=sid, route=route, entry=entry, live=live)
-    if entry.origin.platform == Platform.LOCAL:
-        owner = entry.origin.chat_id  # the local receipt the FIFO is keyed by (kept across /new)
-        live = _live_local(authority, owner)
-        if live.route != route:
-            raise Blocked('route_moved', 'the local session is on another route')
-        return SimpleNamespace(kind='local', owner=owner, route=route, entry=entry, live=live)
-    if entry.origin.platform == Platform.API_SERVER:
-        raise Blocked('unsupported_surface', 'api_server sessions take no producer admissions')
-    return SimpleNamespace(kind='native', owner=sid, route=route, entry=entry, live=live)
-
-
-def _owned_profile(runner, route, home):
-    """Under multiplexing a messaging route belongs to the profile its key names; it must be
-    the job's own (the plugin-injection boundary)."""
-    if getattr(getattr(runner, 'config', None), 'multiplex_profiles', False) is not True:
-        return True
-    try:
-        from hermes_state_keys import profile_from_session_key
-    except ImportError:
-        from session_keys import profile_from_session_key
-    served = runner._served_profile_for_home(home)
-    return served is not None and profile_from_session_key(route) == served
-
-
-async def _admit_local(runner, authority, target, payload, home):
-    from gateway.platforms.event import MessageEvent, MessageType
-    live = target.live
-    adapter = runner._adapter_for_source(live.source)
-    if adapter is None:
-        raise Blocked('adapter_unavailable', 'no local session adapter')
-    event = MessageEvent(text=payload['text'], message_type=MessageType.TEXT,
-        source=live.source, internal=True, allow_gateway_control=False,
-        message_id=payload['identity'],
-        metadata={'gateway_session_key': live.route, 'gateway_session_id': target.entry.session_id})
-    async with runner._plugin_injection_scope(live.source, home=home):
-        await authority.admit_automation(adapter, event, payload['identity'])
-
-
-async def _admit_native(runner, authority, target, payload, home):
-    from gateway.platforms.event import MessageEvent, MessageType
-    from gateway.session_automation import committed_route_envelope
-    from gateway.session_envelope import restore_native
-    if not _owned_profile(runner, target.route, home):
-        raise Blocked('foreign_profile', "the route belongs to another profile than the job's")
-    envelope = await asyncio.to_thread(committed_route_envelope, authority, target.entry)
-    if envelope is None:
-        raise Blocked('no_committed_turn', 'the route has no committed human turn to borrow provenance from')
-    # The route's committed source, which ``snapshot_automation`` re-derives and compares.
-    restored = restore_native({'text': payload['text'], 'native_text_v1': {
-        k: v for k, v in envelope.items() if k != 'media'}}, runner)
-    source = restored.source
-    adapter = runner._adapter_for_source(source)
-    if adapter is None:
-        raise Blocked('adapter_unavailable', f'no connected {source.platform.value} adapter')
-    # Host code never widens access: today's allowlists must still admit the borrowed sender.
-    if not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False):
-        raise Blocked('unauthorized', 'the route sender is not authorized by current gateway policy')
-    event = MessageEvent(text=payload['text'], message_type=MessageType.TEXT, source=source, internal=True,
-        allow_gateway_control=False, message_id=payload['identity'],
-        metadata={'gateway_session_key': target.route, 'gateway_session_id': target.entry.session_id})
-    async with runner._plugin_injection_scope(source, home=home):
-        await authority.admit_automation(adapter, event, payload['identity'])
-
-
-def _db_home(db) -> Path:
-    # The authority's actual public handle is the sole store authority. Never
-    # guess from private holders or fall back to the ambient profile.
-    return Path(db.scope.profile_dir)
-
-
-async def admit(runner, authority, payload):
-    db = authority.persistence
-    home = _db_home(db)
-    sid = await asyncio.to_thread(authority.logical_owner, payload['session_id'])
-    identity = payload['identity']
-    # Missing is terminal only after consulting the actual profile authority.
-    if await asyncio.to_thread(db.sessions.get, sid) is None:
-        return {'status': 'missing', 'session_id': sid}
-    owner = sid
-    row = await asyncio.to_thread(_admitted_row, db, sid, identity)
-    if row is None:
-        target = resolve(runner, authority, sid)
-        owner = target.owner
-        if owner != sid:
-            row = await asyncio.to_thread(_admitted_row, db, owner, identity)
-        if row is None:
-            admit_target = _admit_local if target.kind == 'local' else _admit_native
-            await admit_target(runner, authority, target, payload, home)
-            row = await asyncio.to_thread(_admitted_row, db, owner, identity)
-    if row is None:
-        raise Unavailable('admission_not_committed')
-    if row.payload.get('text') != payload['text'] or row.request_id != identity:
-        raise Blocked('admission_payload_mismatch')
-    return {'status': 'admitted', 'admission_id': row.admission_id, 'session_id': owner}
 
 
 def admit_producer(payload, home):
@@ -331,16 +205,15 @@ def admit_producer(payload, home):
         from persistence_assembly import open_persistence_reader
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
+    observed = _routed_api().read_routed_completion(home=Path(home),
+        session_id=payload['session_id'], producer_id=payload['identity'], text=payload['text'])
+    if observed is not None:
+        return _receipt(observed)
     with open_persistence_reader(Path(home)) as db:
         sid = payload['session_id']
         if db.sessions.get(sid) is None:
             return {'status': 'missing', 'session_id': sid}
         root = db.lineage.conversation_root(sid)
-        row = _admitted_row(db, root, payload['identity'])
-        if row is not None:
-            if row.payload.get('text') != payload['text']:
-                raise Blocked('admission_payload_mismatch')
-            return {'status': 'admitted', 'admission_id': row.admission_id, 'session_id': root}
         if _recorded_route(db, sid) or _has_local_receipt(db, root):
             return None
         try:
@@ -411,19 +284,9 @@ def deliver(job, status, owner, home, clean_output):
         try:
             result = admit_producer(payload, home)
             if result is None:  # Core says routed: retain the gateway's existing authority/FIFO.
-                runner, authority = runtime(home)
-                loop = runner._gateway_loop
-                if loop is None or loop.is_closed() or not runner._running:
-                    raise Unavailable('gateway loop unavailable')
-                try:
-                    current = asyncio.get_running_loop()
-                except RuntimeError:
-                    current = None
-                if current is loop:
-                    raise Unavailable('delivery requires off-loop caller')
-                # Timeout does not cancel an admitted turn. A retry consults the same key.
-                future = asyncio.run_coroutine_threadsafe(admit(runner, authority, payload), loop)
-                result = future.result(timeout=20)
+                result = _receipt(_routed_api().admit_routed_completion(
+                    home=Path(home), session_id=payload['session_id'],
+                    producer_id=payload['identity'], text=payload['text'], timeout=20.0))
         except Exception as exc:
             err = classify(exc)
             _defer(job, err, exc)

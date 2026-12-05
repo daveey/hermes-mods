@@ -2204,11 +2204,9 @@ def start_reconciler(ctx):
     def run():
         while not stop.wait(WATCH_INTERVAL_S):
             try:
-                # Registration precedes publication; wait until the real owner is ready.
-                from hermes_cli import plugins
-                if (plugins._published_gateway_message_injector is not None or
-                        plugins._published_tui_message_injector is not None):
-                    sweep_jobs()
+                # Supported completion APIs perform owner readiness/admission checks.
+                # A transient refusal retains the exact outbox for a later pass.
+                sweep_jobs()
             except _completion_module().Unavailable:
                 continue
             except Exception:
