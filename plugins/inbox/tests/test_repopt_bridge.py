@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shutil
@@ -1333,6 +1334,74 @@ class RepoptBridgeTests(unittest.TestCase):
             self.bridge.invalidate_cache()
             res2 = self.bridge.list_loops_and_repos(self.hermes_home)
         self.assertIsNone(res2["role_policy_presets"])
+
+    def test_proposal_decompose_preserves_cp_fallback_and_child_environment(self) -> None:
+        alpha = self._setup_sample_repos()["alpha"]
+        context = {
+            "choice_id": "approve_build",
+            "repo_path": str(alpha),
+            "spec_path": "docs/specs/active/proposal.md",
+        }
+        # Fallback remains canonical-process-env-only, even if files/aliases exist.
+        (self.hermes_home / "aurora-cp.env").write_text(
+            "HERMES_AURORA_CP_URL=http://127.0.0.1:19111\n"
+            "HERMES_AURORA_CP_TOKEN=file-token\n", encoding="utf-8",
+        )
+        cases = (
+            (("http://127.0.0.1:19112", "configured-token"), "http://127.0.0.1:19113",
+             "http://127.0.0.1:19112", "configured-token"),
+            (None, " http://127.0.0.1:19113/ ", "http://127.0.0.1:19113/", "env-token"),
+            (None, "", "http://127.0.0.1:19114/", "env-token"),
+        )
+        for cfg, context_url, expected_url, expected_token in cases:
+            with (
+                self.subTest(cfg=cfg, context_url=context_url),
+                mock.patch.dict(os.environ, {
+                    "HERMES_AURORA_CP_URL": " http://127.0.0.1:19114/ ",
+                    "HERMES_AURORA_CP_TOKEN": " env-token ",
+                    "PRESERVE_CHILD_ENV": "unchanged",
+                }, clear=True),
+                mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+                mock.patch.object(self.bridge, "_cp_config", return_value=cfg),
+                mock.patch.object(self.bridge, "_find_repopt_bin", return_value="repopt"),
+                mock.patch.object(self.bridge.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout='{"created_card_ids": []}', stderr="",
+                )) as run,
+            ):
+                thread = self.bridge.maybe_trigger_proposal_decompose(
+                    {**context, "cp_url": context_url}, hermes_home=self.hermes_home,
+                )
+                self.assertIsNotNone(thread)
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                run.assert_called_once()
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--cp-url") + 1], expected_url)
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["HERMES_AURORA_CP_URL"], expected_url)
+                self.assertEqual(env["HERMES_AURORA_CP_TOKEN"], expected_token)
+                self.assertEqual(env["PRESERVE_CHILD_ENV"], "unchanged")
+
+        with (
+            mock.patch.dict(os.environ, {
+                "HERMES_CONTROL_PLANE_URL": "http://127.0.0.1:19115",
+                "HERMES_CP_API_TOKEN": "alias-token",
+            }, clear=True),
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_cp_config", return_value=None),
+            mock.patch.object(self.bridge, "_find_repopt_bin", return_value="repopt"),
+            mock.patch.object(self.bridge.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="{}", stderr="",
+            )) as run,
+        ):
+            thread = self.bridge.maybe_trigger_proposal_decompose(context, hermes_home=self.hermes_home)
+            self.assertIsNotNone(thread)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            run.assert_called_once()
+            self.assertNotIn("--cp-url", run.call_args.args[0])
+            self.assertNotIn("HERMES_AURORA_CP_URL", run.call_args.kwargs["env"])
+            self.assertNotIn("HERMES_AURORA_CP_TOKEN", run.call_args.kwargs["env"])
 
     def test_maybe_trigger_proposal_decompose_positive_noop_and_traversal(self) -> None:
         repos = self._setup_sample_repos()
