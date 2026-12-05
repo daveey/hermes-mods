@@ -137,18 +137,24 @@ def test_route_by_param_validation(api, monkeypatch):
     assert c.get(base + "?range=2d&by=model").status_code == 400
 
 
-def test_real_build_by_model_end_to_end(api, tmp_path, monkeypatch):
+@pytest.mark.parametrize('advance_s', [0, 60], ids=['same-minute', 'minute-rollover'])
+def test_real_build_by_model_end_to_end(api, tmp_path, monkeypatch, advance_s):
     """The route's real build() path (store + cards + series) for both views on an isolated root."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(api, "_registry", lambda: {"me": "hub", "machines": {"hub": {}}})
     monkeypatch.setattr(api, "_known_machines", lambda: None)
-    sampler, _ = api._services()
+    sampler, series = api._services()
+    from types import SimpleNamespace
+    now = time.time()
+    # Advance only the series clock: a real request may cross a minute boundary
+    # after samples are written, without moving the samples to a newer bucket.
+    monkeypatch.setattr(series, 'time', SimpleNamespace(time=lambda: now + advance_s))
     monkeypatch.setattr(sampler, "start", lambda *a, **k: False)
     store = api._state["store"]
     assert str(tmp_path) in str(store.path), store.path  # never the real series db
-    minute = int(time.time() // 60 * 60) - 120
+    minute = int(now // 60 * 60) - 120
     store.put("hub", "tokens_io:m-a", [(minute, 7.0)])
     store.put("hub", "tokens_io:unreported", [(minute, 1.0)])
     store.put("hub", "tokens_io", [(minute, 8.0)])
@@ -157,8 +163,14 @@ def test_real_build_by_model_end_to_end(api, tmp_path, monkeypatch):
     c = TestClient(app)
     g = c.get("/p/v1/series?range=1h").json()
     m = c.get("/p/v1/series?range=1h&by=model").json()
-    assert "by" not in g and g["series"]["tokens_io"]["hub"][-2] == 8.0
-    assert m["by"] == "model" and m["models"] == ["m-a", "unreported"] and m["series"]["tokens_io"]["m-a"][-2] == 7.0
+    assert g['now'] == m['now'] == minute + 120 + advance_s
+    gi = (minute - g['since']) // g['bucket_s']
+    mi = (minute - m['since']) // m['bucket_s']
+    assert "by" not in g and g["series"]["tokens_io"]["hub"][gi] == 8.0
+    assert m["by"] == "model" and m["models"] == ["m-a", "unreported"]
+    assert m["series"]["tokens_io"]["m-a"][mi] == 7.0
+    assert m["series"]["tokens_io"]["unreported"][mi] == 1.0
+    assert sum(v or 0 for v in g['series']['tokens_io']['hub']) == 8.0
 
 
 def test_throttle_does_not_wait_for_real_cards_rebuild(api, tmp_path, monkeypatch):
