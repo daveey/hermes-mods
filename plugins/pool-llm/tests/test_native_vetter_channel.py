@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -118,24 +119,92 @@ def test_exception_never_returns_secret_or_retry():
 
 
 def test_hard_process_deadline_and_join():
-    def stuck(body, remaining):
-        threading.Event().wait(10)
-        raise AssertionError('deadline failed')
-    channel = service.SubscriptionChannel(binding(lifetime=1), responder=stuck)
-    client = VetterChannelClient(binding(lifetime=5), channel.payload.fileno())
-    channel.release_payload()
-    try:
-        with pytest.raises(EOFError):
-            client.responses({'model':'subscription-model','input':'test'})
-        channel.process.join(timeout=3)
-        assert not channel.process.is_alive()
-        assert channel.process.exitcode < 0
-    finally:
-        client.close(); channel.revoke_and_join()
+    isolated_owner_case('''
+def stuck(body,remaining):
+    threading.Event().wait(10)
+import signal
+oldmask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGALRM})
+channel=service.SubscriptionChannel(binding(lifetime=1),responder=stuck)
+client=VetterChannelClient(binding(lifetime=5),channel.payload.fileno())
+channel.release_payload()
+try:
+    try: client.responses({'model':'subscription-model','input':'test'})
+    except EOFError: pass
+    else: raise AssertionError('deadline failed')
+    channel.process.join(timeout=3)
+    assert not channel.process.is_alive()
+    assert channel.process.exitcode < 0
+finally:
+    client.close();channel.revoke_and_join()
+    signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)
+''')
 
 
 def test_explicit_revoke_joins_exact_owner():
-    channel = service.SubscriptionChannel(binding())
+    isolated_owner_case('''
+for _ in range(10):
+    channel=service.SubscriptionChannel(binding())
     assert channel.process.pid
     channel.revoke_and_join()
     assert not channel.process.is_alive()
+''')
+
+
+def isolated_owner_case(body):
+    # The surrounding whole plugin suite owns unrelated telemetry threads.
+    # Exercise the production single-thread requirement in a fresh interpreter,
+    # never bypass it or fake active_count to fork a threaded process.
+    import agent.class_routing.channel as core_channel
+    paths = [str(path), str(Path(core_channel.__file__).resolve().parents[2])]
+    bootstrap = ('import sys,threading,time;sys.path[:0]=' + repr(paths) + '\n'
+                 'from native_vetter_channel import *\n'
+                 'import native_vetter_channel as service\n'
+                 'from agent.class_routing.channel import VetterChannelClient\n'
+                 "def binding(**kw):return ChannelBinding(**(dict(invocation_id='a'*64,"
+                 "model='subscription-model',lifetime=10,requests=2)|kw))\n")
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', bootstrap + body],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_descriptor_cleanup_cannot_signal_owner_exit_early():
+    isolated_owner_case('''
+def bounded_answer(body,remaining):
+    import resource
+    assert resource.getrlimit(resource.RLIMIT_AS)==(1073741824,1073741824)
+    return {'output':[]}
+channel=service.SubscriptionChannel(binding(),responder=bounded_answer)
+client=VetterChannelClient(binding(),channel.payload.fileno())
+channel.release_payload()
+try:
+    client.responses({'model':'subscription-model','input':'test'})
+    before=time.monotonic()
+    channel.process.join(timeout=2)
+    assert time.monotonic()-before>=1.8
+    assert channel.process.is_alive()
+finally:
+    client.close();channel.revoke_and_join()
+assert not channel.process.is_alive()
+''')
+
+
+def test_external_child_reaper_refused_before_fork():
+    isolated_owner_case('''
+import signal
+signal.signal(signal.SIGCHLD,signal.SIG_IGN)
+try: service.SubscriptionChannel(binding())
+except ValueError as exc: assert 'reaping custody' in str(exc)
+else: raise AssertionError('foreign reaper accepted')
+''')
+
+
+def test_no_fork_from_gateway_thread():
+    observed = []
+    def worker():
+        with pytest.raises(ValueError, match='single-threaded'):
+            service.SubscriptionChannel(binding())
+        observed.append(True)
+    thread = threading.Thread(target=worker)
+    thread.start(); thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert observed == [True]

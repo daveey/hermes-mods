@@ -5,10 +5,12 @@ outside the native payload cgroup; its supervisor must join it as auxiliary work
 """
 from __future__ import annotations
 
-import multiprocessing
 import os
+import resource
+import select
 import signal
 import socket
+import threading
 import time
 from types import SimpleNamespace
 
@@ -76,7 +78,15 @@ def serve(conn, binding, *, responder=subscription_response):
     return True
 
 
-def _owner(server, payload, binding, responder):
+def _owner(server, payload, binding, responder, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024, 1024 * 1024 * 1024))
     payload.close()
     # Do not keep supervisor locks/channels alive in the credential owner.
     # Fork is restricted to the dedicated single-threaded supervisor above.
@@ -89,9 +99,60 @@ def _owner(server, payload, binding, responder):
                 pass  # listdir's own descriptor is already closed
     # Hard process lifetime also bounds stuck refresh/stream/backoff paths, not
     # merely socket inactivity. Parent still must join this exact process.
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.setitimer(signal.ITIMER_REAL, binding.lifetime)
-    serve(server, binding, responder=responder)
+    return serve(server, binding, responder=responder)
+
+
+class _OwnerProcess:
+    """Owned fork + retained pidfd; no multiprocessing sentinel can be forged by EOF."""
+    def __init__(self, server, payload, binding, responder, deadline):
+        self._exitcode = None
+        self.pid = os.fork()
+        if self.pid == 0:
+            status = 125
+            try:
+                status = 0 if _owner(server, payload, binding, responder, deadline) else 1
+            finally:
+                os._exit(status)
+        try:
+            self.pidfd = os.pidfd_open(self.pid)
+        except BaseException:
+            # Still our unreaped child: its PID cannot have been reused.
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+            raise
+
+    @property
+    def exitcode(self):
+        if self._exitcode is None:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self._exitcode = os.waitstatus_to_exitcode(status)
+                os.close(self.pidfd)
+        return self._exitcode
+
+    def is_alive(self):
+        return self.exitcode is None
+
+    def join(self, timeout=None):
+        if self.exitcode is None:
+            ready, _, _ = select.select([self.pidfd], [], [], timeout)
+            if ready:
+                _, status = os.waitpid(self.pid, 0)
+                self._exitcode = os.waitstatus_to_exitcode(status)
+                os.close(self.pidfd)
+
+    def _signal(self, number):
+        if self.exitcode is None:
+            try:
+                signal.pidfd_send_signal(self.pidfd, number)
+            except ProcessLookupError:
+                pass  # exact child exited between observation and signal
+
+    def terminate(self):
+        self._signal(signal.SIGTERM)
+
+    def kill(self):
+        self._signal(signal.SIGKILL)
 
 
 class SubscriptionChannel:
@@ -103,12 +164,15 @@ class SubscriptionChannel:
     inherited only by the credential owner, never by the sandbox payload.
     """
     def __init__(self, binding: ChannelBinding, *, responder=subscription_response):
+        if threading.current_thread() is not threading.main_thread() or threading.active_count() != 1:
+            raise ValueError('Subscription channel requires a dedicated single-threaded supervisor')
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise ValueError('Subscription channel requires exclusive child reaping custody')
         self.binding = binding
         server, self.payload = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.process = multiprocessing.get_context('fork').Process(
-            target=_owner, args=(server, self.payload, binding, responder))
         try:
-            self.process.start()
+            self.process = _OwnerProcess(server, self.payload, binding, responder,
+                                         time.monotonic() + binding.lifetime)
         except BaseException:
             server.close()
             self.payload.close()
