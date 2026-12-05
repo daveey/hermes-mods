@@ -20,3 +20,15 @@ notes; never rewrite provenance or assign different keys. Independently validate
 the source delta and run the actual denied-registry proof on the NEW exact head.
 Source-only merges need not force redundant artifact downloads/publication loops,
 but old proof success never establishes new-head acceptance.
+
+For multi-runner capture, fetch standalone Cargo locks on the runner that actually
+captures the shared bundle; another successful runner's private cache contributes
+nothing. Validate each artifact's actual checkout source separately: exact-head
+Rust qualification and synthetic-merge conformance can legitimately differ in one
+PR run, so bind both to checkout logs and the PR merge/head association.
+
+Verify draft release assets using the release ID/list endpoint if the tag endpoint
+returns 404 for a draft. Keep verification and publication in separate tool calls;
+a failed Python assertion followed by a newline-separated publish command still
+publishes. Upload first, then require exact asset-name/size/SHA256 readback before
+publishing, and reread the published release before rerunning proof.
