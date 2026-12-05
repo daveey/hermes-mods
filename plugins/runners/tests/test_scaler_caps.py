@@ -65,6 +65,27 @@ def test_partial_failure_is_400_with_slot_errors(cli):
     assert 'worker unavailable' in response.text
 
 
+@pytest.mark.parametrize('fault', ['version_bool', 'version_float', 'missing_error', 'nonoverride_cap', 'missing_override', 'success_error'])
+def test_broken_mutation_envelopes_fail_closed(cli, fault):
+    client, _, answer = cli
+    body = caps()
+    row = body['slots'][0]
+    if fault == 'version_bool':
+        body['contract_version'] = True
+    elif fault == 'version_float':
+        body['contract_version'] = 1.0
+    elif fault == 'missing_error':
+        del row['error']
+    elif fault == 'nonoverride_cap':
+        row['cap'] = 12
+    elif fault == 'missing_override':
+        row.update(cap=12, override=True)
+    else:
+        row['error'] = 'worker unavailable'
+    answer.stdout = json.dumps(body)
+    assert client.post(PREFIX + '/scaler/caps', headers=TOKEN, json={'all': 16}).status_code == 503
+
+
 def test_caps_auth_origin_missing_cli_and_timeout(cli, monkeypatch, tmp_path):
     import subprocess
     client, calls, _ = cli
