@@ -760,11 +760,15 @@ def _caps_response(body, *, mutation=False, ok=True):
                 or type(row.get('override')) is not bool
                 or (not row['override'] and row['cap'] != default)
                 or (mutation and (type(row.get('applied')) is not bool or 'error' not in row
-                    or (row['error'] is not None and (not isinstance(row['error'], str)
-                        or row['applied'] or ok))))):
+                    or (row['error'] is not None and not isinstance(row['error'], str))))):
             raise HTTPException(503, 'invalid_scaler_response')
         seen.add(row['slot'])
-        slots.append({key: row[key] for key in ('slot', 'cap', 'override')})
+        if (row.get('delivery') not in ('delivered', 'pending', 'failed', 'not_live')
+                or (row.get('adopted') is not None and type(row['adopted']) is not bool)
+                or 'adopted' not in row or 'error' not in row
+                or (row['error'] is not None and not isinstance(row['error'], str))):
+            raise HTTPException(503, 'invalid_scaler_response')
+        slots.append({key: row[key] for key in ('slot', 'cap', 'override', 'delivery', 'adopted', 'error')})
         if row['override']:
             overrides[row['slot']] = row['cap']
     if mutation:
@@ -779,98 +783,64 @@ def _caps_response(body, *, mutation=False, ok=True):
     return dict(contract_version=1, ok=True, default=default, overrides=overrides, slots=slots)
 
 
-CAPS_APPLY_TIMEOUT_S = 600   # the CLI applies to each live worker over SSM in turn, ~25 s each
-CAPS_POST_WAIT_S = 2.0        # a quick refusal (unknown slot, no-op) still answers in the POST itself
+CAPS_APPLY_TIMEOUT_S = 600
 _caps_job_lock = threading.Lock()
-_caps_job: dict = {'job': None, 'thread': None}
+_caps_save_lock = threading.Lock()
+_caps_job: dict = {'thread': None, 'generation': 0, 'running': False}
 _caps_stopping = False
+_caps_active_saves = 0
 
 
 async def _drain_caps_job():
-    """Retire admission, then drain before orderly router replacement, even if cancelled.
-
-    Do not kill/retry a CLI mutation with an unknown outcome. Its subprocess timeout bounds
-    normal drain (600 s); hard process termination still has no in-memory handoff receipt.
-    The successor router must start only after this predecessor's lifespan has exited.
-    """
+    """Close admission and drain saves plus delivery before router replacement, even on cancellation."""
     import asyncio
     global _caps_stopping
     with _caps_job_lock:
         _caps_stopping = True
-        thread = _caps_job['thread']
     cancelled = None
-    while thread is not None and thread.is_alive():
+    while True:
+        with _caps_job_lock:
+            thread = _caps_job['thread']
+            active = _caps_active_saves or (thread is not None and thread.is_alive())
+        if not active:
+            break
         try:
-            await asyncio.sleep(.05)  # leave the event loop responsive; no executor ownership to lose
+            await asyncio.sleep(.05)
         except asyncio.CancelledError as exc:
             cancelled = exc
     if cancelled is not None:
         raise cancelled
 
 
-def _caps_apply_rows(body):
-    """Per-slot outcome rows of a cap mutation envelope, or None when it is not one."""
-    if type(body.get('ok')) is not bool:
-        return None
-    try:
-        _caps_response(body, mutation=True, ok=body.get('ok'))
-    except HTTPException:
-        return None
-    return [{key: row[key] for key in ('slot', 'cap', 'applied', 'error')} for row in body['slots']]
+def _caps_run_job():
+    """One delivery at a time; newer saves coalesce to current desire, never stale argv or retry.
 
-
-def _caps_run_job(job, args):
-    """Background: one `hermes-workers cap` run. Records the outcome; never raises, never retries."""
-    import json
-    state, error, rows = 'failed', None, None
-    try:
-        code, stdout = _run_workers(['cap', *args], timeout=CAPS_APPLY_TIMEOUT_S)
+    The generation is an explicit-save signal, not a retry queue. Each attempt reads the CLI's
+    current desired config. A failed attempt ends unless another successful save requested delivery.
+    """
+    while True:
+        with _caps_job_lock:
+            generation = _caps_job['generation']
         try:
-            body = json.loads(stdout)
-        except (ValueError, TypeError):
-            body = None
-        if code == 3:
-            error = 'scaler_unsupported'
-        elif not isinstance(body, dict):
-            error = 'invalid_scaler_response'
-        else:
-            rows = _caps_apply_rows(body) if code in (0, 2) else None
-            if code == 0 and body.get('ok') is True and rows is not None:
-                state = 'done'
-            elif rows:
-                failed = [r for r in rows if r['error']]
-                error = '; '.join(f"{r['slot']}: {r['error']}" for r in failed) or _text_error(body)
-            else:
-                error = (body['error'] if isinstance(body.get('error'), str)
-                         else 'invalid_scaler_response' if code in (0, 2) else 'scaler_unavailable')
-    except HTTPException as e:
-        error = str(e.detail)
-    except Exception as e:  # noqa: BLE001 -- the job record is the only place this surfaces
-        error = f'{type(e).__name__}: {e}'
-    with _caps_job_lock:
-        job.update(state=state, error=error, slots=rows, finished_at=time.time())
-
-
-def _text_error(body):
-    return body.get('error') if isinstance(body.get('error'), str) else 'scaler_unavailable'
-
-
-def _caps_apply_view():
-    with _caps_job_lock:
-        job = _caps_job['job']
-        return deepcopy(job) if job else None
+            _run_workers(['cap', '--deliver'], timeout=CAPS_APPLY_TIMEOUT_S)
+        except Exception:
+            # Status owns per-slot outcomes. Delivery must never turn a successful save into an error.
+            logging.getLogger(__name__).warning('Slot delivery unavailable; no automatic retry', exc_info=True)
+        with _caps_job_lock:
+            if generation == _caps_job['generation']:
+                _caps_job['running'] = False
+                return
 
 
 @router.get('/scaler/caps')
 def scaler_caps():
-    return {**_caps_response(_workers_command(['status'], caps=True)), 'apply': _caps_apply_view()}
+    return _caps_response(_workers_command(['status'], caps=True))
 
 
 @router.post('/scaler/caps')
 def set_scaler_caps(payload: dict):
-    """Starts the change and answers at once: applying to every live worker takes minutes, far past
-    any request timeout. The CLI writes the desired config first, so a GET right after shows it;
-    ``apply`` on GET reports the run (running/done/failed with per-worker errors)."""
+    """Save/read back synchronously; deliver latest desired config independently of the HTTP request."""
+    global _caps_active_saves
     keys = set(payload)
     if keys == {'all'} and _cap(payload['all']):
         args = ['--all', str(payload['all'])]
@@ -883,19 +853,25 @@ def set_scaler_caps(payload: dict):
     with _caps_job_lock:
         if _caps_stopping:
             raise HTTPException(503, 'scaler router is shutting down')
-        running = _caps_job['job']
-        if running and running['state'] == 'running':
-            raise HTTPException(409, 'still applying the previous slot change')
-        job = dict(state='running', request=dict(payload), started_at=time.time(),
-                   finished_at=None, error=None, slots=None)
-        thread = threading.Thread(target=_caps_run_job, args=(job, args),
-                                  name='runners-caps-apply', daemon=True)
-        _caps_job.update(job=job, thread=thread)
-        thread.start()
-    thread.join(CAPS_POST_WAIT_S)
-    with _caps_job_lock:
-        # A later POST may already own the global latest job. This receipt belongs to this POST.
-        return dict(contract_version=1, ok=True, apply=deepcopy(job))
+        _caps_active_saves += 1
+    try:
+        # Serialize only short saves, never guest I/O. Each POST returns its own saved envelope.
+        with _caps_save_lock:
+            saved = _caps_response(_workers_command(['cap', *args, '--no-deliver'], caps=True), mutation=True)
+            with _caps_job_lock:
+                _caps_job['generation'] += 1
+                if not _caps_job['running']:
+                    thread = threading.Thread(target=_caps_run_job, name='runners-caps-delivery', daemon=True)
+                    _caps_job.update(thread=thread, running=True)
+                    try:
+                        thread.start()
+                    except Exception:
+                        _caps_job.update(thread=None, running=False)
+                        logging.getLogger(__name__).warning('Slot delivery could not start; save retained', exc_info=True)
+            return saved
+    finally:
+        with _caps_job_lock:
+            _caps_active_saves -= 1
 
 
 @router.get('/scaler/limits')
