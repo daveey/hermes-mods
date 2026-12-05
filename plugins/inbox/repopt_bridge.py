@@ -308,6 +308,64 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
                 _VIEW_CACHE.pop(k, None)
 
 
+_ROLE_POLICY_FIELDS: tuple[str, ...] = (
+    "role_policy",
+    "effective_role_policy",
+    "role_policy_set_by",
+    "role_policy_set_at",
+    "role_policy_expires_at",
+)
+
+ROLE_ORDER: tuple[str, ...] = (
+    "builder",
+    "vetter",
+    "judge",
+    "retro",
+    "accelerate",
+    "manager",
+    "scout",
+    "critic",
+    "promoter",
+    "shepherd",
+)
+_ROLE_RANK: dict[str, int] = {r: idx for idx, r in enumerate(ROLE_ORDER)}
+
+ROLE_META: dict[str, dict[str, str]] = {
+    "builder": {"label": "Builder", "color": "#3b82f6"},
+    "vetter": {"label": "Vetter", "color": "#a855f7"},
+    "judge": {"label": "Judge", "color": "#f59e0b"},
+    "retro": {"label": "Retro", "color": "#10b981"},
+    "accelerate": {"label": "Accelerate", "color": "#f97316"},
+    "manager": {"label": "Manager", "color": "#6366f1"},
+    "scout": {"label": "Scout", "color": "#22c55e"},
+    "critic": {"label": "Critic", "color": "#ec4899"},
+    "promoter": {"label": "Promoter", "color": "#14b8a6"},
+    "shepherd": {"label": "Shepherd", "color": "#06b6d4"},
+}
+
+ROLE_POLICY_PRESETS: frozenset[str] = frozenset({
+    "blitz_build",
+    "balanced",
+    "harden_simplify",
+    "explore_ideate",
+    "custom",
+})
+ROLE_POLICY_DIAL_KEYS: tuple[str, ...] = (
+    "build",
+    "accelerate",
+    "retro_hygiene",
+    "judge",
+    "discover",
+)
+ROLE_POLICY_DIAL_LEVELS: frozenset[str] = frozenset({"off", "low", "med", "high"})
+
+
+def _extract_role_policy(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(ln, dict):
+        return {k: None for k in _ROLE_POLICY_FIELDS}
+    return {k: ln.get(k) for k in _ROLE_POLICY_FIELDS}
+
+
 def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(ln, dict):
         return {
@@ -330,6 +388,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
             "daily_cards_used": 0,
             "next_gate": None,
             "title": None,
+            **_extract_role_policy(None),
         }
     counts = ln.get("counts") if isinstance(ln.get("counts"), dict) else {}
 
@@ -383,6 +442,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
         "daily_cards_used": daily_cards_used,
         "next_gate": ln.get("next_gate"),
         "title": ln.get("title") or ln.get("display_name") or ln.get("name"),
+        **_extract_role_policy(ln),
     }
 
 
@@ -582,7 +642,16 @@ def _finalize_role_mix(
         }
         for rname, r in agg.items()
     ]
-    by_role.sort(key=lambda x: (-x["active_minutes"], -x["tokens"], -x["cost_usd"], -x["runs"], x["role"]))
+    by_role.sort(
+        key=lambda x: (
+            -x["active_minutes"],
+            -x["tokens"],
+            -x["cost_usd"],
+            -x["runs"],
+            _ROLE_RANK.get(x["role"], len(ROLE_ORDER)),
+            x["role"],
+        )
+    )
 
     max_buckets = max((len(r["series"]) for r in by_role if r.get("series")), default=0)
     project_series: list[dict[str, Any]] = []
@@ -906,7 +975,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
             workers: list[dict[str, Any]] = []
             role_mix: Optional[dict[str, Any]] = None
             try:
-                view = get_loop_view(home, lname, _discovered=discovered)
+                view = get_loop_view(home, lname, _discovered=discovered, _raw_lane=raw_aurora_lanes.get(lname))
                 patch, workers = _extract_portfolio_telemetry(view, entry)
                 tel = view.get("telemetry") if isinstance(view, dict) else None
                 if isinstance(tel, dict) and isinstance(tel.get("roleMix"), dict):
@@ -996,11 +1065,13 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
             or "active"
         )
         entry_status = "paused" if raw_status == "paused" else "active"
+        policy_fields = _extract_role_policy(raw_aurora_lanes.get(lname))
         project_role_mixes.append({
             "lane": lname,
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
+            **policy_fields,
             **rmix,
         })
 
@@ -1040,6 +1111,7 @@ def get_loop_view(
     campaign_id: Optional[str] = None,
     *,
     _discovered: Optional[list[dict[str, Any]]] = None,
+    _raw_lane: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build or return cached RepoLoopView v2 for a lane (supports `missing_lane` fallback)."""
     lane_name = str(lane or "").strip()
@@ -1072,6 +1144,23 @@ def get_loop_view(
     token = cp_cfg[1] if cp_cfg else None
     getter = _cp_getter(base_url, token) if base_url and token is not None else None
 
+    captured_lane: dict[str, Any] = {}
+    if isinstance(_raw_lane, dict):
+        captured_lane["lane"] = _raw_lane
+    if getter is not None:
+        _orig_getter = getter
+
+        def _capturing_getter(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            res = _orig_getter(path, params=params)
+            if path == "/v1/lanes" and isinstance(res, dict) and "lane" not in captured_lane:
+                for item in res.get("lanes") or ():
+                    if isinstance(item, dict) and str(item.get("name") or "").strip() == lane_name:
+                        captured_lane["lane"] = item
+                        break
+            return res
+
+        getter = _capturing_getter
+
     loop_view = _repopt_submod(repopt, "loop_view")
     try:
         view = loop_view.build_unified_view(
@@ -1087,17 +1176,36 @@ def get_loop_view(
         raise KeyError(f"unknown lane: {lane_name}") from exc
 
     if base_url and token is not None and isinstance(view, dict) and view.get("lane_status") != "missing_lane":
-        role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
-        if role_mix is not None:
-            tel = view.setdefault("telemetry", {})
-            if isinstance(tel, dict):
+        if "lane" not in captured_lane:
+            try:
+                lanes_resp = _aurora_cp().get(base_url, token, "/v1/lanes", timeout=6.0)
+                if isinstance(lanes_resp, dict):
+                    for item in lanes_resp.get("lanes") or ():
+                        if isinstance(item, dict) and str(item.get("name") or "").strip() == lane_name:
+                            captured_lane["lane"] = item
+                            break
+            except Exception:
+                log.debug("repopt_bridge: GET /v1/lanes fallback failed for %s", lane_name, exc_info=True)
+
+        tel = view.setdefault("telemetry", {})
+        if isinstance(tel, dict):
+            policy_fields = _extract_role_policy(captured_lane.get("lane"))
+            rr_obj = tel.get("rolesAndRoi")
+            if not isinstance(rr_obj, dict):
+                rr_obj = {}
+                tel["rolesAndRoi"] = rr_obj
+            rr_obj.update(policy_fields)
+
+            role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
+            if role_mix is not None:
                 tel["roleMix"] = role_mix
-                rr = tel.get("rolesAndRoi")
-                raw_list = rr.get("byRole") if isinstance(rr, dict) else None
+                raw_list = rr_obj.get("byRole")
                 if isinstance(raw_list, list):
                     by_name = {r["role"]: r for r in role_mix.get("by_role", [])}
+                    seen_roles: set[str] = set()
                     for row in raw_list:
                         if isinstance(row, dict) and row.get("role") in by_name:
+                            seen_roles.add(str(row["role"]))
                             src = by_name[row["role"]]
                             row.setdefault("tokens", src["tokens"])
                             row.setdefault("active_minutes", src["active_minutes"])
@@ -1106,6 +1214,20 @@ def get_loop_view(
                             row.setdefault("tokens_pct", src["tokens_pct"])
                             row.setdefault("cost_pct", src["cost_pct"])
                             row.setdefault("series", src["series"])
+                    for rname, src in by_name.items():
+                        if rname not in seen_roles:
+                            raw_list.append({
+                                "role": rname,
+                                "runs": src["runs"],
+                                "completed": src["completed_runs"],
+                                "active_minutes": src["active_minutes"],
+                                "tokens": src["tokens"],
+                                "cost_usd": src["cost_usd"],
+                                "time_pct": src["time_pct"],
+                                "tokens_pct": src["tokens_pct"],
+                                "cost_pct": src["cost_pct"],
+                                "series": src["series"],
+                            })
 
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)
@@ -1152,6 +1274,87 @@ def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) 
     )
     if isinstance(res, dict):
         return {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def update_lane_role_policy(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and forward a lane role policy update to Aurora CP `PUT /v1/lanes/{lane}`."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    actor = str(payload.get("actor") or "david:inbox-ui").strip() or "david:inbox-ui"
+    body: dict[str, Any] = {"actor": actor}
+
+    if bool(payload.get("clear")):
+        body["clear_role_policy"] = True
+    else:
+        raw_preset = payload.get("preset")
+        preset: Optional[str] = None
+        if raw_preset is not None and str(raw_preset).strip():
+            preset = str(raw_preset).strip().lower()
+            if preset not in ROLE_POLICY_PRESETS:
+                allowed = ", ".join(sorted(ROLE_POLICY_PRESETS))
+                raise ValueError(f"invalid preset '{preset}'; expected one of: {allowed}")
+
+        raw_dials = payload.get("dials")
+        dials: Optional[dict[str, str]] = None
+        if raw_dials is not None:
+            if not isinstance(raw_dials, dict):
+                raise ValueError("dials must be an object")
+            validated_dials: dict[str, str] = {}
+            valid_keys = set(ROLE_POLICY_DIAL_KEYS)
+            for k, v in raw_dials.items():
+                dk = str(k or "").strip().lower()
+                if dk not in valid_keys:
+                    raise ValueError(f"unknown dial '{k}'; expected one of: {', '.join(ROLE_POLICY_DIAL_KEYS)}")
+                lv = str(v or "").strip().lower()
+                if lv not in ROLE_POLICY_DIAL_LEVELS:
+                    raise ValueError(f"invalid level '{v}' for dial '{dk}'; expected one of: off, low, med, high")
+                validated_dials[dk] = lv
+            if validated_dials:
+                dials = validated_dials
+
+        if preset is None and dials is None:
+            raise ValueError("preset, dials, or clear is required")
+
+        role_policy: dict[str, Any] = {}
+        if preset is not None:
+            role_policy["preset"] = preset
+        if dials is not None:
+            role_policy["dials"] = dials
+        body["role_policy"] = role_policy
+
+        raw_ttl = payload.get("ttl_seconds")
+        if raw_ttl is not None and raw_ttl != "":
+            if isinstance(raw_ttl, bool):
+                raise ValueError("ttl_seconds must be a positive integer")
+            try:
+                ttl_val = int(raw_ttl)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("ttl_seconds must be a positive integer") from exc
+            if ttl_val <= 0:
+                raise ValueError("ttl_seconds must be a positive integer")
+            body["role_policy_ttl_seconds"] = ttl_val
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "PUT",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}",
+        body=body,
+        timeout=8.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
     return {"ok": True, "lane": lane_name, "result": res}
 
 

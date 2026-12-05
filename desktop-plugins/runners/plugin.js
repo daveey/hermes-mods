@@ -606,7 +606,8 @@ export function holdWord(m) {
     ? 'enrolling' : m?.state
 }
 
-function GatewayRow({ m, now, limit }) {
+function GatewayRow({ m, now, limit, caps }) {
+  const capRow = caps?.source?.limits.slots.find(row => row.slot === m.name)
   const lim = slotLimit(m, limit)
   const over = (i) => !!lim && i >= lim.allowed
   const free = m.slots == null ? 0 : Math.max(0, m.slots - m.running.length)
@@ -653,7 +654,7 @@ function GatewayRow({ m, now, limit }) {
         : 'not measured'
     }, typeof limit?.tokens_per_slot_per_s === 'number' ? fmtTokens(limit.tokens_per_slot_per_s * 60) : '–'),
     h('span', { className: 'hermes-fleet-count' },
-      m.slots == null ? `${m.running.length}` : `${m.running.length}/${m.slots}`),
+      capRow ? h(CapEditor, { m, caps, row: capRow }) : m.slots == null ? `${m.running.length}` : `${m.running.length}/${m.slots}`),
     meta ? h('span', { className: 'hermes-fleet-info', role: 'img', tabIndex: 0, 'data-tip': meta, 'aria-label': `${text(m.name)}: ${meta}` }, 'i')
       : h('span', { className: 'hermes-fleet-info is-empty', 'aria-hidden': 'true' })
   )
@@ -1021,6 +1022,7 @@ function StoppedNote({ machines, now, hiddenProbes = 0, hiddenStopped = 0 }) {
     }, text(m.name))]))
 }
 
+export const RUNNERS_VERSION = '1.1.0'
 export const SCALER_COMMIT_MS = 200
 const SCALER_PATH = '/v1/scaler/limits'
 
@@ -1033,9 +1035,9 @@ function validLimits(body) {
 
 // Discover once per connection (limits are machine-wide), then pin every write to the answering route.
 // Never retry a POST on another host: a failed response may still have applied the change.
-export function createScalerClient(ctx, hostRef = host) {
-  const request = async (route, options = {}) => validLimits(await ctx.rest(
-    `${SCALER_PATH}?profile=${encodeURIComponent(route.targetProfile)}`,
+export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, validate = validLimits) {
+  const request = async (route, options = {}) => validate(await ctx.rest(
+    `${path}?profile=${encodeURIComponent(route.targetProfile)}`,
     { connectionId: route.connectionId, timeoutMs: 60000, ...options }))
   return {
     async read() {
@@ -1060,6 +1062,121 @@ export function createScalerClient(ctx, hostRef = host) {
       return { route: source.route, limits: await request(source.route, { method: 'POST', body: limits }) }
     }
   }
+}
+
+const validCap = n => Number.isInteger(n) && n >= 1 && n <= 32
+function validCaps(body) {
+  if (body?.contract_version !== 1 || body.ok !== true || !validCap(body.default) ||
+      !Array.isArray(body.slots) || !body.slots.every(row => /^worker-a[1-9][0-9]*$/.test(row.slot) &&
+        validCap(row.cap) && typeof row.override === 'boolean') ||
+      new Set(body.slots.map(row => row.slot)).size !== body.slots.length)
+    throw Error('Invalid scaler response')
+  return body
+}
+export function createCapsClient(ctx, hostRef = host) {
+  const client = createScalerClient(ctx, hostRef, '/v1/scaler/caps', validCaps)
+  return { ...client, async refresh(source) {
+    return { route: source.route, limits: validCaps(await ctx.rest(
+      `/v1/scaler/caps?profile=${encodeURIComponent(source.route.targetProfile)}`,
+      { connectionId: source.route.connectionId, timeoutMs: 60000 })) }
+  } }
+}
+
+// One owner and one mutation queue for the default and every row. GET after even a failed POST:
+// partial CLI failures commit desired state. Never automatically repeat a mutation.
+function useCaps(client) {
+  const [source, setSource] = useState(null), [draft, setDraft] = useState(null)
+  const [error, setError] = useState(null), [saving, setSaving] = useState(false)
+  const current = useRef(null), pending = useRef(null), busy = useRef(false)
+  const timer = useRef(null), generation = useRef(0), revision = useRef(0)
+  useEffect(() => {
+    const epoch = ++generation.current
+    let sequence = 0
+    current.current = null; pending.current = null; busy.current = false
+    setSource(null); setDraft(null); setSaving(false); setError(null)
+    const load = async () => {
+      if (!client || busy.current || pending.current || document.visibilityState === 'hidden') return
+      const read = ++sequence, rev = revision.current
+      try {
+        const next = await client.read()
+        if (epoch === generation.current && read === sequence && rev === revision.current) {
+          current.current = next; setSource(next)
+        }
+      } catch (e) {
+        if (epoch === generation.current && read === sequence && rev === revision.current) {
+          current.current = null; setSource(null); setError(text(e?.message || e))
+        }
+      }
+    }
+    load()
+    const poll = setInterval(load, POLL_OPEN_MS)
+    return () => { generation.current++; clearInterval(poll); clearTimeout(timer.current) }
+  }, [client])
+  const save = async payload => {
+    if (busy.current || !current.current) return
+    clearTimeout(timer.current); pending.current = null
+    const owner = current.current, epoch = generation.current
+    const alive = () => epoch === generation.current
+    busy.current = true; revision.current++; setSaving(true); setError(null)
+    try {
+      try { await client.write(owner, payload) }
+      catch (e) { if (alive()) setError(`Slots not confirmed: ${text(e?.message || e)}. No automatic retry.`) }
+      if (!alive()) return
+      try {
+        const next = await client.refresh(owner)
+        if (alive()) { current.current = next; setSource(next) }
+      } catch (e) {
+        if (alive()) { current.current = null; setSource(null); setError(`Readback unavailable: ${text(e?.message || e)}. Refresh before retrying.`) }
+      }
+    } finally {
+      if (alive()) { busy.current = false; setSaving(false); setDraft(null) }
+    }
+  }
+  const change = value => {
+    if (busy.current || !current.current || !validCap(Number(value))) return
+    clearTimeout(timer.current); revision.current++
+    pending.current = Number(value); setDraft(Number(value))
+  }
+  const commit = () => {
+    clearTimeout(timer.current)
+    if (busy.current || pending.current === null) return
+    timer.current = setTimeout(() => {
+      const value = pending.current
+      if (value === current.current?.limits.default) { pending.current = null; setDraft(null); return }
+      if (validCap(value)) void save({ all: value })
+    }, SCALER_COMMIT_MS)
+  }
+  return { source, draft, error, saving, save, change, commit }
+}
+
+function CapsControls({ caps }) {
+  if (!caps.source && !caps.error) return null
+  return h('div', { className: 'hermes-fleet-scaler' },
+    caps.source ? h('label', { title: 'Default for all managed workers; explicit per-worker overrides are preserved' },
+      'Slots per worker ', h('input', { type: 'range', min: 1, max: 32, step: 1,
+        'aria-label': 'Slots per worker', disabled: caps.saving,
+        value: caps.draft ?? caps.source.limits.default,
+        onChange: e => caps.change(e.target.value), onPointerUp: caps.commit, onKeyUp: caps.commit, onBlur: caps.commit }),
+      h('output', null, String(caps.draft ?? caps.source.limits.default))) : null,
+    caps.saving ? h('span', { role: 'status' }, 'Saving…') : null,
+    caps.error ? h('span', { role: 'alert' }, caps.error) : null)
+}
+
+function CapEditor({ m, caps, row }) {
+  const [open, setOpen] = useState(false), [value, setValue] = useState(String(row.cap))
+  const title = `${caps.source.limits.default} default · ${row.cap} for this worker`
+  return h('span', { className: 'hermes-fleet-cap' },
+    h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title, 'data-tip': title,
+      disabled: caps.saving, onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
+      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`),
+    open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },
+      h('input', { type: 'number', min: 1, max: 32, step: 1, value,
+        'aria-label': `Slots for ${m.name}`, disabled: caps.saving, onChange: e => setValue(e.target.value) }),
+      h('button', { type: 'button', 'data-action': 'save-cap', disabled: caps.saving || !/^\d+$/.test(value) || !validCap(Number(value)),
+        onClick: () => { setOpen(false); void caps.save({ slot: m.name, cap: Number(value) }) } }, 'Save'),
+      h('button', { type: 'button', 'data-action': 'reset-cap', disabled: caps.saving,
+        onClick: () => { setOpen(false); void caps.save({ slot: m.name, clear: true }) } }, 'Reset to default'),
+      h('button', { type: 'button', onClick: () => setOpen(false) }, 'Cancel')) : null)
 }
 
 export function ScalerControls({ client }) {
@@ -1142,20 +1259,23 @@ export function ScalerControls({ client }) {
     error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null)
 }
 
-export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient }) {
+export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, capsClient }) {
+  const caps = useCaps(capsClient)
   const s = summarize(view, throttle)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
-  return h('div', { className: 'hermes-fleet', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
+  return h('div', { className: 'hermes-fleet', 'data-runners-version': RUNNERS_VERSION, 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers'),
       h('span', null, `${s.gBusy} / ${s.gSlots} slots busy`,
         s.gWaiting != null ? h('span', { title: 'Unleased ready cards assigned to gateway-dispatched profiles, counted once across board replicas. Excludes non-dispatched assignees; some cards cannot run on every machine.' }, ` · ${s.gWaiting} waiting`) : null)),
     h(SectionNote, { section: view.gateways }),
     h(ThrottleBar, { throttle, onThrottle, error: throttleError }),
-    scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
+    h('div', { className: 'hermes-fleet-scaler-group' },
+      scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
+      h(CapsControls, { caps })),
     h('div', { className: 'hermes-fleet-gw' },
       h(GatewayHead),
-      ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name) }))),
+      ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name), caps }))),
     h(Timeline, { events: view.gateways.events, now }),
     h(StoppedNote, { machines: stopped, now, hiddenProbes: view.gateways.hidden_probes, hiddenStopped: view.gateways.hidden_stopped }),
     h('div', { className: 'hermes-fleet-foot' }, `Updated ${ago(now - view.at)} · every ${POLL_OPEN_MS / 1000}s`)
@@ -1244,6 +1364,7 @@ export function Runners({ ctx }) {
   const throttleLive = useRef(-Infinity)
   const repairClient = useMemo(() => createRepairClient(ctx), [ctx])
   const scalerClient = useMemo(() => createScalerClient(ctx), [ctx])
+  const capsClient = useMemo(() => createCapsClient(ctx), [ctx])
   const query = useQuery({
     queryKey: ['runners', 'fleet'],
     queryFn: () => transport.poll(),
@@ -1314,7 +1435,7 @@ export function Runners({ ctx }) {
       className: 'hermes-fleet-popover',
       'data-selectable-text': 'true',
       style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
-    }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
+    }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient, capsClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
 }
 
@@ -1347,6 +1468,12 @@ export function CI({ ctx }) {
 }
 
 export const CSS = `
+.hermes-fleet-scaler-group{display:flex;gap:16px;flex-wrap:wrap}
+.hermes-fleet-cap{position:relative}
+.hermes-fleet-cap>button{background:none;border:0;color:inherit;cursor:pointer;font:inherit;padding:0}
+.hermes-fleet-cap>button:hover::after,.hermes-fleet-cap>button:focus-visible::after{content:attr(data-tip);position:absolute;right:0;bottom:100%;padding:5px 8px;background:var(--ui-bg-primary,#222);border:1px solid var(--ui-border,#555);border-radius:4px;white-space:nowrap;z-index:11;font-size:11px}
+.hermes-fleet-cap-editor{position:absolute;right:0;top:100%;z-index:10;display:flex;gap:6px;padding:8px;background:var(--ui-bg-primary,#222);border:1px solid var(--ui-border,#555);border-radius:6px;white-space:nowrap}
+.hermes-fleet-cap-editor input{width:52px}
 .hermes-fleet-scaler{display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:11px;color:var(--ui-text-secondary);margin:6px 0 10px}
 .hermes-fleet-scaler label{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .hermes-fleet-scaler input{width:110px;accent-color:var(--ui-text-secondary)}
@@ -1494,6 +1621,7 @@ button.hermes-fleet-slot{cursor:pointer}
 
 export default {
   id: 'runners',
+  version: RUNNERS_VERSION,
   name: 'Runners',
   description: 'Gateway and CI workers: fixed slots per machine and what is running in them.',
   register(ctx) {

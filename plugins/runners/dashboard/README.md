@@ -2,6 +2,18 @@
 
 The dashboard mounts `plugin_api.py` at `/api/plugins/runners`:
 
+- `GET /v1/scaler/limits`, `POST /v1/scaler/limits {min,max}`: worker-count limits (0–5).
+- `GET /v1/scaler/caps`: `status --json` normalized to `contract_version:1`, `ok:true`,
+  `default`, explicit `overrides`, and `slots:[{slot,cap,override}]`.
+- `POST /v1/scaler/caps`: exactly `{all:N}`, `{slot:"worker-aN",cap:N}` or
+  `{slot:"worker-aN",clear:true}`; N is a strict integer 1–32. Uses the installed
+  `hermes-workers cap` CLI and preserves its success envelope (`applied`/`error` per slot).
+  Changing the default preserves explicit overrides. Reset removes one override.
+  Exit 2 (including a partial application failure with committed desired state) returns
+  HTTP 400 with error text; missing CLI/exit 3 returns 404; invalid output/other exits/timeouts
+  return 503. Same token/Origin checks as other routes; no shell or caller-supplied host.
+  Desktop pins the answering connection, GETs after POST even on error, and never retries
+  mutations automatically. Tests: `tests/test_scaler_limits.py`, `tests/test_scaler_caps.py`.
 - `GET /v1/inventory`: cached inventory.
 - `GET /v1/runners/{runner_id}?history_limit=100`: cached detail/history.
 - `POST /v1/refresh`: validated `RefreshRequest`; queues/coalesces work in the existing collector database. Does not poll providers or start a collector.

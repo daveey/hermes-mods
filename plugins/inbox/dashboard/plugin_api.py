@@ -1127,6 +1127,22 @@ async def loop_governor(
     )
 
 
+@router.put("/loops/lanes/{lane}/role-policy")
+@router.post("/loops/lanes/{lane}/role-policy")
+async def loop_lane_role_policy(
+    lane: str,
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().update_lane_role_policy(inbox.home, lane, payload),
+    )
+
+
 @router.post("/loops/bootstrap/preview")
 async def loop_bootstrap_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     if not isinstance(payload, dict):
