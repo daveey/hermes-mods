@@ -8,6 +8,8 @@ Missing/empty lists preserve the existing high-risk-only review policy. Profile
 inheritance and explicit whole-file overrides are identical to `pr_landing_repos`;
 malformed strict lists refuse the routine waiver. This does not register a landing
 repo, weaken CI, or prohibit direct pushes: configure those separate boundaries too.
+Profiles with no `push-guards.json` inherit the host direct-push policy too; explicit
+profile files and `PUSH_GUARD_CONFIG` overrides retain their existing semantics.
 Tests: `tests_repo_landing.py` covers strict root/profile refusal, independent approval,
 ordinary routine compatibility, and malformed strict lists through actual `land()`.
 
