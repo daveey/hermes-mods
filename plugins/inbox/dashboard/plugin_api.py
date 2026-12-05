@@ -1150,7 +1150,11 @@ async def list_loops(profile: Optional[str] = None, window: Optional[str] = None
     inbox = _inbox(profile)
     return await asyncio.to_thread(
         _run_loop_op,
-        lambda: _repopt().list_loops_and_repos(inbox.home, window=window or "7d"),
+        lambda: (
+            _repopt().list_loops_and_repos(inbox.home, window=window)
+            if window is not None
+            else _repopt().list_loops_and_repos(inbox.home)
+        ),
     )
 
 

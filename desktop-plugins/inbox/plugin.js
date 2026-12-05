@@ -1715,7 +1715,9 @@ export function createStore(ctx) {
     return { ...base, ...extra }
   }
 
+  let loopsFetchSeq = 0
   const fetchLoops = async ({ silent = false, window = null } = {}) => {
+    const seq = ++loopsFetchSeq
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
     if (!silent) $loopsLoading.set(true)
@@ -1730,6 +1732,7 @@ export function createStore(ctx) {
       try {
         const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
         const res = await ctx.rest(loopsPath, opts)
+        if (seq !== loopsFetchSeq) return $loopsData.get()
         if (res && typeof res === 'object') {
           const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
           const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
@@ -1748,6 +1751,7 @@ export function createStore(ctx) {
         lastErr = e
       }
     }
+    if (seq !== loopsFetchSeq) return $loopsData.get()
     if (chosen) {
       const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
         ? chosen.role_policy_presets

@@ -1545,9 +1545,10 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     return True
 
                 fake_repopt = SimpleNamespace(
-                    list_loops_and_repos=lambda h: {
+                    list_loops_and_repos=lambda h, window="7d": {
                         "available": True,
                         "cp_available": True,
+                        "window": window,
                         "loops": [{"lane": "alpha", "status": "active"}],
                         "lanes_without_loop": [],
                         "aurora_lanes": {},
