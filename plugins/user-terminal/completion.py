@@ -65,13 +65,14 @@ def _routed_api():
     if ensure is not None:
         ensure()
     try:
-        from hermes_cli import plugin_completions
+        from hermes_cli.plugin_completions import read_routed_completion, admit_routed_completion
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
-    if not all(callable(getattr(plugin_completions, name, None)) for name in
-               ('read_routed_completion', 'admit_routed_completion')):
+    if not callable(read_routed_completion) or not callable(admit_routed_completion):
         raise Unavailable('producer_ingress_unavailable')
-    return plugin_completions
+    from types import SimpleNamespace
+    return SimpleNamespace(read_routed_completion=read_routed_completion,
+                           admit_routed_completion=admit_routed_completion)
 
 
 def _receipt(receipt):
