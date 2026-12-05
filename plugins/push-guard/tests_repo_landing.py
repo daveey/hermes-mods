@@ -97,6 +97,14 @@ def test_python_http(configured):
         f'requests.put("https://api.github.com/repos/{REPO}/pulls/7/merge")', '/', guards=[])
 
 
+def test_profile_inherits_direct_push_policy(configured, monkeypatch):
+    (configured / 'push-guards.json').write_text(json.dumps({'guards': [{
+        'remote': REPO, 'branch': 'main', 'allow': [], 'use': 'land.py'}]}))
+    monkeypatch.setenv('HERMES_HOME', str(configured / 'profiles/reviewer'))
+    assert guard.check_shell(f'git push https://github.com/{REPO}.git HEAD:main', str(configured))
+    assert guard.check_shell(f'git push https://github.com/{REPO}.git HEAD:topic', str(configured)) is None
+
+
 def test_profile_inherits(configured, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(configured / 'profiles/reviewer'))
     assert REPO in guard.landing_repos()

@@ -65,6 +65,9 @@ def hermes_home() -> Path:
 
 def load_guards() -> list[dict]:
     f = Path(os.environ.get("PUSH_GUARD_CONFIG") or hermes_home() / "push-guards.json")
+    if (not os.environ.get("PUSH_GUARD_CONFIG") and not os.path.lexists(f)
+            and f.parent.parent.name == "profiles"):
+        f = f.parent.parent.parent / "push-guards.json"
     try:
         raw = json.loads(f.read_text())
     except (OSError, ValueError):
