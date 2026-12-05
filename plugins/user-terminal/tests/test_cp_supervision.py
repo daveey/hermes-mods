@@ -71,7 +71,7 @@ class SupervisionTests(unittest.TestCase):
         return cp.policy_check(self.job, self.expected, capture=lambda owner, home: self.snapshot,
             reason=lifecycle.reason, read_attachment=lambda job, owner: None)
 
-    def start(self):
+    def start(self, *, admit=lambda: True):
         ready = threading.Event()
         def check():
             if self.stop_event.is_set():
@@ -79,7 +79,7 @@ class SupervisionTests(unittest.TestCase):
             self.policy()
         self.thread = threading.Thread(target=cp.serve, args=(self.job, self.endpoint, self.expected),
             kwargs=dict(check=check, revoke=lambda job, why: self.revoked.append(why),
-                        ready=ready.set, interval=0.05))
+                        ready=ready.set, admit=admit, interval=0.05))
         self.thread.start()
         self.assertTrue(ready.wait(3))
         descriptor = self.job / 'supervision.json'
@@ -184,6 +184,97 @@ class SupervisionTests(unittest.TestCase):
             cp.policy_check(self.job, self.expected, capture=lambda owner, home: self.snapshot,
                 reason=lifecycle.reason, read_attachment=lambda job, owner: None,
                 now=self.meta['created'] + 601)
+
+    def test_expiry_crossing_callbacks_never_returns_positive(self):
+        from unittest.mock import patch
+        deadline = self.meta['created'] + 600
+        for boundary in ('capture', 'attachment', 'reason'):
+            for final in (deadline - 0.5, deadline, deadline + 1):
+                with self.subTest(boundary=boundary, final=final):
+                    clock = [deadline - 1]
+                    def capture(owner, home):
+                        if boundary == 'capture':
+                            clock[0] = final
+                        return self.snapshot
+                    def attachment(job, owner):
+                        if boundary == 'attachment':
+                            clock[0] = final
+                        return None
+                    def reason(*args):
+                        if boundary == 'reason':
+                            clock[0] = final
+                        return None
+                    with patch.object(cp.time, 'time', side_effect=lambda: clock[0]):
+                        def check():
+                            return cp.policy_check(self.job, self.expected, capture=capture,
+                                reason=reason, read_attachment=attachment)
+                        if final < deadline:
+                            self.assertTrue(check())
+                        else:
+                            with self.assertRaises(cp.RequestExpired) as result:
+                                check()
+                            self.assertEqual(result.exception.withdrawal_reason,
+                                'expired after 10 min; ask again if still needed')
+
+    def test_real_ipc_expiry_crossing_capture_never_sends_live(self):
+        from unittest.mock import patch
+        deadline = self.meta['created'] + 600
+        clock = [deadline - 1]
+        captures = [0]
+        def policy():
+            def capture(owner, home):
+                captures[0] += 1
+                if captures[0] > 1:  # initial readiness is still healthy
+                    clock[0] = deadline + 1
+                return self.snapshot
+            return cp.policy_check(self.job, self.expected, capture=capture,
+                reason=lifecycle.reason, read_attachment=lambda job, owner: None)
+        with patch.object(cp.time, 'time', side_effect=lambda: clock[0]), patch.object(self, 'policy', policy):
+            self.start()
+            with self.assertRaises(PermissionError):
+                cp.check_supervision(self.job)
+            self.thread.join(3)
+        self.assertEqual(self.revoked, ['expired after 10 min; ask again if still needed'])
+
+    def test_capture_crossing_reattach_grace_uses_fresh_clock(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        created = self.meta['created']
+        event = {'id': 1, 'kind': 'card.human_unblock',
+                 'created_at': datetime.fromtimestamp(created + 1, timezone.utc).isoformat()}
+        snap = replace(self.snapshot, events=(event,))
+        clock = [created + 60]
+        def capture(owner, home):
+            clock[0] = created + 62
+            return snap
+        with patch.object(cp.time, 'time', side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(PermissionError, 'lifetime policy withdrew'):
+                cp.policy_check(self.job, self.expected, capture=capture,
+                    reason=lifecycle.reason, read_attachment=lambda job, owner: None)
+
+    def test_real_ipc_expiry_crossing_admit_never_sends_live(self):
+        from unittest.mock import patch
+        deadline = self.meta['created'] + 600
+        clock = [deadline - 1]
+        def admit():
+            clock[0] = deadline
+            return True
+        with patch.object(cp.time, 'time', side_effect=lambda: clock[0]):
+            self.start(admit=admit)
+            with self.assertRaises(PermissionError):
+                cp.check_supervision(self.job)
+            self.thread.join(3)
+        self.assertEqual(self.revoked, ['expired after 10 min; ask again if still needed'])
+
+    def test_real_ipc_finalization_during_admit_never_sends_live(self):
+        def admit():
+            (self.job / 'final.lock').mkdir()
+            return True
+        self.start(admit=admit)
+        with self.assertRaises(PermissionError):
+            cp.check_supervision(self.job)
+        self.thread.join(3)
+        self.assertEqual(self.revoked, [])
 
     def test_real_detached_startup_without_cp_fails_closed_no_secret_on_disk(self):
         # The public reader cannot resolve a CP profile here; no fake adapter.

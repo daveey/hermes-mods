@@ -87,6 +87,18 @@ class RequestExpired(PermissionError):
         return f"expired after {self.minutes:g} min; ask again if still needed"
 
 
+def _pending_check(job, expected, *, now=None):
+    """Local final-positive fence, including time spent in blocking callbacks."""
+    job = Path(job)
+    if identity(job) != expected or (job / 'withdraw').exists() or (job / 'final.lock').exists():
+        raise PermissionError('job changed during observation')
+    meta = json.loads((job / 'meta.json').read_text())
+    clock = time.time() if now is None else now
+    if clock - meta['created'] >= float(meta['max_wait_minutes']) * 60:
+        raise RequestExpired(meta['max_wait_minutes'])
+    return clock
+
+
 def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
     """Use the real public typed snapshot and existing plugin lifetime policy."""
     from persistence.authority.completions import CardSnapshot
@@ -105,10 +117,7 @@ def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
             or snap.profile_name != owner['profile_name'] or snap.session_id != owner['session_id']
             or snap.card_id != owner['task_id'] or not snap.runs_complete or not snap.events_complete):
         raise PermissionError('foreign/incomplete CP observation')
-    why = reason(snap, owner, meta['created'], read_attachment(job, owner),
-                 meta['reattach_grace_minutes'], clock)
-    if why:
-        raise PermissionError('CP lifetime policy withdrew request')
+    attachment = read_attachment(job, owner)
     confirmed = job / 'terminal-enrollment-confirmed.json'
     if confirmed.exists():
         binding = json.loads(confirmed.read_text())
@@ -122,9 +131,13 @@ def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
         frozen = json.loads((job / structural.OBSERVATION).read_text())
         if frozen != structural.attachment_observation(hold, ask):
             raise PermissionError('enrolled structural attachment payload changed')
-    # Capture may block; a concurrent mutation/finalization must not get a yes.
-    if identity(job) != expected or (job / 'withdraw').exists() or (job / 'final.lock').exists():
-        raise PermissionError('job changed during observation')
+    # Use fresh time after capture/attachment/enrollment reads for grace policy.
+    clock = _pending_check(job, expected, now=now)
+    why = reason(snap, owner, meta['created'], attachment,
+                 meta['reattach_grace_minutes'], clock)
+    if why:
+        raise PermissionError('CP lifetime policy withdrew request')
+    _pending_check(job, expected, now=now)
     return True
 
 
@@ -168,6 +181,9 @@ def serve(job, endpoint, expected, *, check, revoke, ready=None, admit=lambda: T
                     check()
                     if not admit():
                         continue
+                    # check() may also advance enrollment, and admit() can block.
+                    # Neither callback may carry a pre-expiry positive to the wire.
+                    _pending_check(job, expected)
                     connection.sendall(b'live\n')
         except Exception as exc:
             # Never stringify CP exceptions: they may contain credentials/URLs.
