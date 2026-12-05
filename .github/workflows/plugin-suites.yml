@@ -150,6 +150,9 @@ jobs:
           git config --global user.email ci@example.com
       - name: Run selected suites (scripts/test-all --exact -k <suite>)
         env:
+          # Real CP-source tests run separately on the trusted worker at the same head.
+          # This lane never receives private source or private-repository credentials.
+          UT_TEST_CP_LANE: public
           # invisible-chrome-agent's socket paths must stay under the Unix limit and it rejects /tmp itself
           # as TMPDIR (see invisible-chrome-agent.yml), so pin both to a short dir.
           HERMES_HOME: /tmp/h

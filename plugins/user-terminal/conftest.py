@@ -12,6 +12,10 @@ from pathlib import Path
 from types import ModuleType
 import pytest
 
+from cp_test_lane import (pytest_addoption, pytest_collection_modifyitems,
+                          pytest_terminal_summary)
+from cp_test_lane import pytest_configure as configure_cp_lane
+
 
 @pytest.fixture(autouse=True)
 def unit_tool_control(request, monkeypatch):
@@ -38,4 +42,5 @@ def unit_tool_control(request, monkeypatch):
 
 
 def pytest_configure(config):
+    configure_cp_lane(config)
     config.addinivalue_line('markers', 'runtime_dispatch: exercises real bound public runtime control')
