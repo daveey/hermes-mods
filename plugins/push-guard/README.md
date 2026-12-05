@@ -2,6 +2,15 @@
 
 ## Repository-aware PR-only policy
 
+Optional `"strict_review_repos": ["example/service"]` in the same host policy
+requires independent exact-head approval even for routine files in those repos.
+Missing/empty lists preserve the existing high-risk-only review policy. Profile
+inheritance and explicit whole-file overrides are identical to `pr_landing_repos`;
+malformed strict lists refuse the routine waiver. This does not register a landing
+repo, weaken CI, or prohibit direct pushes: configure those separate boundaries too.
+Tests: `tests_repo_landing.py` covers strict root/profile refusal, independent approval,
+ordinary routine compatibility, and malformed strict lists through actual `land()`.
+
 The built-in policy covers `daveey/hermes-mods`. Add other repositories with a host
 `$HERMES_HOME/ship-only-guard.json` with a separate `"pr_landing_repos": ["example/service"]`
 key. Preserve the existing `repos` list: it selects the core-only ship path and is not

@@ -48,7 +48,9 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-landing_repos = _load_helper_vars(str(Path(__file__).with_name("guard.py")))["landing_repos"]
+_guard_policy = _load_helper_vars(str(Path(__file__).with_name("guard.py")))
+landing_repos = _guard_policy["landing_repos"]
+strict_review_repos = _guard_policy["strict_review_repos"]
 
 
 class Refused(RuntimeError):
@@ -927,7 +929,7 @@ def approval(read, number, head, pr, review_task, implementation_task, repo=REPO
             return {"source": "github", "id": review["id"], "reviewed_sha": head}
     files = pr_files(read, number, pr, repo)
     risk = classify_pr_risk(files)
-    if not risk["high_risk"]:
+    if not risk["high_risk"] and repo not in strict_review_repos():
         review_body_points_answered(read, number, all_reviews, head, repo)
         return {
             "source": "routine-waived",
