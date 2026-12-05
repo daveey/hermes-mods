@@ -10,6 +10,7 @@ No live Apple Events: osascript is stubbed through subprocess.run, and the watch
 """
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import threading
@@ -69,7 +70,7 @@ class FakeOsa:
 def env(tmp_path, monkeypatch):
     jobs = tmp_path / "jobs"
     monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(jobs))
-    for k in ut.worker_identity_keys() + ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+    for k in tuple(k for k in os.environ if k.startswith(("HERMES_KANBAN_", "HERMES_CONTROL_PLANE_", "HERMES_CP_", "HERMES_AURORA_"))):
         monkeypatch.delenv(k, raising=False)  # a session-owned job: never the real board of the card running this
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(ut, "terminal_order", lambda: ["terminal"])

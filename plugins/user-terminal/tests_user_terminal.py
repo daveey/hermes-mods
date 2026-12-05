@@ -731,6 +731,7 @@ def worker(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("which", ["cmux", "terminal", "iterm"])
+@pytest.mark.requires_core
 def test_launchers_pass_scrubbed_env(worker, monkeypatch, which):
     calls, job = worker
     monkeypatch.setattr(ut, "terminal_order", lambda: [which])
@@ -743,29 +744,36 @@ def test_launchers_pass_scrubbed_env(worker, monkeypatch, which):
         assert "HERMES_KANBAN_WORKER_TASK" not in env
 
 
+@pytest.mark.requires_core
 def test_cmux_command_unsets_identity_first(worker, monkeypatch):
     calls, job = worker
     monkeypatch.setattr(ut, "terminal_order", lambda: ["cmux"])
     ut.open_window(job)
     cmd = next(a for a, _ in calls if "new-workspace" in a)[-1]
-    assert cmd.startswith("unset ") and "HERMES_KANBAN_TASK" in cmd.split(";")[0] and "HERMES_KANBAN_RUN_ID" in cmd.split(";")[0]
+    import shlex
+    from hermes_cli.plugin_runtime import interactive_launch_argv
+    assert shlex.split(cmd.removesuffix('; exit')) == interactive_launch_argv(
+        ['/bin/bash', str(job / 'runner.sh'), str(job)])
 
 
+@pytest.mark.requires_core
 def test_terminal_app_command_unsets_identity_first(worker, monkeypatch):
     calls, job = worker
     monkeypatch.setattr(ut, "terminal_order", lambda: ["terminal"])
     ut.open_window(job)
     script = calls[0][0][2]
-    assert "do script \"unset " in script and "HERMES_KANBAN_RUN_ID" in script.split("runner.sh")[0]
+    assert "do script \"env python3 -I -c " in script
+    assert "HERMES_CONTROL_PLANE_" in script and 'runner.sh' in script
 
 
+@pytest.mark.requires_core
 def test_iterm_command_env_unsets_identity(worker, monkeypatch):
     calls, job = worker
     monkeypatch.setattr(ut, "terminal_order", lambda: ["iterm"])
     ut.open_window(job)
     script = calls[0][0][2]
     pre = script.split("runner.sh")[0]
-    assert "env -u HERMES_KANBAN_TASK" in pre and "-u HERMES_KANBAN_RUN_ID" in pre
+    assert "env python3 -I -c " in pre and "HERMES_CONTROL_PLANE_" in pre
 
 
 
@@ -1386,9 +1394,9 @@ def _ledger(base: Path, rid: str) -> dict:
 
 def _sent_unclaimed(base: Path, monkeypatch, tmp_path, command="terraform apply") -> dict:
     """A start written to the outbox whose tool call was interrupted before any courier claimed it."""
-    monkeypatch.setattr(ut, "_interrupted", lambda: True)
+    monkeypatch.setattr(ut, "_tool_control", lambda **_: "stop")
     first = json.loads(ut.handle_remote({"command": command, "cwd": str(tmp_path), "wait_s": 1}, "s1"))
-    monkeypatch.setattr(ut, "_interrupted", lambda: False)
+    monkeypatch.setattr(ut, "_tool_control", lambda **_: "continue")
     assert first["error"] == "interrupted" and len(_outbox(base)) == 1, first
     return first
 
@@ -2324,41 +2332,29 @@ def test_identity_recorded_by_pre_fix_runner_still_verifies(tmp_path, monkeypatc
 
 @pytest.fixture
 def interrupt_api(monkeypatch):
-    """Core's tools.interrupt when importable, else a stand-in with the same request/consume semantics."""
-    import types
-    try:
-        from tools import interrupt as real  # type: ignore
-        return real
-    except Exception:
-        pass
+    """Unit-only signal producer; real dispatch is in test_plugin_runtime.py."""
+    from types import SimpleNamespace
     lock, yields, stops = threading.Lock(), set(), set()
-    fake = types.ModuleType("tools.interrupt")
-
     def request_yield(tid):
         with lock:
             yields.add(tid)
-
-    def consume_yield(tid):
-        with lock:
-            if tid in yields:
-                yields.discard(tid)
-                return True
-            return False
-
     def set_interrupt(active, thread_id=None, **_kw):
         tid = thread_id if thread_id is not None else threading.current_thread().ident
         with lock:
             (stops.add if active else stops.discard)(tid)
             if not active:
                 yields.discard(tid)
-
-    fake.request_yield, fake.consume_yield, fake.set_interrupt = request_yield, consume_yield, set_interrupt
-    fake.is_interrupted = lambda: threading.current_thread().ident in stops
-    pkg = types.ModuleType("tools")
-    pkg.interrupt = fake
-    monkeypatch.setitem(sys.modules, "tools", pkg)
-    monkeypatch.setitem(sys.modules, "tools.interrupt", fake)
-    return fake
+    def poll(**_):
+        tid = threading.current_thread().ident
+        with lock:
+            if tid in stops:
+                return 'stop'
+            if tid in yields:
+                yields.discard(tid)
+                return 'yield'
+            return 'continue'
+    monkeypatch.setattr(ut, '_tool_control', poll)
+    return SimpleNamespace(request_yield=request_yield, set_interrupt=set_interrupt)
 
 
 def _signal_after(api, tid_box, delay, kind="yield"):
@@ -2447,9 +2443,15 @@ def test_stop_still_interrupts_and_is_not_a_yield(tmp_path, monkeypatch, interru
     assert out["status"] not in ut.FINAL and not (job / "final.lock").exists()
 
 
+@pytest.mark.runtime_dispatch
 def test_no_yield_without_core(monkeypatch):
-    monkeypatch.setitem(sys.modules, "tools.interrupt", None)  # import fails -> never a yield, never a crash
-    assert ut._yield_requested() is False
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_runtime", None)
+    with pytest.raises(ImportError):
+        ut._tool_control()  # absence is explicit refusal, never healthy false
+    with pytest.raises(ImportError):
+        ut.launch_env()
+    with pytest.raises(ImportError):
+        ut.launch_argv(['/bin/false'])
 
 
 # agent-c92065f334: a job's window opened (and was activated) once, then sat buried under other windows for 17 min

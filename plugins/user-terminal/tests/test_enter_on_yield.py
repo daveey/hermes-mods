@@ -19,7 +19,7 @@ def ut(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(mod, "_osascript_out", lambda script: pytest.fail("unexpected GUI call"))
-    monkeypatch.setattr(mod, "_yield_requested", lambda: True)  # a chat message arrives while waiting
+    monkeypatch.setattr(mod, "_tool_control", lambda **_: "yield")  # a chat message arrives while waiting
     return mod
 
 
@@ -51,7 +51,7 @@ def remote(ut, monkeypatch):
     monkeypatch.setattr(ut, "owner_refusal", lambda session: "")
     monkeypatch.setattr(ut, "pick_courier", lambda base: ("macbook", ""))
     monkeypatch.setattr(ut, "_sender", lambda session: {"session_id": "s1"})
-    monkeypatch.setattr(ut, "_yield_requested", lambda: False)  # only relay_once sees the message here
+    monkeypatch.setattr(ut, "_tool_control", lambda **_: "continue")  # only relay_once sees the message here
     calls = []
 
     def install(*answers):

@@ -37,20 +37,29 @@ def _unchanged(service, job, card, run):
 
 def test_public_contract_refuses_before_create_and_cold_retry(live, monkeypatch):
     home, service, job, card, run, token, kwargs = _request(live)
-    with pytest.raises(PermissionError, match='idempotent structural ask creation'):
+    from hermes_cli.control_plane import ControlPlaneClient
+    real = ControlPlaneClient.request
+    attempts = []
+    def unavailable(self, method, path, **options):
+        if '/structural-ask-requests' in path:
+            attempts.append((method, path))
+            raise PermissionError('public structural request capability unavailable')
+        return real(self, method, path, **options)
+    monkeypatch.setattr(ControlPlaneClient, 'request', unavailable)
+    with pytest.raises(PermissionError, match='capability unavailable'):
         structural.request_ask(job, home, **kwargs)
     frozen = (job / structural.REQUEST).read_bytes()
     request = json.loads(frozen)
-    assert request['state'] == 'refused_before_create'
+    assert request['version'] == 1
     assert request['identity']['run_id'] == run
     assert request['identity']['task_id'] == card
     assert request['identity']['job_id'] == job.name
     assert len(request['request_key']) == 64
     assert token.encode() not in frozen
-    # Reload the real plugin module; the file is not treated as write authority.
     spec.loader.exec_module(structural)
-    with pytest.raises(PermissionError, match='exact hold/ask lookup'):
+    with pytest.raises(PermissionError, match='capability unavailable'):
         structural.request_ask(job, home, **kwargs)
+    assert [method for method, _ in attempts] == ['POST', 'GET']
     assert (job / structural.REQUEST).read_bytes() == frozen
     _unchanged(service, job, card, run)
     meta_path = job / 'meta.json'
@@ -60,6 +69,7 @@ def test_public_contract_refuses_before_create_and_cold_retry(live, monkeypatch)
     with pytest.raises(PermissionError, match='identity/payload changed'):
         structural.request_ask(job, home, **kwargs)
     assert (job / structural.REQUEST).read_bytes() == frozen
+    assert len(attempts) == 2
     _unchanged(service, job, card, run)
 
 
@@ -77,17 +87,25 @@ def test_handler_refusal_fences_job_without_hold_receipt_or_execution(live, monk
     import shlex
     import subprocess
     home, service, old_job, sid, card, run, token = live
+    from hermes_cli.control_plane import ControlPlaneClient
+    real = ControlPlaneClient.request
+    def unavailable(self, method, path, **options):
+        value = real(self, method, path, **options)
+        if method == 'GET' and path == '/v1/completion-capabilities':
+            value = {**value, 'structural_ask_requests_v1': False}
+        return value
+    monkeypatch.setattr(ControlPlaneClient, 'request', unavailable)
     marker = home / 'must-not-execute'
     before = set(ut.jobs_dir().iterdir())
     result = json.loads(ut.handle({'command': 'touch ' + shlex.quote(str(marker)),
         'reason': 'disposable nonexecution proof', 'cwd': str(home)}, session_id=sid))
     assert result['ok'] is False
-    assert 'idempotent structural ask creation' in result['error']
+    assert 'unsupported: structural_ask_requests_v1' in result['error']
     created = set(ut.jobs_dir().iterdir()) - before
     assert len(created) == 1
     job = created.pop()
     assert job != old_job
-    assert json.loads((job / structural.REQUEST).read_text())['state'] == 'refused_before_create'
+    assert not (job / structural.REQUEST).exists()
     assert ut.read_status(job)['status'] == 'failed'
     # fail_job claims the start/final gates to fence the refused job. That does
     # not mean a command ran; the original refusal-only runner remains intact.
@@ -105,7 +123,8 @@ def test_handler_refusal_fences_job_without_hold_receipt_or_execution(live, monk
 
 
 @pytest.mark.parametrize('capability', ['coherent_card_snapshot_v1',
-    'current_run_attachment_v1', 'current_run_transfer_v1', 'terminal_reconciliations_v1'])
+    'current_run_attachment_v1', 'current_run_transfer_v1', 'terminal_reconciliations_v1',
+    'structural_ask_requests_v1'])
 def test_downstream_capability_refused_before_structural_intent(live, monkeypatch, capability):
     from hermes_cli.control_plane import ControlPlaneClient
     home, service, job, card, run, token, kwargs = _request(live)
