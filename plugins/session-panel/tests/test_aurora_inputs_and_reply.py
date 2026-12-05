@@ -193,6 +193,10 @@ def test_aurora_primary_session_tasks_card_fail_closed_and_done_skips_run_stats(
     r._local = threading.local()
     r.home_context = None
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    # A prior real-client test may have populated the parent package attribute.
+    # Block both import caches so this actually exercises missing-core refusal.
+    parent = sys.modules['hermes_cli']
+    monkeypatch.delattr(parent, 'aurora_kanban', raising=False)
     monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', None)
 
     monkeypatch.setattr(r, '_aurora_cp_session_tasks', lambda ids, st: (_ for _ in ()).throw(RuntimeError('cp tasks down')))
