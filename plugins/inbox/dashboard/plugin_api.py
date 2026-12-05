@@ -480,7 +480,20 @@ async def act(session_id: str, payload: Dict[str, Any] = Body(...), profile: Opt
         await _changed()
     if not item:
         _not_open(inbox, session_id)
-    return _public(item)
+    pub = _public(item)
+    try:
+        repopt_mod = _repopt()
+        if getattr(repopt_mod, "is_proposal_approval_choice", lambda *_a: False)(action):
+            ask_ctx: Dict[str, Any] = {
+                "action": action,
+                "fields": pub.get("fields") if isinstance(pub.get("fields"), dict) else {},
+                "metadata": item.get("fields") if isinstance(item.get("fields"), dict) else {},
+            }
+            if getattr(repopt_mod, "has_proposal_spec_path", lambda _c: False)(ask_ctx):
+                repopt_mod.maybe_trigger_proposal_decompose(ask_ctx, hermes_home=inbox.home)
+    except Exception:
+        log.debug("inbox: proposal decompose trigger failed on item act %s", session_id, exc_info=True)
+    return pub
 
 
 def _not_open(inbox, session_id: str):
@@ -642,9 +655,48 @@ async def decide(payload: Dict[str, Any] = Body(...), profile: Optional[str] = N
             raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     try:
-        return await asyncio.to_thread(_submit)
+        dec_res = await asyncio.to_thread(_submit)
     finally:
         await _changed()
+
+    try:
+        repopt_mod = _repopt()
+        if getattr(repopt_mod, "is_proposal_approval_choice", lambda *_a: False)(choice_id, choice_action):
+            eff_card_id = (dec_res.get("card_id") if isinstance(dec_res, dict) else None) or card_id
+            eff_ask_id = (dec_res.get("ask_id") if isinstance(dec_res, dict) else None) or ask_id
+            ask_ctx: Dict[str, Any] = {
+                **payload,
+                "choice_id": choice_id,
+                "choice_action": choice_action,
+                "card_id": eff_card_id,
+                "ask_id": eff_ask_id,
+                "result": dec_res.get("result") if isinstance(dec_res, dict) else None,
+            }
+            home_copy = inbox.home
+            if getattr(repopt_mod, "has_proposal_spec_path", lambda _c: False)(ask_ctx):
+                repopt_mod.maybe_trigger_proposal_decompose(ask_ctx, hermes_home=home_copy)
+            elif eff_card_id and _aurora_allowed_in_items():
+                cid = str(eff_card_id).strip()
+
+                def _bg_lookup_and_decompose() -> None:
+                    try:
+                        repopt_mod.maybe_trigger_card_proposal_decompose(
+                            cid,
+                            ask_ctx,
+                            hermes_home=home_copy,
+                        )
+                    except Exception:
+                        log.debug("inbox: background proposal decompose failed for %s", cid, exc_info=True)
+
+                threading.Thread(
+                    target=_bg_lookup_and_decompose,
+                    name="inbox-proposal-lookup",
+                    daemon=True,
+                ).start()
+    except Exception:
+        log.debug("inbox: proposal decompose trigger failed on /decide", exc_info=True)
+
+    return dec_res
 
 
 @router.post("/card-action")
