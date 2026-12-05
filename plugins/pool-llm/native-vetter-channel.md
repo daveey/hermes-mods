@@ -56,6 +56,24 @@ The wire byte budgets count JSON payloads (each four-byte prefix is separate).
 Responses are buffered before their wire-output budget check; the address-space
 limit bounds owner allocation, not the provider's token generation.
 
+Maintenance-HTTP correction (design before correction): the inference SDK fence
+alone does not protect pool selection. Quota probes and OAuth refresh happen
+before inference, including cooling-row and auth-recovery selection. Required
+invariant: every credential-bearing maintenance request in this invocation uses
+only GET https://chatgpt.com/backend-api/wham/usage or POST
+https://auth.openai.com/oauth/token, without environment proxies or redirects.
+No generic core route or default is widened or changed.
+
+Suggested mechanism: in the dedicated single-threaded credential-owner only,
+replace the Codex maintenance-client factory for the dynamic extent of the whole
+load/select/rotate/inference operation, restoring it in finally. Retain the
+core response-body cap, bound timeout by remaining lifetime, disable trust_env
+and redirects, and install an exact method/URL request hook before any transport
+send. Reject routing-client options rather than allowing another transport.
+The same scope covers refresh retries and newly synchronized pool rows. Refuse
+threaded or nested use before installing the process-local adapter. This is not
+a gateway-wide HTTP monkeypatch and not a configurable upstream allowlist.
+
 Explicit client: `agent.class_routing.channel.ChannelBinding` and
 `VetterChannelClient(binding, fd=0).responses(body)`. Explicit helper:
 `native_vetter_channel.SubscriptionChannel(binding)` exposes `payload` only for
