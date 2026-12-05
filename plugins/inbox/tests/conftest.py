@@ -56,6 +56,17 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
+@pytest.fixture
+def no_inbox_watcher_leaks():
+    """Run after dependent fixtures tear down, so missing stop/join stays RED."""
+    import threading
+    before = set(threading.enumerate())
+    yield
+    leaked = [thread for thread in threading.enumerate()
+              if thread not in before and thread.name == "inbox-watch"]
+    assert not leaked, f"Inbox watcher threads survived fixture teardown: {leaked}"
+
+
 @pytest.fixture(autouse=True)
 def joined_inbox_watchers(monkeypatch):
     """Retire each test's real watchers before its store/env patches are undone.

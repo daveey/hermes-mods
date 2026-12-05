@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path, monkeypatch, no_inbox_watcher_leaks):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     fastapi = pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
@@ -28,7 +28,15 @@ def client(tmp_path, monkeypatch):
     sys.path.insert(0, str(Path(__file__).parent))
     from ask_fixtures import register_test_posters
     register_test_posters(tmp_path)
-    return TestClient(app), api, tmp_path
+    yield TestClient(app), api, tmp_path
+    # GET /items starts real background watchers. Join before monkeypatch restores
+    # HERMES_HOME: otherwise a later CP test can capture this test's watermark query.
+    for watcher in api.WATCHES.values():
+        watcher.stop.set()
+    for watcher in api.WATCHES.values():
+        if watcher.thread is not None:
+            watcher.thread.join(timeout=2)
+            assert not watcher.thread.is_alive()
 
 
 def test_root_lists_profile_items_and_accepts_them_by_profile(client):
