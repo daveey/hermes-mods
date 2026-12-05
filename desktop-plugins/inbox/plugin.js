@@ -1190,7 +1190,8 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
   const $loopsError = atom('')
@@ -1714,18 +1715,24 @@ export function createStore(ctx) {
     return { ...base, ...extra }
   }
 
-  const fetchLoops = async ({ silent = false } = {}) => {
+  let loopsFetchSeq = 0
+  const fetchLoops = async ({ silent = false, window = null } = {}) => {
+    const seq = ++loopsFetchSeq
+    const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
+    if (window) $loopsWindow.set(win)
     if (!silent) $loopsLoading.set(true)
     $loopsError.set('')
     const routed = routedGateway()
     const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
+    const loopsPath = win === '7d' ? '/loops' : `/loops?window=${encodeURIComponent(win)}`
     let chosen = null
     let chosenGw = routed
     let lastErr = null
     for (const gw of gws) {
       try {
         const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
-        const res = await ctx.rest('/loops', opts)
+        const res = await ctx.rest(loopsPath, opts)
+        if (seq !== loopsFetchSeq) return $loopsData.get()
         if (res && typeof res === 'object') {
           const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
           const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
@@ -1744,6 +1751,7 @@ export function createStore(ctx) {
         lastErr = e
       }
     }
+    if (seq !== loopsFetchSeq) return $loopsData.get()
     if (chosen) {
       const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
         ? chosen.role_policy_presets
@@ -1752,6 +1760,7 @@ export function createStore(ctx) {
       $loopsData.set({
         available: Boolean(chosen.available),
         cp_available: Boolean(chosen.cp_available),
+        window: str(chosen.window || win),
         loops: Array.isArray(chosen.loops) ? chosen.loops : [],
         workers: Array.isArray(chosen.workers) ? chosen.workers : [],
         role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
@@ -1767,6 +1776,12 @@ export function createStore(ctx) {
     }
     if (!silent) $loopsLoading.set(false)
     return $loopsData.get()
+  }
+
+  const setLoopsWindow = win => {
+    const next = ['1h', '1d', '7d', '30d'].includes(str(win)) ? str(win) : '7d'
+    $loopsWindow.set(next)
+    return fetchLoops({ window: next })
   }
 
   const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
@@ -3359,6 +3374,7 @@ export function createStore(ctx) {
     $lastSessionRoute,
     $drawerCollapsed,
     $loopsData,
+    $loopsWindow,
     $loopsGateway,
     $loopsLoading,
     $loopsError,
@@ -3395,6 +3411,7 @@ export function createStore(ctx) {
     selectFromDrawer,
     setOnLoopsRoute,
     fetchLoops,
+    setLoopsWindow,
     fetchLoopView,
     updateLoopGovernor,
     updateLaneRolePolicy,
@@ -6817,7 +6834,15 @@ function RoleMixSparkline({ series = [], metric = 'time', color = '#3b82f6', wid
   })
 }
 
-function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work Mix by Role (7d)' }) {
+function RoleMixPanel({
+  roleMix,
+  metric = 'time',
+  onMetricChange,
+  title = 'Work Mix by Role (7d)',
+  minimized = false,
+  onToggleMinimized = null,
+  windowLabel = '7d'
+}) {
   const rows = Array.isArray(roleMix?.by_role) ? roleMix.by_role : []
   if (!rows.length) return null
   const totalMetric = rows.reduce((s, r) => s + roleMetricVal(r, metric), 0)
@@ -6825,9 +6850,92 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
   const sorted = [...rows].sort((a, b) => roleMetricVal(b, metric) - roleMetricVal(a, metric))
   const activeRows = sorted.filter(r => (Number(r.runs) || 0) > 0 || roleMetricVal(r, metric) > 0)
   const displayRows = activeRows.length ? activeRows : sorted
+  const fullTooltip = displayRows
+    .map(r => `${str(r.role)} ${roleMetricPct(r, metric, totalMetric).toFixed(1)}% (${fmtRoleMinutes(r.active_minutes)}, ${fmtRoleTokens(r.tokens)} tok, $${(Number(r.cost_usd) || 0).toFixed(2)})`)
+    .join('\n')
+
+  if (minimized) {
+    const topInline = displayRows.slice(0, 4)
+    return jsxs('div', {
+      'data-slot': 'loops-role-mix-panel',
+      'data-minimized': 'true',
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '7px 12px',
+        borderRadius: 10,
+        border: `1px solid ${C.border}`,
+        background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+        fontSize: '0.74rem',
+        fontVariantNumeric: 'tabular-nums',
+        overflow: 'hidden'
+      },
+      children: [
+        jsxs('button', {
+          type: 'button',
+          'data-action': 'toggle-role-mix-minimize',
+          'aria-expanded': 'false',
+          onClick: () => onToggleMinimized?.(),
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            background: 'transparent',
+            border: 'none',
+            padding: 0,
+            color: 'var(--foreground)',
+            fontWeight: 700,
+            fontSize: '0.78rem',
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+            flexShrink: 0
+          },
+          children: [
+            jsx('span', { style: { color: C.muted, fontSize: '0.72rem' }, children: '▸' }),
+            jsx('span', { children: title })
+          ]
+        }),
+        jsxs('div', {
+          'data-slot': 'role-mix-stacked-bar',
+          title: fullTooltip,
+          style: { display: 'flex', flex: '0 1 160px', minWidth: 72, height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
+          children: displayRows.map(r => {
+            const pct = roleMetricPct(r, metric, totalMetric)
+            if (pct <= 0) return null
+            return jsx('div', {
+              title: `${str(r.role)}: ${pct.toFixed(1)}%`,
+              style: { width: `${pct}%`, minWidth: 2, height: '100%', background: roleColor(r.role) }
+            }, str(r.role))
+          })
+        }),
+        jsx('div', {
+          'data-slot': 'role-mix-inline-summary',
+          title: fullTooltip,
+          style: { display: 'inline-flex', alignItems: 'center', gap: 8, color: C.muted, fontSize: '0.7rem', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', flex: 1, minWidth: 0 },
+          children: topInline.map(r => {
+            const pct = roleMetricPct(r, metric, totalMetric)
+            const pctStr = pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`
+            return jsxs('span', {
+              style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+              children: [
+                jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(r.role) } }),
+                jsx('span', { children: `${str(r.role)} ${pctStr}` })
+              ]
+            }, str(r.role))
+          })
+        }),
+        jsx('span', {
+          style: { fontSize: '0.7rem', color: C.muted, whiteSpace: 'nowrap', flexShrink: 0 },
+          children: `${fmtRoleMinutes(totals.active_minutes)} · ${fmtRoleTokens(totals.tokens)} tok · $${(Number(totals.cost_usd) || 0).toFixed(2)} · ${Number(totals.runs) || 0} runs`
+        })
+      ]
+    })
+  }
 
   return jsxs('div', {
     'data-slot': 'loops-role-mix-panel',
+    'data-minimized': 'false',
     style: {
       display: 'flex',
       flexDirection: 'column',
@@ -6841,7 +6949,30 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
       jsxs('div', {
         style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
         children: [
-          jsx('strong', { style: { fontSize: '0.82rem' }, children: title }),
+          onToggleMinimized
+            ? jsxs('button', {
+                type: 'button',
+                'data-action': 'toggle-role-mix-minimize',
+                'aria-expanded': 'true',
+                onClick: () => onToggleMinimized?.(),
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  background: 'transparent',
+                  border: 'none',
+                  padding: 0,
+                  color: 'var(--foreground)',
+                  fontWeight: 700,
+                  fontSize: '0.82rem',
+                  cursor: 'pointer'
+                },
+                children: [
+                  jsx('span', { style: { color: C.muted, fontSize: '0.72rem' }, children: '▾' }),
+                  jsx('span', { children: title })
+                ]
+              })
+            : jsx('strong', { style: { fontSize: '0.82rem' }, children: title }),
           jsx('span', {
             style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
             children: `${fmtRoleMinutes(totals.active_minutes)} · ${fmtRoleTokens(totals.tokens)} tok · $${(Number(totals.cost_usd) || 0).toFixed(2)} · ${Number(totals.runs) || 0} runs`
@@ -6875,6 +7006,7 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
       // Stacked proportional bar
       jsxs('div', {
         'data-slot': 'role-mix-stacked-bar',
+        title: fullTooltip,
         style: { display: 'flex', height: 8, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
         children: displayRows.map(r => {
           const pct = roleMetricPct(r, metric, totalMetric)
@@ -6886,7 +7018,7 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
         })
       }),
 
-      // Per-role grid with consistent columns (Role | Share | Bar | 7d Trend | Time | Tokens | Cost | Runs)
+      // Per-role grid with consistent columns (Role | Share | Bar | Trend | Time | Tokens | Cost | Runs)
       (() => {
         const ROLE_GRID_COLS = 'minmax(110px, 1fr) 52px 96px 96px 64px 86px 76px 74px'
         return jsx('div', {
@@ -6914,7 +7046,7 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
                   jsx('span', { children: 'Role' }),
                   jsx('span', { style: { textAlign: 'right' }, children: 'Share' }),
                   jsx('span', { children: 'Bar' }),
-                  jsx('span', { children: '7d Trend' }),
+                  jsx('span', { children: `${windowLabel} Trend` }),
                   jsx('span', { style: { textAlign: 'right' }, children: 'Time' }),
                   jsx('span', { style: { textAlign: 'right' }, children: 'Tokens' }),
                   jsx('span', { style: { textAlign: 'right' }, children: 'Cost' }),
@@ -8249,6 +8381,7 @@ function LoopsDagView({ store, view, lane }) {
 
 export function LoopsPage({ store }) {
   const loopsData = useValue(store.$loopsData)
+  const loopsWindow = useValue(store.$loopsWindow || EMPTY_LOOPS_ATOM)
   const loopsLoading = useValue(store.$loopsLoading)
   const loopsError = useValue(store.$loopsError)
   const mode = useValue(store.$loopsMode)
@@ -8279,6 +8412,8 @@ export function LoopsPage({ store }) {
   const [setupMergeMode, setSetupMergeMode] = useState('pr')
   const [setupRepoFilter, setSetupRepoFilter] = useState('')
   const [roleMetric, setRoleMetric] = useState('time') // 'time' | 'tokens' | 'cost'
+  const [roleMixMinimized, setRoleMixMinimized] = useState(true)
+  const [expandedProjects, setExpandedProjects] = useState({})
 
   useEffect(() => {
     store.setOnLoopsRoute?.(true)
@@ -9655,19 +9790,132 @@ export function LoopsPage({ store }) {
     return `${Number(Number(v).toFixed(1))}d`
   }
 
+  const activeWin = typeof loopsWindow === 'string' && loopsWindow ? loopsWindow : str(loopsData?.window || '7d')
+  const toggleProjectExpand = lane => {
+    setExpandedProjects(prev => ({ ...prev, [lane]: !prev[lane] }))
+  }
+
+  // Merge configured `loops` + `projectRoleMixes` into ONE unified deduplicated list (no duplicate listing!)
+  const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
+  const projMixByLane = new Map(projectRoleMixes.map(p => [str(p.lane), p]))
+  const unifiedLanes = [...new Set([...projectRoleMixes.map(p => str(p.lane)), ...loops.map(l => str(l.lane))].filter(Boolean))]
+  const unifiedProjects = unifiedLanes.map(lane => {
+    const lp = loopByLane.get(lane) || null
+    const pm = projMixByLane.get(lane) || null
+    const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null)
+    const totals = rm?.totals || {}
+    const settled = Number(lp?.done ?? lp?.settled ?? 0) || 0
+    const total = Math.max(settled, Number(lp?.total ?? lp?.total_cards ?? 0) || 0)
+    const pct = Number.isFinite(Number(lp?.pct ?? lp?.settled_pct))
+      ? Math.round(Number(lp.pct ?? lp.settled_pct))
+      : (total > 0 ? Math.round((settled / total) * 100) : 0)
+    const running = Number(lp?.running ?? lp?.active_runs ?? 0) || 0
+    const maxR = Number(lp?.max_concurrent_runs ?? 4) || 4
+    const scheduled = Number(lp?.scheduled ?? 0) || 0
+    const blocked = Number(lp?.blocked ?? 0) || 0
+    const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? 0) || 0
+    const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
+    const isPaused = Boolean(lp?.paused) || (lp?.status || lp?.lane_status || pm?.status) === 'paused'
+    const throttleReason = str(lp?.max_concurrent_runs_reason || '')
+    const isThrottled = Boolean(lp) && !missingLane && !isPaused && (Boolean(lp.concurrency_capped) || lp.limiter?.kind === 'concurrency' || (lp.max_concurrent_runs != null && running > maxR))
+    const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : (lp?.next_gate ? { title: str(lp.next_gate) } : null)
+    const hasHumanHold = Boolean(nextGate?.hasHumanHold)
+    const isIdleBlocked = Boolean(lp) && !missingLane && !isPaused && running === 0 && blocked > 0
+    const isStuck = missingLane || isPaused || isThrottled || hasHumanHold || cbTripped > 0 || isIdleBlocked
+    const metricVal = roleMetric === 'tokens'
+      ? (Number(totals.tokens ?? 0) || 0)
+      : roleMetric === 'cost'
+        ? (Number(totals.cost_usd ?? 0) || 0)
+        : (Number(totals.active_minutes ?? 0) || 0)
+    return {
+      lane,
+      title: str(lp?.title || lp?.repo_name || pm?.title || lane),
+      hasLoop: Boolean(lp),
+      loop: lp,
+      projMix: pm,
+      roleMix: rm,
+      totals,
+      settled,
+      total,
+      pct,
+      running,
+      maxR,
+      scheduled,
+      blocked,
+      cbTripped,
+      missingLane,
+      isPaused,
+      throttleReason,
+      isThrottled,
+      nextGate,
+      hasHumanHold,
+      isIdleBlocked,
+      isStuck,
+      metricVal
+    }
+  })
+  unifiedProjects.sort((a, b) => {
+    if (b.metricVal !== a.metricVal) return b.metricVal - a.metricVal
+    if (a.hasLoop !== b.hasLoop) return a.hasLoop ? -1 : 1
+    return (Number(b.totals?.runs) || 0) - (Number(a.totals?.runs) || 0) || a.lane.localeCompare(b.lane)
+  })
+  const stuckProjectsCount = unifiedProjects.filter(p => p.isStuck).length
+  const UNIFIED_GRID_COLS = 'minmax(160px, 1.4fr) 108px 66px 96px 96px 60px 78px 68px 66px 32px'
+
   return jsxs('div', {
     'data-slot': 'loops-page',
     'data-mode': 'portfolio',
-    style: { display: 'flex', flexDirection: 'column', gap: 14, padding: '16px 22px 32px', height: '100%', overflow: 'auto' },
+    style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '16px 22px 32px', height: '100%', overflow: 'auto' },
     children: [
-      // Header bar — Add Repo is a secondary settings action, not front-and-center
+      // Header bar: Title + Timescale (1h | 1d | 7d | 30d) + Metric (Time | Tokens | Cost) + Add Repo + Refresh
       jsxs('div', {
         style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
         children: [
           jsx('h1', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 700 }, children: 'Repo & Campaign Loops' }),
           jsx('span', {
-            style: { fontSize: '0.75rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
-            children: unlinkedCount > 0 ? `${activeCount} active · ${unlinkedCount} unlinked` : `${loops.length} active`
+            style: { fontSize: '0.75rem', color: stuckProjectsCount > 0 ? '#f59e0b' : C.muted, fontVariantNumeric: 'tabular-nums', fontWeight: stuckProjectsCount > 0 ? 600 : 400 },
+            children: [
+              unlinkedCount > 0 ? `${activeCount} active · ${unlinkedCount} unlinked` : `${loops.length} active`,
+              stuckProjectsCount > 0 ? ` · ${stuckProjectsCount} need attention` : ''
+            ].join('')
+          }),
+          jsxs('div', {
+            'data-slot': 'loops-window-switcher',
+            role: 'group',
+            'aria-label': 'Time window',
+            style: { display: 'inline-flex', gap: 3, marginLeft: 4 },
+            children: ['1h', '1d', '7d', '30d'].map(w =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-loop-window': w,
+                'aria-pressed': activeWin === w ? 'true' : 'false',
+                style: { height: 22, padding: '0 7px', fontSize: '0.7rem', ...(activeWin === w ? ACCENT : {}) },
+                onClick: () => void store.setLoopsWindow?.(w),
+                children: w
+              }, w)
+            )
+          }),
+          jsxs('div', {
+            'data-slot': 'loops-metric-switcher',
+            role: 'group',
+            'aria-label': 'Work mix metric',
+            style: { display: 'inline-flex', gap: 3 },
+            children: [
+              { id: 'time', label: 'Time' },
+              { id: 'tokens', label: 'Tokens' },
+              { id: 'cost', label: 'Cost' }
+            ].map(opt =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-portfolio-metric': opt.id,
+                'aria-pressed': roleMetric === opt.id ? 'true' : 'false',
+                style: { height: 22, padding: '0 7px', fontSize: '0.7rem', ...(roleMetric === opt.id ? ACCENT : {}) },
+                onClick: () => setRoleMetric(opt.id),
+                children: opt.label
+              }, opt.id)
+            )
           }),
           jsxs('div', {
             style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 },
@@ -9684,7 +9932,7 @@ export function LoopsPage({ store }) {
                 type: 'button',
                 className: BTN,
                 'data-action': 'refresh-loops',
-                onClick: () => void store.fetchLoops?.(),
+                onClick: () => void store.fetchLoops?.({ window: activeWin }),
                 children: loopsLoading ? 'Refreshing…' : '↻ Refresh'
               })
             ]
@@ -9772,280 +10020,372 @@ export function LoopsPage({ store }) {
           })
         : null,
 
-      // Portfolio-Wide Work Mix by Project & by Role (Time / Tokens / Cost + sparklines)
-      projectRoleMixes.length > 0
-        ? jsx(ProjectWorkMixPanel, {
-            projects: projectRoleMixes,
-            metric: roleMetric,
-            onMetricChange: setRoleMetric,
-            onOpenProject: lane => store.openLoopDetail?.(lane, 'roles'),
-            onUpdateRolePolicy: (lane, payload) => store.updateLaneRolePolicy?.(lane, payload),
-            rolePolicyPresets,
-            windowDays: Number(projectRoleMixes[0]?.window_days ?? portfolioRoleMix?.window_days) || 7
-          })
-        : null,
-
+      // Minimizable Global Work Mix by Role (defaults to 1-line summary; click to expand full table)
       portfolioRoleMix
         ? jsx(RoleMixPanel, {
             roleMix: portfolioRoleMix,
             metric: roleMetric,
             onMetricChange: setRoleMetric,
-            title: `Work Mix by Role (${Number(portfolioRoleMix.window_days) || 7}d)`
+            title: `Work Mix (${activeWin})`,
+            windowLabel: activeWin,
+            minimized: roleMixMinimized,
+            onToggleMinimized: () => setRoleMixMinimized(v => !v)
           })
         : null,
 
-      // Rich Loop Cards Grid
+      // Unified Project Rows Table (every project/lane listed ONCE; click row to expand inline)
       jsxs('div', {
         'data-slot': 'loops-portfolio',
-        style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: 12 },
-        children: loops.length
-          ? loops.map(loop => {
-              const settled = Number(loop.done ?? loop.settled ?? 0) || 0
-              const total = Math.max(settled, Number(loop.total ?? loop.total_cards ?? 0) || 0)
-              const pct = Number.isFinite(Number(loop.pct ?? loop.settled_pct))
-                ? Math.round(Number(loop.pct ?? loop.settled_pct))
-                : (total > 0 ? Math.round((settled / total) * 100) : 0)
-              const running = Number(loop.running ?? loop.active_runs ?? 0) || 0
-              const maxR = Number(loop.max_concurrent_runs ?? 4) || 4
-              const scheduled = Number(loop.scheduled ?? 0) || 0
-              const blocked = Number(loop.blocked ?? 0) || 0
-              const cbTripped = Number(loop.cb_tripped ?? loop.cbTrippedCount ?? 0) || 0
-              const closedToday = Number(loop.closed_today ?? loop.closedToday ?? 0) || 0
-              const rollingRate = Number(loop.rolling_rate_per_day ?? loop.rollingRatePerDay ?? 0) || 0
-              const etaStr = fmtLoopEta(loop.rolling_eta_days ?? loop.rollingEtaDays)
-              const missingLane = (loop.status || loop.lane_status) === 'missing_lane'
-              const isPaused = Boolean(loop.paused) || (loop.status || loop.lane_status) === 'paused'
-              const throttleReason = str(loop.max_concurrent_runs_reason || '')
-              const isThrottled = !missingLane && !isPaused && (Boolean(loop.concurrency_capped) || loop.limiter?.kind === 'concurrency' || (loop.max_concurrent_runs != null && running > maxR))
-              const burnSeries = Array.isArray(loop.burn_series) ? loop.burn_series : []
-              const nextGate = loop.next_gate && typeof loop.next_gate === 'object' ? loop.next_gate : (loop.next_gate ? { title: str(loop.next_gate) } : null)
-              const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
-              const pendingSpecs = Number(loop.pending_specs ?? 0) || 0
-              const probesSum = loop.probes_summary && typeof loop.probes_summary === 'object' ? loop.probes_summary : null
-              const groupsTotal = Number(loop.groups_total ?? 0) || 0
-              const groupsDone = Number(loop.groups_done ?? 0) || 0
-              const passInfo = loop.pass && typeof loop.pass === 'object' ? loop.pass : null
-              const r4Health = str(loop.r4_health || '')
-              const r4Degraded = Number.isFinite(Number(loop.r4_fail_timeout_ratio)) && Number(loop.r4_fail_timeout_ratio) > 0.1
-              const r4Color = r4Degraded ? '#f59e0b' : '#22c55e'
-
-              return jsxs('button', {
-                type: 'button',
-                'data-slot': 'loop-portfolio-card',
-                'data-lane': loop.lane,
-                onClick: () => store.openLoopDetail?.(loop.lane, 'progress'),
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          borderRadius: 10,
+          border: `1px solid ${C.border}`,
+          background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+          overflowX: 'auto'
+        },
+        children: unifiedProjects.length
+          ? [
+              jsxs('div', {
+                'data-slot': 'loops-portfolio-header',
                 style: {
-                  textAlign: 'left',
-                  padding: 14,
-                  borderRadius: 10,
-                  border: `1px solid ${missingLane || isThrottled ? 'color-mix(in srgb, #f59e0b 55%, var(--border))' : C.border}`,
-                  background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
-                  color: 'inherit',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 10
+                  display: 'grid',
+                  gridTemplateColumns: UNIFIED_GRID_COLS,
+                  alignItems: 'center',
+                  columnGap: 10,
+                  padding: '8px 12px',
+                  borderBottom: `1px solid ${C.border}`,
+                  fontSize: '0.65rem',
+                  fontWeight: 650,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.03em',
+                  color: C.muted,
+                  minWidth: 860
                 },
                 children: [
-                  // Row 1: Identity, health pills, concurrency + ETA
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-                    children: [
-                      jsx('strong', { style: { fontSize: '0.95rem', fontWeight: 700 }, children: str(loop.title || loop.repo_name || loop.lane) }),
-                      missingLane
-                        ? jsx('span', { 'data-slot': 'missing-lane-badge', style: { padding: '1px 6px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.65rem', fontWeight: 650 }, children: 'missing_lane' })
-                        : null,
-                      isPaused
-                        ? jsx('span', { style: { padding: '1px 6px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.65rem', fontWeight: 650 }, children: 'paused' })
-                        : null,
-                      isThrottled
-                        ? jsx('span', { 'data-slot': 'loop-throttled-badge', style: { padding: '1px 6px', borderRadius: 999, border: '1px solid #ef4444', background: 'color-mix(in srgb, #ef4444 12%, transparent)', color: '#ef4444', fontSize: '0.65rem', fontWeight: 650 }, children: 'throttled' })
-                        : null,
-                      !missingLane && r4Health
-                        ? jsx('span', {
-                            style: { padding: '1px 6px', borderRadius: 999, border: `1px solid color-mix(in srgb, ${r4Color} 45%, transparent)`, background: `color-mix(in srgb, ${r4Color} 10%, transparent)`, color: r4Color, fontSize: '0.63rem', fontWeight: 650 },
-                            children: r4Health
-                          })
-                        : null,
-                      jsxs('div', {
-                        style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, fontVariantNumeric: 'tabular-nums' },
-                        children: [
-                          etaStr && !missingLane
-                            ? jsx('span', { 'data-slot': 'loop-eta-pill', style: { fontSize: '0.7rem', color: C.muted }, children: `ETA ${etaStr}` })
-                            : null,
-                          !missingLane
-                            ? jsx('span', {
-                                style: { fontSize: '0.76rem', fontWeight: 650, color: isThrottled ? '#f59e0b' : (running > 0 ? '#22c55e' : C.muted) },
-                                children: `${running}/${maxR}↻`
-                              })
-                            : null
-                        ]
-                      })
-                    ]
-                  }),
+                  jsx('span', { children: 'Project & Health' }),
+                  jsx('span', { children: 'Progress' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Live' }),
+                  jsx('span', { children: 'Mix' }),
+                  jsx('span', { children: `${activeWin} Trend` }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Time' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Tokens' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Cost' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Runs' }),
+                  jsx('span', { children: '' })
+                ]
+              }, 'hdr'),
+              ...unifiedProjects.map(item => {
+                const {
+                  lane, title, hasLoop, loop, projMix, roleMix, totals,
+                  settled, total, pct, running, maxR, scheduled, blocked,
+                  cbTripped, missingLane, isPaused, throttleReason, isThrottled,
+                  nextGate, hasHumanHold, isIdleBlocked
+                } = item
+                const isExpanded = Boolean(expandedProjects[lane])
+                const closedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
+                const rollingRate = Number(loop?.rolling_rate_per_day ?? loop?.rollingRatePerDay ?? 0) || 0
+                const etaStr = fmtLoopEta(loop?.rolling_eta_days ?? loop?.rollingEtaDays)
+                const burnSeries = Array.isArray(loop?.burn_series) ? loop.burn_series : []
+                const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
+                const pendingSpecs = Number(loop?.pending_specs ?? 0) || 0
+                const probesSum = loop?.probes_summary && typeof loop.probes_summary === 'object' ? loop.probes_summary : null
+                const groupsTotal = Number(loop?.groups_total ?? 0) || 0
+                const groupsDone = Number(loop?.groups_done ?? 0) || 0
+                const passInfo = loop?.pass && typeof loop.pass === 'object' ? loop.pass : null
+                const r4Health = str(loop?.r4_health || '')
+                const r4Degraded = Number.isFinite(Number(loop?.r4_fail_timeout_ratio)) && Number(loop.r4_fail_timeout_ratio) > 0.1
+                const r4Color = r4Degraded ? '#f59e0b' : '#22c55e'
 
-                  // Row 2: 3-segment progress bar + counts + velocity
-                  jsxs('div', {
-                    style: { display: 'flex', flexDirection: 'column', gap: 5 },
-                    children: [
-                      jsxs('div', {
-                        style: { display: 'flex', height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden' },
-                        children: [
-                          jsx('div', { style: { width: `${total ? (settled / total) * 100 : 0}%`, height: '100%', background: '#22c55e' } }),
-                          jsx('div', { style: { width: `${total ? (running / total) * 100 : 0}%`, height: '100%', background: '#3b82f6' } })
-                        ]
-                      }),
-                      jsxs('div', {
-                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' },
-                        children: [
-                          jsx('span', { style: { fontWeight: 600 }, children: `${settled}/${total} (${pct}%)` }),
-                          closedToday > 0 || rollingRate > 0
-                            ? jsx('span', {
-                                style: { color: C.muted, fontSize: '0.72rem' },
-                                children: [closedToday > 0 ? `+${closedToday} today` : '', rollingRate > 0 ? `${Math.round(rollingRate)}/d` : ''].filter(Boolean).join(' · ')
-                              })
-                            : null
-                        ]
-                      })
-                    ]
-                  }),
+                const pRoles = Array.isArray(roleMix?.by_role) ? roleMix.by_role : []
+                const pRoleMetricTot = pRoles.reduce((s, r) => s + roleMetricVal(r, roleMetric), 0)
+                const pRoleTimeTot = pRoles.reduce((s, r) => s + roleMetricVal(r, 'time'), 0)
+                const pRoleRunsTot = pRoles.reduce((s, r) => s + (Number(r?.runs) || 0), 0)
+                const roleShare = r => {
+                  if (pRoleMetricTot > 0) return roleMetricPct(r, roleMetric, pRoleMetricTot)
+                  if (pRoleTimeTot > 0) return roleMetricPct(r, 'time', pRoleTimeTot)
+                  if (pRoleRunsTot > 0) return ((Number(r?.runs) || 0) / pRoleRunsTot) * 100
+                  return 0
+                }
+                const sortedRoles = [...pRoles]
+                  .filter(r => (Number(r?.runs) || 0) > 0 || roleMetricVal(r, roleMetric) > 0)
+                  .sort((a, b) => roleMetricVal(b, roleMetric) - roleMetricVal(a, roleMetric) || (Number(b?.runs) || 0) - (Number(a?.runs) || 0))
+                const topRole = str(sortedRoles[0]?.role || 'builder')
+                const mixTooltip = sortedRoles.length
+                  ? `${title} (${activeWin}) — ` + sortedRoles.map(r => `${str(r.role)} ${roleShare(r).toFixed(1)}%`).join(' · ')
+                  : `${title} (${activeWin})`
+                const projSeries = Array.isArray(projMix?.series) && projMix.series.length >= 2
+                  ? projMix.series
+                  : (Array.isArray(sortedRoles[0]?.series) && sortedRoles[0].series.length >= 2 ? sortedRoles[0].series : [])
 
-                  // Row 3: Mini burnup/burndown sparkline
-                  burnSeries.length >= 2
-                    ? jsx('div', {
-                        style: { padding: '4px 6px', borderRadius: 7, background: 'color-mix(in srgb, var(--foreground) 3%, transparent)' },
-                        children: jsx(LoopsMiniSparkline, { series: burnSeries })
-                      })
-                    : null,
-
-                  // Row 4: Pipeline breakdown pills
-                  jsxs('div', {
-                    'data-slot': 'loop-pipeline-stats',
-                    style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.69rem', fontVariantNumeric: 'tabular-nums' },
-                    children: [
-                      jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: running > 0 ? '#3b82f6' : C.muted }, children: `${running} running` }),
-                      scheduled > 0
-                        ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${scheduled} sched` })
-                        : null,
-                      blocked > 0
-                        ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${blocked} blocked` })
-                        : null,
-                      cbTripped > 0
-                        ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: '1px solid color-mix(in srgb, #f59e0b 50%, transparent)', color: '#f59e0b', fontWeight: 650 }, children: `${cbTripped} CB tripped` })
-                        : null,
-                      pendingSpecs > 0
-                        ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.accent}`, color: C.accent, fontWeight: 600 }, children: `${pendingSpecs} pending spec${pendingSpecs === 1 ? '' : 's'}` })
-                        : null,
-                      probesSum && (probesSum.passing > 0 || probesSum.failing > 0)
-                        ? jsx('span', {
-                            style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${probesSum.failing > 0 ? '#ef4444' : C.border}`, color: probesSum.failing > 0 ? '#ef4444' : '#22c55e' },
-                            children: `probes ${probesSum.passing}/${probesSum.total}`
-                          })
-                        : null,
-                      groupsTotal > 0
-                        ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${groupsDone}/${groupsTotal} tracks` })
-                        : null
-                    ]
-                  }),
-
-                  // Row 4b: Compact per-loop Role Mix bar (respects Time / Tokens / Cost toggle)
-                  Array.isArray(loop.role_mix?.by_role) && loop.role_mix.by_role.length > 0
-                    ? (() => {
-                        const rRows = loop.role_mix.by_role
-                        const rTot = rRows.reduce((s, r) => s + roleMetricVal(r, roleMetric), 0)
-                        const rSorted = [...rRows].sort((a, b) => roleMetricVal(b, roleMetric) - roleMetricVal(a, roleMetric))
-                        const rActive = rSorted.filter(r => roleMetricPct(r, roleMetric, rTot) > 0)
-                        const rShown = (rActive.length ? rActive : rSorted).slice(0, 3)
-                        return jsxs('div', {
-                          'data-slot': 'loop-card-role-mix',
-                          style: { display: 'flex', flexDirection: 'column', gap: 4 },
+                return jsxs('div', {
+                  'data-slot': 'loop-portfolio-row',
+                  'data-lane': lane,
+                  'data-expanded': isExpanded ? 'true' : 'false',
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    borderBottom: `1px solid color-mix(in srgb, ${C.border} 50%, transparent)`,
+                    minWidth: 860
+                  },
+                  children: [
+                    // Collapsed / Summary Row (clickable to expand inline)
+                    jsxs('div', {
+                      role: 'button',
+                      tabIndex: 0,
+                      'data-action': 'toggle-project-row',
+                      onClick: () => toggleProjectExpand(lane),
+                      onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleProjectExpand(lane) } },
+                      style: {
+                        display: 'grid',
+                        gridTemplateColumns: UNIFIED_GRID_COLS,
+                        alignItems: 'center',
+                        columnGap: 10,
+                        padding: '8px 12px',
+                        cursor: 'pointer',
+                        fontSize: '0.75rem',
+                        fontVariantNumeric: 'tabular-nums',
+                        background: isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent'
+                      },
+                      children: [
+                        // Col 1: Chevron + Project Name + Immediate Stuck/Health Badge
+                        jsxs('div', {
+                          style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 },
                           children: [
-                            jsxs('div', {
-                              style: { display: 'flex', height: 4, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
-                              children: rSorted.map(r => {
-                                const p = roleMetricPct(r, roleMetric, rTot)
-                                if (p <= 0) return null
-                                return jsx('div', {
-                                  title: `${str(r.role)}: ${p.toFixed(1)}%`,
-                                  style: { width: `${p}%`, minWidth: 2, height: '100%', background: roleColor(r.role) }
-                                }, str(r.role))
-                              })
-                            }),
-                            jsxs('div', {
-                              style: { display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: '0.67rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
-                              children: rShown.map(r => {
-                                const p = roleMetricPct(r, roleMetric, rTot)
-                                return jsxs('span', {
-                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                            jsx('span', { style: { color: C.muted, fontSize: '0.7rem', width: 10, flexShrink: 0 }, children: isExpanded ? '▾' : '▸' }),
+                            jsx('strong', { style: { fontSize: '0.8rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
+                            missingLane
+                              ? jsx('span', { 'data-slot': 'missing-lane-badge', style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: 'missing_lane' })
+                              : isPaused
+                                ? jsx('span', { 'data-slot': 'loop-stuck-badge', style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: 'paused' })
+                                : isThrottled
+                                  ? jsx('span', { 'data-slot': 'loop-throttled-badge', title: throttleReason, style: { padding: '0 5px', borderRadius: 999, border: '1px solid #ef4444', background: 'color-mix(in srgb, #ef4444 12%, transparent)', color: '#ef4444', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: 'throttled' })
+                                  : hasHumanHold
+                                    ? jsx('span', { 'data-slot': 'loop-stuck-badge', style: { padding: '0 5px', borderRadius: 999, border: '1px solid #ef4444', background: 'color-mix(in srgb, #ef4444 12%, transparent)', color: '#ef4444', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: 'HOLD' })
+                                    : cbTripped > 0
+                                      ? jsx('span', { 'data-slot': 'loop-stuck-badge', style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', background: 'color-mix(in srgb, #f59e0b 12%, transparent)', color: '#f59e0b', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: `${cbTripped} CB` })
+                                      : isIdleBlocked
+                                        ? jsx('span', { 'data-slot': 'loop-stuck-badge', style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: `idle · ${blocked} blk` })
+                                        : !hasLoop
+                                          ? jsx('span', { 'data-slot': 'project-lane-badge', style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6rem', color: C.muted, flexShrink: 0 }, children: 'lane' })
+                                          : r4Health
+                                            ? jsx('span', { style: { padding: '0 5px', borderRadius: 999, border: `1px solid color-mix(in srgb, ${r4Color} 45%, transparent)`, color: r4Color, fontSize: '0.6rem', fontWeight: 650, flexShrink: 0 }, children: r4Health })
+                                            : null
+                          ]
+                        }),
+
+                        // Col 2: Progress (settled/total + slim bar)
+                        hasLoop
+                          ? jsxs('div', {
+                              style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                              title: `${settled}/${total} (${pct}%)${etaStr ? ` · ETA ${etaStr}` : ''}`,
+                              children: [
+                                jsx('span', { style: { fontSize: '0.72rem', fontWeight: 600, whiteSpace: 'nowrap' }, children: `${settled}/${total} (${pct}%)` }),
+                                jsxs('div', {
+                                  style: { display: 'flex', height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden' },
                                   children: [
-                                    jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(r.role) } }),
-                                    jsx('span', { children: `${str(r.role)} ${Math.round(p)}%` })
+                                    jsx('div', { style: { width: `${total ? (settled / total) * 100 : 0}%`, height: '100%', background: '#22c55e' } }),
+                                    jsx('div', { style: { width: `${total ? (running / total) * 100 : 0}%`, height: '100%', background: '#3b82f6' } })
                                   ]
-                                }, str(r.role))
+                                })
+                              ]
+                            })
+                          : jsx('span', { style: { color: C.muted, fontSize: '0.7rem' }, children: '—' }),
+
+                        // Col 3: Live concurrency
+                        hasLoop && !missingLane
+                          ? jsx('span', {
+                              title: etaStr ? `ETA ${etaStr}${closedToday > 0 ? ` · +${closedToday} today` : ''}` : undefined,
+                              style: { textAlign: 'right', fontSize: '0.74rem', fontWeight: 650, color: isThrottled ? '#f59e0b' : (running > 0 ? '#22c55e' : C.muted), whiteSpace: 'nowrap' },
+                              children: `${running}/${maxR}↻`
+                            })
+                          : jsx('span', { style: { textAlign: 'right', color: C.muted, fontSize: '0.7rem' }, children: '—' }),
+
+                        // Col 4: Work Mix stacked bar (mouseover shows full role breakdown — no dot-pill clutter)
+                        sortedRoles.length > 0
+                          ? jsxs('div', {
+                              'data-slot': 'project-role-stacked-bar',
+                              title: mixTooltip,
+                              style: { display: 'flex', width: '100%', height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
+                              children: sortedRoles.map(r => {
+                                const rName = str(r.role)
+                                const rPct = roleShare(r)
+                                if (rPct <= 0) return null
+                                return jsx('div', {
+                                  'data-role': rName,
+                                  title: `${rName}: ${rPct.toFixed(1)}%`,
+                                  style: { width: `${rPct}%`, minWidth: 2, height: '100%', background: roleColor(rName) }
+                                }, rName)
                               })
+                            })
+                          : jsx('span', { style: { color: C.muted, fontSize: '0.68rem' }, children: '—' }),
+
+                        // Col 5: Trend line sparkline (mouseover shows role mix + totals)
+                        projSeries.length >= 2
+                          ? jsx('div', {
+                              title: mixTooltip,
+                              style: { display: 'flex', alignItems: 'center' },
+                              children: jsx(RoleMixSparkline, { series: projSeries, metric: roleMetric, color: roleColor(topRole), width: 92, height: 22 })
+                            })
+                          : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center' }, children: '—' }),
+
+                        // Col 6-9: Right-aligned tabular Time / Tokens / Cost / Runs
+                        jsx('span', { 'data-slot': 'project-total-time', style: { textAlign: 'right', fontSize: '0.72rem', color: roleMetric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: roleMetric === 'time' ? 650 : 400, whiteSpace: 'nowrap' }, children: fmtRoleMinutes(totals.active_minutes) }),
+                        jsx('span', { 'data-slot': 'project-total-tokens', style: { textAlign: 'right', fontSize: '0.72rem', color: roleMetric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: roleMetric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(totals.tokens)} tok` }),
+                        jsx('span', { 'data-slot': 'project-total-cost', style: { textAlign: 'right', fontSize: '0.72rem', color: roleMetric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: roleMetric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${Number(totals.cost_usd || 0).toFixed(2)}` }),
+                        jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(totals.runs) || 0} runs` }),
+
+                        // Col 10: Direct Flight Deck jump button
+                        hasLoop
+                          ? jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'open-loop-detail',
+                              'data-lane': lane,
+                              title: `Open ${title} Flight Deck`,
+                              onClick: e => { e.stopPropagation(); store.openLoopDetail?.(lane, 'progress') },
+                              style: { height: 22, padding: '0 6px', fontSize: '0.72rem', justifySelf: 'end' },
+                              children: '→'
+                            })
+                          : jsx('span', { children: '' })
+                      ]
+                    }),
+
+                    // Inline Expanded Details Drawer (burnup, pipeline, blockers, role breakdown, policy bar, nav links)
+                    isExpanded
+                      ? jsxs('div', {
+                          'data-slot': 'project-row-expanded',
+                          'data-lane': lane,
+                          style: {
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 10,
+                            padding: '10px 16px 14px 28px',
+                            borderTop: `1px dashed color-mix(in srgb, ${C.border} 65%, transparent)`,
+                            background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+                          },
+                          children: [
+                            // Throttle reason & Next Fan-Out Gate callouts
+                            isThrottled && throttleReason
+                              ? jsx('div', {
+                                  'data-slot': 'loop-throttle-reason',
+                                  title: throttleReason,
+                                  style: { padding: '5px 8px', borderRadius: 7, border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)', background: 'color-mix(in srgb, #f59e0b 8%, transparent)', color: '#f59e0b', fontSize: '0.72rem' },
+                                  children: `⚠ ${throttleReason}`
+                                })
+                              : null,
+                            nextGate
+                              ? jsxs('div', {
+                                  'data-slot': 'loop-card-next-gate',
+                                  style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.73rem', color: '#f59e0b' },
+                                  children: [
+                                    nextGateUnblocks > 0
+                                      ? jsx('span', { style: { padding: '1px 5px', borderRadius: 5, border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)', fontWeight: 700, fontSize: '0.65rem' }, children: `Unblocks ${nextGateUnblocks}` })
+                                      : null,
+                                    jsx('span', { style: { flex: 1 }, children: `Next Gate: ${str(nextGate.title || nextGate.nodeKey || nextGate)}` }),
+                                    hasHumanHold
+                                      ? jsx('span', { style: { padding: '0 5px', borderRadius: 999, border: '1px solid #ef4444', color: '#ef4444', fontSize: '0.6rem' }, children: 'HOLD' })
+                                      : null
+                                  ]
+                                })
+                              : null,
+
+                            // Pipeline stats + Velocity + Burnup mini-chart
+                            hasLoop
+                              ? jsxs('div', {
+                                  style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 },
+                                  children: [
+                                    jsxs('div', {
+                                      'data-slot': 'loop-pipeline-stats',
+                                      style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' },
+                                      children: [
+                                        jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: running > 0 ? '#3b82f6' : C.muted }, children: `${running} running` }),
+                                        scheduled > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${scheduled} sched` }) : null,
+                                        blocked > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${blocked} blocked` }) : null,
+                                        cbTripped > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: '1px solid color-mix(in srgb, #f59e0b 50%, transparent)', color: '#f59e0b', fontWeight: 650 }, children: `${cbTripped} CB tripped` }) : null,
+                                        pendingSpecs > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.accent}`, color: C.accent, fontWeight: 600 }, children: `${pendingSpecs} pending spec${pendingSpecs === 1 ? '' : 's'}` }) : null,
+                                        probesSum && (probesSum.passing > 0 || probesSum.failing > 0)
+                                          ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${probesSum.failing > 0 ? '#ef4444' : C.border}`, color: probesSum.failing > 0 ? '#ef4444' : '#22c55e' }, children: `probes ${probesSum.passing}/${probesSum.total}` })
+                                          : null,
+                                        groupsTotal > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${groupsDone}/${groupsTotal} tracks` }) : null,
+                                        closedToday > 0 || rollingRate > 0
+                                          ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: [closedToday > 0 ? `+${closedToday} today` : '', rollingRate > 0 ? `${Math.round(rollingRate)}/d` : '', etaStr ? `ETA ${etaStr}` : ''].filter(Boolean).join(' · ') })
+                                          : null
+                                      ]
+                                    }),
+                                    burnSeries.length >= 2
+                                      ? jsx('div', { style: { width: 180, marginLeft: 'auto' }, children: jsx(LoopsMiniSparkline, { series: burnSeries }) })
+                                      : null
+                                  ]
+                                })
+                              : null,
+
+                            // Detailed role breakdown for this project
+                            sortedRoles.length > 0
+                              ? jsxs('div', {
+                                  'data-slot': 'project-expanded-roles',
+                                  style: { display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                                  children: sortedRoles.map(r => {
+                                    const rName = str(r.role)
+                                    const rPct = roleShare(r)
+                                    return jsxs('span', {
+                                      style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                                      children: [
+                                        jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(rName) } }),
+                                        jsx('span', { style: { color: 'var(--foreground)', fontWeight: 600 }, children: rName }),
+                                        jsx('span', { children: `${rPct.toFixed(1)}% (${fmtRoleMinutes(r.active_minutes)}, ${fmtRoleTokens(r.tokens)} tok, $${(Number(r.cost_usd) || 0).toFixed(2)})` })
+                                      ]
+                                    }, rName)
+                                  })
+                                })
+                              : null,
+
+                            // Role ROI Strip + Policy Control Bar
+                            projMix?.role_roi ? jsx(RoleRoiStrip, { roleRoi: projMix.role_roi, compact: true }) : null,
+                            projMix
+                              ? jsx(RolePolicyControlBar, {
+                                  lane,
+                                  policy: projMix.role_policy ?? null,
+                                  effectivePolicy: projMix.effective_role_policy ?? null,
+                                  setBy: projMix.role_policy_set_by ?? null,
+                                  setAt: projMix.role_policy_set_at ?? null,
+                                  expiresAt: projMix.role_policy_expires_at ?? null,
+                                  rolePolicyPresets,
+                                  onSave: (l, payload) => store.updateLaneRolePolicy?.(l, payload),
+                                  compact: true
+                                })
+                              : null,
+
+                            // Navigation & Metadata Footer
+                            jsxs('div', {
+                              style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 4, borderTop: `1px solid color-mix(in srgb, ${C.border} 45%, transparent)` },
+                              children: [
+                                hasLoop
+                                  ? jsx('span', {
+                                      style: { fontSize: '0.68rem', color: C.muted },
+                                      children: [loop.merge_mode ? str(loop.merge_mode) : '', passInfo?.schedule ? `pass ${str(passInfo.schedule)}${passInfo.last_status ? ` (${str(passInfo.last_status)})` : ''}` : ''].filter(Boolean).join(' · ')
+                                    })
+                                  : null,
+                                hasLoop
+                                  ? jsxs('div', {
+                                      style: { marginLeft: 'auto', display: 'inline-flex', gap: 6 },
+                                      children: [
+                                        jsx('button', { type: 'button', className: BTN, 'data-action': 'open-expanded-dag', onClick: () => store.openLoopDetail?.(lane, 'dag'), children: 'DAG →' }),
+                                        jsx('button', { type: 'button', className: BTN, 'data-action': 'open-expanded-roles', onClick: () => store.openLoopDetail?.(lane, 'roles'), children: 'Roles & ROI →' }),
+                                        jsx('button', { type: 'button', className: BTN, style: ACCENT, 'data-action': 'open-expanded-detail', onClick: () => store.openLoopDetail?.(lane, 'progress'), children: 'Flight Deck →' })
+                                      ]
+                                    })
+                                  : null
+                              ]
                             })
                           ]
                         })
-                      })()
-                    : null,
-
-                  // Row 5: Throttle reason callout only when structurally throttled
-                  isThrottled && throttleReason
-                    ? jsx('div', {
-                        'data-slot': 'loop-throttle-reason',
-                        title: throttleReason,
-                        style: {
-                          padding: '5px 8px',
-                          borderRadius: 7,
-                          border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)',
-                          background: 'color-mix(in srgb, #f59e0b 8%, transparent)',
-                          color: '#f59e0b',
-                          fontSize: '0.7rem',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap'
-                        },
-                        children: `⚠ ${throttleReason}`
-                      })
-                    : null,
-
-                  // Row 6: Next Fan-Out Gate
-                  nextGate
-                    ? jsxs('div', {
-                        'data-slot': 'loop-card-next-gate',
-                        style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.72rem', color: '#f59e0b', minWidth: 0 },
-                        children: [
-                          nextGateUnblocks > 0
-                            ? jsx('span', { style: { padding: '1px 5px', borderRadius: 5, border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)', fontWeight: 700, fontSize: '0.65rem', flexShrink: 0 }, children: `Unblocks ${nextGateUnblocks}` })
-                            : null,
-                          jsx('span', {
-                            style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 },
-                            children: `Next Gate: ${str(nextGate.title || nextGate.nodeKey || nextGate)}`
-                          }),
-                          nextGate.hasHumanHold
-                            ? jsx('span', { style: { padding: '0 5px', borderRadius: 999, border: '1px solid #ef4444', color: '#ef4444', fontSize: '0.6rem', flexShrink: 0 }, children: 'HOLD' })
-                            : null
-                        ]
-                      })
-                    : null,
-
-                  // Footer: merge mode + pass cadence
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.68rem', color: C.muted, paddingTop: 2, borderTop: `1px solid color-mix(in srgb, ${C.border} 55%, transparent)` },
-                    children: [
-                      jsx('span', {
-                        children: [
-                          loop.merge_mode ? str(loop.merge_mode) : '',
-                          passInfo?.schedule ? `pass ${str(passInfo.schedule)}${passInfo.last_status ? ` (${str(passInfo.last_status)})` : ''}` : ''
-                        ].filter(Boolean).join(' · ') || str(loop.repo || loop.lane)
-                      }),
-                      jsx('span', { style: { color: C.accent, fontWeight: 600 }, children: 'Flight Deck →' })
-                    ]
-                  })
-                ]
-              }, loop.lane)
-            })
-          : [jsx('div', { style: { fontSize: '0.8125rem', color: C.muted }, children: 'No configured repo loops found yet. Click "+ Add Repo" to set one up.' }, 'empty')]
+                      : null
+                  ]
+                }, lane)
+              })
+            ]
+          : [jsx('div', { style: { fontSize: '0.8125rem', color: C.muted, padding: 14 }, children: 'No configured repo loops found yet. Click "+ Add Repo" to set one up.' }, 'empty')]
       }),
 
       // Cross-Loop Top Transitive Root Blockers

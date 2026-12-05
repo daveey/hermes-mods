@@ -292,7 +292,7 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   const ctx = {
     rest: async (path, opts = {}) => {
       restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
-      if (path === '/loops') return SAMPLE_LOOPS
+      if (path === '/loops' || path.startsWith('/loops?')) return SAMPLE_LOOPS
       if (path.startsWith('/loops/view')) return SAMPLE_VIEW
       if (path === '/loops/bootstrap/preview') {
         return { repo_name: 'metta-eval', suggested_lane: 'metta-eval', stack: 'python', files: ['OPTIMIZE.md', '.repopt/repo-loop.yaml'] }
@@ -304,7 +304,7 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
 
   const store = m.createStore(ctx)
   try {
-    // 1. Portfolio mode (rich telemetry + Add Repo tucked into settings/setup, NOT front-center)
+    // 1. Portfolio mode (unified deduplicated expandable rows, minimizable 1-line Role Mix, 1h/1d/7d/30d switcher, stuck badges)
     await store.fetchLoops()
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')
@@ -315,73 +315,54 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /worker-a2 12\/16/)
     assert.equal(byAction(portTree, 'open-add-repo').length, 1)
 
-    const cards = slot(portTree, 'loop-portfolio-card')
-    assert.equal(cards.length, 3)
-    assert.match(text(cards[0]), /41\/100 \(41%\)/)
-    assert.match(text(cards[0]), /12\/16↻/)
-    assert.match(text(cards[0]), /ETA 2\.6d/)
-    assert.match(text(cards[0]), /2 CB tripped/)
-    assert.match(text(cards[0]), /Throttle red_main_cap=1/)
-    assert.match(text(cards[0]), /Next Gate: GPU Scheduler V2/)
-    assert.equal(slot(cards[0], 'loop-mini-sparkline').length, 1)
+    // Timescale switcher (1h | 1d | 7d | 30d)
+    const winBtns = all(slot(portTree, 'loops-window-switcher')[0], n => n.props && n.props['data-loop-window'])
+    assert.deepEqual(winBtns.map(b => b.props['data-loop-window']), ['1h', '1d', '7d', '30d'])
+
+    // Minimizable Global Work Mix by Role starts collapsed on a single line (no per-role graph rows)
+    const roleMixPanel = slot(portTree, 'loops-role-mix-panel')
+    assert.equal(roleMixPanel.length, 1)
+    assert.equal(roleMixPanel[0].props['data-minimized'], 'true')
+    assert.equal(byAction(roleMixPanel[0], 'toggle-role-mix-minimize').length, 1)
+    assert.equal(slot(roleMixPanel[0], 'role-mix-inline-summary').length, 1)
+    assert.equal(slot(roleMixPanel[0], 'role-mix-row').length, 0)
+    assert.match(text(roleMixPanel[0]), /Work Mix \(7d\).*builder 90%.*vetter 10%.*10h · 25\.0M tok · \$42\.50 · 120 runs/)
+
+    // Unified Project Rows: every project/lane listed ONCE (no duplicate card grid below)
+    assert.equal(slot(portTree, 'loop-portfolio-card').length, 0)
+    assert.equal(slot(portTree, 'loops-portfolio-header').length, 1)
+    const rows = slot(portTree, 'loop-portfolio-row')
+    assert.equal(rows.length, 4) // babybear, hermes (lane), healthy-prose, unreg-repo
+    const rowByLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+    assert.match(text(rowByLane.babybear), /41\/100 \(41%\)/)
+    assert.match(text(rowByLane.babybear), /12\/16↻/)
+    assert.equal(slot(rowByLane.babybear, 'loop-throttled-badge').length, 1)
+    assert.equal(slot(rowByLane.babybear, 'project-role-stacked-bar').length, 1)
+    assert.match(slot(rowByLane.babybear, 'project-role-stacked-bar')[0].props.title, /builder 90\.0% · vetter 10\.0%/)
     // Regression guard: healthy lane whose reason prose mentions "not a throttle trigger" must not trigger throttle UI
-    assert.equal(slot(cards[1], 'loop-throttled-badge').length, 0)
-    assert.equal(slot(cards[1], 'loop-throttle-reason').length, 0)
-    assert.equal(slot(cards[2], 'missing-lane-badge').length, 1)
+    assert.equal(slot(rowByLane['healthy-prose'], 'loop-throttled-badge').length, 0)
+    assert.equal(slot(rowByLane['unreg-repo'], 'missing-lane-badge').length, 1)
+    // Aurora-only lane (`hermes`) appears once in the same unified table with accelerate/retro colors
+    assert.equal(slot(rowByLane.hermes, 'project-lane-badge').length, 1)
+    const hermesSegs = all(slot(rowByLane.hermes, 'project-role-stacked-bar')[0], n => n.props && n.props['data-role'])
+    assert.equal(hermesSegs[0].props.style.background, '#f97316')
+    assert.equal(hermesSegs[1].props.style.background, '#10b981')
+    const hermesSparkPoly = all(slot(rowByLane.hermes, 'role-mix-sparkline')[0], n => n.type === 'polyline')[0]
+    assert.equal(hermesSparkPoly.props.stroke, '#f97316')
+    // Direct Flight Deck jump button opens Loop Detail
+    const openDetailBtn = byAction(rowByLane.babybear, 'open-loop-detail')[0]
+    openDetailBtn.props.onClick({ stopPropagation() {} })
+    assert.equal(store.$loopsMode.get(), 'detail')
+    assert.equal(store.$selectedLoopLane.get(), 'babybear')
+    store.$loopsMode.set('portfolio')
+
+    // setLoopsWindow('1h') fetches /loops?window=1h
+    await store.setLoopsWindow('1h')
+    assert.ok(restCalls.some(c => c.path === '/loops?window=1h'))
+    store.$loopsWindow.set('7d')
 
     // Unconfigured repos must NOT clutter the main portfolio view
     assert.equal(slot(portTree, 'unconfigured-repo-row').length, 0)
-
-    // Work Mix by Project panel + Work Mix by Role panel + sparklines + per-loop role bar render on portfolio
-    const projMixPanel = slot(portTree, 'loops-project-work-mix-panel')
-    assert.equal(projMixPanel.length, 1)
-    assert.equal(slot(projMixPanel[0], 'project-work-mix-header').length, 1)
-    assert.match(text(projMixPanel[0]), /Work Mix by Project \(7d\).*13h · 55\.0M tok · \$54\.50 · 165 runs/)
-    const projRows = slot(projMixPanel[0], 'project-work-mix-row')
-    assert.equal(projRows.length, 2)
-    assert.equal(projRows[0].props.style.display, 'grid')
-    assert.equal(
-      projRows[0].props.style.gridTemplateColumns,
-      slot(projMixPanel[0], 'project-work-mix-header')[0].props.style.gridTemplateColumns
-    )
-    assert.equal(projRows[0].props['data-lane'], 'babybear')
-    assert.equal(projRows[1].props['data-lane'], 'hermes')
-    assert.match(text(projRows[0]), /babybear.*75\.0%.*builder 90% · vetter 10%.*10h.*25\.0M tok.*\$42\.50.*120 runs/)
-    assert.match(text(projRows[1]), /hermes.*lane.*25\.0%.*accelerate 75% · retro 25%.*3\.3h.*30\.0M tok.*\$12\.00.*45 runs/)
-    assert.equal(slot(projRows[0], 'project-role-stacked-bar').length, 1)
-    assert.equal(slot(projRows[1], 'project-lane-badge').length, 1)
-    assert.equal(slot(projMixPanel[0], 'role-mix-sparkline').length, 2)
-    // Verify accelerate (#f97316) & retro (#10b981) stacked bar colors + sparkline color
-    const hermesSegs = all(slot(projRows[1], 'project-role-stacked-bar')[0], n => n.props && n.props['data-role'])
-    assert.equal(hermesSegs[0].props.style.background, '#f97316')
-    assert.equal(hermesSegs[1].props.style.background, '#10b981')
-    const hermesSparkPoly = all(slot(projRows[1], 'role-mix-sparkline')[0], n => n.type === 'polyline')[0]
-    assert.equal(hermesSparkPoly.props.stroke, '#f97316')
-    // Clicking configured loop project jumps straight to Loop Detail `roles` tab
-    const openProjBtns = byAction(projMixPanel[0], 'open-project-mix')
-    assert.equal(openProjBtns.length, 1)
-    assert.equal(openProjBtns[0].props['data-lane'], 'babybear')
-    openProjBtns[0].props.onClick()
-    assert.equal(store.$loopsMode.get(), 'detail')
-    assert.equal(store.$selectedLoopLane.get(), 'babybear')
-    assert.equal(store.$selectedLoopTab.get(), 'roles')
-    store.$loopsMode.set('portfolio')
-
-    const roleMixPanel = slot(portTree, 'loops-role-mix-panel')
-    assert.equal(roleMixPanel.length, 1)
-    assert.equal(slot(roleMixPanel[0], 'role-mix-header').length, 1)
-    const roleMixRows = slot(roleMixPanel[0], 'role-mix-row')
-    assert.equal(roleMixRows.length, 2)
-    assert.equal(roleMixRows[0].props.style.display, 'grid')
-    assert.equal(
-      roleMixRows[0].props.style.gridTemplateColumns,
-      slot(roleMixPanel[0], 'role-mix-header')[0].props.style.gridTemplateColumns
-    )
-    assert.equal(slot(roleMixPanel[0], 'role-mix-sparkline').length, 2)
-    assert.match(text(roleMixPanel[0]), /builder.*90\.0%.*9\.0h.*20\.0M tok.*\$38\.00/)
-    assert.match(text(roleMixPanel[0]), /vetter.*10\.0%.*1\.0h.*5\.0M tok.*\$4\.50/)
-    assert.equal(slot(cards[0], 'loop-card-role-mix').length, 1)
-    assert.match(text(slot(cards[0], 'loop-card-role-mix')[0]), /builder 90%.*vetter 10%/)
 
     // Cross-loop top root blockers table renders and jumps to DAG
     const portBlockers = slot(portTree, 'portfolio-blocker-row')
