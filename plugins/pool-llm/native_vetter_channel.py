@@ -12,14 +12,73 @@ import signal
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from agent.class_routing.channel import ChannelBinding, encode, receive, send
 from agent.class_routing.wire import fence_sdk_client, verify_vetter_channel_request
 
 
+_maintenance_scope_active = False
+
+
+@contextmanager
+def _maintenance_http_policy(remaining):
+    """Fence Codex maintenance before load/select, not just SDK inference.
+
+    This process-local adapter is confined to the dedicated single-thread owner.
+    Never install it in a gateway worker or mutate the generic core defaults.
+    """
+    global _maintenance_scope_active
+    if (threading.current_thread() is not threading.main_thread()
+            or threading.active_count() != 1 or _maintenance_scope_active):
+        raise ValueError('Maintenance policy requires an exclusive single-threaded owner')
+    from hermes_cli import auth_codex
+    import httpx
+
+    original = auth_codex._codex_http_client
+    allowed = frozenset({
+        ('GET', 'https://chatgpt.com/backend-api/wham/usage'),
+        ('POST', 'https://auth.openai.com/oauth/token'),
+    })
+
+    def check(request):
+        if remaining() <= 0:
+            raise TimeoutError('Subscription channel deadline')
+        if (request.method, str(request.url)) not in allowed:
+            raise ValueError('Noncanonical subscription maintenance request')
+
+    def client_factory(**kwargs):
+        # Current core callers supply only these; unknown new routing options
+        # must fail closed rather than creating an unchecked client/transport.
+        if set(kwargs) - {'timeout', 'headers'}:
+            raise ValueError('Unsupported maintenance client options')
+        timeout = remaining()
+        if timeout <= 0:
+            raise TimeoutError('Subscription channel deadline')
+        kwargs['timeout'] = httpx.Timeout(min(timeout, 20.0))
+        client = original(trust_env=False, follow_redirects=False, **kwargs)
+        # Keep the core's 1 MiB response cap. httpx request hooks execute before
+        # transport selection/send, including credential-bearing refresh POSTs.
+        client.event_hooks['request'].insert(0, check)
+        return client
+
+    _maintenance_scope_active = True
+    auth_codex._codex_http_client = client_factory
+    try:
+        yield
+    finally:
+        auth_codex._codex_http_client = original
+        _maintenance_scope_active = False
+
+
 def subscription_response(body, remaining):
     """Use the existing shared Codex pool and rotation; never the paid router."""
+    with _maintenance_http_policy(remaining):
+        return _subscription_response(body, remaining)
+
+
+def _subscription_response(body, remaining):
     from agent.credential_pool import load_pool
     import pool_llm
 
