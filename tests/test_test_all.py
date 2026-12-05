@@ -45,6 +45,71 @@ def run(root: Path, *args: str):
                           capture_output=True, text=True, env=env, timeout=120)
 
 
+class TestRunnersHarness(unittest.TestCase):
+    def test_auth_download_cache_and_corruption_refusal(self):
+        import hashlib
+        import io
+        ns = runpy.run_path(str(RUNNER))
+        provision = ns['provision_runners_auth']
+        # Transport-only bytes; never executed as auth. Whole runners tests
+        # separately execute the real pinned implementation.
+        data = b'auth download transport sentinel\n'
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(provision.__globals__,
+                RUNNERS_SOURCE_SHA256=hashlib.sha256(data).hexdigest()):
+            cache = Path(tmp)
+            with patch('urllib.request.urlopen', return_value=io.BytesIO(data)) as fetch:
+                path = provision(cache)
+                self.assertIn(ns['RUNNERS_SOURCE_REVISION'], fetch.call_args.args[0])
+                self.assertEqual(path.read_bytes(), data)
+            with patch('urllib.request.urlopen', side_effect=AssertionError('cache miss')):
+                self.assertEqual(provision(cache), path)
+                path.write_bytes(b'corrupted')
+                with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
+                    provision(cache)
+            path.unlink()
+            with patch('urllib.request.urlopen', return_value=io.BytesIO(b'wrong download')):
+                with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
+                    provision(cache)
+            self.assertFalse(path.exists())
+
+    def test_real_cli_runners_override_excludes_poisoned_editable_core_and_keeps_lane(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            venv = root / 'poisoned-venv'
+            subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True)
+            py = str(venv / 'bin/python')
+            site = Path(subprocess.check_output([py, '-c',
+                'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True).strip())
+            poison = root / 'foreign-core'
+            poison.mkdir()
+            (poison / 'hermes_constants.py').write_text('POISONED_CORE = True\n')
+            (site / '__editable__.foreign_core.pth').write_text(str(poison) + '\n')
+            subprocess.run([py, '-c', 'import hermes_constants; assert hermes_constants.POISONED_CORE'], check=True)
+            tests = root / 'plugins/runners/tests'
+            tests.mkdir(parents=True)
+            (tests / 'test_harness_probe.py').write_text(textwrap.dedent(f'''
+                import hashlib, importlib.util, os, pathlib, sys, subprocess
+                def test_lane_and_core_origin():
+                    assert sys.version_info[:2] == {sys.version_info[:2]!r}
+                    assert importlib.util.find_spec('hermes_constants') is None
+                    assert not any('__editable__.foreign_core' in str(f) for f in sys.meta_path)
+                    assert 'HERMES_CORE_SOURCE' not in os.environ
+                    assert 'RUNNERS_CORE_ROOT' not in os.environ
+                    source = pathlib.Path(os.environ['RUNNERS_CORE_WEB_SERVER'])
+                    assert hashlib.sha256(source.read_bytes()).hexdigest() == {runpy.run_path(str(RUNNER))['RUNNERS_SOURCE_SHA256']!r}
+                    assert not (source.parent / '__init__.py').exists()
+                    subprocess.run([sys.executable, '-c', "import importlib.util; assert importlib.util.find_spec('hermes_constants') is None"], check=True)
+            '''))
+            env = dict(os.environ, HERMES_MODS_PYTHON=py, HERMES_CORE_SOURCE=str(poison),
+                       RUNNERS_CORE_ROOT=str(poison), RUNNERS_CORE_WEB_SERVER=str(poison / 'absent.py'))
+            result = subprocess.run([sys.executable, str(RUNNER), '--root', str(root), '--no-core',
+                '--exact', '-k', 'plugins/runners', '-j', '1', '--json', str(root / 'result.json')], env=env,
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            results = json.loads((root / 'result.json').read_text())
+            self.assertEqual(results['suites'][0]['passed'], 1)
+
+
 class TestDependencyConstraints(unittest.TestCase):
     def test_all_dependency_entry_points_share_the_contract(self):
         ns = runpy.run_path(str(RUNNER))
@@ -53,9 +118,11 @@ class TestDependencyConstraints(unittest.TestCase):
         override = ns['SUITE_OVERRIDES']['plugins/runners']
         cmd = override['cmd']
         self.assertEqual(cmd[cmd.index('--with-requirements') + 1], str(contract))
-        self.assertEqual(cmd[cmd.index('--python') + 1], '3.14')
+        self.assertEqual(cmd[cmd.index('--python') + 1], '{py}')
         self.assertTrue(override['no_core_path'])
         workflow = (RUNNER.parents[1] / '.github/workflows/runners.yml').read_text()
+        self.assertIn(ns['RUNNERS_SOURCE_REVISION'], workflow)
+        self.assertIn(ns['RUNNERS_SOURCE_SHA256'], workflow)
         self.assertIn('pip install -c scripts/test-constraints.txt', workflow)
         self.assertEqual(workflow.count("- 'scripts/test-constraints.txt'"), 2)
 

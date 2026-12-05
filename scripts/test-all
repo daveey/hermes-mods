@@ -121,7 +121,7 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # CI runs it standalone (.github/workflows/runners.yml): core's own `plugins` package would
     # shadow plugins/ on the path, and it needs jsonschema + yaml, which core's venv lacks.
     "plugins/runners": {
-        "cmd": ["uv", "run", "--no-project", "--python", "3.14",
+        "cmd": ["uv", "run", "--no-project", "--python", "{py}",
                 "--with-requirements", str(TEST_CONSTRAINTS), "--with", "pytest",
                 "--with", "jsonschema[format-nongpl]", "--with", "pyyaml", "--with", "fastapi",
                 "--with", "httpx", "--with", "msgspec>=0.19,<1", "python", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
@@ -645,6 +645,40 @@ def merge_file_chunks(raw_results: list[dict], output_dir: Path | None = None) -
     return passthrough
 
 
+RUNNERS_SOURCE_REVISION = "ef75bc708867e3884cb40a91363be6dc6fddc034"
+RUNNERS_SOURCE_SHA256 = "c3f4c505836712f809debdd3ccc6f03e65c38505135e9e1001e8828157da84ef"
+
+
+def provision_runners_auth(cache: Path) -> Path:
+    """File-only real upstream auth, matching runners.yml; never a core import path.
+
+    Verify cached bytes too. Network/hash failures refuse the suite, not skip it.
+    Atomic publication keeps parallel harness runs from observing partial files.
+    """
+    import urllib.request
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"{RUNNERS_SOURCE_REVISION}-web_server.py"
+    if path.is_file():
+        data = path.read_bytes()
+    else:
+        url = ("https://raw.githubusercontent.com/NousResearch/hermes-agent/"
+               f"{RUNNERS_SOURCE_REVISION}/hermes_cli/web_server.py")
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+    if hashlib.sha256(data).hexdigest() != RUNNERS_SOURCE_SHA256:
+        raise ValueError(f"pinned runners auth SHA256 mismatch: {path}")
+    if not path.is_file():
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+            pending = Path(out.name)
+            try:
+                out.write(data)
+                out.close()
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+    return path
+
+
 def run_suite(s: dict, py: str, core: Path | None, timeout: int, root: Path = ROOT, site: Path | None = None, uv: str | None = None, isolated_home: str | None = None, isolated_temp: str | None = None, output_dir: Path | None = None) -> dict:
     res = {"name": s["name"], "status": "", "rc": None, "secs": 0.0, "tail": "", "reason": s.get("skip", ""),
            "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
@@ -700,6 +734,19 @@ def run_suite(s: dict, py: str, core: Path | None, timeout: int, root: Path = RO
             suite_tmp = Path(env["TMPDIR"]) / suite_key
             suite_tmp.mkdir(parents=True, exist_ok=True)
             env["TMPDIR"] = str(suite_tmp)
+    if s["name"] == "plugins/runners":
+        # Canonical provisioning is explicit, never inherited installed-core
+        # discovery. A core-backed lane uses exactly the selected checkout;
+        # --no-core receives only one hash-pinned source file, not its directory.
+        env.pop("RUNNERS_CORE_ROOT", None)
+        if core and not isolated_home:
+            env["RUNNERS_CORE_WEB_SERVER"] = str(core / "hermes_cli/web_server.py")
+        else:
+            try:
+                env["RUNNERS_CORE_WEB_SERVER"] = str(provision_runners_auth(site.parent / "runners-auth"))
+            except (OSError, ValueError) as exc:
+                res.update(status="FAIL", reason=f"runners auth provisioning failed: {exc}")
+                return res
     cwd = root / s["cwd"] if s.get("cwd") else root
     cmd = [x.replace("{py}", shlex.quote(py) if s["cmd"][0] == "sh" else py).replace("{core}", str(core or "")).replace("{site}", str(site)) for x in s["cmd"]] if s.get("cmd") else \
         [py, "-m", "pytest", "-q", "-rs", "-rfEs", "-p", "no:cacheprovider", "--rootdir", str(s["dir"]), *s["args"], *s["targets"]]

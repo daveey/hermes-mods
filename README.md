@@ -30,6 +30,11 @@ ln -s $M/desktop-plugins/topic-shift ~/.hermes/desktop-plugins/topic-shift   # i
 hermes config set skills.external_dirs '["~/code/hermes-mods/skills"]'
 ```
 
+## Testing runners
+
+See [Runners harness qualification](docs/runners-harness.md) for canonical Python
+lanes, pinned file-only auth provisioning, core-backed selection and retained logs.
+
 ## Grafana links in Desktop telemetry popovers
 
 The throughput, runners, hub-status, account-usage and llm-split

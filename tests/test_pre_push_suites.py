@@ -34,7 +34,7 @@ class GateFixture(unittest.TestCase):
         self.git('init', '--bare', str(self.remote), cwd=self.root)
         self.git('init', '-b', 'main', str(self.repo), cwd=self.root)
         for file in ('.githooks/pre-push', 'scripts/pre-push-suites',
-                     'scripts/ci-plugin-suites', 'scripts/test-all'):
+                     'scripts/ci-plugin-suites', 'scripts/test-all', 'scripts/test-constraints.txt'):
             dest = self.repo / file
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / file, dest)
