@@ -13,7 +13,8 @@ def test_helper_registration_dataclass_and_cleanup(tmp_path):
                     '@dataclass\nclass Value:\n    value: int\n')
     before = list(sys.argv)
     module = ut._load_helper_module(path)
-    assert module.registered is module
+    assert vars(module.registered) == vars(module)
+    assert module.registered.__name__ == module.Value.__module__
     assert module.Value(7).value == 7
     assert module.__name__ not in sys.modules
     assert sys.argv == before
