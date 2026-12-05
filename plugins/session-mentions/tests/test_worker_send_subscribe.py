@@ -63,7 +63,11 @@ def test_retired_auto_subscription_keeps_worker_refusal(worker, target):
 
 
 @pytest.mark.parametrize("first", ["origin", "shepherd", None])
-def test_retired_auto_subscription_never_changes_existing_rows(worker, isolated_board, first):
+def test_retired_auto_subscription_never_changes_existing_rows(worker, isolated_board, first, monkeypatch):
+    # This conservation control deliberately owns a disposable SQLite board.
+    # A host's aurora-cp.env must not select remote authority for its setup.
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
     kb = pytest.importorskip("hermes_cli.kanban_db")
     kbc = pytest.importorskip("hermes_cli.kanban_db_connect")
     kbn = pytest.importorskip("hermes_cli.kanban_db_notify")
@@ -81,9 +85,12 @@ def test_retired_auto_subscription_never_changes_existing_rows(worker, isolated_
         assert conn.execute("PRAGMA data_version").fetchone()[0] == revision
 
 
-def test_retired_auto_subscription_never_opens_board(worker, monkeypatch):
+@pytest.mark.parametrize("aurora_primary", ["0", "1"])
+def test_retired_auto_subscription_never_opens_board(worker, monkeypatch, aurora_primary):
     import builtins
     import sqlite3
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", aurora_primary)
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", aurora_primary)
     def forbidden(*a, **kw):
         pytest.fail("refused send opened subscription storage")
     monkeypatch.setattr(sqlite3, "connect", forbidden)
