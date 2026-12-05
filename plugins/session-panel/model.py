@@ -578,6 +578,10 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
             if projected['kind'] == 'TIMER' and projected['status'].get('word') == 'left' and due - now > DEFERRED_ANCESTOR_S:
                 # An intentional future clock at the root defers the whole chain; it is not a stall.
                 result['effectively_deferred'] = True
+        elif leaf is not dependency and clean(leaf.get('title')):
+            # The root's own wait is not published here; still name the root card.
+            result['then'] = {'kind': 'CARD', 'label': clean(leaf.get('title')),
+                              'status': {'word': text(leaf.get('status')) or 'unknown'}}
         result['last_known'] |= projected['last_known']
     elif wi.get('kind') == 'clock':
         result.update(kind='TIMER', target={'label': wi.get('prerequisite') or 'scheduled check'})
@@ -789,7 +793,10 @@ def wait_parents(dep, bundle, *, primary=True):
     for pid in parents:
         rec = owned_card({'id': pid, **obj(linked.get(pid))}, bundle)
         detail = obj(rec.get('detail'))
-        task = {**obj(linked.get(pid)), **obj(detail.get('task'))}
+        # A parent only listed in this bundle (no link_tasks, no hydration) still
+        # carries its title, status, wait and upstream edge: keep walking it.
+        listed = listed_task({'id': pid, **obj(linked.get(pid))}, bundle)
+        task = {**listed, **obj(linked.get(pid)), **obj(detail.get('task'))}
         if detail.get('source') and not task.get('source'):
             task['source'] = detail['source']
         if not task.get('title') or task.get('status') in TERMINAL:

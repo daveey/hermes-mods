@@ -156,6 +156,33 @@ def test_hydrated_parent_from_foreign_owner_does_not_borrow_listed_edge():
     assert r['kind'] == 'CARD' and 'then' not in r
 
 
+def test_hydrated_links_path_reaches_listed_parents():
+    # Served shape: a hydrated middle card publishes `links.parents` but no
+    # `link_tasks`; its parent exists only as a listed row in the same bundle.
+    root = listed('t_run01', 'running', 'Producer run', current_run_id='r1')
+    mid = dependent('t_mid01', root, 'note')
+    mid['wait'] = {'wait_state': 'waiting', 'waiting_since': NOW - DAY}  # no published note
+    leaf = dependent('t_leaf01', mid, 'note')
+    b = bundle(leaf, mid, root)
+    b['cards'] = {'t_mid01': {'detail': {'source': 'aurora', 'links': {'parents': ['t_run01']}, 'task': {
+        'id': 't_mid01', 'title': mid['title'], 'status': 'blocked'}}}}
+    r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
+    assert r['kind'] == 'CARD' and r['target']['card']['id'] == 't_mid01'
+    assert r.get('then', {}).get('kind') == 'RUNNING', r
+
+
+def test_unprojectable_root_is_still_named_as_a_card():
+    # The root's own wait is outside this bundle (another lane); name it anyway.
+    mid = dependent('t_mid01', listed('t_far01', 'blocked', 'Factory C verifier'), 'note')
+    leaf = dependent('t_leaf01', mid, 'note')
+    b = bundle(leaf, mid)
+    b['cards'] = {'t_far01': {'detail': {'source': 'aurora', 'task': {
+        'id': 't_far01', 'title': 'Factory C verifier', 'status': 'blocked'}}}}
+    r = row(reduce(b, wire=True), 't_leaf01')[1]['blocker']
+    assert r['kind'] == 'CARD'
+    assert r.get('then') == {'kind': 'CARD', 'label': 'Factory C verifier', 'status': {'word': 'blocked'}}, r
+
+
 def test_revision_deterministic_and_sensitive():
     root = clock_root(11)
     a = reduce(bundle(dependent('t_dep01', root, 'x'), root), wire=True)
