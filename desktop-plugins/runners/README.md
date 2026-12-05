@@ -95,6 +95,35 @@ validation, unsupported hosts, CLI argv/read-back and failure mapping;
 `desktop-plugins/runners/tests/scaler.test.mjs` exercises the real panel slider-to-POST path,
 release debounce, keyboard/zero bounds, owner routing, errors and unmount cancellation.
 
+## Card slots per worker
+
+Beside the worker-count controls, **Slots per worker** sets the default card concurrency
+for managed workers (integer 1–32). Drag to preview; release the pointer/key or blur to
+save after 200 ms. Explicit per-worker overrides are preserved when the default changes.
+
+Click a managed worker's **BUSY** total (for example `4/16`) to open its number editor.
+Choose 1–32 and **Save**, or **Reset to default** to remove the override. Overridden rows
+show a subtle dot; hover the total for e.g. `16 default · 12 for this worker`. Only slots
+returned by the scaler are editable; unrelated gateways have no editor. The BUSY total
+and pips remain fleet-observed capacity, not a guess that a desired change applied.
+
+The authenticated `/api/plugins/runners/v1/scaler/caps` GET runs `status --json` and returns
+`{contract_version:1, ok:true, default:16, overrides:{}, slots:[{slot,cap,override}]}`.
+POST accepts exactly `{"all":12}`, `{"slot":"worker-a2","cap":12}` or
+`{"slot":"worker-a2","clear":true}`, invoking `hermes-workers cap --all N --json`,
+`cap --slot S N --json` or `cap --slot S --clear --json`. Slot names are `worker-aN`;
+the CLI checks configured membership. Booleans/floats/extra fields and values outside
+1–32 are rejected. Auth, Origin checks, connection discovery and HTTP error mapping
+match the limits endpoint. Successful POSTs retain the CLI's versioned readback including
+per-slot `applied` and `error`. A partial failure is HTTP 400 with slot error text: desired
+state may already be committed. The panel always GETs the pinned owner afterward, shows
+the error without automatically retrying, and disables writes until readback succeeds.
+Changes do not restart a worker or cancel its running cards.
+
+Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth,
+validation, CLI argv and partial/error mapping; `tests/caps.test.mjs` exercises the real
+panel slider/row-editor-to-POST paths, readback, managed membership and unmount cleanup.
+
 ## Token throttle and crossed-out slots
 
 With the throughput plugin on the gateway, the panel shows its token throttle above the gateway table: the same

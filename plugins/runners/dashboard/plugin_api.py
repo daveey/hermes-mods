@@ -670,7 +670,7 @@ def _shared_gateway_section():
     return _cached(_gateway_cache, lambda: _section(_gateway_section))
 
 
-def _workers_command(args):
+def _workers_command(args, *, caps=False):
     """The scaler CLI owns host detection, locking, validation and all writes."""
     import json
     import os
@@ -699,6 +699,14 @@ def _workers_command(args):
         raise HTTPException(503, 'invalid_scaler_response') from None
     if not isinstance(body, dict):
         raise HTTPException(503, 'invalid_scaler_response')
+    if caps and result.returncode == 2 and body.get('ok') is False:
+        if body.get('contract_version') == 1:
+            _caps_response(body, mutation=True, ok=False)
+            errors = [row['error'] for row in body['slots'] if row.get('error')]
+            if errors:
+                raise HTTPException(400, '; '.join(errors))
+        if isinstance(body.get('error'), str):
+            raise HTTPException(400, body['error'])
     if result.returncode == 2 and body.get('ok') is False and isinstance(body.get('error'), str):
         raise HTTPException(400, body['error'])
     if result.returncode != 0:
@@ -716,6 +724,60 @@ def _limits_response(body):
             or type(asg_max) is not int or not 0 <= asg_max <= 5):
         raise HTTPException(503, 'invalid_scaler_response')
     return dict(contract_version=1, ok=True, **values, asg_max=asg_max)
+
+
+def _cap(value):
+    return type(value) is int and 1 <= value <= 32
+
+
+def _cap_slot(value):
+    import re
+    return isinstance(value, str) and re.fullmatch(r'worker-a[1-9][0-9]*', value) is not None
+
+
+def _caps_response(body, *, mutation=False, ok=True):
+    default = body.get('default') if mutation else body.get('cap_default')
+    rows = body.get('slots')
+    if (not _cap(default) or not isinstance(rows, list)
+            or (mutation and (body.get('contract_version') != 1 or body.get('ok') is not ok))):
+        raise HTTPException(503, 'invalid_scaler_response')
+    seen, slots, overrides = set(), [], {}
+    for row in rows:
+        if (not isinstance(row, dict) or not _cap_slot(row.get('slot'))
+                or row['slot'] in seen or not _cap(row.get('cap'))
+                or type(row.get('override')) is not bool
+                or (mutation and (type(row.get('applied')) is not bool
+                    or (row.get('error') is not None and not isinstance(row['error'], str))))):
+            raise HTTPException(503, 'invalid_scaler_response')
+        seen.add(row['slot'])
+        slots.append({key: row[key] for key in ('slot', 'cap', 'override')})
+        if row['override']:
+            overrides[row['slot']] = row['cap']
+    if mutation:
+        if not isinstance(body.get('overrides'), dict) or not all(
+                _cap_slot(key) and _cap(value) for key, value in body['overrides'].items()):
+            raise HTTPException(503, 'invalid_scaler_response')
+        return body
+    return dict(contract_version=1, ok=True, default=default, overrides=overrides, slots=slots)
+
+
+@router.get('/scaler/caps')
+def scaler_caps():
+    return _caps_response(_workers_command(['status'], caps=True))
+
+
+@router.post('/scaler/caps')
+def set_scaler_caps(payload: dict):
+    keys = set(payload)
+    if keys == {'all'} and _cap(payload['all']):
+        args = ['--all', str(payload['all'])]
+    elif keys == {'slot', 'cap'} and _cap_slot(payload['slot']) and _cap(payload['cap']):
+        args = ['--slot', payload['slot'], str(payload['cap'])]
+    elif keys == {'slot', 'clear'} and _cap_slot(payload['slot']) and payload['clear'] is True:
+        args = ['--slot', payload['slot'], '--clear']
+    else:
+        raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
+    return _caps_response(_workers_command(['cap', *args], caps=True), mutation=True)
 
 
 @router.get('/scaler/limits')
