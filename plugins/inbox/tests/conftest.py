@@ -9,6 +9,7 @@ HERMES_DISABLE_LAZY_INSTALLS=1 makes prepare_launch return None, so the import i
 """
 import importlib.util
 import os
+import threading
 
 os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
 
@@ -56,7 +57,38 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(autouse=True)
-def isolated_stores(tmp_path, monkeypatch):
+def joined_inbox_watchers(monkeypatch):
+    """Retire each test's real watchers before its store/env patches are undone.
+
+    API modules are loaded under several names, sometimes outside sys.modules.
+    Track their actual thread starts instead of relying on one module's WATCH.
+    A leaked watcher can otherwise enter a later test's process-global CP mock.
+    """
+    started = []
+    start = threading.Thread.start
+
+    def tracked_start(thread, *args, **kwargs):
+        target = getattr(thread, '_target', None)
+        watcher = getattr(target, '__self__', None)
+        stop = getattr(watcher, 'stop', None)
+        result = start(thread, *args, **kwargs)
+        if thread.name == 'inbox-watch' and isinstance(stop, threading.Event):
+            started.append((thread, stop))
+        return result
+
+    monkeypatch.setattr(threading.Thread, 'start', tracked_start)
+    try:
+        yield
+    finally:
+        for thread, stop in started:
+            stop.set()
+        for thread, _ in started:
+            thread.join(timeout=5)
+            assert not thread.is_alive(), 'test-owned Inbox watcher did not stop'
+
+
+@pytest.fixture(autouse=True)
+def isolated_stores(tmp_path, monkeypatch, joined_inbox_watchers):
     """Every test, including parser/error paths, gets private stores before executing."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))

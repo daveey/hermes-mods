@@ -93,6 +93,9 @@ def test_remote_profiles_discovered_without_sqlite(live, monkeypatch):
 
 
 def test_watch_uses_one_cp_watermark_for_all_profiles(live, monkeypatch):
+    import threading
+    assert not [t for t in threading.enumerate() if t.name == 'inbox-watch'], \
+        'a prior test leaked a live Inbox watcher into this test\'s shared bridge mock'
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     spec = importlib.util.spec_from_file_location('_pg_inbox_dashboard', HERE / 'dashboard/plugin_api.py')
     api = importlib.util.module_from_spec(spec)
