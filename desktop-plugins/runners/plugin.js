@@ -1068,46 +1068,28 @@ const validCap = n => Number.isInteger(n) && n >= 1 && n <= 32
 function validCaps(body) {
   if (body?.contract_version !== 1 || body.ok !== true || !validCap(body.default) ||
       !Array.isArray(body.slots) || !body.slots.every(row => /^worker-a[1-9][0-9]*$/.test(row.slot) &&
-        validCap(row.cap) && typeof row.override === 'boolean') ||
+        validCap(row.cap) && typeof row.override === 'boolean' &&
+        ['delivered', 'pending', 'failed', 'not_live'].includes(row.delivery) &&
+        (row.adopted === null || typeof row.adopted === 'boolean') &&
+        (row.error === null || typeof row.error === 'string')) ||
       new Set(body.slots.map(row => row.slot)).size !== body.slots.length)
     throw Error('Invalid scaler response')
   return body
 }
 const CAPS_TIMEOUT_MS = 20000
-function validApplyStart(body) {
-  if (body?.contract_version !== 1 || body.ok !== true || !body.apply || typeof body.apply.state !== 'string')
-    throw Error('Invalid scaler response')
-  return body
-}
-// POST only starts the change: the gateway applies it to each live worker in the background (minutes),
-// and GET reports that run as `apply` {state: running|done|failed, error, slots}.
+// Both methods return confirmed saved desire. Delivery/adoption are independent per-slot observations.
 export function createCapsClient(ctx, hostRef = host) {
-  const client = createScalerClient(ctx, hostRef, '/v1/scaler/caps', validCaps)
-  const at = route => `/v1/scaler/caps?profile=${encodeURIComponent(route.targetProfile)}`
-  return { ...client,
-    async write(source, payload) {
-      return { route: source.route, started: validApplyStart(await ctx.rest(at(source.route),
-        { connectionId: source.route.connectionId, timeoutMs: CAPS_TIMEOUT_MS, method: 'POST', body: payload })) }
-    },
-    async refresh(source) {
-      return { route: source.route, limits: validCaps(await ctx.rest(at(source.route),
-        { connectionId: source.route.connectionId, timeoutMs: CAPS_TIMEOUT_MS })) }
-    } }
+  return createScalerClient({ ...ctx, rest: (path, options) => ctx.rest(path,
+    { ...options, timeoutMs: CAPS_TIMEOUT_MS }) }, hostRef, '/v1/scaler/caps', validCaps)
 }
-export const CAPS_APPLY_POLL_MS = 3000
-const capsApplying = source => source?.limits?.apply?.state === 'running'
 
-// One owner and one mutation queue for the default and every row. GET after even a failed POST:
-// partial CLI failures commit desired state. Never automatically repeat a mutation.
+// One normal fleet-cadence poll. Starts allocate order; only accepted completions supersede reads.
+// Draft/write revisions and client-generation/unmount are hard fences; never retry a POST.
 function useCaps(client) {
   const [source, setSource] = useState(null), [draft, setDraft] = useState(null)
-  const [error, setError] = useState(null), [saving, setSaving] = useState(false)
-  const current = useRef(null), pending = useRef(null), busy = useRef(false)
-  const timer = useRef(null), generation = useRef(0), revision = useRef(0)
-  // Starts allocate order, but only accepted completions supersede older reads. Invalidating
-  // on every newer start starves healthy replies slower than the 3s polling cadence.
-  // Discovery (including displayed errors), fast successes and readback share this domain;
-  // ignored fast transport errors are not observations. Writes/unmount remain hard fences.
+  const [error, setError] = useState(null), [saving, setSaving] = useState(false), [saved, setSaved] = useState(false)
+  const current = useRef(null), pending = useRef(null), busy = useRef(0)
+  const timer = useRef(null), savedTimer = useRef(null), generation = useRef(0), revision = useRef(0)
   const readSequence = useRef(0), acceptedRead = useRef(0)
   const acceptRead = (epoch, rev, read) => {
     if (epoch !== generation.current || rev !== revision.current || read <= acceptedRead.current) return false
@@ -1116,8 +1098,8 @@ function useCaps(client) {
   }
   useEffect(() => {
     const epoch = ++generation.current
-    current.current = null; pending.current = null; busy.current = false
-    setSource(null); setDraft(null); setSaving(false); setError(null)
+    current.current = null; pending.current = null; busy.current = 0
+    setSource(null); setDraft(null); setSaving(false); setSaved(false); setError(null)
     const load = async () => {
       if (!client || busy.current || pending.current || document.visibilityState === 'hidden') return
       const read = ++readSequence.current, rev = revision.current
@@ -1134,63 +1116,47 @@ function useCaps(client) {
     }
     load()
     const poll = setInterval(load, POLL_OPEN_MS)
-    return () => { generation.current++; clearInterval(poll); clearTimeout(timer.current) }
+    return () => { generation.current++; clearInterval(poll); clearTimeout(timer.current); clearTimeout(savedTimer.current) }
   }, [client])
-  // While the gateway is still applying a change, re-read every few seconds so the panel shows when it ends.
-  useEffect(() => {
-    if (!client || !capsApplying(source)) return
-    const epoch = generation.current
-    const poll = setInterval(async () => {
-      if (busy.current || pending.current || epoch !== generation.current || !current.current) return
-      const read = ++readSequence.current, rev = revision.current
-      try {
-        const next = await client.refresh(current.current)
-        if (acceptRead(epoch, rev, read)) {
-          current.current = next; setSource(next); setError(null)
-        }
-      } catch { /* the regular poll reports read failures */ }
-    }, CAPS_APPLY_POLL_MS)
-    return () => clearInterval(poll)
-  }, [client, source])
   const save = async payload => {
-    if (busy.current || !current.current || capsApplying(current.current)) return
-    clearTimeout(timer.current); pending.current = null
-    const owner = current.current, epoch = generation.current
+    if (!current.current) return
+    clearTimeout(timer.current); clearTimeout(savedTimer.current); pending.current = null
+    const owner = current.current, epoch = generation.current, rev = ++revision.current
     const alive = () => epoch === generation.current
-    busy.current = true; const rev = ++revision.current; setSaving(true); setError(null)
+    busy.current++; setSaving(true); setSaved(false); setError(null)
     try {
-      try { await client.write(owner, payload) }
-      catch (e) { if (alive()) setError(`Slots not confirmed: ${text(e?.message || e)}. No automatic retry.`) }
-      if (!alive()) return
-      const read = ++readSequence.current
-      try {
-        const next = await client.refresh(owner)
-        if (acceptRead(epoch, rev, read)) { current.current = next; setSource(next) }
-      } catch (e) {
-        if (acceptRead(epoch, rev, read)) { current.current = null; setSource(null); setError(`Readback unavailable: ${text(e?.message || e)}. Refresh before retrying.`) }
-      }
+      const receipt = await client.write(owner, payload)
+      if (!alive() || rev !== revision.current) return
+      // A slot POST returns just that slot. Preserve the other rows until the normal full status poll.
+      const rows = new Map((current.current || owner).limits.slots.map(row => [row.slot, row]))
+      for (const row of receipt.limits.slots) rows.set(row.slot, row)
+      const next = { ...receipt, limits: { ...receipt.limits, slots: [...rows.values()] } }
+      current.current = next; setSource(next); setSaved(true)
+      savedTimer.current = setTimeout(() => { if (alive()) setSaved(false) }, 2000)
+    } catch (e) {
+      if (alive() && rev === revision.current) setError(`Slots not saved: ${text(e?.message || e)}. No automatic retry.`)
     } finally {
-      if (alive()) { busy.current = false; setSaving(false); setDraft(null) }
+      if (alive()) {
+        busy.current--; setSaving(busy.current > 0)
+        if (rev === revision.current) setDraft(null)
+      }
     }
   }
   const change = value => {
-    if (busy.current || !current.current || capsApplying(current.current) || !validCap(Number(value))) return
+    if (!current.current || !validCap(Number(value))) return
     clearTimeout(timer.current); revision.current++
     pending.current = Number(value); setDraft(Number(value))
   }
   const commit = () => {
     clearTimeout(timer.current)
-    if (busy.current || pending.current === null) return
+    if (pending.current === null) return
     timer.current = setTimeout(() => {
       const value = pending.current
       if (value === current.current?.limits.default) { pending.current = null; setDraft(null); return }
       if (validCap(value)) void save({ all: value })
     }, SCALER_COMMIT_MS)
   }
-  const applying = capsApplying(source)
-  const apply = source?.limits?.apply
-  const failed = apply?.state === 'failed' ? `Not applied on every worker: ${text(apply.error || 'unknown error')}` : null
-  return { source, draft, error: error || failed, saving: saving || applying, applying, save, change, commit }
+  return { source, draft, error, saving, saved, save, change, commit }
 }
 
 function CapsControls({ caps }) {
@@ -1198,27 +1164,34 @@ function CapsControls({ caps }) {
   return h('div', { className: 'hermes-fleet-scaler' },
     caps.source ? h('label', { title: 'Default for all managed workers; explicit per-worker overrides are preserved' },
       'Slots per worker ', h('input', { type: 'range', min: 1, max: 32, step: 1,
-        'aria-label': 'Slots per worker', disabled: caps.saving,
+        'aria-label': 'Slots per worker',
         value: caps.draft ?? caps.source.limits.default,
         onChange: e => caps.change(e.target.value), onPointerUp: caps.commit, onKeyUp: caps.commit, onBlur: caps.commit }),
       h('output', null, String(caps.draft ?? caps.source.limits.default))) : null,
-    caps.saving ? h('span', { role: 'status' }, caps.applying ? 'Applying to workers…' : 'Saving…') : null,
+    caps.saving || caps.saved ? h('span', { role: 'status' }, caps.saving ? 'Saving…' : 'Saved') : null,
     caps.error ? h('span', { role: 'alert' }, caps.error) : null)
 }
 
 function CapEditor({ m, caps, row }) {
   const [open, setOpen] = useState(false), [value, setValue] = useState(String(row.cap))
-  const title = `${caps.source.limits.default} default · ${row.cap} for this worker`
+  const pending = row.adopted !== true
+  const delivery = row.delivery === 'failed' ? `delivery failed: ${text(row.error || 'unknown error')}`
+    : row.delivery === 'delivered' ? 'delivered, waiting for the worker'
+    : row.delivery === 'not_live' ? 'worker not live' : 'delivery pending'
+  const title = `${caps.source.limits.default} default · ${row.cap} for this worker` +
+    (pending ? ` · Saved ${row.cap} · worker adopts it when it can (${delivery})` : '')
   return h('span', { className: 'hermes-fleet-cap' },
     h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title, 'data-tip': title,
-      disabled: caps.saving, onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
-      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`),
+      onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
+      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`,
+      pending ? h('span', { 'data-cap-pending': true, 'aria-label': 'Saved, pending worker adoption',
+        style: { opacity: .6, marginLeft: '3px' } }, '◌') : null),
     open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },
       h('input', { type: 'number', min: 1, max: 32, step: 1, value,
-        'aria-label': `Slots for ${m.name}`, disabled: caps.saving, onChange: e => setValue(e.target.value) }),
-      h('button', { type: 'button', 'data-action': 'save-cap', disabled: caps.saving || !/^\d+$/.test(value) || !validCap(Number(value)),
+        'aria-label': `Slots for ${m.name}`, onChange: e => setValue(e.target.value) }),
+      h('button', { type: 'button', 'data-action': 'save-cap', disabled: !/^\d+$/.test(value) || !validCap(Number(value)),
         onClick: () => { setOpen(false); void caps.save({ slot: m.name, cap: Number(value) }) } }, 'Save'),
-      h('button', { type: 'button', 'data-action': 'reset-cap', disabled: caps.saving,
+      h('button', { type: 'button', 'data-action': 'reset-cap',
         onClick: () => { setOpen(false); void caps.save({ slot: m.name, clear: true }) } }, 'Reset to default'),
       h('button', { type: 'button', onClick: () => setOpen(false) }, 'Cancel')) : null)
 }

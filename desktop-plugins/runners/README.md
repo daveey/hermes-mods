@@ -108,52 +108,48 @@ returned by the scaler are editable; unrelated gateways have no editor. The BUSY
 and pips remain fleet-observed capacity, not a guess that a desired change applied.
 
 The authenticated `/api/plugins/runners/v1/scaler/caps` GET runs `status --json` and returns
-`{contract_version:1, ok:true, default:16, overrides:{}, slots:[{slot,cap,override}], apply}`.
+`{contract_version:1, ok:true, default:16, overrides:{}, slots:[{slot,cap,override,delivery,adopted,error}]}`.
 POST accepts exactly `{"all":12}`, `{"slot":"worker-a2","cap":12}` or
 `{"slot":"worker-a2","clear":true}` (booleans/floats/extra fields and values outside 1–32 are
 rejected with 400; slot names are `worker-aN`, the CLI checks membership). Auth, Origin checks and
 connection discovery match the limits endpoint.
 
-**POST only starts the change.** `hermes-workers cap` writes the desired config first, then applies it to
-each live worker over SSM in turn (about 25 s per worker), which is minutes for a full pool: far past any
-request timeout. So the gateway runs `cap --all N --json` / `cap --slot S N --json` / `cap --slot S --clear
---json` in a background thread (up to 10 min), waits at most 2 s, and answers
-`{contract_version:1, ok:true, apply}`. `apply` (also on every GET; `null` before the first change since the
-gateway started) is `{state: running|done|failed, request, started_at, finished_at, error, slots}`, where
-`slots` are the CLI's per-worker `{slot, cap, applied, error}` rows and `error` joins the failed ones
-(`worker-a1: …`). Only one change runs at a time: a POST while one runs is 409. Nothing is retried.
-Each POST snapshots its own job, even if a subsequent POST has replaced the GET's latest-job view.
+POST saves synchronously with `hermes-workers cap ... --no-deliver --json` and returns that saved
+readback immediately. We deliberately use save-only: guest delivery has variable network/SSM latency
+and must not determine HTTP save latency. `ok` describes the save, not worker convergence. Only a real
+save failure (validation/refusal/unreachable gateway) is an error. The panel immediately displays the
+confirmed value and a brief **Saved**; all slots controls remain enabled, even during delivery.
+A slot POST returns only its targeted slot; the panel retains the other managed rows.
 
-Orderly router teardown closes cap admission (503 on the retiring router), then drains its mutation
-thread before the lifespan exits. Cancellation is propagated only after drain; a CLI mutation is not
-killed or retried because its outcome could be unknown. A replacement router must start after that
-predecessor lifespan exits. The CLI timeout normally bounds drain to 10 min; an external hard-kill
-can interrupt this policy and loses the in-memory receipt. This is not durable job history or a
-cross-process ownership transfer. The CLI's own mutation lock remains a separate fence. Actual
-production predecessor/successor ordering and hard-kill recovery have not been observed here.
+After saving, the gateway runs `cap --deliver --json` independently, one at a time. Saves during a
+running delivery are accepted. They supersede older delivery intent with one latest-generation signal,
+not a queue of request values: after the current attempt finishes, the next attempt reads the current
+saved configuration. Multiple intervening saves coalesce. No timer, poll or failure automatically retries
+delivery; only an explicit successful save requests it. Status owns durable per-worker observations.
 
-The panel GETs the pinned owner right after the POST, so the new desired value shows at once. While
-`apply.state` is `running` it shows **Applying to workers…**, disables every slots control and re-reads every
-3 s; a `failed` apply shows `Not applied on every worker: …` until the next change. Requests time out
-after 20 s, so "Saving…" can never outlive the request. Changes do not restart a worker or cancel its
-running cards; a worker whose daemon predates live cap reload reports its slot as not applied.
-Discovery, fast polls and post-write readback share an accepted-completion watermark. Starts allocate
-sequence numbers but do not invalidate pending reads: even sustained 4–19 s replies (slower than the
-3 s cadence, below the 20 s timeout) can end Applying. Once a newer completion is accepted, an older
-running response cannot erase its failure or re-disable controls. Displayed discovery errors advance
-the watermark too; ignored fast-poll transport failures do not. Client-generation/unmount and
-write-revision fences remain authoritative; reads begun before a draft/write cannot replace readback.
+Workers not positively observed adopting the desired cap show a subtle hollow pending marker on
+**BUSY**. Hover for `Saved 12 · worker adopts it when it can (delivered, waiting for the worker)` or
+`delivery failed: ...`. Delivery is `pending`, `delivered`, `failed` or `not_live`; adoption is `true`,
+`false` or unknown (`null`). Delivery failure stays in the tooltip, never a blocking banner. The regular
+15 s fleet-cadence poll refreshes markers; there is no extra fast poll. Changes neither restart daemons
+nor cancel running cards; older daemons may remain pending until an ordinary restart.
 
-Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth, validation, CLI
-argv, the background apply (POST answers before a slow apply ends, GET progress, 409 while running,
-per-worker failures, refusals, broken output, overlapping POST attribution and normal/cancelled teardown
-with admission refusal, drain and a subsequent fresh-router job); `tests/caps.test.mjs` exercises the real panel
-slider/row-editor-to-POST paths, readback, the applying state and its re-enable, managed membership
-and unmount cleanup, delayed fast/fast and both fast/regular orderings, transport-error recovery and
-pre-write-poll versus readback ordering. Mounted real-client logical-clock regressions additionally
-exercise sustained 4 s and 19 s DONE/FAILED replies with registered 3 s/15 s callbacks, variable/reversed
-latency across all four read-path pairs, recovery, ignored fast-error non-acceptance and timer cleanup.
-These use fictional transport; they do not measure production latency or native Desktop behavior.
+Reads share an accepted-completion watermark: a newer start cannot starve a healthy older completion,
+but a newer accepted completion fences older responses. Draft/write revisions and generation/unmount
+fences prevent pre-write polls or late results from replacing current state. The POST receipt itself is
+the readback; it does not wait for a subsequent status GET. HTTP requests time out after 20 s and a POST
+is never automatically retried. Orderly router teardown closes save admission, drains admitted saves
+and the delivery thread, then exits, even when cancelled; successor routers must start afterward.
+The CLI timeout bounds an individual delivery attempt to 10 min. Hard process kills are not an
+in-memory ownership handoff and this is not a durable job queue.
+
+Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises authenticated HTTP save/readback,
+second saves during delivery, coalescing, save-only argv, status observation fields, save errors,
+validation/auth and normal/cancelled teardown. `tests/caps.test.mjs` mounts the real panel and routed
+client for immediate Saved/enabled controls, pending/adopted/failed/not-live tooltips, normal-poll marker
+removal, no fast polling, real save errors, slider debounce, managed membership, unknown observed
+capacity, partial row receipts, accepted-completion ordering, pre-write poll fencing and teardown.
+Fixtures use fictional transport and do not measure production latency or native Desktop behavior.
 
 ## Token throttle and crossed-out slots
 
