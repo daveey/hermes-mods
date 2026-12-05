@@ -1354,7 +1354,7 @@ def update_lane_role_policy(hermes_home: Path, lane: str, payload: dict[str, Any
         timeout=8.0,
     )
     if isinstance(res, dict):
-        return {"ok": True, "lane": lane_name, **res}
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
     return {"ok": True, "lane": lane_name, "result": res}
 
 

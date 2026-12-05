@@ -7120,7 +7120,6 @@ export function RolePolicyControlBar({
     const ttlSeconds = currentTtlSeconds()
     const payload = {
       preset: presetObj.id,
-      dials: nextDials,
       ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {})
     }
     void commitPolicy(
