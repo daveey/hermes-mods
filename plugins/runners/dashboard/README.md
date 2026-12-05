@@ -36,6 +36,14 @@ Missing/unreadable stores return 503 without creating a database. No import-time
 config reads, polling, subprocesses or background threads (the fleet push thread starts on a request).
 
 Tests use fictional contract fixtures, temporary SQLite stores and the exact core
-auth helper functions extracted without importing/starting the server. They expect
-a core checkout at `~/.hermes/hermes-agent`. Full server middleware/discovery and
-reverse-proxy/native-client integration require deployment-stage verification.
+auth helper functions extracted without importing/starting the server. Provision
+`RUNNERS_CORE_WEB_SERVER` for a file-only auth source (as in runners CI), or select
+an exact checkout via `RUNNERS_CORE_ROOT`, `HERMES_CORE_SOURCE` or
+`HERMES_CORE_CHECKOUT` (in that order). There is no installed-core fallback:
+unprovisioned auth fails closed rather than silently testing a different version.
+Core-backed fixtures retain the real constants/provider modules and fence their
+source paths; file-only runs honestly skip optional full-core integration tests.
+Use a short isolated test home/temp root for AF_UNIX socket tests; their socket
+privacy and kernel-credential assertions must not be disabled for long paths.
+Full server middleware/discovery and reverse-proxy/native-client integration
+require deployment-stage verification.
