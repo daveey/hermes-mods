@@ -43,7 +43,12 @@ recur by design.
  group by t.id order by runs desc limit 15"
 ```
 Count only runs that did work: a dispatch loop can leave 200 zero-second `released` runs on an
-otherwise healthy weekly check. Also look at runs in the last 7 days and total run-hours: a card with many
+otherwise healthy weekly check. On Aurora versions exposing `circuit_breaker.non_progress_run_count`,
+use that field for `max_runs` exhaustion and inspect `total_run_count` / `total_run_ceiling` separately:
+legacy `run_count` retains work-bearing release/poll reporting and can exceed `max_runs` without a trip.
+Verify the deployed fields/version before applying this interpretation. Clean checkpoint/scheduled runs
+are not evidence of failure churn; failure/stall limits, total-run ceilings and spend holds remain independent.
+Also look at runs in the last 7 days and total run-hours: a card with many
 runs, many hours and steady output (one PR per day) is a long serial pipeline, not churn. Clean its
 context and waits, but do not restructure it.
 The replica is for ranking and for per-run outcome counts (`task_runs.outcome`, `started_at`, `ended_at`) only.
