@@ -4,6 +4,12 @@ Run script, eval, judge and batch LLM calls on the Hermes subscription account p
 ChatGPT `openai-codex` OAuth accounts in `hermes auth list`) instead of paid API keys, and stop agents from asking
 the user to buy API credit before they tried it.
 
+Native vetter sandboxes can use a separate bounded inherited-socket capability,
+never the loopback server or copied OAuth files. Its explicit client API,
+subscription-only boundary, supervisor lifetime and test limits are documented in
+[native-vetter-channel.md](native-vetter-channel.md). This is not a general
+HTTP proxy or an automatic gateway/provider override.
+
 ## Helper: `bin/hermes-pool-llm`
 
 Re-execs `pool_llm.py` through the installed managed Hermes publication contract,
