@@ -1073,14 +1073,29 @@ function validCaps(body) {
     throw Error('Invalid scaler response')
   return body
 }
+const CAPS_TIMEOUT_MS = 20000
+function validApplyStart(body) {
+  if (body?.contract_version !== 1 || body.ok !== true || !body.apply || typeof body.apply.state !== 'string')
+    throw Error('Invalid scaler response')
+  return body
+}
+// POST only starts the change: the gateway applies it to each live worker in the background (minutes),
+// and GET reports that run as `apply` {state: running|done|failed, error, slots}.
 export function createCapsClient(ctx, hostRef = host) {
   const client = createScalerClient(ctx, hostRef, '/v1/scaler/caps', validCaps)
-  return { ...client, async refresh(source) {
-    return { route: source.route, limits: validCaps(await ctx.rest(
-      `/v1/scaler/caps?profile=${encodeURIComponent(source.route.targetProfile)}`,
-      { connectionId: source.route.connectionId, timeoutMs: 60000 })) }
-  } }
+  const at = route => `/v1/scaler/caps?profile=${encodeURIComponent(route.targetProfile)}`
+  return { ...client,
+    async write(source, payload) {
+      return { route: source.route, started: validApplyStart(await ctx.rest(at(source.route),
+        { connectionId: source.route.connectionId, timeoutMs: CAPS_TIMEOUT_MS, method: 'POST', body: payload })) }
+    },
+    async refresh(source) {
+      return { route: source.route, limits: validCaps(await ctx.rest(at(source.route),
+        { connectionId: source.route.connectionId, timeoutMs: CAPS_TIMEOUT_MS })) }
+    } }
 }
+export const CAPS_APPLY_POLL_MS = 3000
+const capsApplying = source => source?.limits?.apply?.state === 'running'
 
 // One owner and one mutation queue for the default and every row. GET after even a failed POST:
 // partial CLI failures commit desired state. Never automatically repeat a mutation.
@@ -1112,8 +1127,22 @@ function useCaps(client) {
     const poll = setInterval(load, POLL_OPEN_MS)
     return () => { generation.current++; clearInterval(poll); clearTimeout(timer.current) }
   }, [client])
+  // While the gateway is still applying a change, re-read every few seconds so the panel shows when it ends.
+  useEffect(() => {
+    if (!client || !capsApplying(source)) return
+    const epoch = generation.current
+    const poll = setInterval(async () => {
+      if (busy.current || epoch !== generation.current || !current.current) return
+      const rev = revision.current
+      try {
+        const next = await client.refresh(current.current)
+        if (epoch === generation.current && rev === revision.current) { current.current = next; setSource(next) }
+      } catch { /* the regular poll reports read failures */ }
+    }, CAPS_APPLY_POLL_MS)
+    return () => clearInterval(poll)
+  }, [client, source])
   const save = async payload => {
-    if (busy.current || !current.current) return
+    if (busy.current || !current.current || capsApplying(current.current)) return
     clearTimeout(timer.current); pending.current = null
     const owner = current.current, epoch = generation.current
     const alive = () => epoch === generation.current
@@ -1133,7 +1162,7 @@ function useCaps(client) {
     }
   }
   const change = value => {
-    if (busy.current || !current.current || !validCap(Number(value))) return
+    if (busy.current || !current.current || capsApplying(current.current) || !validCap(Number(value))) return
     clearTimeout(timer.current); revision.current++
     pending.current = Number(value); setDraft(Number(value))
   }
@@ -1146,7 +1175,10 @@ function useCaps(client) {
       if (validCap(value)) void save({ all: value })
     }, SCALER_COMMIT_MS)
   }
-  return { source, draft, error, saving, save, change, commit }
+  const applying = capsApplying(source)
+  const apply = source?.limits?.apply
+  const failed = apply?.state === 'failed' ? `Not applied on every worker: ${text(apply.error || 'unknown error')}` : null
+  return { source, draft, error: error || failed, saving: saving || applying, applying, save, change, commit }
 }
 
 function CapsControls({ caps }) {
@@ -1158,7 +1190,7 @@ function CapsControls({ caps }) {
         value: caps.draft ?? caps.source.limits.default,
         onChange: e => caps.change(e.target.value), onPointerUp: caps.commit, onKeyUp: caps.commit, onBlur: caps.commit }),
       h('output', null, String(caps.draft ?? caps.source.limits.default))) : null,
-    caps.saving ? h('span', { role: 'status' }, 'Saving…') : null,
+    caps.saving ? h('span', { role: 'status' }, caps.applying ? 'Applying to workers…' : 'Saving…') : null,
     caps.error ? h('span', { role: 'alert' }, caps.error) : null)
 }
 
