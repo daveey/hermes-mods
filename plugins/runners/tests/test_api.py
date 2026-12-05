@@ -23,17 +23,22 @@ PREFIX = '/api/plugins/runners/v1'
 def resolve_core_auth_source() -> Path:
     """Exact core auth source, never a mock.
 
-    CI sets RUNNERS_CORE_WEB_SERVER to a pinned NousResearch/hermes-agent
-    web_server.py. A developer machine falls back to the installed checkout.
-    A missing file fails closed so the suite cannot pass by skipping auth.
+    CI can provision a file-only upstream auth source. A core-backed run uses
+    its explicitly selected checkout, never a developer's installed core.
+    An explicitly configured missing file (or absent provisioning) fails closed;
+    optional non-auth core integration tests retain their own missing-core skips.
     """
     override = os.environ.get('RUNNERS_CORE_WEB_SERVER')
     if override:
         path = Path(override)
     else:
-        root = os.environ.get('RUNNERS_CORE_ROOT')
-        path = (Path(root) / 'hermes_cli/web_server.py') if root else (
-            Path.home() / '.hermes/hermes-agent/hermes_cli/web_server.py')
+        root = (os.environ.get('RUNNERS_CORE_ROOT') or
+                os.environ.get('HERMES_CORE_SOURCE') or
+                os.environ.get('HERMES_CORE_CHECKOUT'))
+        if not root:
+            raise FileNotFoundError('core auth source unprovisioned; set RUNNERS_CORE_WEB_SERVER '
+                                    'or HERMES_CORE_SOURCE')
+        path = Path(root) / 'hermes_cli/web_server.py'
     if not path.is_file():
         raise FileNotFoundError(
             f'core auth source missing at {path}; set RUNNERS_CORE_WEB_SERVER '
@@ -50,8 +55,45 @@ def test_missing_core_auth_source_names_the_provision_contract(tmp_path, monkeyp
 
 def test_core_auth_source_prefers_the_explicit_override(tmp_path, monkeypatch):
     source = tmp_path / 'web_server.py'
-    source.write_text('def _require_token(request):\n    return None\n')
+    source.write_text('# resolver sentinel only; not executed as auth\n')
     monkeypatch.setenv('RUNNERS_CORE_WEB_SERVER', str(source))
+    assert resolve_core_auth_source() == source
+
+
+CORE_AUTH_ENV = ('RUNNERS_CORE_WEB_SERVER', 'RUNNERS_CORE_ROOT',
+                 'HERMES_CORE_SOURCE', 'HERMES_CORE_CHECKOUT')
+
+
+def test_unprovisioned_auth_never_discovers_an_installed_core(tmp_path, monkeypatch):
+    for key in CORE_AUTH_ENV:
+        monkeypatch.delenv(key, raising=False)
+    installed = tmp_path / '.hermes/hermes-agent/hermes_cli/web_server.py'
+    installed.parent.mkdir(parents=True)
+    installed.write_text('# must not select installed core\n')
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    with pytest.raises(FileNotFoundError, match='unprovisioned'):
+        resolve_core_auth_source()
+
+
+@pytest.mark.parametrize('key', CORE_AUTH_ENV[1:])
+def test_core_auth_source_uses_selected_checkout(tmp_path, monkeypatch, key):
+    for name in CORE_AUTH_ENV:
+        monkeypatch.delenv(name, raising=False)
+    source = tmp_path / 'selected/hermes_cli/web_server.py'
+    source.parent.mkdir(parents=True)
+    source.write_text('# resolver sentinel only\n')
+    monkeypatch.setenv(key, str(source.parents[1]))
+    assert resolve_core_auth_source() == source
+
+
+def test_canonical_core_source_beats_inherited_checkout(tmp_path, monkeypatch):
+    for key in CORE_AUTH_ENV:
+        monkeypatch.delenv(key, raising=False)
+    source = tmp_path / 'selected/hermes_cli/web_server.py'
+    source.parent.mkdir(parents=True)
+    source.write_text('# resolver sentinel only\n')
+    monkeypatch.setenv('HERMES_CORE_SOURCE', str(source.parents[1]))
+    monkeypatch.setenv('HERMES_CORE_CHECKOUT', str(tmp_path / 'foreign'))
     assert resolve_core_auth_source() == source
 
 
@@ -59,14 +101,21 @@ def test_core_auth_source_prefers_the_explicit_override(tmp_path, monkeypatch):
 def api(monkeypatch, tmp_path):
     # Execute the exact core auth implementation, not a permissive mock.
     core = resolve_core_auth_source()
-    # Auth now lazily imports dashboard_auth during requests. Keep the selected
-    # core importable for the fixture lifetime, after mods' plugins package so
-    # core's own plugins package cannot shadow the implementation under test.
+    # Keep the selected core ahead of any installed checkout, but behind mods'
+    # plugins package. Refuse an already-imported foreign core instead of silently
+    # testing one source file against another checkout's lazy auth dependencies.
     if (core.parent / '__init__.py').is_file():
-        monkeypatch.setattr(sys, 'path', [*sys.path, str(core.resolve().parents[1])])
+        core_root = core.resolve().parents[1]
+        for name in ('hermes_cli', 'hermes_constants', 'agent'):
+            loaded = sys.modules.get(name)
+            origin = getattr(loaded, '__file__', None)
+            if origin and not Path(origin).resolve().is_relative_to(core_root):
+                pytest.fail(f'{name} already imported from foreign core: {origin}')
+        monkeypatch.setattr(sys, 'path', [str(ROOT.parents[1]), str(core_root), *sys.path])
     tree = ast.parse(core.read_text())
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in
-             ('_require_token', '_has_valid_session_token')]
+    names = ('_require_token', '_has_valid_session_token')
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert {n.name for n in nodes} == set(names), f'core auth source lacks required guards: {core}'
     module = types.ModuleType('hermes_cli.web_server')
     module.__dict__.update(hmac=hmac, Request=Request, HTTPException=HTTPException,
                            _SESSION_TOKEN='fictional-test-token', _SESSION_HEADER_NAME='x-hermes-session-token')
@@ -245,9 +294,18 @@ def disk_api(api, monkeypatch, tmp_path):
     backend.path.replace(home / 'runners/state.sqlite')
     path = home / 'runners.yaml'
     path.write_text(yaml.safe_dump(backend.config))
-    constants = types.ModuleType('hermes_constants')
-    constants.get_hermes_home = lambda: home
-    monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
+    core = resolve_core_auth_source()
+    if (core.parent / '__init__.py').is_file():
+        # Real current auth lazily imports the provider registry, which shares
+        # hermes_constants. Replace only the home lookup, not the entire module.
+        import hermes_constants as constants
+        monkeypatch.setattr(constants, 'get_hermes_home', lambda: home)
+    else:
+        # File-only upstream auth has no core package; this is solely the
+        # runners service's home lookup seam, never an auth implementation.
+        constants = types.ModuleType('hermes_constants')
+        constants.get_hermes_home = lambda: home
+        monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
     monkeypatch.setattr(module, 'service', module._real_service)
     monkeypatch.setattr(module, '_backend', lambda: (ConfigFile, Service))
     calls = []
@@ -257,6 +315,26 @@ def disk_api(api, monkeypatch, tmp_path):
         return load(self)
     monkeypatch.setattr(ConfigFile, 'load', counted)
     return module, client, path, calls, backend.config, constants
+
+
+def test_current_core_auth_keeps_real_constants_and_registry(disk_api):
+    _, client, _, _, _, constants = disk_api
+    core = resolve_core_auth_source()
+    if not (core.parent / '__init__.py').is_file():
+        pytest.skip('file-only auth source has no core provider registry')
+    root = core.resolve().parents[1]
+    from hermes_cli.dashboard_auth import registry
+    from agent import provider_registry
+    for module in (constants, registry, provider_registry):
+        assert Path(module.__file__).resolve().is_relative_to(root)
+    assert callable(constants.hermes_home_key) and callable(constants.normalize_scope)
+    # The same real guards still reject anonymous callers and accept only the
+    # test credential; the constants repair is not an auth-success substitute.
+    assert client.get(PREFIX + '/enrollment').status_code == 401
+    assert client.get(PREFIX + '/enrollment', headers={'x-hermes-session-token': 'wrong'}).status_code == 401
+    assert client.get(PREFIX + '/enrollment', headers=TOKEN).status_code == 200
+    guard = sys.modules['hermes_cli.web_server']._require_token
+    assert Path(guard.__code__.co_filename).resolve() == core.resolve()
 
 
 def test_disk_config_is_cached_and_detached(disk_api):
