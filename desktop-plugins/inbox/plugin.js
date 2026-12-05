@@ -7406,6 +7406,186 @@ export function RolePolicyControlBar({
   })
 }
 
+function fmtRoiPct(val) {
+  const n = Number(val)
+  if (!Number.isFinite(n)) return '0'
+  const rounded = Math.round(n * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+function buildRoleRoiItems(roleRoi) {
+  if (!roleRoi || typeof roleRoi !== 'object') return []
+  const items = []
+
+  // 1. Judge catch rate (only when reviews_total > 0)
+  const judge = roleRoi.judge && typeof roleRoi.judge === 'object' ? roleRoi.judge : null
+  if (judge) {
+    const reviews = Number(judge.reviews_total ?? judge.reviews ?? 0) || 0
+    if (reviews > 0) {
+      const revisions = Number(judge.revisions ?? judge.revisions_requested ?? judge.revisions_caught ?? judge.caught ?? 0) || 0
+      const catchRateRaw = judge.catch_rate_pct
+      const catchRate = catchRateRaw != null && Number.isFinite(Number(catchRateRaw))
+        ? Number(catchRateRaw)
+        : (revisions / reviews) * 100
+      const tone = revisions > 0 ? '#a78bfa' : C.muted
+      items.push({
+        kind: 'judge',
+        tone,
+        title: `Judge requested revisions on ${revisions} of ${reviews} reviews (${fmtRoiPct(catchRate)}%)`,
+        content: `Judge catch: ${fmtRoiPct(catchRate)}% (${revisions}/${reviews})`
+      })
+    }
+  }
+
+  // 2. Retro net LOC delta & cards done
+  const retro = roleRoi.retro && typeof roleRoi.retro === 'object' ? roleRoi.retro : null
+  if (retro) {
+    const cardsDone = Number(retro.cards_done ?? retro.completed ?? retro.runs_done ?? 0) || 0
+    const netLocRaw = retro.net_loc_delta
+    const hasNetLoc = netLocRaw != null && Number.isFinite(Number(netLocRaw))
+    const netLoc = hasNetLoc ? Math.round(Number(netLocRaw)) : null
+    if (hasNetLoc || cardsDone > 0) {
+      let tone = C.muted
+      if (hasNetLoc && netLoc < 0) tone = '#10b981'
+      else if (hasNetLoc && netLoc > 0) tone = '#f59e0b'
+      const locStr = hasNetLoc ? `${netLoc > 0 ? '+' : ''}${netLoc} LOC` : null
+      const content = locStr != null
+        ? (cardsDone > 0 || retro.cards_done != null ? `Retro: ${locStr} · ${cardsDone} done` : `Retro: ${locStr}`)
+        : `Retro: ${cardsDone} done`
+      items.push({
+        kind: 'retro',
+        tone,
+        title: locStr != null
+          ? `Retro net code delta ${locStr} across ${cardsDone} completed cards`
+          : `Retro completed ${cardsDone} cards`,
+        content
+      })
+    }
+  }
+
+  // 3. Scout / Proposals and/or 24h Friction delta
+  const scout = (roleRoi.scout && typeof roleRoi.scout === 'object')
+    ? roleRoi.scout
+    : ((roleRoi.proposals && typeof roleRoi.proposals === 'object') ? roleRoi.proposals : null)
+  let proposalPart = null
+  if (scout) {
+    const total = Number(scout.proposals_total ?? scout.total ?? 0) || 0
+    if (total > 0) {
+      const shipped = Number(scout.proposals_shipped ?? scout.shipped ?? 0) || 0
+      const shipRateRaw = scout.ship_rate_pct
+      const shipRate = shipRateRaw != null && Number.isFinite(Number(shipRateRaw))
+        ? Number(shipRateRaw)
+        : (shipped / total) * 100
+      const tone = shipRate >= 50 ? '#10b981' : (shipped > 0 ? '#06b6d4' : C.muted)
+      proposalPart = {
+        tone,
+        text: `Proposals: ${shipped}/${total} (${fmtRoiPct(shipRate)}%)`,
+        title: `${shipped} of ${total} proposals shipped (${fmtRoiPct(shipRate)}%)`
+      }
+    }
+  }
+
+  const friction = (roleRoi.friction && typeof roleRoi.friction === 'object')
+    ? roleRoi.friction
+    : ((roleRoi.accelerate && typeof roleRoi.accelerate === 'object')
+        ? roleRoi.accelerate
+        : scout)
+  let frictionPart = null
+  if (friction) {
+    const curRaw = friction.friction_runs_24h ?? friction.current_24h ?? friction.cur_24h ?? friction.current ?? friction.friction_24h ?? friction.cur
+    const prevRaw = friction.friction_runs_prev_24h ?? friction.previous_24h ?? friction.prev_24h ?? friction.previous ?? friction.prev
+    const deltaRaw = friction.friction_delta_pct ?? friction.delta_pct ?? friction.change_pct ?? friction.delta
+    const hasCur = curRaw != null && Number.isFinite(Number(curRaw))
+    const cur = hasCur ? Number(curRaw) : null
+    const hasDelta = deltaRaw != null && Number.isFinite(Number(deltaRaw))
+    const delta = hasDelta
+      ? Number(deltaRaw)
+      : (hasCur && prevRaw != null && Number.isFinite(Number(prevRaw)) && Number(prevRaw) > 0
+          ? ((cur - Number(prevRaw)) / Number(prevRaw)) * 100
+          : null)
+    if (hasCur && (cur > 0 || delta != null)) {
+      let tone = C.muted
+      if (delta != null && delta < 0) tone = '#10b981'
+      else if (delta != null && delta >= 25) tone = '#ef4444'
+      else if (delta != null && delta > 0) tone = '#f59e0b'
+      const deltaTxt = delta != null ? ` (${delta > 0 ? '+' : ''}${fmtRoiPct(delta)}%)` : ''
+      frictionPart = {
+        tone,
+        text: `24h friction: ${cur}${deltaTxt}`,
+        title: `24h friction count ${cur}${deltaTxt}`
+      }
+    }
+  }
+
+  if (proposalPart && frictionPart) {
+    items.push({
+      kind: 'scout-friction',
+      tone: frictionPart.tone !== C.muted ? frictionPart.tone : proposalPart.tone,
+      title: `${proposalPart.title} · ${frictionPart.title}`,
+      content: [
+        jsx('span', { 'data-roi-part': 'proposals', style: { color: proposalPart.tone }, children: proposalPart.text }, 'proposals'),
+        jsx('span', { style: { color: C.muted, opacity: 0.65, margin: '0 4px' }, children: '·' }, 'sep'),
+        jsx('span', { 'data-roi-part': 'friction', style: { color: frictionPart.tone }, children: frictionPart.text }, 'friction')
+      ]
+    })
+  } else if (proposalPart) {
+    items.push({
+      kind: 'scout',
+      tone: proposalPart.tone,
+      title: proposalPart.title,
+      content: proposalPart.text
+    })
+  } else if (frictionPart) {
+    items.push({
+      kind: 'friction',
+      tone: frictionPart.tone,
+      title: frictionPart.title,
+      content: frictionPart.text
+    })
+  }
+
+  return items
+}
+
+export function RoleRoiStrip({ roleRoi = null, compact = false }) {
+  const items = buildRoleRoiItems(roleRoi)
+  if (!items.length) return null
+  return jsxs('div', {
+    'data-slot': 'role-roi-strip',
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      flexWrap: 'wrap',
+      gap: compact ? 5 : 6,
+      fontVariantNumeric: 'tabular-nums'
+    },
+    children: items.map(item => {
+      const isMuted = item.tone === C.muted
+      return jsx('span', {
+        'data-slot': 'role-roi-pill',
+        'data-roi-kind': item.kind,
+        title: item.title,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          padding: compact ? '1px 7px' : '2px 9px',
+          borderRadius: 999,
+          fontSize: compact ? '0.66rem' : '0.72rem',
+          fontWeight: 600,
+          lineHeight: 1.4,
+          whiteSpace: 'nowrap',
+          color: item.tone,
+          border: `1px solid ${isMuted ? C.border : `color-mix(in srgb, ${item.tone} 42%, ${C.border})`}`,
+          background: isMuted
+            ? 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+            : `color-mix(in srgb, ${item.tone} 10%, transparent)`
+        },
+        children: item.content
+      }, item.kind)
+    })
+  })
+}
+
 export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, onUpdateRolePolicy, windowDays = 7 }) {
   const list = Array.isArray(projects) ? projects : []
   if (!list.length) return null
@@ -7652,6 +7832,12 @@ export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange,
                     jsx('span', { 'data-slot': 'project-total-tokens', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
                     jsx('span', { 'data-slot': 'project-total-cost', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
                     jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(pTotals.runs) || 0} runs` }),
+                    buildRoleRoiItems(p?.role_roi).length > 0
+                      ? jsx('div', {
+                          style: { gridColumn: '1 / -1' },
+                          children: jsx(RoleRoiStrip, { roleRoi: p?.role_roi, compact: true })
+                        })
+                      : null,
                     jsx('div', {
                       style: { gridColumn: '1 / -1' },
                       children: jsx(RolePolicyControlBar, {
@@ -9167,6 +9353,13 @@ export function LoopsPage({ store }) {
                     })
                   ]
                 }),
+
+                (() => {
+                  const laneLoop = loops.find(l => str(l?.lane) === selectedLane)
+                  const laneMix = projectRoleMixes.find(p => str(p?.lane) === selectedLane)
+                  const laneRoleRoi = rolesRoi.role_roi ?? telemetry?.roleMix?.role_roi ?? laneLoop?.role_mix?.role_roi ?? laneMix?.role_roi ?? null
+                  return jsx(RoleRoiStrip, { roleRoi: laneRoleRoi, compact: false })
+                })(),
 
                 // Roles Activity & Spend + Scanner Lenses Tables
                 jsxs('div', {
