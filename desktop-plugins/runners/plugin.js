@@ -1104,21 +1104,23 @@ function useCaps(client) {
   const [error, setError] = useState(null), [saving, setSaving] = useState(false)
   const current = useRef(null), pending = useRef(null), busy = useRef(false)
   const timer = useRef(null), generation = useRef(0), revision = useRef(0)
+  // Discovery, fast polling and post-write readback share one ordering domain. Generation
+  // fences replaced clients/unmount; revision fences writes; sequence fences same-revision reads.
+  const readSequence = useRef(0)
   useEffect(() => {
     const epoch = ++generation.current
-    let sequence = 0
     current.current = null; pending.current = null; busy.current = false
     setSource(null); setDraft(null); setSaving(false); setError(null)
     const load = async () => {
       if (!client || busy.current || pending.current || document.visibilityState === 'hidden') return
-      const read = ++sequence, rev = revision.current
+      const read = ++readSequence.current, rev = revision.current
       try {
         const next = await client.read()
-        if (epoch === generation.current && read === sequence && rev === revision.current) {
-          current.current = next; setSource(next)
+        if (epoch === generation.current && read === readSequence.current && rev === revision.current) {
+          current.current = next; setSource(next); setError(null)
         }
       } catch (e) {
-        if (epoch === generation.current && read === sequence && rev === revision.current) {
+        if (epoch === generation.current && read === readSequence.current && rev === revision.current) {
           current.current = null; setSource(null); setError(text(e?.message || e))
         }
       }
@@ -1132,11 +1134,13 @@ function useCaps(client) {
     if (!client || !capsApplying(source)) return
     const epoch = generation.current
     const poll = setInterval(async () => {
-      if (busy.current || epoch !== generation.current || !current.current) return
-      const rev = revision.current
+      if (busy.current || pending.current || epoch !== generation.current || !current.current) return
+      const read = ++readSequence.current, rev = revision.current
       try {
         const next = await client.refresh(current.current)
-        if (epoch === generation.current && rev === revision.current) { current.current = next; setSource(next) }
+        if (epoch === generation.current && read === readSequence.current && rev === revision.current) {
+          current.current = next; setSource(next); setError(null)
+        }
       } catch { /* the regular poll reports read failures */ }
     }, CAPS_APPLY_POLL_MS)
     return () => clearInterval(poll)
@@ -1151,11 +1155,12 @@ function useCaps(client) {
       try { await client.write(owner, payload) }
       catch (e) { if (alive()) setError(`Slots not confirmed: ${text(e?.message || e)}. No automatic retry.`) }
       if (!alive()) return
+      const read = ++readSequence.current
       try {
         const next = await client.refresh(owner)
-        if (alive()) { current.current = next; setSource(next) }
+        if (alive() && read === readSequence.current) { current.current = next; setSource(next) }
       } catch (e) {
-        if (alive()) { current.current = null; setSource(null); setError(`Readback unavailable: ${text(e?.message || e)}. Refresh before retrying.`) }
+        if (alive() && read === readSequence.current) { current.current = null; setSource(null); setError(`Readback unavailable: ${text(e?.message || e)}. Refresh before retrying.`) }
       }
     } finally {
       if (alive()) { busy.current = false; setSaving(false); setDraft(null) }

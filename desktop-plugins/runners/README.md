@@ -122,18 +122,31 @@ request timeout. So the gateway runs `cap --all N --json` / `cap --slot S N --js
 gateway started) is `{state: running|done|failed, request, started_at, finished_at, error, slots}`, where
 `slots` are the CLI's per-worker `{slot, cap, applied, error}` rows and `error` joins the failed ones
 (`worker-a1: …`). Only one change runs at a time: a POST while one runs is 409. Nothing is retried.
+Each POST snapshots its own job, even if a subsequent POST has replaced the GET's latest-job view.
+
+Orderly router teardown closes cap admission (503 on the retiring router), then drains its mutation
+thread before the lifespan exits. Cancellation is propagated only after drain; a CLI mutation is not
+killed or retried because its outcome could be unknown. A replacement router must start after that
+predecessor lifespan exits. The CLI timeout normally bounds drain to 10 min; an external hard-kill
+can interrupt this policy and loses the in-memory receipt. This is not durable job history or a
+cross-process ownership transfer. The CLI's own mutation lock remains a separate fence. Actual
+production predecessor/successor ordering and hard-kill recovery have not been observed here.
 
 The panel GETs the pinned owner right after the POST, so the new desired value shows at once. While
 `apply.state` is `running` it shows **Applying to workers…**, disables every slots control and re-reads every
 3 s; a `failed` apply shows `Not applied on every worker: …` until the next change. Requests time out
 after 20 s, so "Saving…" can never outlive the request. Changes do not restart a worker or cancel its
 running cards; a worker whose daemon predates live cap reload reports its slot as not applied.
+Discovery, fast polls and post-write readback share a read sequence, in addition to the client-generation
+and write-revision fences: a late older running response cannot erase a newer failure or re-disable controls.
 
 Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth, validation, CLI
 argv, the background apply (POST answers before a slow apply ends, GET progress, 409 while running,
-per-worker failures, refusals and broken output); `tests/caps.test.mjs` exercises the real panel
+per-worker failures, refusals, broken output, overlapping POST attribution and normal/cancelled teardown
+with admission refusal, drain and a subsequent fresh-router job); `tests/caps.test.mjs` exercises the real panel
 slider/row-editor-to-POST paths, readback, the applying state and its re-enable, managed membership
-and unmount cleanup.
+and unmount cleanup, delayed fast/fast and both fast/regular orderings, transport-error recovery and
+pre-write-poll versus readback ordering.
 
 ## Token throttle and crossed-out slots
 

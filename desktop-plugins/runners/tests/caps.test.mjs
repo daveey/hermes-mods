@@ -96,6 +96,96 @@ test('partial failure shows error, reads desired state back, never automatically
   } finally { await ui.close() }
 })
 
+// Drive the real Panel effects, holding replies rather than sleeping for a lucky interleaving.
+for (const [older, newer] of [['fast', 'fast'], ['fast', 'regular'], ['regular', 'fast']]) {
+  test(`caps ${older}/${newer} reads cannot roll newer failure back to running`, async () => {
+    const timers = new Map(), replies = []
+    const originalSet = globalThis.setInterval, originalClear = globalThis.clearInterval
+    let id = 0, initial = true, ui
+    const source = state => ({ route, limits: { contract_version: 1, ok: true, default: 18,
+      overrides: {}, slots: [{ slot: 'worker-a2', cap: 18, override: false }],
+      apply: { state, error: state === 'failed' ? 'worker-a2: offline' : null } } })
+    const deferred = () => new Promise((resolve, reject) => replies.push({ resolve, reject }))
+    const client = { read: () => initial ? (initial = false, Promise.resolve(source('running'))) : deferred(),
+      refresh: deferred }
+    globalThis.setInterval = (fn, ms) => { timers.set(++id, { fn, ms }); return id }
+    globalThis.clearInterval = key => timers.delete(key)
+    const poll = kind => [...timers.values()].find(t => t.ms === (kind === 'fast' ? P.CAPS_APPLY_POLL_MS : P.POLL_OPEN_MS)).fn
+    try {
+      ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), capsClient: client }))
+      let first, second
+      await React.act(async () => { first = poll(older)(); second = poll(newer)() })
+      assert.equal(replies.length, 2, 'both controlled reads started')
+      await React.act(async () => { replies[1].resolve(source('failed')); await second })
+      const failed = () => {
+        const alert = ui.container.querySelector('[role="alert"]')
+        assert.ok(alert !== null, 'newer worker failure must remain visible')
+        assert.match(alert.textContent, /offline/)
+        assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').disabled, false)
+        assert.ok(ui.container.querySelector('[role="status"]') === null, 'no stale Applying status')
+      }
+      failed()
+      await React.act(async () => { replies[0].resolve(source('running')); await first })
+      failed()
+      // Newest regular transport errors also fence older successful fast reads.
+      // Start again from running so the fast-poll effect is installed.
+      let running
+      await React.act(async () => { running = poll('regular')() })
+      await React.act(async () => { replies[2].resolve(source('running')); await running })
+      let stale, broken
+      await React.act(async () => { stale = poll('fast')(); broken = poll('regular')() })
+      await React.act(async () => { replies[4].reject(Error('read offline')); await broken })
+      assert.match(ui.container.querySelector('[role="alert"]').textContent, /read offline/)
+      await React.act(async () => { replies[3].resolve(source('running')); await stale })
+      assert.match(ui.container.querySelector('[role="alert"]').textContent, /read offline/)
+      assert.ok(ui.container.querySelector('[aria-label="Slots per worker"]') === null, 'failed discovery stays unavailable')
+      let recovered
+      await React.act(async () => { recovered = poll('regular')() })
+      await React.act(async () => { replies[5].resolve(source('done')); await recovered })
+      assert.ok(ui.container.querySelector('[role="alert"]') === null, 'current read clears transport failure')
+      assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').disabled, false)
+    } finally {
+      if (ui) await ui.close()
+      globalThis.setInterval = originalSet; globalThis.clearInterval = originalClear
+    }
+    assert.equal(timers.size, 0, 'unmount clears regular and fast timers')
+  })
+}
+
+test('caps readback fences a pre-write poll and late unmount responses', async () => {
+  const timers = new Map(), replies = []
+  const originalSet = globalThis.setInterval, originalClear = globalThis.clearInterval
+  let id = 0, initial = true, ui, writes = 0
+  const source = cap => ({ route, limits: { contract_version: 1, ok: true, default: cap,
+    overrides: {}, slots: [{ slot: 'worker-a2', cap, override: false }], apply: { state: 'done' } } })
+  const client = { read: () => initial ? (initial = false, Promise.resolve(source(16))) : new Promise(resolve => replies.push(resolve)),
+    write: async () => { writes++ }, refresh: async () => source(12) }
+  globalThis.setInterval = (fn, ms) => { timers.set(++id, { fn, ms }); return id }
+  globalThis.clearInterval = key => timers.delete(key)
+  try {
+    ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), capsClient: client }))
+    const poll = [...timers.values()].find(t => t.ms === P.POLL_OPEN_MS).fn
+    let stale
+    await React.act(async () => { stale = poll() })
+    const row = ui.container.querySelector('[data-machine="worker-a2"]')
+    await click(row.querySelector('[aria-label="Edit slots for worker-a2"]'))
+    await input(row.querySelector('[aria-label="Slots for worker-a2"]'), 12)
+    await click(row.querySelector('[data-action="save-cap"]'))
+    assert.equal(writes, 1)
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').value, '12')
+    await React.act(async () => { replies[0](source(16)); await stale })
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').value, '12', 'readback wins over old discovery')
+    let late
+    await React.act(async () => { late = poll() })
+    await ui.close(); ui = null
+    await React.act(async () => { replies[1](source(16)); await late })
+    assert.equal(timers.size, 0)
+  } finally {
+    if (ui) await ui.close()
+    globalThis.setInterval = originalSet; globalThis.clearInterval = originalClear
+  }
+})
+
 test('caps discovery validates response and refuses ambiguous owners', async () => {
   assert.equal(typeof P.createCapsClient, 'function')
   const client = P.createCapsClient({ rest: async () => ({}) }, { profileRoutes: async () => [route] })

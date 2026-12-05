@@ -162,7 +162,10 @@ async def _lifespan(app):
     try:
         yield
     finally:
-        stop_fleet_pusher()  # plugin reload / server shutdown: no push thread outlives this router
+        try:
+            await _drain_caps_job()
+        finally:
+            stop_fleet_pusher()  # plugin reload / server shutdown: no push thread outlives this router
 
 
 router = APIRouter(prefix='/v1', dependencies=[Depends(authorize)], lifespan=_lifespan)
@@ -780,6 +783,29 @@ CAPS_APPLY_TIMEOUT_S = 600   # the CLI applies to each live worker over SSM in t
 CAPS_POST_WAIT_S = 2.0        # a quick refusal (unknown slot, no-op) still answers in the POST itself
 _caps_job_lock = threading.Lock()
 _caps_job: dict = {'job': None, 'thread': None}
+_caps_stopping = False
+
+
+async def _drain_caps_job():
+    """Retire admission, then drain before orderly router replacement, even if cancelled.
+
+    Do not kill/retry a CLI mutation with an unknown outcome. Its subprocess timeout bounds
+    normal drain (600 s); hard process termination still has no in-memory handoff receipt.
+    The successor router must start only after this predecessor's lifespan has exited.
+    """
+    import asyncio
+    global _caps_stopping
+    with _caps_job_lock:
+        _caps_stopping = True
+        thread = _caps_job['thread']
+    cancelled = None
+    while thread is not None and thread.is_alive():
+        try:
+            await asyncio.sleep(.05)  # leave the event loop responsive; no executor ownership to lose
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
 
 
 def _caps_apply_rows(body):
@@ -855,6 +881,8 @@ def set_scaler_caps(payload: dict):
     else:
         raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
     with _caps_job_lock:
+        if _caps_stopping:
+            raise HTTPException(503, 'scaler router is shutting down')
         running = _caps_job['job']
         if running and running['state'] == 'running':
             raise HTTPException(409, 'still applying the previous slot change')
@@ -865,7 +893,9 @@ def set_scaler_caps(payload: dict):
         _caps_job.update(job=job, thread=thread)
         thread.start()
     thread.join(CAPS_POST_WAIT_S)
-    return dict(contract_version=1, ok=True, apply=_caps_apply_view())
+    with _caps_job_lock:
+        # A later POST may already own the global latest job. This receipt belongs to this POST.
+        return dict(contract_version=1, ok=True, apply=deepcopy(job))
 
 
 @router.get('/scaler/limits')
