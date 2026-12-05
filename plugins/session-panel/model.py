@@ -526,6 +526,10 @@ def wait_info(row, now, *, wire=False):
             **({'next_actor': recorded['actor']} if recorded['actor'] else {})}
 
 
+# Matches Desktop DEFERRED_THRESHOLD_S: a root clock further out than this is an intentional deferral.
+DEFERRED_ANCESTOR_S = 48 * 3600
+
+
 def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=None):
     """Display-only projection of accepted snapshots, after classification. Never reads a source."""
     wait = obj(row.get('wait'))
@@ -570,6 +574,10 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
         if projected['kind'] != 'UNKNOWN':
             result['then'] = {'kind': projected['kind'], 'label': projected['target']['label'],
                               'status': projected['status']}
+            due = number(projected['status'].get('since'))
+            if projected['kind'] == 'TIMER' and projected['status'].get('word') == 'left' and due - now > DEFERRED_ANCESTOR_S:
+                # An intentional future clock at the root defers the whole chain; it is not a stall.
+                result['effectively_deferred'] = True
         result['last_known'] |= projected['last_known']
     elif wi.get('kind') == 'clock':
         result.update(kind='TIMER', target={'label': wi.get('prerequisite') or 'scheduled check'})
@@ -683,17 +691,50 @@ def panel_health(bundle, reduced):
         bundle, reduced, card_key_fn=key, card_events_fn=card_events, owned_card_fn=owned_card, clean_fn=clean
     )
 
+def structural_dependency(row):
+    """Aurora's typed dependency block: unmet parents, not a prose or human hold."""
+    if row.get('block_kind') != 'dependency' or row.get('status') not in ('blocked', 'todo'):
+        return False
+    unmet = row.get('unmet_dependencies')
+    return not (isinstance(unmet, int) and not isinstance(unmet, bool) and unmet <= 0)
+
+
+def listed_task(ref, bundle):
+    """Same-bundle listed row for an owner-compatible parent reference; never a new read."""
+    cid = text(ref.get('id'))
+    for task in bundle.get('tasks') or []:
+        if not isinstance(task, dict) or task.get('id') != cid:
+            continue
+        for a, b in (((ref.get('home_gateway') or ref.get('gateway')), (task.get('home_gateway') or task.get('gateway'))),
+                     (ref.get('profile'), task.get('profile')), (ref.get('board'), task.get('board'))):
+            if a and b and a != b:
+                return {}
+        return {k: v for k, v in task.items() if not k.startswith('_')}
+    return {}
+
+
 def wait_target(row, bundle, detail):
     """Resolve the named dependency from already-hydrated evidence, never a new read."""
     if row.get('status') not in ('scheduled', 'todo', 'blocked', 'triage'):
         return None
     on = text(obj(row.get('wait')).get('waiting_on'))
-    # A clock, CI, deploy or release-authority annotation is not a parent wait.
-    if on and not (re.match(r'(?:producer\s+)?card\b', on, re.I) or
-                   re.match(r'external\b', on, re.I) or 'did not publish' in on):
-        return None
-    named = re.findall(r'\bt_[0-9a-f]+\b', on)
     graph_refs = [obj(row.get(k)) for k in ('blocked_upstream', 'upstream') if obj(row.get(k)).get('id')]
+    # A structural dependency block (Aurora `block_kind=dependency` with unmet
+    # parents) is authoritative: a free-text block note in `waiting_on` never
+    # replaces the graph edge. A canonical clock/CI/deploy wait still wins.
+    canonical = re.match(r'(?:the clock until|ci\b|deploy\b|pr\b|pull request\b)', on, re.I)
+    if structural_dependency(row) and graph_refs and not canonical:
+        named = []
+    else:
+        # A clock, CI, deploy or release-authority annotation is not a parent wait.
+        if on and not (re.match(r'(?:producer\s+)?card\b', on, re.I) or
+                       re.match(r'external\b', on, re.I) or 'did not publish' in on):
+            return None
+        named = re.findall(r'\bt_[0-9a-f]+\b', on)
+        if not named and on and not ('did not publish' in on or
+                                     re.fullmatch(r'(?:producer\s+)?card(?:\s+parent)?', on, re.I)):
+            # Only absent/unpublished or explicitly parent-only waits use ancestry.
+            return None
     if named:
         # The published park owns its primary identity, including self-probes.
         # Graph ancestry is independent of that park and must never replace it.
@@ -701,9 +742,6 @@ def wait_target(row, bundle, detail):
             return None
         refs = [next((ref for ref in graph_refs if ref.get('id') == named[0]), {'id': named[0]})]
     else:
-        # Only absent/unpublished or explicitly parent-only waits use ancestry.
-        if on and not ('did not publish' in on or re.fullmatch(r'(?:producer\s+)?card(?:\s+parent)?', on, re.I)):
-            return None
         refs = graph_refs
     for ref in refs[:1]:
         cid = text(ref.get('id'))
@@ -713,7 +751,10 @@ def wait_target(row, bundle, detail):
         rec = owned_card({**linked, **ref}, bundle)
         hydration = obj(rec.get('detail'))
         task = obj(hydration.get('task'))
-        dep = {**linked, **task, **ref}
+        # An unhydrated parent listed in this same bundle still carries its own
+        # canonical wait and upstream edge: that is what makes the chain transitive.
+        listed = {} if task else listed_task(ref, bundle)
+        dep = {**listed, **linked, **task, **ref}
         if hydration.get('source') and not dep.get('source'):
             dep['source'] = hydration['source']
         if not dep.get('title'):

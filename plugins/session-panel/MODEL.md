@@ -202,7 +202,7 @@ blocker = {
            card?: {id, title, gateway, profile, board}},
   status: {word, since?, text?, clock_text?: {text: [literal | clock-part, ...]}},
   checks?: {passed, failed, running, total},
-  url?, then?: {kind, label, status}, last_known: boolean
+  url?, then?: {kind, label, status}, effectively_deferred?: true, last_known: boolean
 }
 waiting_since: absolute Unix seconds | null
 ```
@@ -235,6 +235,22 @@ are the existing helpers, not a new attention classifier. UNKNOWN explicitly nam
 an unpublished blocker. `last_known` marks source/partial/withdrawn or historical
 presentation; it never upgrades execution evidence. Renderer expiry can additionally
 mark it on a cached copy without changing the backend revision.
+
+A structural dependency block (`block_kind=dependency` with unmet parents and an
+`upstream`/`blocked_upstream` edge) is always CARD: a free-text block note in
+`wait.waiting_on` stays in Details and never becomes the wait identity, so such a
+row is never UNKNOWN. A canonical clock/CI/deploy/PR `waiting_on` still wins. When
+a parent has no hydrated `cards` entry, its owner-compatible listed row in the same
+bundle supplies its status, canonical wait and next edge, which makes multi-hop
+chains reach their root. A root TIMER more than 48 h out sets
+`effectively_deferred: true` on the CARD blocker: the chain is intentionally
+deferred, not stalled.
+
+Sidecar `panel_health` counts a row as stalled only for evidence of failure
+(looping, quiet run, overdue triage, stuck section). An external wait whose job
+state is unread (`external_unknown`, status word `unknown`) still has a wake
+trigger and is not a stall; Desktop's slow/overdue elapsed check applies only to
+a known `running`/`queued` job.
 
 Tests: `tests/test_waiting_blocker.py` exercises persisted real CoreReaders
 hydration for delivery, timer, agent, two-hop card, human and running fallback
@@ -720,6 +736,7 @@ presentation, never execution/decision authority; ask bindings stay unchanged.
           "additionalProperties": {"type": "integer", "minimum": 0}
         },
         "url": {"type": "string"}, "last_known": {"type": "boolean"},
+        "effectively_deferred": {"type": "boolean"},
         "then": {
           "type": "object", "required": ["kind", "label", "status"],
           "properties": {"kind": {"type": "string"}, "label": {"type": "string"},

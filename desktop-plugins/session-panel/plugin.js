@@ -1046,7 +1046,8 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
   if (section === 'done') return { state: 'ok', label: null, severity: 'ok', attempts, recentEvents }
   if (baseState === 'looping') return { state: 'looping', label: str(h.label) || 'Looping', severity: 'error', attempts, recentEvents }
   if (baseState === 'quiet') return { state: 'quiet', label: str(h.label) || 'Quiet run', severity: 'warning', attempts, recentEvents }
-  if (baseState === 'unknown') return { state: 'unknown', label: str(h.label) || 'Probe unknown', severity: 'warning', attempts, recentEvents }
+  // `unknown` (an unread external job state) is a live structural wait, not a stall; older
+  // backends still emit it, so it falls through to the structural checks below.
   if (baseState === 'stuck' || section === 'stuck' || row?.attention === 'triage_overdue') {
     if (row?.reason === 'unsuccessful_outcome') {
       const co = str(row?.completion_outcome).toLowerCase()
@@ -1059,7 +1060,9 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
     return { state: 'warn', label: 'Blocked on stuck prerequisite', severity: 'warning', attempts, recentEvents }
   }
   const b = row?.blocker
+  // Slow/overdue compares a known in-flight job with its history; an unread job state is no such evidence.
   const isExternalWait = section === 'waiting' && !deferred && b && !b.last_known && ['CI', 'PR', 'DEPLOY'].includes(b.kind)
+    && ['running', 'queued'].includes(str(b.status?.word))
   if (isExternalWait && Number.isFinite(row.waiting_since) && row.waiting_since > 0 && row.waiting_since <= now) {
     const waited = now - row.waiting_since
     const exp = Number.isFinite(row.wait_eta?.expected_s) && row.wait_eta.expected_s > 0 ? row.wait_eta.expected_s : null
