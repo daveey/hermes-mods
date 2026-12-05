@@ -137,8 +137,12 @@ The panel GETs the pinned owner right after the POST, so the new desired value s
 3 s; a `failed` apply shows `Not applied on every worker: …` until the next change. Requests time out
 after 20 s, so "Saving…" can never outlive the request. Changes do not restart a worker or cancel its
 running cards; a worker whose daemon predates live cap reload reports its slot as not applied.
-Discovery, fast polls and post-write readback share a read sequence, in addition to the client-generation
-and write-revision fences: a late older running response cannot erase a newer failure or re-disable controls.
+Discovery, fast polls and post-write readback share an accepted-completion watermark. Starts allocate
+sequence numbers but do not invalidate pending reads: even sustained 4–19 s replies (slower than the
+3 s cadence, below the 20 s timeout) can end Applying. Once a newer completion is accepted, an older
+running response cannot erase its failure or re-disable controls. Displayed discovery errors advance
+the watermark too; ignored fast-poll transport failures do not. Client-generation/unmount and
+write-revision fences remain authoritative; reads begun before a draft/write cannot replace readback.
 
 Regression coverage: `plugins/runners/tests/test_scaler_caps.py` exercises HTTP auth, validation, CLI
 argv, the background apply (POST answers before a slow apply ends, GET progress, 409 while running,
@@ -146,7 +150,10 @@ per-worker failures, refusals, broken output, overlapping POST attribution and n
 with admission refusal, drain and a subsequent fresh-router job); `tests/caps.test.mjs` exercises the real panel
 slider/row-editor-to-POST paths, readback, the applying state and its re-enable, managed membership
 and unmount cleanup, delayed fast/fast and both fast/regular orderings, transport-error recovery and
-pre-write-poll versus readback ordering.
+pre-write-poll versus readback ordering. Mounted real-client logical-clock regressions additionally
+exercise sustained 4 s and 19 s DONE/FAILED replies with registered 3 s/15 s callbacks, variable/reversed
+latency across all four read-path pairs, recovery, ignored fast-error non-acceptance and timer cleanup.
+These use fictional transport; they do not measure production latency or native Desktop behavior.
 
 ## Token throttle and crossed-out slots
 

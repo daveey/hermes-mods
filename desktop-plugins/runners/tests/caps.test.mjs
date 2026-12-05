@@ -256,3 +256,162 @@ test('a slow apply never leaves "Saving…" stuck: POST returns, panel shows app
     assert.equal(f.calls.filter(c => c.method === 'POST').length, 1, 'never repeated')
   } finally { await ui.close() }
 })
+
+test('caps write revision rejects a pre-write completion while POST is still pending', async () => {
+  const timers = new Map(), replies = []
+  const originalSet = globalThis.setInterval, originalClear = globalThis.clearInterval
+  let id = 0, initial = true, finish, ui
+  const source = cap => ({ route, limits: { contract_version: 1, ok: true, default: cap,
+    overrides: {}, slots: [{ slot: 'worker-a2', cap, override: false }], apply: { state: 'done' } } })
+  const client = {
+    read: () => initial ? (initial = false, Promise.resolve(source(16))) : new Promise(resolve => replies.push(resolve)),
+    write: () => new Promise(resolve => { finish = resolve }), refresh: async () => source(12)
+  }
+  globalThis.setInterval = (fn, ms) => { timers.set(++id, { fn, ms }); return id }
+  globalThis.clearInterval = key => timers.delete(key)
+  try {
+    ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), capsClient: client }))
+    let stale
+    await React.act(async () => { stale = [...timers.values()].find(t => t.ms === P.POLL_OPEN_MS).fn() })
+    const row = ui.container.querySelector('[data-machine="worker-a2"]')
+    await click(row.querySelector('[aria-label="Edit slots for worker-a2"]'))
+    await input(row.querySelector('[aria-label="Slots for worker-a2"]'), 12)
+    await click(row.querySelector('[data-action="save-cap"]'))
+    assert.equal(typeof finish, 'function', 'POST is actually pending')
+    await React.act(async () => { replies[0](source(9)); await stale })
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').value, '16', 'old read cannot publish during a write')
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').disabled, true)
+    await React.act(async () => finish())
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').value, '12', 'readback publishes desired state')
+    assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').disabled, false)
+  } finally {
+    if (finish) await React.act(async () => finish())
+    if (ui) await ui.close()
+    globalThis.setInterval = originalSet; globalThis.clearInterval = originalClear
+  }
+  assert.equal(timers.size, 0)
+})
+
+// Logical interval clock recovered from review_slow_ui.mjs (review 6202724084).
+// Only the transport is fictional: mount the real Panel and real validating/routing client.
+// Timers and completions run at exact deadlines; no wall-clock sleeps or request shortcuts.
+async function logicalCaps(schedule, exercise, automatic = true) {
+  const timers = new Map(), pending = [], calls = []
+  const originalSet = globalThis.setInterval, originalClear = globalThis.clearInterval
+  let id = 0, clock = 0, initial = true, ui
+  const body = state => ({ contract_version: 1, ok: true, default: 18, overrides: {},
+    slots: [{ slot: 'worker-a2', cap: 18, override: false }],
+    apply: { state, error: state === 'failed' ? 'worker-a2: offline' : null } })
+  const ctx = { rest: async (url, options) => {
+    assert.equal(url, '/v1/scaler/caps?profile=default')
+    assert.equal(options.connectionId, route.connectionId)
+    assert.equal(options.method, undefined, 'GET only; never automatically retry a mutation')
+    if (initial) { initial = false; return body('running') }
+    const plan = schedule(calls.length, clock)
+    assert.ok(plan.ms > 0 && plan.ms < options.timeoutMs, 'healthy reply inside real client timeout')
+    const call = { ...plan, start: clock, at: clock + plan.ms, completed: false }
+    calls.push(call)
+    return new Promise((resolve, reject) => pending.push({ ...call, resolve, reject, call }))
+  } }
+  globalThis.setInterval = (fn, ms) => { timers.set(++id, { fn, ms, at: clock + ms }); return id }
+  globalThis.clearInterval = key => timers.delete(key)
+  const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const advance = async to => {
+    while (true) {
+      const next = Math.min(...(automatic ? [...timers.values()].map(t => t.at) : []), ...pending.map(p => p.at))
+      if (next > to) break
+      clock = next
+      await React.act(async () => {
+        // Explicit tie policy: starts precede completions. A newer start is NOT acceptance.
+        for (const t of (automatic ? [...timers.values()] : [])) if (t.at === clock) { t.at += t.ms; void t.fn() }
+        for (const p of pending.splice(0)) {
+          if (p.at === clock) {
+            p.call.completed = true
+            if (p.error) p.reject(Error(p.error)); else p.resolve(body(p.state))
+          } else pending.push(p)
+        }
+        await flush()
+      })
+    }
+    clock = to
+  }
+  const poll = kind => [...timers.values()].find(t => t.ms ===
+    (kind === 'fast' ? P.CAPS_APPLY_POLL_MS : P.POLL_OPEN_MS)).fn
+  try {
+    ui = await mount(React.createElement(P.Panel, { view, now: Date.now(),
+      capsClient: P.createCapsClient(ctx, { profileRoutes: async () => [route] }) }))
+    await exercise({ ui, calls, advance, poll })
+  } finally {
+    if (ui) await ui.close()
+    assert.equal(timers.size, 0, 'unmount clears both interval paths')
+    await React.act(async () => { for (const p of pending.splice(0)) p.resolve(body('running')); await flush() })
+    globalThis.setInterval = originalSet; globalThis.clearInterval = originalClear
+  }
+}
+function terminalCaps(ui, state) {
+  assert.ok(ui.container.querySelector('[role="status"]') === null, 'completed terminal reply must end Applying')
+  const slider = ui.container.querySelector('[aria-label="Slots per worker"]')
+  assert.ok(slider !== null, 'confirmed source remains available')
+  assert.equal(slider.disabled, false, 'terminal reply enables controls')
+  assert.equal(slider.value, '18')
+  const alert = ui.container.querySelector('[role="alert"]')
+  if (state === 'failed') {
+    assert.ok(alert !== null, 'completed worker failure must be displayed')
+    assert.match(alert.textContent, /worker-a2: offline/)
+  } else assert.ok(alert === null, 'done clears worker failure')
+}
+for (const state of ['done', 'failed']) for (const ms of [4000, 19000]) {
+  test(`caps real client sustained ${ms}ms ${state} replies progress despite newer starts`, async () => {
+    await logicalCaps(() => ({ ms, state }), async ({ ui, calls, advance }) => {
+      assert.equal(ui.container.querySelector('[aria-label="Slots per worker"]').disabled, true)
+      await advance(3000 + ms)
+      assert.ok(calls.length > 1, 'overlapping reads actually started')
+      assert.equal(calls.filter(c => c.completed).length, 1, 'first healthy completion, not a timeout')
+      terminalCaps(ui, state)
+      await advance(61000)
+      assert.ok(calls.filter(c => c.completed).length >= 4, 'sustained healthy completions')
+      terminalCaps(ui, state)
+    })
+  })
+}
+for (const [older, newer] of [['fast', 'fast'], ['fast', 'regular'], ['regular', 'fast'], ['regular', 'regular']]) {
+  test(`caps real client variable ${older}/${newer} latency accepts completions monotonically and recovers`, async () => {
+    await logicalCaps(n => n === 0 ? { ms: 8000, state: 'running' }
+      : n === 1 ? { ms: 4000, state: 'failed' } : { ms: 1000, state: 'done' },
+    async ({ ui, calls, advance, poll }) => {
+      await React.act(async () => {
+        void poll(older)()
+        // Discovery resolves routes asynchronously; establish actual transport start order.
+        for (let i = 0; i < 12; i++) await Promise.resolve()
+        void poll(newer)()
+      })
+      assert.equal(calls.length, 2)
+      await advance(4000)
+      terminalCaps(ui, 'failed')
+      await advance(8000)
+      assert.equal(calls[0].completed, true, 'older running response really arrived')
+      terminalCaps(ui, 'failed')
+      await React.act(async () => { void poll('regular')() })
+      await advance(9000)
+      terminalCaps(ui, 'done')
+    }, false)
+  })
+}
+// A newer fast-path transport failure is deliberately ignored, not an accepted observation.
+// It must not discard an older healthy terminal reply. Regular-path errors DO supersede
+// older observations (the existing cross-path tests verify error precedence and recovery).
+test('caps real client ignored fast error does not supersede a healthy pending completion', async () => {
+  await logicalCaps(n => n === 0 ? { ms: 8000, state: 'failed' }
+    : { ms: 4000, error: 'temporary fast transport fault' }, async ({ ui, calls, advance, poll }) => {
+    await React.act(async () => {
+      void poll('regular')()
+      for (let i = 0; i < 12; i++) await Promise.resolve()
+      void poll('fast')()
+    })
+    await advance(4000)
+    assert.match(ui.container.querySelector('[role="status"]').textContent, /Applying/)
+    await advance(8000)
+    assert.equal(calls[0].completed, true)
+    terminalCaps(ui, 'failed')
+  }, false)
+})
