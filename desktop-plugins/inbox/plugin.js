@@ -1190,7 +1190,7 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, loops: [], workers: [], role_mix: null, project_role_mixes: [], lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
   const $loopsError = atom('')
@@ -1745,6 +1745,9 @@ export function createStore(ctx) {
       }
     }
     if (chosen) {
+      const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
+        ? chosen.role_policy_presets
+        : null
       $loopsGateway.set(chosenGw)
       $loopsData.set({
         available: Boolean(chosen.available),
@@ -1753,6 +1756,8 @@ export function createStore(ctx) {
         workers: Array.isArray(chosen.workers) ? chosen.workers : [],
         role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
         project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
+        role_policy_presets: rawPresets,
+        rolePolicyPresets: rawPresets,
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
         aurora_lanes: Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : [],
         unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
@@ -7017,8 +7022,60 @@ export const ROLE_POLICY_TTLS = [
 const ROLE_POLICY_PRESET_BY_ID = Object.fromEntries(ROLE_POLICY_PRESETS.map(p => [p.id, p]))
 const DEFAULT_ROLE_POLICY_DIALS = ROLE_POLICY_PRESET_BY_ID.balanced.dials
 
-function matchRolePolicyPreset(dials) {
-  for (const preset of ROLE_POLICY_PRESETS) {
+function formatPresetLabel(id) {
+  const known = ROLE_POLICY_PRESET_BY_ID[id]?.label
+  if (known) return known
+  return str(id)
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ') || id
+}
+
+function normalizePresetDials(rawDials) {
+  if (!rawDials || typeof rawDials !== 'object') return null
+  const out = { ...DEFAULT_ROLE_POLICY_DIALS }
+  let matchedAny = false
+  for (const d of ROLE_POLICY_DIALS) {
+    const lv = str(rawDials[d.key] || '').trim().toLowerCase()
+    if (lv === 'off' || lv === 'low' || lv === 'med' || lv === 'high') {
+      out[d.key] = lv
+      matchedAny = true
+    }
+  }
+  return matchedAny ? out : null
+}
+
+export function normalizeRolePolicyPresets(rawPresets) {
+  if (!rawPresets || typeof rawPresets !== 'object') return ROLE_POLICY_PRESETS
+  const out = []
+  const seen = new Set()
+  if (Array.isArray(rawPresets)) {
+    for (const item of rawPresets) {
+      if (!item || typeof item !== 'object') continue
+      const id = str(item.id || item.name || '').trim().toLowerCase()
+      if (!id || id === 'custom' || seen.has(id)) continue
+      const dials = normalizePresetDials(item.dials || item)
+      if (!dials) continue
+      seen.add(id)
+      out.push({ id, label: str(item.label || '').trim() || formatPresetLabel(id), dials })
+    }
+  } else {
+    for (const [rawId, val] of Object.entries(rawPresets)) {
+      const id = str(rawId || '').trim().toLowerCase()
+      if (!id || id === 'custom' || seen.has(id) || !val || typeof val !== 'object') continue
+      const dials = normalizePresetDials(val.dials && typeof val.dials === 'object' ? val.dials : val)
+      if (!dials) continue
+      seen.add(id)
+      out.push({ id, label: str(val.label || '').trim() || formatPresetLabel(id), dials })
+    }
+  }
+  return out.length > 0 ? out : ROLE_POLICY_PRESETS
+}
+
+function matchRolePolicyPreset(dials, presets = ROLE_POLICY_PRESETS) {
+  const list = normalizeRolePolicyPresets(presets)
+  for (const preset of list) {
     if (ROLE_POLICY_DIALS.every(d => str(dials?.[d.key] || 'med').toLowerCase() === preset.dials[d.key])) {
       return preset.id
     }
@@ -7026,14 +7083,17 @@ function matchRolePolicyPreset(dials) {
   return null
 }
 
-export function resolveRolePolicyState(policy, effectivePolicy) {
+export function resolveRolePolicyState(policy, effectivePolicy, presets = null) {
+  const presetList = normalizeRolePolicyPresets(presets)
+  const presetById = Object.fromEntries(presetList.map(p => [p.id, p]))
+  const defaultDials = presetById.balanced?.dials || DEFAULT_ROLE_POLICY_DIALS
   const src = (effectivePolicy && typeof effectivePolicy === 'object')
     ? effectivePolicy
     : ((policy && typeof policy === 'object') ? policy : null)
   const rawPreset = str(src?.preset || '').trim().toLowerCase()
-  const basePreset = ROLE_POLICY_PRESET_BY_ID[rawPreset] || null
+  const basePreset = presetById[rawPreset] || null
   const mergedDials = {
-    ...DEFAULT_ROLE_POLICY_DIALS,
+    ...defaultDials,
     ...(basePreset ? basePreset.dials : {})
   }
   if (src?.dials && typeof src.dials === 'object') {
@@ -7044,7 +7104,7 @@ export function resolveRolePolicyState(policy, effectivePolicy) {
       }
     }
   }
-  const matchedPreset = matchRolePolicyPreset(mergedDials)
+  const matchedPreset = matchRolePolicyPreset(mergedDials, presetList)
   const hasExplicit = Boolean(policy && typeof policy === 'object' && (policy.preset || (policy.dials && Object.keys(policy.dials).length)))
   const isCustom = Boolean(src) && (rawPreset === 'custom' || !matchedPreset || (basePreset && matchedPreset !== basePreset.id))
   const activePreset = isCustom ? 'custom' : (matchedPreset || rawPreset || 'balanced')
@@ -7076,6 +7136,8 @@ export function RolePolicyControlBar({
   setBy = null,
   setAt = null,
   expiresAt = null,
+  presets = null,
+  rolePolicyPresets = null,
   onSave,
   compact = false,
   defaultExpanded = false
@@ -7087,7 +7149,9 @@ export function RolePolicyControlBar({
   const [saving, setSaving] = useState(false)
   const [errMsg, setErrMsg] = useState('')
 
-  const baseState = resolveRolePolicyState(policy, effectivePolicy)
+  const presetList = normalizeRolePolicyPresets(presets ?? rolePolicyPresets)
+  const defaultDials = presetList.find(p => p.id === 'balanced')?.dials || DEFAULT_ROLE_POLICY_DIALS
+  const baseState = resolveRolePolicyState(policy, effectivePolicy, presetList)
   const activePreset = optimistic ? optimistic.activePreset : baseState.activePreset
   const activeDials = optimistic ? optimistic.dials : baseState.dials
   const isCustom = optimistic ? optimistic.isCustom : baseState.isCustom
@@ -7130,7 +7194,7 @@ export function RolePolicyControlBar({
 
   const handleDialClick = (dialKey, levelId) => {
     const nextDials = { ...activeDials, [dialKey]: levelId }
-    const matched = matchRolePolicyPreset(nextDials)
+    const matched = matchRolePolicyPreset(nextDials, presetList)
     const nextPreset = matched || 'custom'
     const ttlSeconds = currentTtlSeconds()
     const payload = {
@@ -7146,7 +7210,7 @@ export function RolePolicyControlBar({
 
   const handleResetClick = () => {
     void commitPolicy(
-      { activePreset: 'balanced', dials: { ...DEFAULT_ROLE_POLICY_DIALS }, isCustom: false, cleared: true },
+      { activePreset: 'balanced', dials: { ...defaultDials }, isCustom: false, cleared: true },
       { clear: true }
     )
   }
@@ -7192,7 +7256,7 @@ export function RolePolicyControlBar({
               border: `1px solid ${C.border}`,
               background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
             },
-            children: ROLE_POLICY_PRESETS.map(p => {
+            children: presetList.map(p => {
               const selected = !isCustom && activePreset === p.id
               return jsx('button', {
                 type: 'button',
@@ -7586,7 +7650,7 @@ export function RoleRoiStrip({ roleRoi = null, compact = false }) {
   })
 }
 
-export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, onUpdateRolePolicy, windowDays = 7 }) {
+export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, onUpdateRolePolicy, rolePolicyPresets = null, windowDays = 7 }) {
   const list = Array.isArray(projects) ? projects : []
   if (!list.length) return null
 
@@ -7847,6 +7911,7 @@ export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange,
                         setBy: p?.role_policy_set_by ?? null,
                         setAt: p?.role_policy_set_at ?? null,
                         expiresAt: p?.role_policy_expires_at ?? null,
+                        rolePolicyPresets,
                         onSave: onUpdateRolePolicy,
                         compact: true
                       })
@@ -8225,6 +8290,7 @@ export function LoopsPage({ store }) {
   const portfolioWorkers = Array.isArray(loopsData?.workers) ? loopsData.workers : []
   const portfolioRoleMix = loopsData?.role_mix && typeof loopsData.role_mix === 'object' ? loopsData.role_mix : null
   const projectRoleMixes = Array.isArray(loopsData?.project_role_mixes) ? loopsData.project_role_mixes : []
+  const rolePolicyPresets = loopsData?.role_policy_presets ?? loopsData?.rolePolicyPresets ?? null
   const unconfigured = Array.isArray(loopsData?.unconfigured_repos) ? loopsData.unconfigured_repos : []
 
   // ── 1-Click Repo Loop Setup Wizard (`mode === 'setup'`) ──────────────────
@@ -9279,6 +9345,7 @@ export function LoopsPage({ store }) {
                     setBy: laneSetBy,
                     setAt: laneSetAt,
                     expiresAt: laneExpiresAt,
+                    rolePolicyPresets,
                     onSave: (laneName, payload) => store.updateLaneRolePolicy?.(laneName, payload),
                     compact: false
                   }, selectedLane)
@@ -9713,6 +9780,7 @@ export function LoopsPage({ store }) {
             onMetricChange: setRoleMetric,
             onOpenProject: lane => store.openLoopDetail?.(lane, 'roles'),
             onUpdateRolePolicy: (lane, payload) => store.updateLaneRolePolicy?.(lane, payload),
+            rolePolicyPresets,
             windowDays: Number(projectRoleMixes[0]?.window_days ?? portfolioRoleMix?.window_days) || 7
           })
         : null,

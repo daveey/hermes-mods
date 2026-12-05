@@ -868,3 +868,71 @@ test('RoleRoiStrip renders judge catch rate, signed retro LOC, proposals/frictio
   assert.match(text(slot(rows[0], 'role-roi-strip')[0]), /Judge catch: 37\.5% \(3\/8\)/)
   assert.equal(slot(rows[1], 'role-roi-strip').length, 0)
 })
+
+test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBar uses them over built-in defaults', async () => {
+  const cpPresets = {
+    blitz_build: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'low', discover: 'off' },
+    balanced: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' },
+    turbo_ship: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'off', discover: 'off' }
+  }
+  const savedCalls = []
+  const store = m.createStore({
+    rest: async (path, opts) => {
+      if (path === '/loops') {
+        return {
+          ...SAMPLE_LOOPS,
+          role_policy_presets: cpPresets
+        }
+      }
+      if (path.startsWith('/loops/lanes/') && opts?.method === 'PUT') {
+        savedCalls.push({ path, body: opts.body })
+        return { ok: true, lane: 'babybear', role_policy: opts.body }
+      }
+      return {}
+    },
+    getConnectionId: () => 'gw-hub'
+  })
+
+  try {
+    const data = await store.fetchLoops()
+    assert.deepEqual(data.role_policy_presets, cpPresets)
+    assert.deepEqual(data.rolePolicyPresets, cpPresets)
+
+    // RolePolicyControlBar uses live CP presets (including custom 'turbo_ship' and updated 'blitz_build' dials)
+    const bar = render(m.RolePolicyControlBar({
+      lane: 'babybear',
+      rolePolicyPresets: data.rolePolicyPresets,
+      policy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
+      effectivePolicy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
+      onSave: (lane, payload) => store.updateLaneRolePolicy(lane, payload),
+      defaultExpanded: true
+    }))
+    const presetBtns = byAction(bar, 'role-policy-preset')
+    assert.deepEqual(presetBtns.map(b => b.props['data-preset']), ['blitz_build', 'balanced', 'turbo_ship'])
+    assert.equal(text(presetBtns[2]), 'Turbo Ship')
+    assert.equal(presetBtns[2].props['aria-pressed'], 'true')
+    // Not marked Custom because turbo_ship matches a live CP preset
+    assert.equal(slot(bar, 'role-policy-custom-badge').length, 0)
+
+    // Clicking live preset sends preset id to PUT /loops/lanes/babybear/role-policy
+    presetBtns[2].props.onClick()
+    await new Promise(r => setTimeout(r, 0))
+    assert.equal(savedCalls.length, 1)
+    assert.equal(savedCalls[0].body.preset, 'turbo_ship')
+
+    // Fallback: when role_policy_presets is omitted/null, built-in ROLE_POLICY_PRESETS are rendered
+    const fallbackBar = render(m.RolePolicyControlBar({
+      lane: 'babybear',
+      rolePolicyPresets: null,
+      policy: null,
+      effectivePolicy: null
+    }))
+    const fbBtns = byAction(fallbackBar, 'role-policy-preset')
+    assert.deepEqual(
+      fbBtns.map(b => b.props['data-preset']),
+      m.ROLE_POLICY_PRESETS.map(p => p.id)
+    )
+  } finally {
+    store.dispose()
+  }
+})

@@ -1272,6 +1272,188 @@ class RepoptBridgeTests(unittest.TestCase):
             ok2 = self.bridge.mirror_discuss_comment(self.hermes_home, "card-123", "Check worker timeout")
         self.assertFalse(ok2)
 
+    def test_list_loops_propagates_role_policy_presets_from_cp(self) -> None:
+        self._setup_sample_repos()
+        cp_presets = {
+            "blitz_build": {
+                "build": "high",
+                "accelerate": "high",
+                "retro_hygiene": "low",
+                "judge": "low",
+                "discover": "off",
+            },
+            "balanced": {
+                "build": "med",
+                "accelerate": "med",
+                "retro_hygiene": "med",
+                "judge": "med",
+                "discover": "low",
+            },
+            "turbo_ship": {
+                "build": "high",
+                "accelerate": "high",
+                "retro_hygiene": "off",
+                "judge": "med",
+                "discover": "off",
+            },
+        }
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=lambda base, tok, path, params=None, timeout=6.0: (
+                {
+                    "lanes": [{"name": "alpha", "running": 1, "ready": 2, "paused": False}],
+                    "role_policy_presets": cp_presets,
+                }
+                if path == "/v1/lanes"
+                else {}
+            ),
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+        ):
+            self.bridge.invalidate_cache()
+            res = self.bridge.list_loops_and_repos(self.hermes_home)
+        self.assertTrue(res["cp_available"])
+        self.assertEqual(res["role_policy_presets"], cp_presets)
+
+        # Absent role_policy_presets from CP -> None (UI falls back to built-in)
+        fake_cp_no_presets = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=lambda base, tok, path, params=None, timeout=6.0: (
+                {"lanes": [{"name": "alpha", "running": 1, "ready": 2, "paused": False}]}
+                if path == "/v1/lanes"
+                else {}
+            ),
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp_no_presets),
+        ):
+            self.bridge.invalidate_cache()
+            res2 = self.bridge.list_loops_and_repos(self.hermes_home)
+        self.assertIsNone(res2["role_policy_presets"])
+
+    def test_maybe_trigger_proposal_decompose_positive_noop_and_traversal(self) -> None:
+        repos = self._setup_sample_repos()
+        alpha = repos["alpha"]
+        spec_file = alpha / "docs" / "specs" / "active" / "instant-decompose.md"
+        spec_file.write_text("# Instant Decompose\n", encoding="utf-8")
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "secret-tok"),
+        )
+
+        # 1. Matching proposal ask (via lane resolution) triggers `repopt decompose ... --cp-url ... --post-cards`
+        calls: list[tuple[list[str], Path]] = []
+
+        def _ok_runner(cmd: list[str], cwd: Path):
+            calls.append((cmd, cwd))
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"spec": "docs/specs/active/instant-decompose.md", "slice_count": 3, "created_card_ids": ["c1", "c2", "c3"]}',
+                stderr="",
+            )
+
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+        ):
+            with self.assertLogs("inbox.repopt_bridge", level="INFO") as cm:
+                t = self.bridge.maybe_trigger_proposal_decompose(
+                    {
+                        "choice_id": "approve_build",
+                        "card": {
+                            "lane": "alpha",
+                            "metadata": {"proposal_path": "docs/specs/active/instant-decompose.md"},
+                        },
+                    },
+                    hermes_home=self.hermes_home,
+                    runner=_ok_runner,
+                )
+                self.assertIsNotNone(t)
+                assert t is not None
+                self.assertTrue(t.daemon)
+                t.join(timeout=5.0)
+            self.assertTrue(any("spawned_cards=3" in line for line in cm.output))
+
+        self.assertEqual(len(calls), 1)
+        cmd, cwd = calls[0]
+        self.assertEqual(cwd, alpha.resolve())
+        self.assertEqual(cmd[1], "decompose")
+        self.assertEqual(cmd[2], "docs/specs/active/instant-decompose.md")
+        self.assertIn("--cp-url", cmd)
+        self.assertIn("http://127.0.0.1:9999", cmd)
+        self.assertIn("--post-cards", cmd)
+
+        # 2. Non-proposal ask (no proposal_path / spec_path) -> no-op
+        noop_runner = mock.Mock()
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+        ):
+            res_noop = self.bridge.maybe_trigger_proposal_decompose(
+                {"choice_id": "approve", "lane": "alpha", "metadata": {"role": "builder"}},
+                hermes_home=self.hermes_home,
+                runner=noop_runner,
+            )
+            self.assertIsNone(res_noop)
+            noop_runner.assert_not_called()
+
+            # 3. Non-approval choice (reject / defer_7d) -> no-op even for a proposal ask
+            res_rej = self.bridge.maybe_trigger_proposal_decompose(
+                {
+                    "choice_id": "reject",
+                    "lane": "alpha",
+                    "proposal_path": "docs/specs/active/instant-decompose.md",
+                },
+                hermes_home=self.hermes_home,
+                runner=noop_runner,
+            )
+            self.assertIsNone(res_rej)
+            noop_runner.assert_not_called()
+
+            # 4. Path traversal (`..`, absolute outside repo, symlink escape) -> rejected safely
+            outside = self.code_root / "outside-secret.md"
+            outside.write_text("# Secret\n", encoding="utf-8")
+            evil_link = alpha / "docs" / "specs" / "active" / "escape-link.md"
+            evil_link.symlink_to(outside)
+
+            for bad_path in (
+                "../outside-secret.md",
+                "docs/specs/../../outside-secret.md",
+                str(outside),
+                "docs/specs/active/escape-link.md",
+            ):
+                res_bad = self.bridge.maybe_trigger_proposal_decompose(
+                    {
+                        "choice_id": "approve_build",
+                        "repo_path": str(alpha),
+                        "spec_path": bad_path,
+                    },
+                    hermes_home=self.hermes_home,
+                    runner=noop_runner,
+                )
+                self.assertIsNone(res_bad, msg=f"expected None for unsafe spec_path={bad_path!r}")
+            noop_runner.assert_not_called()
+
+            # 5. Runner error is caught safely inside the daemon thread (never raises)
+            def _boom_runner(cmd: list[str], cwd: Path):
+                raise RuntimeError("repopt exploded")
+
+            t_err = self.bridge.maybe_trigger_proposal_decompose(
+                {
+                    "choice_id": "approve_build",
+                    "repo_path": str(alpha),
+                    "spec_path": "docs/specs/active/instant-decompose.md",
+                },
+                hermes_home=self.hermes_home,
+                runner=_boom_runner,
+            )
+            self.assertIsNotNone(t_err)
+            assert t_err is not None
+            t_err.join(timeout=5.0)
+
 
 class FastApiLoopRoutesTests(unittest.TestCase):
     def test_loop_routes_and_discuss_mirror_wiring(self) -> None:
@@ -1418,6 +1600,43 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     self.assertTrue(mirror_evt.wait(timeout=2.0))
                     self.assertEqual(mirror_calls[0][1], "c_42")
                     self.assertEqual(mirror_calls[0][2], "Please inspect worker logs")
+
+                    # POST /decide approval on a proposal ask triggers instant decompose non-blockingly
+                    decompose_calls: list[dict] = []
+                    fake_repopt.is_proposal_approval_choice = lambda cid, cact=None: str(cid or "").startswith("approve")
+                    fake_repopt.has_proposal_spec_path = lambda ctx: bool(
+                        isinstance(ctx, dict)
+                        and isinstance(ctx.get("metadata"), dict)
+                        and ctx["metadata"].get("proposal_path")
+                    )
+                    fake_repopt.maybe_trigger_proposal_decompose = lambda ctx, *, hermes_home: decompose_calls.append(ctx)
+
+                    fake_aa = SimpleNamespace(
+                        AuroraAsksError=RuntimeError,
+                        submit_decide=lambda **kw: {
+                            "ok": True,
+                            "state": "delivered",
+                            "ask_id": kw.get("ask_id"),
+                            "card_id": kw.get("card_id"),
+                            "result": {"ok": True},
+                        },
+                    )
+                    with mock.patch.object(api, "_aurora_asks", return_value=fake_aa):
+                        r_dec = client.post(
+                            "/decide",
+                            json={
+                                "askId": "ask-prop-1",
+                                "cardId": "card-prop-1",
+                                "choiceId": "approve_build",
+                                "metadata": {
+                                    "proposal_path": "docs/specs/active/foo.md",
+                                    "lane": "alpha",
+                                },
+                            },
+                        )
+                    self.assertEqual(r_dec.status_code, 200)
+                    self.assertEqual(len(decompose_calls), 1)
+                    self.assertEqual(decompose_calls[0]["choice_id"], "approve_build")
         finally:
             sys.modules.pop("_test_inbox_plugin_api_loops", None)
 
