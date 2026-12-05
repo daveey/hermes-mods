@@ -785,18 +785,41 @@ def _aggregate_role_mix(mixes: list[dict[str, Any]]) -> Optional[dict[str, Any]]
     return _finalize_role_mix(agg, series_agg, int(valid[0].get("window_days") or 7))
 
 
-def _fetch_lane_role_mix(base_url: str, token: str, lane: str) -> Optional[dict[str, Any]]:
+_LOOP_WINDOWS: dict[str, int] = {
+    "1h": 1,
+    "1d": 24,
+    "7d": 168,
+    "30d": 720,
+}
+
+
+def _normalize_window(window: Optional[str]) -> tuple[str, int]:
+    key = str(window or "7d").strip().lower()
+    if key in _LOOP_WINDOWS:
+        return key, _LOOP_WINDOWS[key]
+    return "7d", 168
+
+
+def _fetch_lane_role_mix(base_url: str, token: str, lane: str, *, window: str = "7d") -> Optional[dict[str, Any]]:
+    win, hours = _normalize_window(window)
+    params: dict[str, Any] = {"window_hours": hours}
+    if hours >= 24 and hours % 24 == 0:
+        params["window_days"] = hours // 24
     try:
         raw = _aurora_cp().get(
             base_url,
             token,
             f"/v1/lanes/{urllib.parse.quote(lane, safe='')}/role-telemetry",
-            params={"window_days": 7},
+            params=params,
             timeout=6.0,
         )
-        return _normalize_role_mix(raw)
+        res = _normalize_role_mix(raw)
+        if isinstance(res, dict):
+            res["window"] = win
+            res["window_hours"] = hours
+        return res
     except Exception:
-        log.debug("repopt_bridge: role-telemetry fetch failed for %s", lane, exc_info=True)
+        log.debug("repopt_bridge: role-telemetry fetch failed for %s (window=%s)", lane, win, exc_info=True)
         return None
 
 
@@ -897,11 +920,12 @@ def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
     return list(loop_registry.discover(Path(hermes_home).expanduser(), search_dirs=search_dirs))
 
 
-def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
+def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     home = Path(hermes_home).expanduser()
     repopt = _load_repoptimizer()
-    cache_key = str(home)
+    win, win_hours = _normalize_window(window)
+    cache_key = f"{home}|{win}"
     now = time.monotonic()
     with _CACHE_LOCK:
         hit = _LIST_CACHE.get(cache_key)
@@ -990,12 +1014,12 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
                 view = get_loop_view(home, lname, _discovered=discovered, _raw_lane=raw_aurora_lanes.get(lname))
                 patch, workers = _extract_portfolio_telemetry(view, entry)
                 tel = view.get("telemetry") if isinstance(view, dict) else None
-                if isinstance(tel, dict) and isinstance(tel.get("roleMix"), dict):
+                if win == "7d" and isinstance(tel, dict) and isinstance(tel.get("roleMix"), dict):
                     role_mix = tel["roleMix"]
             except Exception:
                 log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
             if role_mix is None and cp_cfg is not None and entry.get("status") != "missing_lane":
-                role_mix = _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname)
+                role_mix = _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
             if isinstance(role_mix, dict) and role_mix.get("by_role"):
                 patch["role_mix"] = role_mix
             else:
@@ -1004,7 +1028,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
 
         def _fetch_one_rmix(lname: str) -> tuple[str, Optional[dict[str, Any]]]:
             assert cp_cfg is not None
-            return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname)
+            return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
 
         total_tasks = (len(loops) if enrich_loops else 0) + (len(extra_rm_lanes) if fetch_extra_rmixes else 0)
         with ThreadPoolExecutor(max_workers=min(8, max(1, total_tasks))) as pool:
@@ -1098,6 +1122,9 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         )
     )
     portfolio_role_mix = _aggregate_role_mix(list(role_mix_by_lane.values()))
+    if isinstance(portfolio_role_mix, dict):
+        portfolio_role_mix["window"] = win
+        portfolio_role_mix["window_hours"] = win_hours
 
     code_dir = _code_root()
     unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths)
@@ -1105,6 +1132,8 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
     result = {
         "available": repopt is not None,
         "cp_available": cp_available,
+        "window": win,
+        "window_hours": win_hours,
         "loops": loops,
         "workers": fleet_workers,
         "role_mix": portfolio_role_mix,
