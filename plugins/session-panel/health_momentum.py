@@ -155,13 +155,10 @@ def row_health(row, view, bundle, section, *, card_events_fn, clean_fn=_default_
             attempts.append('ok')
     attempts = attempts[-8:]
     recent_events = list(reversed(recent[-3:]))
-    blocker_status = _obj(blocker.get('status'))
-    probe_unknown = (
-        section == 'waiting'
-        and blocker_status.get('word') == 'unknown'
-        and not blocker.get('last_known')
-    )
     state, label = 'ok', None
+    # An external wait whose job state the panel has not read (`unknown`) is still a
+    # live structural wait with a wake trigger: it is not a stall. Only evidence of
+    # failure (loops, quiet runs, overdue triage, stuck section) is attention.
     if section != 'done':
         if failed_runs >= 2:
             state, label = 'looping', f'Looping · {failed_runs} failed'
@@ -171,8 +168,6 @@ def row_health(row, view, bundle, section, *, card_events_fn, clean_fn=_default_
             state, label = 'looping', f'Looping · {run_count} runs'
         elif view.get('quiet'):
             state, label = 'quiet', 'Quiet run'
-        elif probe_unknown:
-            state, label = 'unknown', 'Probe unknown'
         elif view.get('attention') == 'triage_overdue':
             state, label = 'stuck', 'Overdue triage'
         elif section == 'stuck':
@@ -240,7 +235,7 @@ def session_momentum(sections, rows_by_key, bundle, row_health_map=None, *, owne
     open_count = len(open_rows)
     hmap = row_health_map or {}
     looping = sum(1 for v in open_rows if _obj(hmap.get(v['key']) or v.get('health')).get('state') == 'looping')
-    stalled = sum(1 for v in open_rows if _obj(hmap.get(v['key']) or v.get('health')).get('state') in ('quiet', 'unknown', 'stuck'))
+    stalled = sum(1 for v in open_rows if _obj(hmap.get(v['key']) or v.get('health')).get('state') in ('quiet', 'stuck'))
     timestamps = []
     for row in bundle.get('done') or []:
         if isinstance(row, dict):

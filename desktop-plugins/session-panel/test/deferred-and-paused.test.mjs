@@ -299,3 +299,43 @@ test('transitively-deferred blocked card shows DEFERRED badge without Undefer bu
   assert.ok(directDrawer.querySelector('[data-drawer-undefer="t_direct_def"]'), 'directly-deferred scheduled card still exposes drawer Undefer')
   assert.equal(directDrawer.querySelector('[data-drawer-release="t_direct_def"]'), null)
 })
+
+test('healthy dependency chains and unread CI job states never count as stalled', async () => {
+  const now = 1_800_000_000
+  const ciRow = (id, word, extra = {}) => ({
+    key: `card:${id}`, id, kind: 'card', source: 'card', status: 'scheduled', title: `CI ${id}`,
+    waiting_since: now - 6 * 3600, wait_kind: 'ci', wait_eta: { expected_s: 1100 }, actions: [], options: [],
+    blocker: { kind: 'CI', target: { label: 'PR #2317' }, status: { word }, last_known: false }, ...extra
+  })
+  const unread = ciRow('t_ci_unknown', 'unknown')
+  const runningLong = ciRow('t_ci_running', 'running')
+  const deferredChain = {
+    key: 'card:t_dep_def', id: 't_dep_def', kind: 'card', source: 'card', status: 'blocked', title: 'Behind Dec 16 clock',
+    waiting_since: now - 2 * 86400, wait_kind: 'card', actions: [], options: [],
+    blocker: { kind: 'CARD', effectively_deferred: true, target: { label: 'Room minis disk floor' }, status: { word: 'scheduled' },
+               then: { kind: 'TIMER', label: 'scheduled check', status: { word: 'left', since: now + 11 * 86400 } }, last_known: false }
+  }
+  const ciChain = {
+    key: 'card:t_dep_ci', id: 't_dep_ci', kind: 'card', source: 'card', status: 'blocked', title: 'Behind fixture PR',
+    waiting_since: now - 86400, wait_kind: 'card', actions: [], options: [],
+    blocker: { kind: 'CARD', target: { label: 'Fixture composition' }, status: { word: 'scheduled' },
+               then: { kind: 'CI', label: 'PR #2317', status: { word: 'unknown' } }, last_known: false }
+  }
+  // Older backends still send the retired `unknown` sidecar health; it is not attention.
+  const legacy = { state: 'unknown', label: 'Probe unknown', attempts: [], recent_events: [] }
+  assert.equal(P.rowAnomaly(unread, 'waiting', now, false, legacy).state, 'ok')
+  assert.equal(P.rowAnomaly(unread, 'waiting', now, false).state, 'ok')
+  // A known in-flight job far past its history is still flagged.
+  assert.equal(P.rowAnomaly(runningLong, 'waiting', now, false).state, 'overdue')
+  assert.equal(P.isDeferredWait(deferredChain, now), true)
+  assert.equal(P.rowAnomaly(ciChain, 'waiting', now, P.isDeferredWait(ciChain, now)).state, 'ok')
+
+  const { model } = makeModel([unread, deferredChain, ciChain])
+  const panelHealth = { rows: { 'card:t_ci_unknown': legacy }, momentum: {} }
+  await paint(P.renderModel(model, { now, panelHealth }))
+  const text = document.getElementById('root').textContent
+  assert.doesNotMatch(text, /stalled/i)
+  assert.doesNotMatch(text, /Probe unknown/)
+  assert.equal(document.querySelector('[data-panel-row="card:t_dep_def"] [data-blocker-kind]').textContent, 'DEFERRED')
+  assert.equal(document.querySelector('[data-panel-row="card:t_dep_ci"] [data-blocker-kind]').textContent, 'CARD')
+})

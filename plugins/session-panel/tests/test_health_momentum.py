@@ -132,9 +132,10 @@ def test_probe_unknown_and_revision_stability():
     m2 = model.reduce_panel(b, now=NOW + 15, wire=True)
     row = m1['sections']['waiting'][0]
     ph = model.panel_health(b, m1)
-    assert ph['rows'][row['key']]['state'] == 'unknown'
-    assert ph['rows'][row['key']]['label'] == 'Probe unknown'
-    assert ph['momentum']['stalled'] == 1
+    # An unread external job state is a live structural wait, not a stall.
+    assert ph['rows'][row['key']]['state'] == 'ok'
+    assert ph['rows'][row['key']]['label'] is None
+    assert ph['momentum']['stalled'] == 0
     assert m1['revision'] == m2['revision']
 
 
