@@ -849,7 +849,11 @@ def _anthropic_tool_chat_reply(resp: dict, model: str) -> dict:
     output_details = usage.get("output_tokens_details") or {}
     if "thinking_tokens" in output_details:
         chat_usage["completion_tokens_details"] = {"reasoning_tokens": output_details["thinking_tokens"]}
-    finish = {"tool_use": "tool_calls", "max_tokens": "length"}.get(resp.get("stop_reason"), "stop")
+    stop_reason = resp.get("stop_reason")
+    if not isinstance(stop_reason, str):
+        stop_reason = ""
+    finish = {"tool_use": "tool_calls", "max_tokens": "length", "end_turn": "stop",
+              "stop_sequence": "stop", "refusal": "content_filter"}.get(stop_reason)
     return {
         "id": resp.get("id", "pool-chat"),
         "object": "chat.completion",
@@ -1063,10 +1067,26 @@ def _chat_reply_to_responses(chat_reply: dict, model: str) -> dict:
             }
         )
     usage = chat_reply.get("usage") or {}
+    finish = choice.get("finish_reason")
+    if not isinstance(finish, str):
+        finish = ""
+    status = {"stop": "completed", "tool_calls": "completed",
+              "length": "incomplete", "content_filter": "incomplete"}.get(finish, "failed")
+    terminal_details: dict[str, Any] = {}
+    if status == "incomplete":
+        terminal_details["incomplete_details"] = chat_reply.get("incomplete_details") or {
+            "reason": "max_output_tokens" if finish == "length" else "content_filter",
+        }
+    elif status == "failed":
+        terminal_details["error"] = chat_reply.get("error") or {
+            "code": "invalid_finish_reason",
+            "message": "Upstream chat reply did not provide a supported completion reason.",
+        }
     return {
         "id": chat_reply.get("id", "resp_pool"),
         "object": "response",
-        "status": "incomplete" if choice.get("finish_reason") == "length" else "completed",
+        "status": status,
+        **terminal_details,
         "model": chat_reply.get("model", model),
         "output": output,
         "usage": {
@@ -1909,8 +1929,23 @@ def _chat_completions(body: dict, route: dict, *, headers: Optional[Any] = None)
     return reply
 
 
+def _response_terminal(resp: dict) -> dict:
+    """Fail closed when a buffered Responses reply lacks a supported terminal status."""
+    terminal = dict(resp)
+    if terminal.get("status") not in ("completed", "incomplete", "failed"):
+        terminal["status"] = "failed"
+        terminal["error"] = {
+            "code": "invalid_response_status",
+            "message": "Upstream response did not provide a supported terminal status.",
+        }
+    elif terminal["status"] == "failed" and not terminal.get("error"):
+        terminal["error"] = {"code": "server_error", "message": "Upstream response failed."}
+    return terminal
+
+
 def _responses_to_sse_events(resp: dict) -> list[dict]:
-    """Convert a completed OpenAI Responses object into a standards-compliant SSE event sequence."""
+    """Convert a buffered Responses object without promoting incomplete/failed replies."""
+    resp = _response_terminal(resp)
     events: list[dict] = []
     seq = 0
 
@@ -2009,8 +2044,7 @@ def _responses_to_sse_events(resp: dict) -> list[dict]:
                 "item": item,
             })
 
-    completed = {**resp, "status": resp.get("status") or "completed"}
-    emit({"type": "response.completed", "response": completed})
+    emit({"type": "response." + resp["status"], "response": resp})
     return events
 
 
@@ -2567,7 +2601,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                         except (BrokenPipeError, ConnectionResetError):
                             pass
                         return
-                    out = _responses_routed(body, route, headers=self.headers)
+                    out = _response_terminal(_responses_routed(body, route, headers=self.headers))
                 elif path.endswith("/embeddings"):
                     out = embeddings(body)
                 elif path.endswith("/chat/completions"):

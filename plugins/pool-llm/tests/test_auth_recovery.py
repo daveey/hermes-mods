@@ -51,7 +51,8 @@ def upstream(pool, *, persistent=False):
                 # Another process has replaced the stored credential while this
                 # daemon's pool still holds the old one.
                 pool.save({e.id: "new-" + e.id for e in pool.entries()})
-            payload = json.dumps({"error": "OAuth access token has been revoked"} if failed else {"ok": True}).encode()
+            payload = json.dumps({"error": "OAuth access token has been revoked"} if failed
+                                 else {"ok": True, "status": "completed"}).encode()
             self.send_response(401 if failed else 200)
             self.send_header("content-length", str(len(payload)))
             self.end_headers()
@@ -120,7 +121,7 @@ def test_same_daemon_recovers_or_rotates(provider, persistent, tmp_path, monkeyp
                                              headers={"x-api-key": "http-fixture-token"})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     assert resp.status == 200
-                    assert json.load(resp) == {"ok": True}
+                    assert json.load(resp) == {"ok": True, "status": "completed"}
                     route = json.loads(resp.headers["x-hermes-pool-route"])
         finally:
             servers[0].shutdown()

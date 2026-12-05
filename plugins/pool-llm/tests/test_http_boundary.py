@@ -41,6 +41,11 @@ def endpoint(monkeypatch, request, tmp_path):
 
     for name in ('anthropic_messages', 'codex_responses', 'embeddings', '_chat_completions'):
         monkeypatch.setattr(pl, name, upstream)
+
+    def responses_upstream(*args, **kwargs):
+        return {**upstream(*args, **kwargs), 'status': 'completed'}
+
+    monkeypatch.setattr(pl, 'codex_responses', responses_upstream)
     thread = threading.Thread(target=pl.serve, daemon=True)
     thread.start()
     assert ready.wait(5)
@@ -106,7 +111,8 @@ def test_boundary_precedes_json_parsing(endpoint):
 def test_nonbrowser_sdk_style_clients_work(endpoint, path):
     status, body, _ = endpoint.request(path=path)
     assert status == 200
-    assert json.loads(body) == {'ok': True}
+    assert json.loads(body) == ({'ok': True, 'status': 'completed'}
+                                if path == '/v1/responses' else {'ok': True})
     assert 'upstream' in endpoint.calls
 
 

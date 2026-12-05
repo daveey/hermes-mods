@@ -71,7 +71,70 @@ def test_responses_to_sse_events_emits_text_and_function_call_sequence():
     assert events[-1]["response"]["id"] == "resp_123"
 
 
-def test_http_responses_stream_true_returns_sse_and_route_header(monkeypatch, tmp_path):
+@pytest.mark.parametrize("status,terminal", [
+    ("completed", "response.completed"), ("incomplete", "response.incomplete"),
+    ("failed", "response.failed"), ("unknown", "response.failed"),
+    (None, "response.failed"), ("in_progress", "response.failed"),
+])
+@pytest.mark.parametrize("output", [[], [{"type": "message", "role": "assistant",
+    "content": [{"type": "output_text", "text": '{"issues":[]}'}]}]])
+def test_terminal_status_is_not_promoted(status, terminal, output):
+    response = {"id": "resp_synthetic", "object": "response", "status": status,
+                "output": output, "incomplete_details": {"reason": "max_output_tokens"}}
+    events = pool_llm._responses_to_sse_events(response)
+    assert events[-1]["type"] == terminal
+    assert events[-1]["response"]["status"] == terminal.removeprefix("response.")
+    assert events[-1]["response"]["incomplete_details"] == response["incomplete_details"]
+    assert [e["sequence_number"] for e in events] == list(range(len(events)))
+    assert response["status"] == status  # caller object is not mutated
+    if terminal == "response.failed":
+        assert events[-1]["response"]["error"]
+
+
+@pytest.mark.parametrize("finish,status,reason", [
+    ("stop", "completed", None), ("tool_calls", "completed", None),
+    ("length", "incomplete", "max_output_tokens"),
+    ("content_filter", "incomplete", "content_filter"),
+    ("failed", "failed", None), ("unknown", "failed", None), (None, "failed", None),
+])
+def test_chat_finish_reason_translation(finish, status, reason):
+    reply = {"choices": [{"finish_reason": finish, "message": {"content": '{"issues":[]}'}}]}
+    response = pool_llm._chat_reply_to_responses(reply, "auto")
+    assert response["status"] == status
+    if reason:
+        assert response["incomplete_details"] == {"reason": reason}
+    if status == "failed":
+        assert response["error"]
+
+
+@pytest.mark.parametrize("stop,status", [("end_turn", "completed"),
+    ("stop_sequence", "completed"), ("tool_use", "completed"),
+    ("max_tokens", "incomplete"), ("refusal", "incomplete"),
+    ("pause_turn", "failed"), ("unknown", "failed"), (None, "failed")])
+def test_anthropic_stop_reason_survives_responses_translation(stop, status):
+    chat = pool_llm._anthropic_tool_chat_reply({"stop_reason": stop,
+        "content": [{"type": "text", "text": '{"issues":[]}'}]}, "auto")
+    response = pool_llm._chat_reply_to_responses(chat, "auto")
+    assert response["status"] == status
+    assert pool_llm._responses_to_sse_events(response)[-1]["type"] == "response." + status
+
+
+def test_available_incomplete_details_and_failure_are_preserved():
+    details = {"reason": "max_output_tokens", "extra": "synthetic"}
+    response = pool_llm._chat_reply_to_responses({"incomplete_details": details,
+        "choices": [{"finish_reason": "length", "message": {}}]}, "auto")
+    assert response["incomplete_details"] == details
+    error = {"code": "server_error", "message": "Synthetic failure"}
+    events = pool_llm._responses_to_sse_events({"status": "failed", "error": error, "output": []})
+    assert events[-1]["response"]["error"] == error
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("empty_output", [True, False])
+@pytest.mark.parametrize("status,terminal", [("completed", "response.completed"),
+    ("incomplete", "response.incomplete"), ("failed", "response.failed"),
+    ("unknown", "response.failed"), (None, "response.failed")])
+def test_http_responses_terminal_and_route_header(monkeypatch, tmp_path, status, terminal, stream, empty_output):
     import http.client
     import http.server
     import threading
@@ -93,7 +156,7 @@ def test_http_responses_stream_true_returns_sse_and_route_header(monkeypatch, tm
         "id": "resp_stream_1",
         "object": "response",
         "model": "claude-opus-4-6",
-        "status": "completed",
+        "status": status,
         "output": [
             {
                 "id": "msg_1",
@@ -106,8 +169,13 @@ def test_http_responses_stream_true_returns_sse_and_route_header(monkeypatch, tm
         "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10},
     }
 
+    if empty_output:
+        fake_resp["output"] = []
+    if status == "incomplete":
+        fake_resp["incomplete_details"] = {"reason": "max_output_tokens"}
+
     def fake_routed(body, route, *, headers=None):
-        assert "stream" not in body
+        assert not body.get("stream")
         route.update(provider="anthropic", model="claude-opus-4-6", tier="standard")
         return fake_resp
 
@@ -122,20 +190,28 @@ def test_http_responses_stream_true_returns_sse_and_route_header(monkeypatch, tm
         conn.request(
             "POST",
             "/v1/responses",
-            body=json.dumps({"model": "auto", "input": "Say OK", "stream": True}),
+            body=json.dumps({"model": "auto", "input": "Say OK", "stream": stream}),
             headers={"content-type": "application/json", "authorization": f"Bearer {token}"},
         )
         r = conn.getresponse()
         raw = r.read()
         headers = {k.lower(): v for k, v in r.getheaders()}
         assert r.status == 200
-        assert headers["content-type"].startswith("text/event-stream")
         route = json.loads(headers["x-hermes-pool-route"])
         assert route["provider"] == "anthropic"
-        parsed = _parse_sse(raw)
-        assert parsed[0][0] == "response.created"
-        assert parsed[-1][0] == "response.completed"
-        assert any(name == "response.output_text.delta" and d["delta"] == "OK" for name, d in parsed)
+        if stream:
+            assert headers["content-type"].startswith("text/event-stream")
+            parsed = _parse_sse(raw)
+            assert parsed[0][0] == "response.created"
+            assert parsed[-1][0] == terminal
+            result = parsed[-1][1]["response"]
+            assert any(name == "response.output_text.delta" and d["delta"] == "OK"
+                       for name, d in parsed) == (not empty_output)
+        else:
+            result = json.loads(raw)
+        assert result["status"] == terminal.removeprefix("response.")
+        if status == "incomplete":
+            assert result["incomplete_details"] == {"reason": "max_output_tokens"}
     finally:
         servers[0].shutdown()
         servers[0].server_close()
