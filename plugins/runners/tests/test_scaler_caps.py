@@ -10,6 +10,136 @@ def caps(**extra):
                 slots=[dict(slot='worker-a2', cap=16, override=False, applied=True, error=None)], **extra)
 
 
+def test_overlapping_post_returns_its_own_completed_job(api, monkeypatch):
+    """Pause A after its join, admit B, then build A's HTTP receipt."""
+    import threading
+    module, client, _ = api
+    a_joined, resume_a, release_b = (threading.Event() for _ in range(3))
+    real_thread = threading.Thread
+    workers, responses, errors = [], {}, []
+
+    class PausedJoinThread(real_thread):
+        def join(self, timeout=None):
+            super().join(timeout)
+            if self.name == 'runners-caps-apply' and not a_joined.is_set():
+                assert not self.is_alive(), 'A must settle before B is admitted'
+                a_joined.set()
+                assert resume_a.wait(5), 'release A receipt'
+
+    def run(args, **kwargs):
+        if args == ['cap', '--all', '12']:
+            return 2, json.dumps({'ok': False, 'error': 'A refused'})
+        assert args == ['cap', '--all', '16']
+        assert release_b.wait(5), 'release B mutation'
+        return 0, json.dumps(caps())
+
+    # Patch this module's Thread constructor, not threading globally (HTTP owns threads too).
+    from types import SimpleNamespace
+    monkeypatch.setattr(module, 'threading', SimpleNamespace(Thread=PausedJoinThread))
+    monkeypatch.setattr(module, '_run_workers', run)
+    monkeypatch.setattr(module, 'CAPS_POST_WAIT_S', .01)
+
+    def post_a():
+        try:
+            responses['A'] = client.post(PREFIX + '/scaler/caps', headers=TOKEN, json={'all': 12})
+        except BaseException as exc:
+            errors.append(exc)
+
+    request = real_thread(target=post_a)
+    request.start()
+    try:
+        assert a_joined.wait(5)
+        workers.append(module._caps_job['thread'])
+        responses['B'] = client.post(PREFIX + '/scaler/caps', headers=TOKEN, json={'all': 16})
+        workers.append(module._caps_job['thread'])
+        assert responses['B'].json()['apply']['request'] == {'all': 16}
+        resume_a.set()
+        request.join(5)
+        assert not request.is_alive() and not errors
+        receipt = responses['A'].json()['apply']
+        assert receipt['request'] == {'all': 12}
+        assert (receipt['state'], receipt['error']) == ('failed', 'A refused')
+        assert module._caps_apply_view()['request'] == {'all': 16}, 'GET still reports latest job'
+    finally:
+        resume_a.set(); release_b.set()
+        request.join(5)
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_lifespan_drains_apply_and_refuses_new_mutations(api, monkeypatch, cancel):
+    """Orderly replacement waits for the predecessor; it must not abandon a CLI write."""
+    import asyncio
+    import threading
+    module, _, _ = api
+    release, entered = threading.Event(), threading.Event()
+    worker = None
+
+    def run(args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return 0, json.dumps(caps())
+
+    monkeypatch.setattr(module, '_run_workers', run)
+    monkeypatch.setattr(module, 'CAPS_POST_WAIT_S', .01)
+
+    async def exercise():
+        nonlocal worker
+        lifespan = module._lifespan(None)
+        await lifespan.__aenter__()
+        module.set_scaler_caps({'all': 12})
+        worker = module._caps_job['thread']
+        assert entered.is_set()
+        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        try:
+            # One loop turn starts shutdown; the next lets the test observe its wait.
+            await asyncio.sleep(0)
+            assert not shutdown.done(), 'teardown must retain mutation ownership until CLI settles'
+            with pytest.raises(module.HTTPException) as refused:
+                module.set_scaler_caps({'all': 16})
+            assert refused.value.status_code == 503
+            if cancel:
+                # Cancellation must not let teardown abandon the thread either.
+                shutdown.cancel()
+                await asyncio.sleep(0)
+                assert not shutdown.done(), 'cancelled teardown must still drain'
+        finally:
+            release.set()
+            cancelled = False
+            try:
+                await shutdown
+            except asyncio.CancelledError:
+                cancelled = True
+        assert cancelled is cancel, 'propagate cancellation only after draining'
+        assert not worker.is_alive()
+        assert module._caps_apply_view()['state'] == 'done'
+        with pytest.raises(module.HTTPException) as refused:
+            module.set_scaler_caps({'all': 16})
+        assert refused.value.status_code == 503, 'retired router never reopens admission'
+
+    try:
+        asyncio.run(exercise())
+        # Model a compliant successor: fresh router starts only after predecessor teardown.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('runners_caps_successor', module.__file__)
+        assert spec is not None and spec.loader is not None
+        successor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(successor)
+        monkeypatch.setattr(successor, '_run_workers', run)
+        assert successor._caps_apply_view() is None, 'job history is intentionally process/router local'
+        result = successor.set_scaler_caps({'all': 16})
+        assert result['apply']['state'] == 'done'
+        assert result['apply']['request'] == {'all': 16}
+        assert worker is not None and not worker.is_alive(), 'predecessor is no longer a mutation owner'
+    finally:
+        release.set()
+        if worker:
+            worker.join(5)
+            assert not worker.is_alive()
+
+
 def test_get_caps(cli):
     client, calls, answer = cli
     answer.stdout = json.dumps(dict(cap_default=16, slots=[dict(slot='worker-a2', cap=12, override=True)]))
