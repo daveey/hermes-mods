@@ -131,6 +131,10 @@ def test_sender_scrub_and_observer_capabilities_are_separate(monkeypatch):
 
 @pytest.mark.parametrize('transport', ['cmux', 'terminal', 'iterm'])
 def test_actual_transport_argv_cleans_destination_only_contamination(tmp_path, monkeypatch, transport):
+    # Establish destination-only contamination independently of the worker that
+    # runs pytest. The separate sender-scrub control retains a polluted sender.
+    for key in PRIVATE:
+        monkeypatch.delenv(key, raising=False)
     # Capture the actual opener payload, not an independently assembled wrapper.
     job = tmp_path / 'space and quote job'
     job.mkdir()
