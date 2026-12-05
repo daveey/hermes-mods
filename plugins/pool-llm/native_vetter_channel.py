@@ -1,0 +1,132 @@
+"""Subscription-only credential-owner service for an inherited vetter capability.
+
+No listener and no environment/argv-selected endpoint. The serving process stays
+outside the native payload cgroup; its supervisor must join it as auxiliary work.
+"""
+from __future__ import annotations
+
+import multiprocessing
+import os
+import signal
+import socket
+import time
+from types import SimpleNamespace
+
+from agent.class_routing.channel import ChannelBinding, encode, receive, send
+from agent.class_routing.wire import fence_sdk_client, verify_vetter_channel_request
+
+
+def subscription_response(body, remaining):
+    """Use the existing shared Codex pool and rotation; never the paid router."""
+    from agent.credential_pool import load_pool
+    import pool_llm
+
+    pool = load_pool('openai-codex', allowed_auth_types={'oauth'})
+    model = body['model']
+
+    def call(entry):
+        if entry.auth_type != 'oauth':
+            raise ValueError('Subscription OAuth required')
+        client = pool_llm.codex_client(entry)
+        import httpx
+        http = httpx.Client(trust_env=False, follow_redirects=False,
+                            timeout=max(.1, remaining()))
+        bounded = client.with_options(http_client=http, timeout=max(.1, remaining()), max_retries=0)
+        metadata = dict(billing_group='subscription', selected_provider='openai-codex',
+                        selected_model=model)
+        agent = SimpleNamespace(provider='openai-codex', model=model,
+                                api_key=entry.runtime_api_key, base_url=str(client.base_url),
+                                api_mode='codex_responses', _credential_pool=pool,
+                                _subscription_class_route={'metadata': metadata})
+        try:
+            fence_sdk_client(agent, bounded)
+            with bounded.responses.stream(**pool_llm.codex_responses_body(body)) as stream:
+                result = stream.get_final_response().model_dump(exclude_none=True)
+            # No provider exception/header/credential/cooldown object crosses.
+            allowed = {'id', 'object', 'created_at', 'status', 'model', 'output', 'usage',
+                       'incomplete_details'}
+            return {key: value for key, value in result.items() if key in allowed}
+        finally:
+            bounded.close()
+            client.close()
+
+    return pool_llm.with_rotation(call, pool, model=model, provider='openai-codex',
+                                  allow_5xx_retry=False, reroute_on_policy_block=True)
+
+
+def serve(conn, binding, *, responder=subscription_response):
+    """Run in the owner process. Any failure revokes, without detailed error reply."""
+    deadline = time.monotonic() + binding.lifetime
+    input_left, output_left = binding.input_bytes, binding.output_bytes
+    try:
+        for sequence in range(binding.requests):
+            value, size = receive(conn, input_left, deadline)
+            input_left -= size  # count even refused/ambiguous requests
+            verify_vetter_channel_request(value, invocation_id=binding.invocation_id,
+                                          model=binding.model, sequence=sequence)
+            response = responder(value['body'], lambda: deadline - time.monotonic())
+            raw = encode({'sequence': sequence, 'response': response})
+            send(conn, raw, output_left, deadline)
+            output_left -= len(raw)
+    except Exception:
+        # Never return upstream exceptions: they may carry URLs/auth headers.
+        return False
+    finally:
+        conn.close()
+    return True
+
+
+def _owner(server, payload, binding, responder):
+    payload.close()
+    # Do not keep supervisor locks/channels alive in the credential owner.
+    # Fork is restricted to the dedicated single-threaded supervisor above.
+    for name in os.listdir('/proc/self/fd'):
+        fd = int(name)
+        if fd > 2 and fd != server.fileno():
+            try:
+                os.close(fd)
+            except OSError:
+                pass  # listdir's own descriptor is already closed
+    # Hard process lifetime also bounds stuck refresh/stream/backoff paths, not
+    # merely socket inactivity. Parent still must join this exact process.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, binding.lifetime)
+    serve(server, binding, responder=responder)
+
+
+class SubscriptionChannel:
+    """One invocation capability, owned until explicit revoke_and_join().
+
+    Create in a dedicated trusted owner process before native launch. Fork only
+    from that single-threaded supervisor, not an arbitrary gateway worker thread.
+    No daemonization or automatic respawn. The normal account/profile context is
+    inherited only by the credential owner, never by the sandbox payload.
+    """
+    def __init__(self, binding: ChannelBinding, *, responder=subscription_response):
+        self.binding = binding
+        server, self.payload = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.process = multiprocessing.get_context('fork').Process(
+            target=_owner, args=(server, self.payload, binding, responder))
+        try:
+            self.process.start()
+        except BaseException:
+            server.close()
+            self.payload.close()
+            raise
+        server.close()
+
+    def release_payload(self):
+        """Close supervisor copy immediately after native launch duplicated fd 0."""
+        self.payload.close()
+
+    def revoke_and_join(self):
+        self.payload.close()
+        if self.process.is_alive():
+            self.process.terminate()
+        self.process.join(timeout=5)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(timeout=5)
+        if self.process.is_alive():
+            raise RuntimeError('Credential-owner closure remains unknown')
+        return self.process.exitcode
