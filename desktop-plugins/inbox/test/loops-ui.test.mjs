@@ -335,9 +335,15 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     // Work Mix by Project panel + Work Mix by Role panel + sparklines + per-loop role bar render on portfolio
     const projMixPanel = slot(portTree, 'loops-project-work-mix-panel')
     assert.equal(projMixPanel.length, 1)
+    assert.equal(slot(projMixPanel[0], 'project-work-mix-header').length, 1)
     assert.match(text(projMixPanel[0]), /Work Mix by Project \(7d\).*13h · 55\.0M tok · \$54\.50 · 165 runs/)
     const projRows = slot(projMixPanel[0], 'project-work-mix-row')
     assert.equal(projRows.length, 2)
+    assert.equal(projRows[0].props.style.display, 'grid')
+    assert.equal(
+      projRows[0].props.style.gridTemplateColumns,
+      slot(projMixPanel[0], 'project-work-mix-header')[0].props.style.gridTemplateColumns
+    )
     assert.equal(projRows[0].props['data-lane'], 'babybear')
     assert.equal(projRows[1].props['data-lane'], 'hermes')
     assert.match(text(projRows[0]), /babybear.*75\.0%.*builder 90% · vetter 10%.*10h.*25\.0M tok.*\$42\.50.*120 runs/)
@@ -363,7 +369,14 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
 
     const roleMixPanel = slot(portTree, 'loops-role-mix-panel')
     assert.equal(roleMixPanel.length, 1)
-    assert.equal(slot(roleMixPanel[0], 'role-mix-row').length, 2)
+    assert.equal(slot(roleMixPanel[0], 'role-mix-header').length, 1)
+    const roleMixRows = slot(roleMixPanel[0], 'role-mix-row')
+    assert.equal(roleMixRows.length, 2)
+    assert.equal(roleMixRows[0].props.style.display, 'grid')
+    assert.equal(
+      roleMixRows[0].props.style.gridTemplateColumns,
+      slot(roleMixPanel[0], 'role-mix-header')[0].props.style.gridTemplateColumns
+    )
     assert.equal(slot(roleMixPanel[0], 'role-mix-sparkline').length, 2)
     assert.match(text(roleMixPanel[0]), /builder.*90\.0%.*9\.0h.*20\.0M tok.*\$38\.00/)
     assert.match(text(roleMixPanel[0]), /vetter.*10\.0%.*1\.0h.*5\.0M tok.*\$4\.50/)

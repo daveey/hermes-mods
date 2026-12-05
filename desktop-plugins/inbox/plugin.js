@@ -6821,51 +6821,90 @@ function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work 
         })
       }),
 
-      // Per-role rows with share %, sparkline, and time/tokens/cost readout
-      jsx('div', {
-        style: { display: 'flex', flexDirection: 'column', gap: 6 },
-        children: displayRows.map(r => {
-          const rName = str(r.role)
-          const col = roleColor(rName)
-          const pct = roleMetricPct(r, metric, totalMetric)
-          const hasSpark = Array.isArray(r.series) && r.series.length >= 2
-          return jsxs('div', {
-            'data-slot': 'role-mix-row',
-            'data-role': rName,
-            style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' },
+      // Per-role grid with consistent columns (Role | Share | Bar | 7d Trend | Time | Tokens | Cost | Runs)
+      (() => {
+        const ROLE_GRID_COLS = 'minmax(110px, 1fr) 52px 96px 96px 64px 86px 76px 74px'
+        return jsx('div', {
+          style: { overflowX: 'auto' },
+          children: jsxs('div', {
+            'data-slot': 'role-mix-grid',
+            style: { display: 'flex', flexDirection: 'column', minWidth: 640 },
             children: [
               jsxs('div', {
-                style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 96 },
+                'data-slot': 'role-mix-header',
+                style: {
+                  display: 'grid',
+                  gridTemplateColumns: ROLE_GRID_COLS,
+                  alignItems: 'center',
+                  columnGap: 10,
+                  padding: '2px 0 6px',
+                  borderBottom: `1px solid ${C.border}`,
+                  fontSize: '0.65rem',
+                  fontWeight: 650,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.03em',
+                  color: C.muted
+                },
                 children: [
-                  jsx('span', { style: { width: 8, height: 8, borderRadius: '50%', background: col, flexShrink: 0 } }),
-                  jsx('span', { style: { fontWeight: 650 }, children: rName })
+                  jsx('span', { children: 'Role' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Share' }),
+                  jsx('span', { children: 'Bar' }),
+                  jsx('span', { children: '7d Trend' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Time' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Tokens' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Cost' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Runs' })
                 ]
               }),
-              jsx('span', {
-                'data-slot': 'role-mix-pct',
-                style: { minWidth: 44, textAlign: 'right', fontWeight: 700, color: pct > 0 ? 'var(--foreground)' : C.muted },
-                children: `${pct.toFixed(1)}%`
-              }),
-              jsx('div', {
-                style: { width: 72, height: 5, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', flexShrink: 0 },
-                children: jsx('div', { style: { width: `${Math.min(100, pct)}%`, height: '100%', background: col } })
-              }),
-              hasSpark
-                ? jsx(RoleMixSparkline, { series: r.series, metric, color: col, width: 92, height: 22 })
-                : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center', flexShrink: 0 }, children: '—' }),
-              jsxs('div', {
-                style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: '0.72rem', color: C.muted },
-                children: [
-                  jsx('span', { style: { color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400 }, children: fmtRoleMinutes(r.active_minutes) }),
-                  jsx('span', { style: { color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400 }, children: `${fmtRoleTokens(r.tokens)} tok` }),
-                  jsx('span', { style: { color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400 }, children: `$${(Number(r.cost_usd) || 0).toFixed(2)}` }),
-                  jsx('span', { children: `${Number(r.runs) || 0} runs` })
-                ]
+              ...displayRows.map(r => {
+                const rName = str(r.role)
+                const col = roleColor(rName)
+                const pct = roleMetricPct(r, metric, totalMetric)
+                const hasSpark = Array.isArray(r.series) && r.series.length >= 2
+                return jsxs('div', {
+                  'data-slot': 'role-mix-row',
+                  'data-role': rName,
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: ROLE_GRID_COLS,
+                    alignItems: 'center',
+                    columnGap: 10,
+                    padding: '6px 0',
+                    borderBottom: `1px solid color-mix(in srgb, ${C.border} 45%, transparent)`,
+                    fontSize: '0.75rem',
+                    fontVariantNumeric: 'tabular-nums'
+                  },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                      children: [
+                        jsx('span', { style: { width: 8, height: 8, borderRadius: '50%', background: col, flexShrink: 0 } }),
+                        jsx('span', { style: { fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: rName })
+                      ]
+                    }),
+                    jsx('span', {
+                      'data-slot': 'role-mix-pct',
+                      style: { textAlign: 'right', fontWeight: 700, color: pct > 0 ? 'var(--foreground)' : C.muted },
+                      children: `${pct.toFixed(1)}%`
+                    }),
+                    jsx('div', {
+                      style: { width: '100%', height: 6, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' },
+                      children: jsx('div', { style: { width: `${Math.min(100, pct)}%`, height: '100%', background: col } })
+                    }),
+                    hasSpark
+                      ? jsx(RoleMixSparkline, { series: r.series, metric, color: col, width: 92, height: 22 })
+                      : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center' }, children: '—' }),
+                    jsx('span', { style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400, whiteSpace: 'nowrap' }, children: fmtRoleMinutes(r.active_minutes) }),
+                    jsx('span', { style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(r.tokens)} tok` }),
+                    jsx('span', { style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${(Number(r.cost_usd) || 0).toFixed(2)}` }),
+                    jsx('span', { style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(r.runs) || 0} runs` })
+                  ]
+                }, rName)
               })
             ]
-          }, rName)
+          })
         })
-      })
+      })()
     ]
   })
 }
@@ -6941,143 +6980,187 @@ export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange,
         ]
       }),
 
-      jsx('div', {
-        style: { display: 'flex', flexDirection: 'column', gap: 7 },
-        children: sortedProjects.map(p => {
-          const laneName = str(p?.lane || '')
-          const label = str(p?.title || laneName)
-          const hasLoop = Boolean(p?.has_loop)
-          const pTotals = p?.totals || {}
-          const sharePct = fleetMetricTotal > 0
-            ? (projectMetricVal(p, metric) / fleetMetricTotal) * 100
-            : (totRuns > 0 ? ((Number(pTotals.runs) || 0) / totRuns) * 100 : 0)
-
-          const pRoles = Array.isArray(p?.by_role) ? p.by_role : []
-          const pRoleMetricTot = pRoles.reduce((s, r) => s + roleMetricVal(r, metric), 0)
-          const pRoleTimeTot = pRoles.reduce((s, r) => s + roleMetricVal(r, 'time'), 0)
-          const pRoleRunsTot = pRoles.reduce((s, r) => s + (Number(r?.runs) || 0), 0)
-          const roleShareForProject = r => {
-            if (pRoleMetricTot > 0) return roleMetricPct(r, metric, pRoleMetricTot)
-            if (pRoleTimeTot > 0) return roleMetricPct(r, 'time', pRoleTimeTot)
-            if (pRoleRunsTot > 0) return ((Number(r?.runs) || 0) / pRoleRunsTot) * 100
-            return 0
-          }
-          const activeRoles = [...pRoles]
-            .filter(r => (Number(r?.runs) || 0) > 0 || roleMetricVal(r, metric) > 0 || roleMetricVal(r, 'time') > 0)
-            .sort((a, b) => {
-              const dm = roleMetricVal(b, metric) - roleMetricVal(a, metric)
-              if (dm !== 0) return dm
-              const dt = roleMetricVal(b, 'time') - roleMetricVal(a, 'time')
-              if (dt !== 0) return dt
-              const dr = (Number(b?.runs) || 0) - (Number(a?.runs) || 0)
-              if (dr !== 0) return dr
-              return str(a?.role).localeCompare(str(b?.role))
-            })
-          const shownRoles = activeRoles.filter(r => roleShareForProject(r) > 0)
-          const effectiveRoles = shownRoles.length ? shownRoles : activeRoles
-          const topRole = str(effectiveRoles[0]?.role || pRoles[0]?.role || 'builder')
-          const hasSpark = Array.isArray(p?.series) && p.series.length >= 2
-
-          return jsxs('div', {
-            'data-slot': 'project-work-mix-row',
-            'data-lane': laneName,
-            style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' },
+      // Per-project grid with consistent columns (Project | Share | Mix | 7d Trend | Roles | Time | Tokens | Cost | Runs)
+      (() => {
+        const PROJECT_GRID_COLS = 'minmax(124px, 150px) 52px 116px 96px minmax(180px, 1fr) 62px 84px 74px 72px'
+        return jsx('div', {
+          style: { overflowX: 'auto' },
+          children: jsxs('div', {
+            'data-slot': 'project-work-mix-grid',
+            style: { display: 'flex', flexDirection: 'column', minWidth: 860 },
             children: [
               jsxs('div', {
-                style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 132 },
+                'data-slot': 'project-work-mix-header',
+                style: {
+                  display: 'grid',
+                  gridTemplateColumns: PROJECT_GRID_COLS,
+                  alignItems: 'center',
+                  columnGap: 10,
+                  padding: '2px 0 6px',
+                  borderBottom: `1px solid ${C.border}`,
+                  fontSize: '0.65rem',
+                  fontWeight: 650,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.03em',
+                  color: C.muted
+                },
                 children: [
-                  hasLoop
-                    ? jsx('button', {
-                        type: 'button',
-                        'data-action': 'open-project-mix',
-                        'data-lane': laneName,
-                        onClick: () => onOpenProject?.(laneName),
-                        style: {
-                          background: 'transparent',
-                          border: 'none',
-                          padding: 0,
-                          color: 'var(--foreground)',
-                          fontWeight: 700,
-                          fontSize: '0.78rem',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          textDecoration: 'underline',
-                          textDecorationColor: 'color-mix(in srgb, var(--foreground) 32%, transparent)',
-                          textUnderlineOffset: 2
-                        },
-                        children: label
+                  jsx('span', { children: 'Project' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Share' }),
+                  jsx('span', { children: 'Mix' }),
+                  jsx('span', { children: '7d Trend' }),
+                  jsx('span', { children: 'Roles' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Time' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Tokens' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Cost' }),
+                  jsx('span', { style: { textAlign: 'right' }, children: 'Runs' })
+                ]
+              }),
+              ...sortedProjects.map(p => {
+                const laneName = str(p?.lane || '')
+                const label = str(p?.title || laneName)
+                const hasLoop = Boolean(p?.has_loop)
+                const pTotals = p?.totals || {}
+                const sharePct = fleetMetricTotal > 0
+                  ? (projectMetricVal(p, metric) / fleetMetricTotal) * 100
+                  : (totRuns > 0 ? ((Number(pTotals.runs) || 0) / totRuns) * 100 : 0)
+
+                const pRoles = Array.isArray(p?.by_role) ? p.by_role : []
+                const pRoleMetricTot = pRoles.reduce((s, r) => s + roleMetricVal(r, metric), 0)
+                const pRoleTimeTot = pRoles.reduce((s, r) => s + roleMetricVal(r, 'time'), 0)
+                const pRoleRunsTot = pRoles.reduce((s, r) => s + (Number(r?.runs) || 0), 0)
+                const roleShareForProject = r => {
+                  if (pRoleMetricTot > 0) return roleMetricPct(r, metric, pRoleMetricTot)
+                  if (pRoleTimeTot > 0) return roleMetricPct(r, 'time', pRoleTimeTot)
+                  if (pRoleRunsTot > 0) return ((Number(r?.runs) || 0) / pRoleRunsTot) * 100
+                  return 0
+                }
+                const activeRoles = [...pRoles]
+                  .filter(r => (Number(r?.runs) || 0) > 0 || roleMetricVal(r, metric) > 0 || roleMetricVal(r, 'time') > 0)
+                  .sort((a, b) => {
+                    const dm = roleMetricVal(b, metric) - roleMetricVal(a, metric)
+                    if (dm !== 0) return dm
+                    const dt = roleMetricVal(b, 'time') - roleMetricVal(a, 'time')
+                    if (dt !== 0) return dt
+                    const dr = (Number(b?.runs) || 0) - (Number(a?.runs) || 0)
+                    if (dr !== 0) return dr
+                    return str(a?.role).localeCompare(str(b?.role))
+                  })
+                const shownRoles = activeRoles.filter(r => roleShareForProject(r) > 0)
+                const effectiveRoles = shownRoles.length ? shownRoles : activeRoles
+                const topRole = str(effectiveRoles[0]?.role || pRoles[0]?.role || 'builder')
+                const hasSpark = Array.isArray(p?.series) && p.series.length >= 2
+
+                return jsxs('div', {
+                  'data-slot': 'project-work-mix-row',
+                  'data-lane': laneName,
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: PROJECT_GRID_COLS,
+                    alignItems: 'center',
+                    columnGap: 10,
+                    padding: '6px 0',
+                    borderBottom: `1px solid color-mix(in srgb, ${C.border} 45%, transparent)`,
+                    fontSize: '0.75rem',
+                    fontVariantNumeric: 'tabular-nums'
+                  },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 },
+                      children: [
+                        hasLoop
+                          ? jsx('button', {
+                              type: 'button',
+                              'data-action': 'open-project-mix',
+                              'data-lane': laneName,
+                              onClick: () => onOpenProject?.(laneName),
+                              style: {
+                                background: 'transparent',
+                                border: 'none',
+                                padding: 0,
+                                color: 'var(--foreground)',
+                                fontWeight: 700,
+                                fontSize: '0.78rem',
+                                cursor: 'pointer',
+                                textAlign: 'left',
+                                textDecoration: 'underline',
+                                textDecorationColor: 'color-mix(in srgb, var(--foreground) 32%, transparent)',
+                                textUnderlineOffset: 2,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap'
+                              },
+                              children: label
+                            })
+                          : jsxs('span', {
+                              style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 },
+                              children: [
+                                jsx('strong', { style: { fontWeight: 700, fontSize: '0.78rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: label }),
+                                jsx('span', {
+                                  'data-slot': 'project-lane-badge',
+                                  style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6rem', color: C.muted, fontWeight: 500, flexShrink: 0 },
+                                  children: 'lane'
+                                })
+                              ]
+                            }),
+                        p?.status === 'paused'
+                          ? jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: '1px solid #f59e0b', fontSize: '0.6rem', color: '#f59e0b', fontWeight: 600, flexShrink: 0 }, children: 'paused' })
+                          : null
+                      ]
+                    }),
+                    jsx('span', {
+                      'data-slot': 'project-work-mix-pct',
+                      style: { textAlign: 'right', fontWeight: 700, color: sharePct > 0 ? 'var(--foreground)' : C.muted },
+                      children: `${sharePct.toFixed(1)}%`
+                    }),
+                    jsxs('div', {
+                      'data-slot': 'project-role-stacked-bar',
+                      style: { display: 'flex', width: '100%', height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
+                      children: effectiveRoles.map(r => {
+                        const rName = str(r.role)
+                        const rPct = roleShareForProject(r)
+                        if (rPct <= 0) return null
+                        return jsx('div', {
+                          'data-role': rName,
+                          title: `${rName}: ${rPct.toFixed(1)}%`,
+                          style: { width: `${rPct}%`, minWidth: 2, height: '100%', background: roleColor(rName) }
+                        }, rName)
                       })
-                    : jsxs('span', {
-                        style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
-                        children: [
-                          jsx('strong', { style: { fontWeight: 700, fontSize: '0.78rem' }, children: label }),
-                          jsx('span', {
-                            'data-slot': 'project-lane-badge',
-                            style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6rem', color: C.muted, fontWeight: 500 },
-                            children: 'lane'
-                          })
-                        ]
-                      }),
-                  p?.status === 'paused'
-                    ? jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: '1px solid #f59e0b', fontSize: '0.6rem', color: '#f59e0b', fontWeight: 600 }, children: 'paused' })
-                    : null
-                ]
-              }),
-              jsx('span', {
-                'data-slot': 'project-work-mix-pct',
-                style: { minWidth: 44, textAlign: 'right', fontWeight: 700, color: sharePct > 0 ? 'var(--foreground)' : C.muted },
-                children: `${sharePct.toFixed(1)}%`
-              }),
-              jsxs('div', {
-                'data-slot': 'project-role-stacked-bar',
-                style: { display: 'flex', width: 140, height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1, flexShrink: 0 },
-                children: effectiveRoles.map(r => {
-                  const rName = str(r.role)
-                  const rPct = roleShareForProject(r)
-                  if (rPct <= 0) return null
-                  return jsx('div', {
-                    'data-role': rName,
-                    title: `${rName}: ${rPct.toFixed(1)}%`,
-                    style: { width: `${rPct}%`, minWidth: 2, height: '100%', background: roleColor(rName) }
-                  }, rName)
-                })
-              }),
-              jsxs('div', {
-                'data-slot': 'project-role-pills',
-                style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 4, fontSize: '0.69rem', color: C.muted, minWidth: 120 },
-                children: effectiveRoles.flatMap((r, idx) => {
-                  const rName = str(r.role)
-                  const rPct = roleShareForProject(r)
-                  const pctTxt = rPct >= 1 ? `${Math.round(rPct)}%` : `${rPct.toFixed(1)}%`
-                  const pill = jsxs('span', {
-                    'data-role': rName,
-                    style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
-                    children: [
-                      jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(rName), flexShrink: 0 } }),
-                      jsx('span', { children: `${rName} ${pctTxt}` })
-                    ]
-                  }, rName)
-                  return idx > 0
-                    ? [jsx('span', { style: { color: C.muted, opacity: 0.6 }, children: ' · ' }, `sep-${rName}`), pill]
-                    : [pill]
-                })
-              }),
-              hasSpark
-                ? jsx(RoleMixSparkline, { series: p.series, metric, color: roleColor(topRole), width: 92, height: 22 })
-                : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center', flexShrink: 0 }, children: '—' }),
-              jsxs('div', {
-                style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: '0.72rem', color: C.muted },
-                children: [
-                  jsx('span', { 'data-slot': 'project-total-time', style: { color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400 }, children: fmtRoleMinutes(pTotals.active_minutes) }),
-                  jsx('span', { 'data-slot': 'project-total-tokens', style: { color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400 }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
-                  jsx('span', { 'data-slot': 'project-total-cost', style: { color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400 }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
-                  jsx('span', { 'data-slot': 'project-total-runs', children: `${Number(pTotals.runs) || 0} runs` })
-                ]
+                    }),
+                    hasSpark
+                      ? jsx(RoleMixSparkline, { series: p.series, metric, color: roleColor(topRole), width: 92, height: 22 })
+                      : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center' }, children: '—' }),
+                    jsxs('div', {
+                      'data-slot': 'project-role-pills',
+                      style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 4, fontSize: '0.69rem', color: C.muted, minWidth: 0 },
+                      children: effectiveRoles.flatMap((r, idx) => {
+                        const rName = str(r.role)
+                        const rPct = roleShareForProject(r)
+                        const pctTxt = rPct >= 1 ? `${Math.round(rPct)}%` : `${rPct.toFixed(1)}%`
+                        const pill = jsxs('span', {
+                          'data-role': rName,
+                          style: { display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' },
+                          children: [
+                            jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(rName), flexShrink: 0 } }),
+                            jsx('span', { children: `${rName} ${pctTxt}` })
+                          ]
+                        }, rName)
+                        return idx > 0
+                          ? [jsx('span', { style: { color: C.muted, opacity: 0.6 }, children: ' · ' }, `sep-${rName}`), pill]
+                          : [pill]
+                      })
+                    }),
+                    jsx('span', { 'data-slot': 'project-total-time', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400, whiteSpace: 'nowrap' }, children: fmtRoleMinutes(pTotals.active_minutes) }),
+                    jsx('span', { 'data-slot': 'project-total-tokens', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
+                    jsx('span', { 'data-slot': 'project-total-cost', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
+                    jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(pTotals.runs) || 0} runs` })
+                  ]
+                }, laneName)
               })
             ]
-          }, laneName)
+          })
         })
-      })
+      })()
     ]
   })
 }
