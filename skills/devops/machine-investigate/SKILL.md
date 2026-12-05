@@ -106,9 +106,13 @@ Exercise the production holder-census implementation in a disposable native buil
 
 ## Historical Linux OOM attribution
 
+Stream retained kernel/syslog files line by line with bounded match output; never materialize a multi-gigabyte log with `read_text().splitlines()`, which can itself exhaust the diagnostic cgroup. Verify collector exit status separately from partial stdout. For Cargo memcg incidents, recover explicit job counts from retained process receipts: `-j8` overrides `CARGO_BUILD_JOBS=1`. Validate serialization with a cold private target under the unchanged historical MemoryMax and a runtime ceiling; a cached success does not exercise compiler pressure. Preserve final MemoryPeak/exit accounting before cleaning up the owned verification unit and generated target.
+
 Separate every incident carried on an OOM card: one open watcher card can accumulate deliberate private-cgroup tests and unrelated global kills. Read both `oom_memcg` and `task_memcg`; a disappeared transient unit's `MemoryMax=infinity` is not its historical budget. Recover rotated journal evidence from retained `/var/log/kern.log` and `/var/log/syslog`, including the kernel's usage/limit lines and systemd's launched command. Attribute SSH-session victims through session start time, sshd source address and the source host's agent transcript; the hub's own transcript database cannot explain work launched remotely.
 
 For benchmark contention spinners, never use an infinite list comprehension to burn CPU: it retains an unbounded list. A scalar loop preserves contention without accumulated objects. Verify the actual target AST in an isolated subprocess with a low `RLIMIT_AS`, so the unsafe control raises `MemoryError` instead of inducing another kernel OOM; compare it with the corrected target and live benchmark RSS/progress. Do not import or rerun an entire live-data harness merely to exercise its spinner, and do not signal an active benchmark or restart unrelated services.
+
+For per-file Python test fanout, read the launched command and runner's actual `-j` receipt: a CPU-count default can admit dozens of modest Python processes into one small memcg. Contain the incident with explicit low concurrency and small selected-file batches under the unchanged memory ceiling; retain canonical test isolation and do not edit another session's dirty checkout or raise the cap. Capture `memory.peak`, `memory.max` and `memory.events` from inside the verification cgroup before its last process exits: systemd's final cached MemoryPeak can be lower than the direct kernel peak, even with RemainAfterExit. Label selected-file verification separately from a full-suite pass or a global default fix.
 
 ## Heap attribution coverage
 
