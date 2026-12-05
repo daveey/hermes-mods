@@ -9,10 +9,11 @@ import argparse
 import ast
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
-import runpy
+import sys
 import subprocess
 import tempfile
 import threading
@@ -59,7 +60,7 @@ def replay(translate, adapter, codex, directory, status, output, tool=False):
             self.end_headers()
             self.wfile.write(raw)
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -102,7 +103,12 @@ def main():
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
-    adapter = runpy.run_path(str(args.adapter), run_name="offline_probe")
+    spec = importlib.util.spec_from_file_location("offline_vet_adapter", args.adapter)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    adapter = vars(module)
     adapter["apply"]()
     output = [{"type": "message", "id": "msg_synthetic", "role": "assistant",
                "status": "completed", "content": [{"type": "output_text",
