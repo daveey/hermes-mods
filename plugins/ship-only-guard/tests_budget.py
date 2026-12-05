@@ -91,21 +91,20 @@ def test_standalone_deadline_returns_failure(monkeypatch, capsys):
 
 def test_real_dispatch_honors_callback_budget_and_timeout_stays_closed(monkeypatch):
     plugins = pytest.importorskip("hermes_cli.plugins")
-    dispatch = pytest.importorskip("hermes_cli.plugins_dispatch")
     p = load_plugin()
     manager = plugins.PluginManager()
     manager._hooks["pre_tool_call"] = [p._pre_tool_call]
-    monkeypatch.setattr(plugins, "_resolve_hook_callback_timeout", lambda: 0.01)
-    observed = []
+    # Current core bounds every pre_tool_call callback by one global budget (no per-callback override):
+    # the guard's own preflight deadline must fit inside core's default, so a slow-but-finishing check passes.
+    assert p.guard.PREFLIGHT_TIMEOUT < plugins._HOOK_CALLBACK_TIMEOUT_SECS
+    monkeypatch.setattr(plugins, "_resolve_hook_callback_timeout", lambda: 1.0)
     def slow(*args):
-        observed.append(dispatch.current_hook_call().timeout)
         time.sleep(0.05)
         return None
     monkeypatch.setattr(p.guard, "check_tool", slow)
     assert not manager.invoke_hook("pre_tool_call", tool_name="terminal", args={})
-    assert observed == [30]
     assert not manager._hook_timeout_suppressed_until
-    # Scale only this fixture's declared budget down; exercise real abandonment.
+    # Scale core's budget below the check's runtime; exercise real abandonment.
     release = threading.Event()
     finished = threading.Event()
     def hung(*args):
@@ -114,7 +113,7 @@ def test_real_dispatch_honors_callback_budget_and_timeout_stays_closed(monkeypat
         finally:
             finished.set()
     monkeypatch.setattr(p.guard, "check_tool", hung)
-    monkeypatch.setattr(p._pre_tool_call, "hermes_hook_timeout", 0.02)
+    monkeypatch.setattr(plugins, "_resolve_hook_callback_timeout", lambda: 0.02)
     try:
         result = manager.invoke_hook("pre_tool_call", tool_name="terminal", args={})
         assert any(r.get("action") == "block" for r in result)
