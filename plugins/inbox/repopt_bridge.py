@@ -732,7 +732,12 @@ def _normalize_role_mix(raw_rt: Optional[dict[str, Any]]) -> Optional[dict[str, 
             for idx, p in enumerate(pts_raw)
             if isinstance(p, dict)
         ]
-    return _finalize_role_mix(agg, series_by_role, int(raw_rt.get("window_days") or 7))
+    res = _finalize_role_mix(agg, series_by_role, int(raw_rt.get("window_days") or 7))
+    if res is None:
+        return None
+    raw_roi = raw_rt.get("role_roi")
+    res["role_roi"] = dict(raw_roi) if isinstance(raw_roi, dict) else None
+    return res
 
 
 def _aggregate_role_mix(mixes: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1073,6 +1078,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
             "status": entry_status,
             **policy_fields,
             **rmix,
+            "role_roi": rmix.get("role_roi") if isinstance(rmix.get("role_roi"), dict) else None,
         })
 
     project_role_mixes.sort(
@@ -1199,6 +1205,10 @@ def get_loop_view(
             role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
             if role_mix is not None:
                 tel["roleMix"] = role_mix
+                if isinstance(role_mix.get("role_roi"), dict):
+                    rr_obj["role_roi"] = role_mix["role_roi"]
+                else:
+                    rr_obj.setdefault("role_roi", None)
                 raw_list = rr_obj.get("byRole")
                 if isinstance(raw_list, list):
                     by_name = {r["role"]: r for r in role_mix.get("by_role", [])}
@@ -1228,6 +1238,8 @@ def get_loop_view(
                                 "cost_pct": src["cost_pct"],
                                 "series": src["series"],
                             })
+            else:
+                rr_obj.setdefault("role_roi", None)
 
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)

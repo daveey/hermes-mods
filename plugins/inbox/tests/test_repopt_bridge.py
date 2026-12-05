@@ -893,6 +893,84 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(rr["role_policy_set_by"], "david:inbox-ui")
         self.assertEqual(rr["role_policy_expires_at"], "2026-12-06T01:00:00Z")
 
+    def test_role_roi_propagation_and_older_cp_fallback(self) -> None:
+        self._setup_sample_repos()
+        alpha_roi = {
+            "judge": {"reviews_total": 8, "revisions_requested": 3, "catch_rate_pct": 37.5},
+            "retro": {"cards_done": 4, "runs": 5, "avg_runs_per_card": 1.25, "net_loc_delta": -42, "loc_samples": 4},
+            "scout": {
+                "cards_done": 2,
+                "proposals_total": 5,
+                "proposals_shipped": 3,
+                "ship_rate_pct": 60.0,
+                "friction_runs_24h": 4,
+                "friction_runs_prev_24h": 8,
+                "friction_delta_pct": -50.0,
+            },
+        }
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {"name": "alpha", "title": "Alpha Loop", "paused": False, "running": 1, "total": 5},
+                        {"name": "hermes", "title": "Hermes Core", "paused": False, "running": 1, "total": 8},
+                    ]
+                }
+            if path == "/v1/lanes/alpha/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [
+                        {"role": "builder", "runs": 5, "completed_runs": 5, "active_work_seconds": 1200.0, "input_tokens": 100_000, "output_tokens": 20_000, "cost_usd": 1.0},
+                    ],
+                    "role_series": {},
+                    "role_roi": alpha_roi,
+                }
+            if path == "/v1/lanes/hermes/role-telemetry":
+                # Simulate older Aurora CP without `role_roi`
+                return {
+                    "window_days": 7,
+                    "by_role": [
+                        {"role": "builder", "runs": 3, "completed_runs": 3, "active_work_seconds": 600.0, "input_tokens": 50_000, "output_tokens": 10_000, "cost_usd": 0.5},
+                    ],
+                    "role_series": {},
+                }
+            if path == "/v1/lanes/alpha/situational-slug":
+                return {"counts": {"running": 1, "ready": 0}}
+            if path == "/v1/cards":
+                return {"cards": [], "has_more": False}
+            if path == "/v1/lanes/alpha/dependencies":
+                return {"edges": [], "truncated": False}
+            if path == "/v1/asks":
+                return {"asks": []}
+            if path == "/v1/workers":
+                return {"workers": []}
+            return {}
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=_fake_get,
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "get_loop_view", return_value={"version": 2, "lane": "alpha", "lane_status": "active"}),
+        ):
+            res = self.bridge.list_loops_and_repos(self.hermes_home)
+
+        by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
+        self.assertEqual(by_lane["alpha"]["role_roi"], alpha_roi)
+        self.assertIsNone(by_lane["hermes"]["role_roi"])
+
+        self.bridge.invalidate_cache()
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+        ):
+            view = self.bridge.get_loop_view(self.hermes_home, "alpha")
+        self.assertEqual(view["telemetry"]["roleMix"]["role_roi"], alpha_roi)
+        self.assertEqual(view["telemetry"]["rolesAndRoi"]["role_roi"], alpha_roi)
+
     def test_update_lane_role_policy_validation_and_forwarding(self) -> None:
         calls: list[tuple[str, str, Any]] = []
 

@@ -780,3 +780,91 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
     store.dispose()
   }
 })
+
+test('RoleRoiStrip renders judge catch rate, signed retro LOC, proposals/friction deltas, integrates into ProjectWorkMixPanel, and hides when empty', () => {
+  // Empty / absent / all-zero role_roi renders nothing
+  assert.equal(render(m.RoleRoiStrip({ roleRoi: null })), null)
+  assert.equal(render(m.RoleRoiStrip({ roleRoi: {} })), null)
+  assert.equal(
+    render(m.RoleRoiStrip({
+      roleRoi: {
+        judge: { reviews_total: 0, revisions_requested: 0, catch_rate_pct: null },
+        retro: { cards_done: 0, net_loc_delta: null },
+        scout: { proposals_total: 0, proposals_shipped: 0, ship_rate_pct: null, friction_runs_24h: 0, friction_delta_pct: null }
+      }
+    })),
+    null
+  )
+
+  // Full Aurora CP role_roi payload: Judge catch, Retro negative LOC (emerald), Scout proposals + negative friction delta (green)
+  const fullRoi = {
+    judge: { reviews_total: 8, revisions_requested: 3, catch_rate_pct: 37.5 },
+    retro: { cards_done: 4, net_loc_delta: -42 },
+    scout: {
+      proposals_total: 5,
+      proposals_shipped: 3,
+      ship_rate_pct: 60.0,
+      friction_runs_24h: 4,
+      friction_runs_prev_24h: 8,
+      friction_delta_pct: -50.0
+    }
+  }
+  const fullTree = render(m.RoleRoiStrip({ roleRoi: fullRoi, compact: true }))
+  const pills = slot(fullTree, 'role-roi-pill')
+  assert.equal(pills.length, 3)
+  assert.equal(text(pills[0]), 'Judge catch: 37.5% (3/8)')
+  assert.equal(text(pills[1]), 'Retro: -42 LOC · 4 done')
+  assert.equal(pills[1].props.style.color, '#10b981')
+  assert.match(text(pills[2]), /Proposals: 3\/5 \(60%\)/)
+  assert.match(text(pills[2]), /24h friction: 4 \(-50%\)/)
+  const frictionSpan = all(pills[2], n => n.props && n.props['data-roi-part'] === 'friction')[0]
+  assert.equal(frictionSpan.props.style.color, '#10b981')
+
+  // Positive LOC (amber), null net_loc_delta fallback, and positive friction delta (amber/red)
+  const posTree = render(m.RoleRoiStrip({
+    roleRoi: {
+      retro: { cards_done: 2, net_loc_delta: 18 },
+      scout: { friction_runs_24h: 9, friction_delta_pct: 50.0 }
+    }
+  }))
+  const posPills = slot(posTree, 'role-roi-pill')
+  assert.equal(posPills.length, 2)
+  assert.equal(text(posPills[0]), 'Retro: +18 LOC · 2 done')
+  assert.equal(posPills[0].props.style.color, '#f59e0b')
+  assert.equal(text(posPills[1]), '24h friction: 9 (+50%)')
+  assert.equal(posPills[1].props.style.color, '#ef4444')
+
+  const nullLocTree = render(m.RoleRoiStrip({
+    roleRoi: { retro: { cards_done: 3, net_loc_delta: null } }
+  }))
+  assert.equal(text(slot(nullLocTree, 'role-roi-pill')[0]), 'Retro: 3 done')
+
+  // ProjectWorkMixPanel renders RoleRoiStrip only on projects with non-empty role_roi
+  const mixTree = render(m.ProjectWorkMixPanel({
+    projects: [
+      {
+        lane: 'babybear',
+        title: 'babybear',
+        has_loop: true,
+        status: 'active',
+        totals: { active_minutes: 120, tokens: 1_000_000, cost_usd: 4.0, runs: 10 },
+        by_role: [{ role: 'builder', runs: 10, active_minutes: 120, tokens: 1_000_000, cost_usd: 4.0, time_pct: 100 }],
+        role_roi: fullRoi
+      },
+      {
+        lane: 'emptyroi',
+        title: 'emptyroi',
+        has_loop: false,
+        status: 'active',
+        totals: { active_minutes: 60, tokens: 500_000, cost_usd: 2.0, runs: 5 },
+        by_role: [{ role: 'builder', runs: 5, active_minutes: 60, tokens: 500_000, cost_usd: 2.0, time_pct: 100 }],
+        role_roi: null
+      }
+    ]
+  }))
+  const rows = slot(mixTree, 'project-work-mix-row')
+  assert.equal(rows.length, 2)
+  assert.equal(slot(rows[0], 'role-roi-strip').length, 1)
+  assert.match(text(slot(rows[0], 'role-roi-strip')[0]), /Judge catch: 37\.5% \(3\/8\)/)
+  assert.equal(slot(rows[1], 'role-roi-strip').length, 0)
+})
