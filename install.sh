@@ -114,18 +114,41 @@ def hook_script_path(cmd):
     if not parts:
         return None
     head = os.path.basename(parts[0])
+    script = None
     if head.startswith("python") or head in ("sh", "bash"):
-        for arg in parts[1:]:
-            if not arg.startswith("-"):
-                return arg
+        i = 1
+        while i < len(parts):
+            tok = parts[i]
+            if tok in ("-c", "-m") or (head.startswith("python") and tok.startswith(("-c", "-m"))):
+                return None
+            if tok in ("-W", "-X", "-o", "--check-hash-based-pycs"):
+                i += 2
+                continue
+            if tok == "--":
+                script = parts[i + 1] if i + 1 < len(parts) else None
+                break
+            if tok.startswith("-"):
+                i += 1
+                continue
+            script = tok
+            break
+    else:
+        script = parts[0]
+    if not script:
         return None
-    return parts[0]
+    expanded = os.path.expandvars(os.path.expanduser(script))
+    if "$" in expanded:
+        return None
+    return expanded
 
 try:
     with open(settings_path, encoding="utf-8") as f:
         data = json.load(f)
 except (OSError, ValueError) as exc:
     print(f"  skip claude hook prune ({settings_path}): {exc}", file=sys.stderr)
+    sys.exit(0)
+
+if not isinstance(data, dict):
     sys.exit(0)
 
 hooks = data.get("hooks")
@@ -145,7 +168,7 @@ for event, entries in list(hooks.items()):
         for h in entry["hooks"]:
             cmd = h.get("command", "") if isinstance(h, dict) else ""
             script = hook_script_path(cmd) if isinstance(cmd, str) else None
-            if script and is_managed_plugin_path(script) and not os.path.exists(os.path.expanduser(script)):
+            if script and is_managed_plugin_path(script) and not os.path.exists(script):
                 pruned.append((event, script))
                 continue
             kept_hooks.append(h)
@@ -155,14 +178,15 @@ for event, entries in list(hooks.items()):
     hooks[event] = kept_entries
 
 if pruned:
-    mode = stat.S_IMODE(os.stat(settings_path).st_mode)
-    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(settings_path), prefix=".settings.", suffix=".tmp")
+    target_path = os.path.realpath(settings_path)
+    mode = stat.S_IMODE(os.stat(target_path).st_mode)
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(target_path), prefix=".settings.", suffix=".tmp")
     try:
         os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
-        os.replace(tmp_path, settings_path)
+        os.replace(tmp_path, target_path)
     except Exception:
         try:
             os.unlink(tmp_path)

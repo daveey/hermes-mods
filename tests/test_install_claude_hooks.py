@@ -119,3 +119,51 @@ def test_install_prunes_dead_hermes_claude_hooks_and_preserves_others(tmp_path: 
     res2 = _run_install(tmp_path, settings_path)
     assert "pruned dead hook" not in res2.stdout
     assert settings_path.stat().st_mtime_ns == mtime_before
+
+
+def test_install_preserves_inline_wrappers_env_vars_symlinks_and_non_dict_json(tmp_path: Path) -> None:
+    hermes_home = tmp_path / "hermes-home"
+    live_hook = REPO_ROOT / "plugins" / "live-checkout-guard" / "claude_hook.py"
+    dead_hook = hermes_home / "plugins" / "branch-pin-guard" / "claude_hook.py"
+
+    # Symlinked settings.json must preserve the symlink and update its target.
+    real_settings = tmp_path / "dotfiles-settings.json"
+    link_settings = tmp_path / "settings.json"
+    link_settings.symlink_to(real_settings)
+
+    shell_wrapped = f'bash -c "ENV=1 python3 {live_hook}"'
+    python_module = "python3 -m hermes_mods.plugins.live_checkout_guard"
+    env_var_hook = "python3 $UNSET_VAR/hermes-mods/plugins/live-checkout-guard/claude_hook.py"
+    flagged_live = f"python3 -u -B {live_hook}"
+
+    settings = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {"type": "command", "command": f"python3 -u {dead_hook}"},
+                        {"type": "command", "command": shell_wrapped},
+                        {"type": "command", "command": python_module},
+                        {"type": "command", "command": env_var_hook},
+                        {"type": "command", "command": flagged_live},
+                    ],
+                }
+            ]
+        }
+    }
+    real_settings.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+    _run_install(tmp_path, link_settings)
+    assert link_settings.is_symlink()
+    updated = json.loads(real_settings.read_text(encoding="utf-8"))
+    kept_cmds = [h["command"] for h in updated["hooks"]["PreToolUse"][0]["hooks"]]
+    assert kept_cmds == [shell_wrapped, python_module, env_var_hook, flagged_live]
+
+    # Non-dict and corrupt JSON must skip cleanly without failing install.sh.
+    for payload in ("null\n", "[]\n", "{not json"):
+        bad = tmp_path / "bad.json"
+        bad.write_text(payload, encoding="utf-8")
+        _run_install(tmp_path, bad)
+        assert bad.read_text(encoding="utf-8") == payload
+
