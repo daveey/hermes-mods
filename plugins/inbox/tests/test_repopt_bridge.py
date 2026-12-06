@@ -894,6 +894,73 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(rr["role_policy_set_by"], "david:inbox-ui")
         self.assertEqual(rr["role_policy_expires_at"], "2026-12-06T01:00:00Z")
 
+    def test_concurrency_pin_fields_propagated_to_project_role_mixes(self) -> None:
+        self._setup_sample_repos()
+        lanes_calls = 0
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            nonlocal lanes_calls
+            if path == "/v1/lanes":
+                lanes_calls += 1
+                return {
+                    "lanes": [
+                        {
+                            "name": "alpha",
+                            "title": "Alpha Loop",
+                            "paused": False,
+                            "running": 2,
+                            "total": 10,
+                            "max_concurrent_runs": 12,
+                            "max_concurrent_runs_set_by": "david",
+                            "max_concurrent_runs_reason": "burst for launch",
+                            "max_concurrent_runs_expires_at": "2026-12-06T08:00:00Z",
+                        },
+                        {
+                            "name": "hermes",
+                            "title": "Hermes Core",
+                            "paused": False,
+                            "running": 1,
+                            "total": 8,
+                            "max_concurrent_runs": 1,
+                            "max_concurrent_runs_set_by": "repopt:watch-main",
+                            "max_concurrent_runs_reason": "red_main_cap=1",
+                            "max_concurrent_runs_expires_at": None,
+                        },
+                    ]
+                }
+            if path in ("/v1/lanes/alpha/role-telemetry", "/v1/lanes/hermes/role-telemetry"):
+                return {
+                    "window_days": 7,
+                    "by_role": [
+                        {"role": "builder", "runs": 4, "completed_runs": 4, "active_work_seconds": 600.0, "input_tokens": 50_000, "output_tokens": 10_000, "cost_usd": 0.4},
+                    ],
+                    "role_series": {},
+                }
+            return {}
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=_fake_get,
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "get_loop_view", return_value={"version": 2, "lane": "alpha", "lane_status": "active"}),
+        ):
+            res = self.bridge.list_loops_and_repos(self.hermes_home)
+
+        self.assertEqual(lanes_calls, 1)
+        by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
+        self.assertEqual(by_lane["alpha"]["max_concurrent_runs"], 12)
+        self.assertEqual(by_lane["alpha"]["max_concurrent_runs_set_by"], "david")
+        self.assertEqual(by_lane["alpha"]["max_concurrent_runs_reason"], "burst for launch")
+        self.assertEqual(by_lane["alpha"]["max_concurrent_runs_expires_at"], "2026-12-06T08:00:00Z")
+
+        self.assertEqual(by_lane["hermes"]["max_concurrent_runs"], 1)
+        self.assertEqual(by_lane["hermes"]["max_concurrent_runs_set_by"], "repopt:watch-main")
+        self.assertEqual(by_lane["hermes"]["max_concurrent_runs_reason"], "red_main_cap=1")
+        self.assertIsNone(by_lane["hermes"]["max_concurrent_runs_expires_at"])
+
     def test_role_roi_propagation_and_older_cp_fallback(self) -> None:
         self._setup_sample_repos()
         alpha_roi = {

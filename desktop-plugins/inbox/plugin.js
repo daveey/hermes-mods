@@ -7262,6 +7262,28 @@ function fmtPolicyExpiry(expiresAt) {
   return `${Math.round(remH / 24)}d left`
 }
 
+export function isHumanConcurrencyPin(item) {
+  if (!item || typeof item !== 'object') return false
+  if (item.max_concurrent_runs == null) return false
+  const setBy = str(item.max_concurrent_runs_set_by).trim()
+  if (!setBy) return false
+  const lower = setBy.toLowerCase()
+  if (lower.startsWith('repopt:') || lower.startsWith('repo-manager:')) return false
+  return true
+}
+
+function fmtShortPinExpiry(expiresAt) {
+  const raw = str(expiresAt).trim()
+  if (!raw) return ''
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) return raw
+  const remMin = Math.round((ms - Date.now()) / 60000)
+  if (remMin > 0 && remMin < 60) return `in ${remMin}m`
+  if (remMin >= 60 && remMin < 48 * 60) return `in ${Math.round(remMin / 60)}h`
+  if (remMin >= 48 * 60) return `in ${Math.round(remMin / 1440)}d`
+  return new Date(ms).toISOString().slice(11, 16) + 'Z'
+}
+
 export function RolePolicyControlBar({
   lane,
   policy = null,
@@ -9640,6 +9662,16 @@ export function LoopsPage({ store }) {
       : roleMetric === 'cost'
         ? (Number(totals.cost_usd ?? 0) || 0)
         : (Number(totals.active_minutes ?? 0) || 0)
+    const pinMaxRuns = pm?.max_concurrent_runs ?? lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? null
+    const pinSetBy = pm?.max_concurrent_runs_set_by ?? lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? null
+    const pinReason = pm?.max_concurrent_runs_reason ?? lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? null
+    const pinExpiresAt = pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
+    const hasHumanPin = isHumanConcurrencyPin({
+      max_concurrent_runs: pinMaxRuns,
+      max_concurrent_runs_set_by: pinSetBy,
+      max_concurrent_runs_reason: pinReason,
+      max_concurrent_runs_expires_at: pinExpiresAt
+    })
     return {
       lane,
       title: str(lp?.title || lp?.repo_name || pm?.title || lane),
@@ -9666,7 +9698,12 @@ export function LoopsPage({ store }) {
       isIdleBlocked,
       isStuck,
       statusBadge,
-      metricVal
+      metricVal,
+      pinMaxRuns,
+      pinSetBy,
+      pinReason,
+      pinExpiresAt,
+      hasHumanPin
     }
   })
   unifiedProjects.sort((a, b) => {
@@ -9946,7 +9983,8 @@ export function LoopsPage({ store }) {
                   lane, title, hasLoop, loop, auroraLane, projMix, roleMix, totals,
                   settled, total, pct, running, maxR, scheduled, blocked,
                   cbTripped, missingLane, throttleReason, isThrottled,
-                  nextGate, hasHumanHold, statusBadge
+                  nextGate, hasHumanHold, statusBadge,
+                  pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
                 } = item
                 const policySource = projMix || (!missingLane ? loop : null) || auroraLane
                 const isExpanded = Boolean(expandedProjects[lane])
@@ -10132,6 +10170,43 @@ export function LoopsPage({ store }) {
                     }),
 
                     // Inline Expanded Details Drawer (burnup, pipeline, blockers, role breakdown, policy bar, nav links)
+                    hasHumanPin
+                      ? jsxs('div', {
+                          'data-slot': 'human-concurrency-pin-row',
+                          style: {
+                            display: 'flex',
+                            alignItems: 'center',
+                            padding: '0 12px 7px 27px',
+                            marginTop: -3
+                          },
+                          children: [
+                            jsx('span', {
+                              'data-slot': 'human-concurrency-pin-badge',
+                              title: [
+                                `Human concurrency pin: max_concurrent_runs=${pinMaxRuns} set by ${str(pinSetBy).trim()}`,
+                                pinReason ? `Reason: ${str(pinReason)}` : '',
+                                pinExpiresAt ? `Expires: ${str(pinExpiresAt)}` : 'No TTL (persists until cleared)',
+                                'repopt watch-main skips red-main throttling while a human pin is active.'
+                              ].filter(Boolean).join(' · '),
+                              style: {
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                padding: '1px 8px',
+                                borderRadius: 999,
+                                border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
+                                background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                                color: '#f59e0b',
+                                fontSize: '0.66rem',
+                                fontWeight: 650,
+                                fontVariantNumeric: 'tabular-nums',
+                                whiteSpace: 'nowrap'
+                              },
+                              children: `Pinned: ${pinMaxRuns} by ${str(pinSetBy).trim()} · watch-main paused ${pinExpiresAt ? `(expires ${fmtShortPinExpiry(pinExpiresAt)})` : '(no TTL)'}`
+                            })
+                          ]
+                        })
+                      : null,
                     isExpanded
                       ? jsxs('div', {
                           'data-slot': 'project-row-expanded',
