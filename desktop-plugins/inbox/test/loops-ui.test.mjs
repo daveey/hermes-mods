@@ -953,6 +953,12 @@ test('Portfolio table renders fixed traffic-light Status column and updates Thro
     const kpi1h = slot(tree1h, 'portfolio-kpi-throughput')[0]
     assert.equal(kpi1h.props['data-window'], '1h')
     assert.match(text(kpi1h), /Throughput \(1h\).*14 runs · 45m/)
+
+    // Factory (Hermes) Share KPI renders when project_role_mixes has hermes + product lanes
+    const shareKpi = slot(tree7d, 'portfolio-kpi-factory-share')[0]
+    assert.ok(shareKpi, 'Expected portfolio-kpi-factory-share KPI card')
+    assert.equal(shareKpi.props['data-window'], '7d')
+    assert.match(text(shareKpi), /Hermes Share \(7d\).*Hermes · .*Product/)
   } finally {
     store.dispose()
   }

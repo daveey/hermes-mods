@@ -1711,5 +1711,30 @@ class FastApiLoopRoutesTests(unittest.TestCase):
             sys.modules.pop("_test_inbox_plugin_api_loops", None)
 
 
+    def test_compute_factory_share_splits_hermes_product_and_default(self):
+        rb = _load_module("_test_repopt_bridge_factory_share", BRIDGE_PATH)
+        try:
+            res = rb._compute_factory_share(
+                [
+                    {"lane": "hermes", "totals": {"active_minutes": 180.0, "runs": 40}},
+                    {"lane": "babybear", "totals": {"active_minutes": 240.0, "runs": 50}},
+                    {"lane": "coglet", "totals": {"active_minutes": 120.0, "runs": 20}},
+                    {"lane": "default", "totals": {"active_minutes": 60.0, "runs": 10}},
+                ],
+                window="1d",
+                window_hours=24,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["window"], "1d")
+            self.assertEqual(res["hermes_pct"], 30.0)
+            self.assertEqual(res["product_pct"], 60.0)
+            self.assertEqual(res["default_pct"], 10.0)
+            self.assertEqual(res["hermes_runs"], 40)
+            self.assertEqual(res["product_runs"], 70)
+            self.assertIsNone(rb._compute_factory_share([]))
+        finally:
+            sys.modules.pop("_test_repopt_bridge_factory_share", None)
+
+
 if __name__ == "__main__":
     unittest.main()

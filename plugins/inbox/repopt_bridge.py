@@ -921,6 +921,69 @@ def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
     return list(loop_registry.discover(Path(hermes_home).expanduser(), search_dirs=search_dirs))
 
 
+_FACTORY_LANES = frozenset({"hermes", "hermes-cp", "hermes-mods", "hermes-state", "control-plane", "infra", "ops"})
+
+
+def _compute_factory_share(
+    project_role_mixes: list[dict[str, Any]],
+    *,
+    window: str = "7d",
+    window_hours: int = 168,
+) -> Optional[dict[str, Any]]:
+    """Compute Hermes (factory self-work) vs. product vs. unclassified (default) share."""
+    hermes_min = 0.0
+    product_min = 0.0
+    default_min = 0.0
+    hermes_runs = 0
+    product_runs = 0
+    default_runs = 0
+
+    for item in project_role_mixes:
+        if not isinstance(item, dict):
+            continue
+        lane = str(item.get("lane") or "").strip().lower()
+        totals = item.get("totals") if isinstance(item.get("totals"), dict) else {}
+        mins = float(totals.get("active_minutes") or 0.0)
+        runs = int(totals.get("runs") or 0)
+        if mins <= 0.0 and runs <= 0:
+            continue
+        if lane in _FACTORY_LANES:
+            hermes_min += mins
+            hermes_runs += runs
+        elif lane in ("default", "", "<none>"):
+            default_min += mins
+            default_runs += runs
+        else:
+            product_min += mins
+            product_runs += runs
+
+    total_min = hermes_min + product_min + default_min
+    total_runs = hermes_runs + product_runs + default_runs
+    if total_min <= 0.0 and total_runs <= 0:
+        return None
+
+    denom = total_min if total_min > 0.0 else float(total_runs)
+    h_num = hermes_min if total_min > 0.0 else float(hermes_runs)
+    p_num = product_min if total_min > 0.0 else float(product_runs)
+    d_num = default_min if total_min > 0.0 else float(default_runs)
+
+    return {
+        "window": window,
+        "window_hours": window_hours,
+        "hermes_minutes": round(hermes_min, 2),
+        "product_minutes": round(product_min, 2),
+        "default_minutes": round(default_min, 2),
+        "total_minutes": round(total_min, 2),
+        "hermes_runs": hermes_runs,
+        "product_runs": product_runs,
+        "default_runs": default_runs,
+        "total_runs": total_runs,
+        "hermes_pct": round((h_num / denom) * 100.0, 1) if denom > 0 else 0.0,
+        "product_pct": round((p_num / denom) * 100.0, 1) if denom > 0 else 0.0,
+        "default_pct": round((d_num / denom) * 100.0, 1) if denom > 0 else 0.0,
+    }
+
+
 def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     home = Path(hermes_home).expanduser()
@@ -1127,6 +1190,8 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
         portfolio_role_mix["window"] = win
         portfolio_role_mix["window_hours"] = win_hours
 
+    factory_share = _compute_factory_share(project_role_mixes, window=win, window_hours=win_hours)
+
     code_dir = _code_root()
     unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths)
 
@@ -1138,6 +1203,7 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
         "loops": loops,
         "workers": fleet_workers,
         "role_mix": portfolio_role_mix,
+        "factory_share": factory_share,
         "project_role_mixes": project_role_mixes,
         "role_policy_presets": role_policy_presets,
         "lanes_without_loop": lanes_without_loop,
