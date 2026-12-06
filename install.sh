@@ -88,6 +88,117 @@ for d in "$M"/plugins/*/; do
   fi
 done
 
+claude_settings="${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
+if [ -f "$claude_settings" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$H" "$M" "$claude_settings" <<'PY'
+import json, os, shlex, stat, sys, tempfile
+
+hermes_home, mods_dir, settings_path = sys.argv[1:4]
+roots = set()
+for base in (hermes_home, mods_dir):
+    p = os.path.join(base, "plugins")
+    roots.add(os.path.abspath(p))
+    roots.add(os.path.realpath(p))
+
+def is_managed_plugin_path(path):
+    expanded = os.path.abspath(os.path.expanduser(path))
+    if any(expanded.startswith(r + os.sep) for r in roots):
+        return True
+    return "/hermes-mods/plugins/" in expanded
+
+def hook_script_path(cmd):
+    try:
+        parts = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    head = os.path.basename(parts[0])
+    script = None
+    if head.startswith("python") or head in ("sh", "bash"):
+        i = 1
+        while i < len(parts):
+            tok = parts[i]
+            if tok in ("-c", "-m") or (head.startswith("python") and tok.startswith(("-c", "-m"))):
+                return None
+            if tok in ("-W", "-X", "-o", "--check-hash-based-pycs"):
+                i += 2
+                continue
+            if tok == "--":
+                script = parts[i + 1] if i + 1 < len(parts) else None
+                break
+            if tok.startswith("-"):
+                i += 1
+                continue
+            script = tok
+            break
+    else:
+        script = parts[0]
+    if not script:
+        return None
+    expanded = os.path.expandvars(os.path.expanduser(script))
+    if "$" in expanded:
+        return None
+    return expanded
+
+try:
+    with open(settings_path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError) as exc:
+    print(f"  skip claude hook prune ({settings_path}): {exc}", file=sys.stderr)
+    sys.exit(0)
+
+if not isinstance(data, dict):
+    sys.exit(0)
+
+hooks = data.get("hooks")
+if not isinstance(hooks, dict):
+    sys.exit(0)
+
+pruned = []
+for event, entries in list(hooks.items()):
+    if not isinstance(entries, list):
+        continue
+    kept_entries = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            kept_entries.append(entry)
+            continue
+        kept_hooks = []
+        for h in entry["hooks"]:
+            cmd = h.get("command", "") if isinstance(h, dict) else ""
+            script = hook_script_path(cmd) if isinstance(cmd, str) else None
+            if script and is_managed_plugin_path(script) and not os.path.exists(script):
+                pruned.append((event, script))
+                continue
+            kept_hooks.append(h)
+        if kept_hooks:
+            entry["hooks"] = kept_hooks
+            kept_entries.append(entry)
+    hooks[event] = kept_entries
+
+if pruned:
+    target_path = os.path.realpath(settings_path)
+    mode = stat.S_IMODE(os.stat(target_path).st_mode)
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(target_path), prefix=".settings.", suffix=".tmp")
+    try:
+        os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    print(f"claude hooks -> {settings_path}")
+    for event, script in pruned:
+        print(f"  {event}: pruned dead hook {script}")
+PY
+fi
+
 echo "desktop plugins -> $H/desktop-plugins"
 for legacy in blocked-panel user-steps open-asks coach spin-out owner-recommendation-guard lanes orchestrator session-tasks __pycache__; do
   if [ -L "$H/desktop-plugins/$legacy" ]; then
