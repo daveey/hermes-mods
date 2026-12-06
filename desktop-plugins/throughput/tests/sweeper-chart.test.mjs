@@ -112,11 +112,8 @@ test('validSweeper and grafanaDashboardUrl support Sweeper & Compression payload
   )
 })
 
-test('Panel renders SweeperChart below Tokens with 4 KPI tiles, SVG lines, and mode toggle', async () => {
-  localStorage.clear()
-  const s = makeSeries()
-  const sw = makeSweeper()
-  const ctx = {
+function makeCtx(s, sw) {
+  return {
     rest: async (path) => {
       if (path.startsWith('/v1/series')) return s
       if (path.startsWith('/v1/sweeper')) return sw
@@ -128,44 +125,108 @@ test('Panel renders SweeperChart below Tokens with 4 KPI tiles, SVG lines, and m
       return {}
     }
   }
-  const ui = await mount(React.createElement(P.Throughput, { ctx }))
-  try {
-    await ui.flush()
-    await ui.click(document.querySelector('[data-slot="throughput-chip"]'))
-    await ui.flush()
+}
 
+async function openPanel(sw) {
+  localStorage.clear()
+  const ui = await mount(React.createElement(P.Throughput, { ctx: makeCtx(makeSeries(), sw) }))
+  await ui.flush()
+  await ui.click(document.querySelector('[data-slot="throughput-chip"]'))
+  await ui.flush()
+  return ui
+}
+
+const legend = (el) => el.querySelector('.hermes-tp-sublegend')?.textContent || ''
+
+test('Hermes compression and Antigravity sweeper render as separate cards between Tokens and Cards', async () => {
+  const ui = await openPanel(makeSweeper())
+  try {
     const charts = [...document.querySelectorAll('[data-chart]')].map((el) => el.getAttribute('data-chart'))
     const tokIdx = charts.indexOf('tokens')
-    const swIdx = charts.indexOf('sweeper')
+    const hIdx = charts.indexOf('compression')
+    const aIdx = charts.indexOf('agy-sweeper')
     const cardsIdx = charts.indexOf('cards')
-    assert.ok(tokIdx >= 0 && swIdx > tokIdx && cardsIdx > swIdx, `expected tokens < sweeper < cards, got ${charts.join(',')}`)
+    assert.ok(tokIdx >= 0 && hIdx > tokIdx && aIdx > hIdx && cardsIdx > aIdx, `expected tokens < compression < agy-sweeper < cards, got ${charts.join(',')}`)
+    assert.equal(charts.indexOf('sweeper'), -1, 'combined card is gone')
 
-    const swEl = document.querySelector('[data-chart="sweeper"]')
-    assert.ok(swEl, 'SweeperChart mounted')
-    assert.match(swEl.querySelector('[data-swkpi="cadence"]')?.textContent || '', /every 38s/)
-    assert.match(swEl.querySelector('[data-swkpi="compacted"]')?.textContent || '', /600k tok/)
-    assert.match(swEl.querySelector('[data-swkpi="sessions"]')?.textContent || '', /28/)
-    assert.match(swEl.querySelector('[data-swkpi="hits"]')?.textContent || '', /avg 2\.4/)
-    assert.ok(swEl.querySelector('[data-sweeper-staged]'), 'AGY pre-staged badge rendered')
+    // Hermes card: only Hermes series and Hermes numbers.
+    const hEl = document.querySelector('[data-chart="compression"]')
+    assert.match(hEl.querySelector('h3').textContent, /Hermes Compression/)
+    assert.match(hEl.querySelector('[data-now="compression-headline"]').textContent, /1\.1M|1107/)
+    assert.match(hEl.querySelector('[data-swkpi="compacted"]').textContent, /600k tok/)
+    assert.match(hEl.querySelector('[data-swkpi="sessions"]').textContent, /14.*6 compact.*8 rotate/)
+    assert.match(hEl.querySelector('[data-swkpi="hits"]').textContent, /avg 1\.5/)
+    assert.ok(hEl.querySelector('[data-sweeper-layer="hermes_compaction"]'))
+    assert.equal(hEl.querySelector('[data-sweeper-layer="prestage_handoff"]'), null)
+    assert.equal(hEl.querySelector('[data-line="sweeps"]'), null)
+    assert.equal(hEl.querySelector('[data-line="agy-prestaged"]'), null)
+    assert.ok(hEl.querySelector('[data-line="tokens-reclaimed"]'))
+    assert.doesNotMatch(hEl.textContent, /AGY|Antigravity|Handoff|staged/i)
 
-    // Combined default mode draws sweeps, actions, reclaimed tokens, and AGY prestaged lines.
-    assert.ok(swEl.querySelector('[data-line="sweeps"]'))
-    assert.ok(swEl.querySelector('[data-line="tokens-reclaimed"]'))
-    assert.ok(swEl.querySelector('[data-line="agy-prestaged"]'))
-    assert.ok(swEl.querySelector('[data-sweeper-layer="prestage_handoff"]'))
+    // Antigravity card: only agy-sweeper series and numbers.
+    const aEl = document.querySelector('[data-chart="agy-sweeper"]')
+    assert.match(aEl.querySelector('h3').textContent, /Antigravity Sweeper/)
+    assert.match(aEl.querySelector('[data-swkpi="status"]').textContent, /Up/)
+    assert.match(aEl.querySelector('[data-swkpi="cadence"]').textContent, /every 38s/)
+    assert.match(aEl.querySelector('[data-swkpi="sessions"]').textContent, /14/)
+    assert.match(aEl.querySelector('[data-swkpi="hits"]').textContent, /avg 2\.4/)
+    assert.equal(aEl.querySelector('[data-sweeper-down]'), null)
+    assert.ok(aEl.querySelector('[data-line="sweeps"]'))
+    assert.ok(aEl.querySelector('[data-line="agy-prestaged"]'))
+    assert.ok(aEl.querySelector('[data-sweeper-layer="prestage_handoff"]'))
+    assert.equal(aEl.querySelector('[data-sweeper-layer="hermes_compaction"]'), null)
+    assert.equal(aEl.querySelector('[data-line="tokens-reclaimed"]'), null, 'no Hermes tokens leak into the AGY card')
+    assert.doesNotMatch(legend(aEl), /Compact|Session rotate/)
 
-    // Switch to Tokens-only mode.
-    const tokBtn = [...swEl.querySelectorAll('button')].find((b) => b.textContent === 'Tokens')
-    await ui.click(tokBtn)
-    assert.equal(swEl.querySelector('[data-line="sweeps"]'), null)
-    assert.ok(swEl.querySelector('[data-sweeper-layer="hermes_compacted"]'))
-    assert.ok(swEl.querySelector('[data-line="agy-prestaged"]'))
+    // Mode toggles are per card.
+    await ui.click([...aEl.querySelectorAll('button')].find((b) => b.textContent === 'Tokens'))
+    assert.equal(aEl.querySelector('[data-line="sweeps"]'), null)
+    assert.ok(aEl.querySelector('[data-line="agy-prestaged"]'))
+    assert.ok(hEl.querySelector('[data-line="tokens-reclaimed"]'), 'Hermes card unaffected')
+    await ui.click([...hEl.querySelectorAll('button')].find((b) => b.textContent === 'Tokens'))
+    assert.ok(hEl.querySelector('[data-sweeper-layer="hermes_compacted"]'))
+    await ui.click([...hEl.querySelectorAll('button')].find((b) => b.textContent === 'Events'))
+    assert.equal(hEl.querySelector('[data-line="tokens-reclaimed"]'), null)
+    assert.ok(hEl.querySelector('[data-sweeper-layer="session_rotate"]'))
+  } finally {
+    await ui.close()
+    localStorage.clear()
+  }
+})
 
-    // Switch to Sweeps-only mode.
-    const swBtn = [...swEl.querySelectorAll('button')].find((b) => b.textContent === 'Sweeps')
-    await ui.click(swBtn)
-    assert.ok(swEl.querySelector('[data-line="sweeps"]'))
-    assert.equal(swEl.querySelector('[data-line="tokens-reclaimed"]'), null)
+test('Antigravity outage shows Down on its own card while Hermes compression keeps reporting', async () => {
+  const sw = makeSweeper()
+  sw.sweeps = Array(LEN).fill(0)
+  for (const k of ['prestage_handoff', 'auto_resume_transient']) sw.actions[k] = Array(LEN).fill(0)
+  Object.assign(sw.summary, { agy_up: false, sweeps_in_window: 0 })
+  const ui = await openPanel(sw)
+  try {
+    const aEl = document.querySelector('[data-chart="agy-sweeper"]')
+    assert.ok(aEl, 'AGY card still shown when it ran before')
+    assert.match(aEl.querySelector('[data-swkpi="status"]').textContent, /Down/)
+    assert.ok(aEl.querySelector('[data-sweeper-down]'))
+    const hEl = document.querySelector('[data-chart="compression"]')
+    assert.match(hEl.querySelector('[data-swkpi="compacted"]').textContent, /600k tok/)
+    assert.equal(hEl.querySelector('[data-sweeper-down]'), null)
+  } finally {
+    await ui.close()
+    localStorage.clear()
+  }
+})
+
+test('hosts that never ran agy-sweeper show only the Hermes compression card', async () => {
+  const sw = makeSweeper()
+  sw.sweeps = Array(LEN).fill(0)
+  for (const k of ['prestage_handoff', 'auto_resume_transient', 'completion_nudge', 'auto_rotate_session', 'model_fallback_503']) sw.actions[k] = Array(LEN).fill(0)
+  sw.tokens.agy_rotated = Array(LEN).fill(0)
+  sw.tokens.agy_prestaged = Array(LEN).fill(0)
+  Object.assign(sw.summary, { agy_up: false, sweeps_total: 0, agy_prestaged_tokens: 0, sweeps_in_window: 0 })
+  assert.equal(P.hasAgySweeper(sw), false)
+  assert.equal(P.hasAgySweeper(makeSweeper()), true)
+  const ui = await openPanel(sw)
+  try {
+    assert.ok(document.querySelector('[data-chart="compression"]'))
+    assert.equal(document.querySelector('[data-chart="agy-sweeper"]'), null)
   } finally {
     await ui.close()
     localStorage.clear()
