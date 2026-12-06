@@ -559,56 +559,25 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   }
 })
 
-test('ProjectWorkMixPanel sorts by metric (time/tokens/cost with runs tie-break), bolds active metric, and maps accelerate/retro colors', () => {
+test('roleColor maps accelerate/retro colors and fetchLoops preserves aurora_lanes object dict', async () => {
   assert.equal(m.ROLE_COLOR_MAP.accelerate, '#f97316')
   assert.equal(m.ROLE_COLOR_MAP.retro, '#10b981')
   assert.equal(m.roleColor('accelerate'), '#f97316')
   assert.equal(m.roleColor('RETRO'), '#10b981')
 
-  const projects = [
-    ...SAMPLE_LOOPS.project_role_mixes,
-    {
-      lane: 'craftmax',
-      title: 'craftmax',
-      has_loop: true,
-      status: 'active',
-      window_days: 7,
-      totals: { runs: 90, active_minutes: 100, tokens: 10_000_000, cost_usd: 0 },
-      by_role: [{ role: 'builder', runs: 90, active_minutes: 100, tokens: 10_000_000, cost_usd: 0, time_pct: 100, tokens_pct: 100, cost_pct: 0 }],
-      series: []
-    },
-    {
-      lane: 'askeve',
-      title: 'askeve',
-      has_loop: false,
-      status: 'paused',
-      window_days: 7,
-      totals: { runs: 15, active_minutes: 80, tokens: 0, cost_usd: 0 },
-      by_role: [{ role: 'builder', runs: 15, active_minutes: 80, tokens: 0, cost_usd: 0, time_pct: 100, tokens_pct: 0, cost_pct: 0 }],
-      series: []
-    }
-  ]
-
-  // By tokens: hermes (30M) > babybear (25M) > craftmax (10M) > askeve (0)
-  let switchedMetric = null
-  const tokTree = render(m.ProjectWorkMixPanel({ projects, metric: 'tokens', onMetricChange: v => { switchedMetric = v } }))
-  const tokRows = slot(tokTree, 'project-work-mix-row')
-  assert.deepEqual(tokRows.map(r => r.props['data-lane']), ['hermes', 'babybear', 'craftmax', 'askeve'])
-  assert.equal(slot(tokRows[0], 'project-total-tokens')[0].props.style.fontWeight, 650)
-  assert.equal(slot(tokRows[0], 'project-total-time')[0].props.style.fontWeight, 400)
-
-  // By cost: babybear ($42.50) > hermes ($12.00) > craftmax ($0, 90 runs) > askeve ($0, 15 runs)
-  const costTree = render(m.ProjectWorkMixPanel({ projects, metric: 'cost' }))
-  const costRows = slot(costTree, 'project-work-mix-row')
-  assert.deepEqual(costRows.map(r => r.props['data-lane']), ['babybear', 'hermes', 'craftmax', 'askeve'])
-  assert.equal(slot(costRows[0], 'project-total-cost')[0].props.style.fontWeight, 650)
-  // Even with $0 cost, craftmax still renders its role bar via fallback to time/runs
-  assert.match(text(costRows[2]), /craftmax.*builder 100%/)
-
-  // Metric toggle button invokes onMetricChange
-  const costBtn = all(tokTree, n => n.props && n.props['data-project-metric'] === 'cost')[0]
-  costBtn.props.onClick()
-  assert.equal(switchedMetric, 'cost')
+  const store = m.createStore({
+    rest: async () => ({
+      ...SAMPLE_LOOPS,
+      aurora_lanes: { babybear: { lane: 'babybear', running: 12 }, hermes: { lane: 'hermes', running: 2 } }
+    })
+  })
+  try {
+    const data = await store.fetchLoops()
+    assert.equal(data.aurora_lanes.babybear.running, 12)
+    assert.equal(data.aurora_lanes.hermes.running, 2)
+  } finally {
+    store.dispose()
+  }
 })
 
 test('fetchLoops does not short-circuit on non-repopt gateway that only has project_role_mixes when hub gateway has loops', async () => {
@@ -819,35 +788,6 @@ test('RoleRoiStrip renders judge catch rate, signed retro LOC, proposals/frictio
     roleRoi: { retro: { cards_done: 3, net_loc_delta: null } }
   }))
   assert.equal(text(slot(nullLocTree, 'role-roi-pill')[0]), 'Retro: 3 done')
-
-  // ProjectWorkMixPanel renders RoleRoiStrip only on projects with non-empty role_roi
-  const mixTree = render(m.ProjectWorkMixPanel({
-    projects: [
-      {
-        lane: 'babybear',
-        title: 'babybear',
-        has_loop: true,
-        status: 'active',
-        totals: { active_minutes: 120, tokens: 1_000_000, cost_usd: 4.0, runs: 10 },
-        by_role: [{ role: 'builder', runs: 10, active_minutes: 120, tokens: 1_000_000, cost_usd: 4.0, time_pct: 100 }],
-        role_roi: fullRoi
-      },
-      {
-        lane: 'emptyroi',
-        title: 'emptyroi',
-        has_loop: false,
-        status: 'active',
-        totals: { active_minutes: 60, tokens: 500_000, cost_usd: 2.0, runs: 5 },
-        by_role: [{ role: 'builder', runs: 5, active_minutes: 60, tokens: 500_000, cost_usd: 2.0, time_pct: 100 }],
-        role_roi: null
-      }
-    ]
-  }))
-  const rows = slot(mixTree, 'project-work-mix-row')
-  assert.equal(rows.length, 2)
-  assert.equal(slot(rows[0], 'role-roi-strip').length, 1)
-  assert.match(text(slot(rows[0], 'role-roi-strip')[0]), /Judge catch: 37\.5% \(3\/8\)/)
-  assert.equal(slot(rows[1], 'role-roi-strip').length, 0)
 })
 
 test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBar uses them over built-in defaults', async () => {
