@@ -1,6 +1,8 @@
 """Real same-capability harness reload followed by quiet/worker expiry."""
+import errno
 import os
 from pathlib import Path
+import socket
 import subprocess
 import threading
 import time
@@ -14,6 +16,45 @@ import test_chrome_endpoint_ownership as endpoints
 from chrome_test_fixtures import require_real_linux_chrome, socket_directory
 
 hca = endpoints.hca
+
+
+def retirement_proxy(port, lifecycle):
+    # Keep the upstream unavailable to the ephemeral proxy allocation. Without
+    # this reservation the proxy can occupy Chrome's port before the first wake.
+    with socket.socket() as upstream:
+        upstream.bind(('127.0.0.1', port))
+        return hca.CDPProxy(0, port, lifecycle=lifecycle,
+                            show=lambda: False, logf=lambda _: None).start()
+
+
+class RetirementProxyPortTests(unittest.TestCase):
+    def test_ephemeral_proxy_cannot_take_chrome_upstream_port(self):
+        port = endpoints.free_port()
+        real_socket = socket.socket
+        attempts = []
+
+        class PreferUpstreamSocket(real_socket):
+            def bind(self, address):
+                if address == ('127.0.0.1', 0):
+                    # Deterministically model the kernel reusing the port that
+                    # free_port() just released instead of waiting for a flake.
+                    attempts.append(port)
+                    try:
+                        return super().bind(('127.0.0.1', port))
+                    except OSError as exc:
+                        if exc.errno != errno.EADDRINUSE:
+                            raise
+                return super().bind(address)
+
+        with mock.patch.object(socket, 'socket', PreferUpstreamSocket):
+            proxy = retirement_proxy(port, None)
+        self.addCleanup(proxy.close)
+        self.assertEqual(attempts, [port])
+        self.assertIsNotNone(proxy.srv)
+        self.assertNotEqual(proxy.port, port)
+        # The reservation must be released for the real Chrome wake.
+        from chrome_agent_process import require_free_endpoint
+        require_free_endpoint(port)
 
 
 class HarnessRetirementTests(unittest.TestCase):
@@ -73,7 +114,7 @@ class HarnessRetirementTests(unittest.TestCase):
         self.addCleanup(cleanup_harnesses)
         def display():
             supervisor.vd = subprocess.Popen(['sleep', '180'])
-        proxy = hca.CDPProxy(0, fixture.port, lifecycle=life, show=lambda: False, logf=lambda _: None).start()
+        proxy = retirement_proxy(fixture.port, life)
         self.addCleanup(proxy.close)
         with mock.patch.object(supervisor, 'start_vdisplay', side_effect=display), \
              mock.patch.object(supervisor, 'rehome'), mock.patch.object(supervisor, 'evict'):
