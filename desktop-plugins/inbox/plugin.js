@@ -9522,10 +9522,25 @@ export function LoopsPage({ store }) {
   const totalCards = loops.reduce((s, l) => s + Math.max(Number(l.done ?? l.settled ?? 0) || 0, Number(l.total ?? l.total_cards ?? 0) || 0), 0)
   const totalPct = totalCards > 0 ? Math.round((totalSettled / totalCards) * 100) : 0
   const totalRemaining = Math.max(0, totalCards - totalSettled)
+  const lanesWithoutLoop = Array.isArray(loopsData?.lanes_without_loop) ? loopsData.lanes_without_loop : []
+  const loopLaneSet = new Set(loops.map(l => str(l.lane)).filter(Boolean))
+  const seenExtraAurora = new Set()
+  const extraAuroraLanes = []
+  for (const l of lanesWithoutLoop) {
+    const ln = str(l?.lane || l?.name)
+    if (!ln || loopLaneSet.has(ln) || seenExtraAurora.has(ln)) continue
+    seenExtraAurora.add(ln)
+    extraAuroraLanes.push(l)
+  }
+  const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
   const totalRunning = loops.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
-  const totalMaxSlots = loops.reduce((s, l) => s + (l.max_concurrent_runs != null ? (Number(l.max_concurrent_runs) || 0) : 0), 0)
+    + extraAuroraLanes.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
+  const totalMaxSlots = loops.reduce((s, l) => s + (parseMaxCap(l.max_concurrent_runs) ?? 0), 0)
+    + extraAuroraLanes.reduce((s, l) => s + (parseMaxCap(l.max_concurrent_runs) ?? 0), 0)
   const totalScheduled = loops.reduce((s, l) => s + (Number(l.scheduled ?? 0) || 0), 0)
+    + extraAuroraLanes.reduce((s, l) => s + (Number(l.scheduled ?? 0) || 0), 0)
   const totalBlocked = loops.reduce((s, l) => s + (Number(l.blocked ?? 0) || 0), 0)
+    + extraAuroraLanes.reduce((s, l) => s + (Number(l.blocked ?? 0) || 0), 0)
   const totalClosedToday = loops.reduce((s, l) => s + (Number(l.closed_today ?? l.closedToday ?? 0) || 0), 0)
   const totalClosed72h = loops.reduce((s, l) => s + (Number(l.closed_72h ?? l.closed72h ?? 0) || 0), 0)
   const totalRollingRate = loops.reduce((s, l) => s + (Number(l.rolling_rate_per_day ?? l.rollingRatePerDay ?? 0) || 0), 0)
@@ -9572,9 +9587,16 @@ export function LoopsPage({ store }) {
   // Merge configured `loops` + `projectRoleMixes` into ONE unified deduplicated list (no duplicate listing!)
   const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
   const projMixByLane = new Map(projectRoleMixes.map(p => [str(p.lane), p]))
-  const lanesWithoutLoop = Array.isArray(loopsData?.lanes_without_loop) ? loopsData.lanes_without_loop : []
-  const auroraLaneByName = new Map(lanesWithoutLoop.map(l => [str(l.lane || l.name), l]))
-  const unifiedLanes = [...new Set([...projectRoleMixes.map(p => str(p.lane)), ...loops.map(l => str(l.lane))].filter(Boolean))]
+  const auroraLaneByName = new Map(extraAuroraLanes.map(l => [str(l.lane || l.name), l]))
+  const activeExtraLaneNames = extraAuroraLanes
+    .filter(l => (Number(l.running ?? l.active_runs ?? 0) || 0) > 0
+      || (Number(l.scheduled ?? 0) || 0) > 0
+      || (Number(l.blocked ?? 0) || 0) > 0
+      || parseMaxCap(l.max_concurrent_runs) !== null
+      || Boolean(l.paused)
+      || l.status === 'paused')
+    .map(l => str(l.lane || l.name))
+  const unifiedLanes = [...new Set([...projectRoleMixes.map(p => str(p.lane)), ...loops.map(l => str(l.lane)), ...activeExtraLaneNames].filter(Boolean))]
   const unifiedProjects = unifiedLanes.map(lane => {
     const lp = loopByLane.get(lane) || null
     const pm = projMixByLane.get(lane) || null
@@ -9587,14 +9609,16 @@ export function LoopsPage({ store }) {
       ? Math.round(Number(lp.pct ?? lp.settled_pct))
       : (total > 0 ? Math.round((settled / total) * 100) : 0)
     const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? 0) || 0
-    const maxR = Number(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? 4) || 4
+    const parsedMaxR = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs)
+    const hasMaxCap = parsedMaxR !== null
+    const maxR = hasMaxCap ? parsedMaxR : 4
     const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? 0) || 0
     const blocked = Number(lp?.blocked ?? al?.blocked ?? 0) || 0
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? 0) || 0
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
     const isPaused = Boolean(lp?.paused ?? al?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
     const throttleReason = str(lp?.max_concurrent_runs_reason || '')
-    const isThrottled = Boolean(lp) && !missingLane && !isPaused && (Boolean(lp.concurrency_capped) || lp.limiter?.kind === 'concurrency' || (lp.max_concurrent_runs != null && running > maxR))
+    const isThrottled = Boolean(lp) && !missingLane && !isPaused && (Boolean(lp.concurrency_capped) || lp.limiter?.kind === 'concurrency' || (hasMaxCap && running > maxR))
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : (lp?.next_gate ? { title: str(lp.next_gate) } : null)
     const hasHumanHold = Boolean(nextGate?.hasHumanHold)
     const isIdleBlocked = !missingLane && !isPaused && running === 0 && blocked > 0
@@ -9620,7 +9644,7 @@ export function LoopsPage({ store }) {
                   : !lp
                     ? { tone: 'green', color: '#22c55e', label: running > 0 ? 'running' : 'lane', slot: 'project-lane-badge', title: running > 0 ? `Aurora lane · ${running} running` : 'Aurora-only lane' }
                     : running > 0
-                      ? { tone: 'green', color: '#22c55e', label: 'running', slot: 'project-status-badge', title: r4Health ? `${r4Health} · ${running}/${maxR} active` : `${running}/${maxR} active` }
+                      ? { tone: 'green', color: '#22c55e', label: 'running', slot: 'project-status-badge', title: r4Health ? `${r4Health} · ${hasMaxCap ? `${running}/${maxR}` : running} active` : `${hasMaxCap ? `${running}/${maxR}` : running} active` }
                       : total > 0 && settled >= total
                         ? { tone: 'green', color: '#22c55e', label: 'done', slot: 'project-status-badge', title: `${settled}/${total} settled` }
                         : { tone: 'green', color: '#22c55e', label: 'active', slot: 'project-status-badge', title: r4Health || 'Healthy loop' }
@@ -9653,6 +9677,7 @@ export function LoopsPage({ store }) {
       total,
       pct,
       running,
+      hasMaxCap,
       maxR,
       scheduled,
       blocked,
@@ -9949,7 +9974,7 @@ export function LoopsPage({ store }) {
               ...unifiedProjects.map(item => {
                 const {
                   lane, title, hasLoop, loop, auroraLane, projMix, roleMix, totals,
-                  settled, total, pct, running, maxR, scheduled, blocked,
+                  settled, total, pct, running, hasMaxCap, maxR, scheduled, blocked,
                   cbTripped, missingLane, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge,
                   pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
@@ -10078,14 +10103,17 @@ export function LoopsPage({ store }) {
                             })
                           : jsx('span', { style: { color: C.muted, fontSize: '0.7rem' }, children: '—' }),
 
-                        // Col 4: Live concurrency
-                        hasLoop && !missingLane
+                        // Col 4: Live concurrency (configured loops + Aurora-only lanes)
+                        !missingLane && (hasLoop || running > 0 || hasMaxCap)
                           ? jsx('span', {
-                              title: etaStr ? `ETA ${etaStr}${closedToday > 0 ? ` · +${closedToday} today` : ''}` : undefined,
+                              'data-slot': 'project-live-cell',
+                              title: hasLoop
+                                ? (etaStr ? `ETA ${etaStr}${closedToday > 0 ? ` · +${closedToday} today` : ''}` : (!hasMaxCap ? 'Uncapped Aurora lane' : undefined))
+                                : (hasMaxCap ? `Aurora lane · ${running}/${maxR} active` : `Aurora lane · ${running} active (uncapped)`),
                               style: { textAlign: 'right', fontSize: '0.74rem', fontWeight: 650, color: isThrottled ? '#ef4444' : (running > 0 ? '#22c55e' : C.muted), whiteSpace: 'nowrap' },
-                              children: `${running}/${maxR}↻`
+                              children: hasMaxCap ? `${running}/${maxR}↻` : `${running}↻`
                             })
-                          : jsx('span', { style: { textAlign: 'right', color: C.muted, fontSize: '0.7rem' }, children: '—' }),
+                          : jsx('span', { 'data-slot': 'project-live-cell', style: { textAlign: 'right', color: C.muted, fontSize: '0.7rem' }, children: '—' }),
 
                         // Col 5: Work Mix stacked bar (mouseover shows full role breakdown — no dot-pill clutter)
                         sortedRoles.length > 0
