@@ -1962,7 +1962,7 @@ function sweeperKpis(source, sweeper, view) {
     const events = sumArr(sweeper.actions?.hermes_compaction) + sumArr(sweeper.actions?.session_rotate)
     return [
       tile('compacted', 'Reclaimed', `${fmt(comp + rot)} tok`, `${fmt(comp)} compact \u00b7 ${fmt(rot)} rotate`, true),
-      tile('events', 'Events', fmt(Math.round(events)), `in ${view.range} \u00b7 ${sum.compactions_total ?? 0}c / ${sum.rotations_total ?? 0}r all-time`),
+      tile('events', 'Events', String(Math.round(events)), `in ${view.range} \u00b7 ${sum.compactions_total ?? 0}c / ${sum.rotations_total ?? 0}r all-time`),
       tile('sessions', 'Sessions Affected', `${compSess + rotSess}`, `${compSess} compact \u00b7 ${rotSess} rotate`),
       tile('hits', 'Hits / Session', sum.hermes_hits_avg != null ? `avg ${Number(sum.hermes_hits_avg).toFixed(1)}` : '0', `max ${sum.hermes_hits_max || 0}x`)
     ]
@@ -1975,7 +1975,7 @@ function sweeperKpis(source, sweeper, view) {
     tile('cadence', 'Sweep Cadence',
       sum.sweep_interval_s ? `every ${Math.round(sum.sweep_interval_s)}s` : (sum.sweeps_in_window > 0 ? `${fmt(sum.sweeps_in_window)} sweeps` : '\u2013'),
       `${fmt(sum.sweeps_in_window ?? 0)} in ${view.range} \u00b7 ${sum.sessions_monitored ?? 0} live`),
-    tile('sessions', 'Sessions Affected', `${sum.agy_sessions_affected ?? 0}`, `${fmt(Math.round(agyActions))} actions in ${view.range}`),
+    tile('sessions', 'Sessions Affected', `${sum.agy_sessions_affected ?? 0}`, `${Math.round(agyActions)} actions in ${view.range}`),
     tile('hits', 'Hits / Session', sum.agy_hits_avg != null ? `avg ${Number(sum.agy_hits_avg).toFixed(1)}` : '0', `max ${sum.agy_hits_max || 0}x`)
   ]
 }
