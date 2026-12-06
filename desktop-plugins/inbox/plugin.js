@@ -1190,7 +1190,7 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [] })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
@@ -1768,7 +1768,7 @@ export function createStore(ctx) {
         role_policy_presets: rawPresets,
         rolePolicyPresets: rawPresets,
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
-        aurora_lanes: Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : [],
+        aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
         unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
       })
     } else if (lastErr) {
@@ -7782,283 +7782,6 @@ export function RoleRoiStrip({ roleRoi = null, compact = false }) {
   })
 }
 
-export function ProjectWorkMixPanel({ projects, metric = 'time', onMetricChange, onOpenProject, onUpdateRolePolicy, rolePolicyPresets = null, windowDays = 7 }) {
-  const list = Array.isArray(projects) ? projects : []
-  if (!list.length) return null
-
-  const projectMetricVal = (p, m) => {
-    const tot = p?.totals || p || {}
-    if (m === 'tokens') return Number(tot.tokens ?? 0) || 0
-    if (m === 'cost') return Number(tot.cost_usd ?? tot.costUsd ?? 0) || 0
-    return Number(tot.active_minutes ?? tot.activeMinutes ?? 0) || 0
-  }
-
-  const totMinutes = list.reduce((s, p) => s + (Number(p?.totals?.active_minutes ?? 0) || 0), 0)
-  const totTokens = list.reduce((s, p) => s + (Number(p?.totals?.tokens ?? 0) || 0), 0)
-  const totCost = list.reduce((s, p) => s + (Number(p?.totals?.cost_usd ?? 0) || 0), 0)
-  const totRuns = list.reduce((s, p) => s + (Number(p?.totals?.runs ?? 0) || 0), 0)
-  const fleetMetricTotal = list.reduce((s, p) => s + projectMetricVal(p, metric), 0)
-
-  const sortedProjects = [...list].sort((a, b) => {
-    const diff = projectMetricVal(b, metric) - projectMetricVal(a, metric)
-    if (diff !== 0) return diff
-    const runDiff = (Number(b?.totals?.runs) || 0) - (Number(a?.totals?.runs) || 0)
-    if (runDiff !== 0) return runDiff
-    return str(a?.lane).localeCompare(str(b?.lane))
-  })
-
-  return jsxs('div', {
-    'data-slot': 'loops-project-work-mix-panel',
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 10,
-      padding: 12,
-      borderRadius: 10,
-      border: `1px solid ${C.border}`,
-      background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
-    },
-    children: [
-      jsxs('div', {
-        style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
-        children: [
-          jsx('strong', { style: { fontSize: '0.82rem' }, children: `Work Mix by Project (${Number(windowDays) || 7}d)` }),
-          jsx('span', {
-            style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
-            children: `${fmtRoleMinutes(totMinutes)} · ${fmtRoleTokens(totTokens)} tok · $${totCost.toFixed(2)} · ${totRuns} runs`
-          }),
-          jsxs('div', {
-            style: { marginLeft: 'auto', display: 'inline-flex', gap: 4 },
-            children: [
-              { id: 'time', label: 'Time' },
-              { id: 'tokens', label: 'Tokens' },
-              { id: 'cost', label: 'Cost' }
-            ].map(opt =>
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-project-metric': opt.id,
-                'aria-pressed': metric === opt.id ? 'true' : 'false',
-                style: {
-                  height: 22,
-                  padding: '0 8px',
-                  fontSize: '0.7rem',
-                  ...(metric === opt.id ? ACCENT : {})
-                },
-                onClick: () => onMetricChange?.(opt.id),
-                children: opt.label
-              }, opt.id)
-            )
-          })
-        ]
-      }),
-
-      // Per-project grid with consistent columns (Project | Share | Mix | 7d Trend | Roles | Time | Tokens | Cost | Runs)
-      (() => {
-        const PROJECT_GRID_COLS = 'minmax(124px, 150px) 52px 116px 96px minmax(180px, 1fr) 62px 84px 74px 72px'
-        return jsx('div', {
-          style: { overflowX: 'auto' },
-          children: jsxs('div', {
-            'data-slot': 'project-work-mix-grid',
-            style: { display: 'flex', flexDirection: 'column', minWidth: 860 },
-            children: [
-              jsxs('div', {
-                'data-slot': 'project-work-mix-header',
-                style: {
-                  display: 'grid',
-                  gridTemplateColumns: PROJECT_GRID_COLS,
-                  alignItems: 'center',
-                  columnGap: 10,
-                  padding: '2px 0 6px',
-                  borderBottom: `1px solid ${C.border}`,
-                  fontSize: '0.65rem',
-                  fontWeight: 650,
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.03em',
-                  color: C.muted
-                },
-                children: [
-                  jsx('span', { children: 'Project' }),
-                  jsx('span', { style: { textAlign: 'right' }, children: 'Share' }),
-                  jsx('span', { children: 'Mix' }),
-                  jsx('span', { children: '7d Trend' }),
-                  jsx('span', { children: 'Roles' }),
-                  jsx('span', { style: { textAlign: 'right' }, children: 'Time' }),
-                  jsx('span', { style: { textAlign: 'right' }, children: 'Tokens' }),
-                  jsx('span', { style: { textAlign: 'right' }, children: 'Cost' }),
-                  jsx('span', { style: { textAlign: 'right' }, children: 'Runs' })
-                ]
-              }),
-              ...sortedProjects.map(p => {
-                const laneName = str(p?.lane || '')
-                const label = str(p?.title || laneName)
-                const hasLoop = Boolean(p?.has_loop)
-                const pTotals = p?.totals || {}
-                const sharePct = fleetMetricTotal > 0
-                  ? (projectMetricVal(p, metric) / fleetMetricTotal) * 100
-                  : (totRuns > 0 ? ((Number(pTotals.runs) || 0) / totRuns) * 100 : 0)
-
-                const pRoles = Array.isArray(p?.by_role) ? p.by_role : []
-                const pRoleMetricTot = pRoles.reduce((s, r) => s + roleMetricVal(r, metric), 0)
-                const pRoleTimeTot = pRoles.reduce((s, r) => s + roleMetricVal(r, 'time'), 0)
-                const pRoleRunsTot = pRoles.reduce((s, r) => s + (Number(r?.runs) || 0), 0)
-                const roleShareForProject = r => {
-                  if (pRoleMetricTot > 0) return roleMetricPct(r, metric, pRoleMetricTot)
-                  if (pRoleTimeTot > 0) return roleMetricPct(r, 'time', pRoleTimeTot)
-                  if (pRoleRunsTot > 0) return ((Number(r?.runs) || 0) / pRoleRunsTot) * 100
-                  return 0
-                }
-                const activeRoles = [...pRoles]
-                  .filter(r => (Number(r?.runs) || 0) > 0 || roleMetricVal(r, metric) > 0 || roleMetricVal(r, 'time') > 0)
-                  .sort((a, b) => {
-                    const dm = roleMetricVal(b, metric) - roleMetricVal(a, metric)
-                    if (dm !== 0) return dm
-                    const dt = roleMetricVal(b, 'time') - roleMetricVal(a, 'time')
-                    if (dt !== 0) return dt
-                    const dr = (Number(b?.runs) || 0) - (Number(a?.runs) || 0)
-                    if (dr !== 0) return dr
-                    return str(a?.role).localeCompare(str(b?.role))
-                  })
-                const shownRoles = activeRoles.filter(r => roleShareForProject(r) > 0)
-                const effectiveRoles = shownRoles.length ? shownRoles : activeRoles
-                const topRole = str(effectiveRoles[0]?.role || pRoles[0]?.role || 'builder')
-                const hasSpark = Array.isArray(p?.series) && p.series.length >= 2
-
-                return jsxs('div', {
-                  'data-slot': 'project-work-mix-row',
-                  'data-lane': laneName,
-                  style: {
-                    display: 'grid',
-                    gridTemplateColumns: PROJECT_GRID_COLS,
-                    alignItems: 'center',
-                    columnGap: 10,
-                    rowGap: 4,
-                    padding: '6px 0',
-                    borderBottom: `1px solid color-mix(in srgb, ${C.border} 45%, transparent)`,
-                    fontSize: '0.75rem',
-                    fontVariantNumeric: 'tabular-nums'
-                  },
-                  children: [
-                    jsxs('div', {
-                      style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 },
-                      children: [
-                        hasLoop
-                          ? jsx('button', {
-                              type: 'button',
-                              'data-action': 'open-project-mix',
-                              'data-lane': laneName,
-                              onClick: () => onOpenProject?.(laneName),
-                              style: {
-                                background: 'transparent',
-                                border: 'none',
-                                padding: 0,
-                                color: 'var(--foreground)',
-                                fontWeight: 700,
-                                fontSize: '0.78rem',
-                                cursor: 'pointer',
-                                textAlign: 'left',
-                                textDecoration: 'underline',
-                                textDecorationColor: 'color-mix(in srgb, var(--foreground) 32%, transparent)',
-                                textUnderlineOffset: 2,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap'
-                              },
-                              children: label
-                            })
-                          : jsxs('span', {
-                              style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 },
-                              children: [
-                                jsx('strong', { style: { fontWeight: 700, fontSize: '0.78rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: label }),
-                                jsx('span', {
-                                  'data-slot': 'project-lane-badge',
-                                  style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6rem', color: C.muted, fontWeight: 500, flexShrink: 0 },
-                                  children: 'lane'
-                                })
-                              ]
-                            }),
-                        p?.status === 'paused'
-                          ? jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: '1px solid #f59e0b', fontSize: '0.6rem', color: '#f59e0b', fontWeight: 600, flexShrink: 0 }, children: 'paused' })
-                          : null
-                      ]
-                    }),
-                    jsx('span', {
-                      'data-slot': 'project-work-mix-pct',
-                      style: { textAlign: 'right', fontWeight: 700, color: sharePct > 0 ? 'var(--foreground)' : C.muted },
-                      children: `${sharePct.toFixed(1)}%`
-                    }),
-                    jsxs('div', {
-                      'data-slot': 'project-role-stacked-bar',
-                      style: { display: 'flex', width: '100%', height: 7, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
-                      children: effectiveRoles.map(r => {
-                        const rName = str(r.role)
-                        const rPct = roleShareForProject(r)
-                        if (rPct <= 0) return null
-                        return jsx('div', {
-                          'data-role': rName,
-                          title: `${rName}: ${rPct.toFixed(1)}%`,
-                          style: { width: `${rPct}%`, minWidth: 2, height: '100%', background: roleColor(rName) }
-                        }, rName)
-                      })
-                    }),
-                    hasSpark
-                      ? jsx(RoleMixSparkline, { series: p.series, metric, color: roleColor(topRole), width: 92, height: 22 })
-                      : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center' }, children: '—' }),
-                    jsxs('div', {
-                      'data-slot': 'project-role-pills',
-                      style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 4, fontSize: '0.69rem', color: C.muted, minWidth: 0 },
-                      children: effectiveRoles.flatMap((r, idx) => {
-                        const rName = str(r.role)
-                        const rPct = roleShareForProject(r)
-                        const pctTxt = rPct >= 1 ? `${Math.round(rPct)}%` : `${rPct.toFixed(1)}%`
-                        const pill = jsxs('span', {
-                          'data-role': rName,
-                          style: { display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' },
-                          children: [
-                            jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(rName), flexShrink: 0 } }),
-                            jsx('span', { children: `${rName} ${pctTxt}` })
-                          ]
-                        }, rName)
-                        return idx > 0
-                          ? [jsx('span', { style: { color: C.muted, opacity: 0.6 }, children: ' · ' }, `sep-${rName}`), pill]
-                          : [pill]
-                      })
-                    }),
-                    jsx('span', { 'data-slot': 'project-total-time', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400, whiteSpace: 'nowrap' }, children: fmtRoleMinutes(pTotals.active_minutes) }),
-                    jsx('span', { 'data-slot': 'project-total-tokens', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400, whiteSpace: 'nowrap' }, children: `${fmtRoleTokens(pTotals.tokens)} tok` }),
-                    jsx('span', { 'data-slot': 'project-total-cost', style: { textAlign: 'right', fontSize: '0.72rem', color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400, whiteSpace: 'nowrap' }, children: `$${Number(pTotals.cost_usd || 0).toFixed(2)}` }),
-                    jsx('span', { 'data-slot': 'project-total-runs', style: { textAlign: 'right', fontSize: '0.72rem', color: C.muted, whiteSpace: 'nowrap' }, children: `${Number(pTotals.runs) || 0} runs` }),
-                    buildRoleRoiItems(p?.role_roi).length > 0
-                      ? jsx('div', {
-                          style: { gridColumn: '1 / -1' },
-                          children: jsx(RoleRoiStrip, { roleRoi: p?.role_roi, compact: true })
-                        })
-                      : null,
-                    jsx('div', {
-                      style: { gridColumn: '1 / -1' },
-                      children: jsx(RolePolicyControlBar, {
-                        lane: laneName,
-                        policy: p?.role_policy ?? null,
-                        effectivePolicy: p?.effective_role_policy ?? null,
-                        setBy: p?.role_policy_set_by ?? null,
-                        setAt: p?.role_policy_set_at ?? null,
-                        expiresAt: p?.role_policy_expires_at ?? null,
-                        rolePolicyPresets,
-                        onSave: onUpdateRolePolicy,
-                        compact: true
-                      })
-                    })
-                  ]
-                }, laneName)
-              })
-            ]
-          })
-        })
-      })()
-    ]
-  })
-}
-
 function LoopsBurnChart({ series = [], mode = 'burn' }) {
   const pts = Array.isArray(series) ? series : []
   const W = 600
@@ -9888,6 +9611,7 @@ export function LoopsPage({ store }) {
       title: str(lp?.title || lp?.repo_name || pm?.title || lane),
       hasLoop: Boolean(lp),
       loop: lp,
+      auroraLane: al,
       projMix: pm,
       roleMix: rm,
       totals,
@@ -10153,11 +9877,12 @@ export function LoopsPage({ store }) {
               }, 'hdr'),
               ...unifiedProjects.map(item => {
                 const {
-                  lane, title, hasLoop, loop, projMix, roleMix, totals,
+                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, totals,
                   settled, total, pct, running, maxR, scheduled, blocked,
                   cbTripped, missingLane, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge
                 } = item
+                const policySource = projMix || (!missingLane ? loop : null) || auroraLane
                 const isExpanded = Boolean(expandedProjects[lane])
                 const closedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
                 const rollingRate = Number(loop?.rolling_rate_per_day ?? loop?.rollingRatePerDay ?? 0) || 0
@@ -10435,16 +10160,16 @@ export function LoopsPage({ store }) {
                                 })
                               : null,
 
-                            // Role ROI Strip + Policy Control Bar
+                            // Role ROI Strip + Policy Control Bar (available even when quiet in 1h window)
                             projMix?.role_roi ? jsx(RoleRoiStrip, { roleRoi: projMix.role_roi, compact: true }) : null,
-                            projMix
+                            policySource
                               ? jsx(RolePolicyControlBar, {
                                   lane,
-                                  policy: projMix.role_policy ?? null,
-                                  effectivePolicy: projMix.effective_role_policy ?? null,
-                                  setBy: projMix.role_policy_set_by ?? null,
-                                  setAt: projMix.role_policy_set_at ?? null,
-                                  expiresAt: projMix.role_policy_expires_at ?? null,
+                                  policy: policySource.role_policy ?? null,
+                                  effectivePolicy: policySource.effective_role_policy ?? null,
+                                  setBy: policySource.role_policy_set_by ?? null,
+                                  setAt: policySource.role_policy_set_at ?? null,
+                                  expiresAt: policySource.role_policy_expires_at ?? null,
                                   rolePolicyPresets,
                                   onSave: (l, payload) => store.updateLaneRolePolicy?.(l, payload),
                                   compact: true
