@@ -5,6 +5,22 @@ shepherd`, and because a shepherded card keeps a chat "waiting", one look at a c
 that card ended (2,300 such links, 131 chats on a single incident). A chat that really owns the work takes it with
 `hermes-hub adopt-task`.
 
+## Sender title reads
+
+Sender titles use an owned read-only persistence handle on the active home,
+never an explicit local `state.db` target. Current Aurora core reads exact IDs
+through the physical-owner original-record API. An existing install identity
+and canonical profile home define that owner; a record's historical profile
+label is not an authority boundary. Missing or malformed ownership leaves the
+title empty without minting an identity or consulting stale SQLite.
+
+Tests: `test_state_reads_read_only.py` covers reader closure, exact-ID lookup,
+physical owner and authentication on the real HTTP request, renamed labels,
+missing/malformed install identities, and unchanged local files. Legacy
+profile-label GET fixtures run only on cores that still use that contract.
+The previous fixture omitted the install identity and served only the retired
+GET route, so it failed before making a request against physical-owner core.
+
 ## Session identity failures
 
 Read/send rejects visibly ellipsized targets (`…`, `...`, or literal `\u2026`)
