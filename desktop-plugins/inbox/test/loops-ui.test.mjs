@@ -963,3 +963,86 @@ test('Portfolio table renders fixed traffic-light Status column and updates Thro
     store.dispose()
   }
 })
+
+test('isHumanConcurrencyPin and LoopsPage render human pin badge for david and hide it for repopt: / repo-manager:', async () => {
+  // Unit assertions on helper
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 12, max_concurrent_runs_set_by: 'david' }), true)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 0, max_concurrent_runs_set_by: 'david' }), true)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 1, max_concurrent_runs_set_by: 'repopt:watch-main' }), false)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 6, max_concurrent_runs_set_by: 'repo-manager:coglet' }), false)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 12, max_concurrent_runs_set_by: '' }), false)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: 12, max_concurrent_runs_set_by: null }), false)
+  assert.equal(m.isHumanConcurrencyPin({ max_concurrent_runs: null, max_concurrent_runs_set_by: 'david' }), false)
+  assert.equal(m.isHumanConcurrencyPin(null), false)
+
+  const futureExpiry = new Date(Date.now() + 2 * 3600_000).toISOString()
+  const payload = {
+    ...SAMPLE_LOOPS,
+    project_role_mixes: [
+      {
+        ...SAMPLE_LOOPS.project_role_mixes[0],
+        lane: 'babybear',
+        max_concurrent_runs: 12,
+        max_concurrent_runs_set_by: 'david',
+        max_concurrent_runs_reason: 'burst for release',
+        max_concurrent_runs_expires_at: null
+      },
+      {
+        ...SAMPLE_LOOPS.project_role_mixes[1],
+        lane: 'hermes',
+        max_concurrent_runs: 8,
+        max_concurrent_runs_set_by: 'david',
+        max_concurrent_runs_reason: 'temporary override',
+        max_concurrent_runs_expires_at: futureExpiry
+      },
+      {
+        lane: 'watch-throttled',
+        title: 'watch-throttled',
+        has_loop: false,
+        status: 'active',
+        window_days: 7,
+        max_concurrent_runs: 1,
+        max_concurrent_runs_set_by: 'repopt:watch-main',
+        max_concurrent_runs_reason: 'red_main_cap=1',
+        max_concurrent_runs_expires_at: null,
+        totals: { runs: 10, active_minutes: 30, tokens: 1_000_000, cost_usd: 1.0 },
+        by_role: [{ role: 'builder', runs: 10, active_minutes: 30, tokens: 1_000_000, cost_usd: 1.0, time_pct: 100, tokens_pct: 100, cost_pct: 100 }]
+      },
+      {
+        lane: 'coglet',
+        title: 'coglet',
+        has_loop: false,
+        status: 'active',
+        window_days: 7,
+        max_concurrent_runs: 6,
+        max_concurrent_runs_set_by: 'repo-manager:coglet',
+        max_concurrent_runs_reason: 'auto scale',
+        max_concurrent_runs_expires_at: null,
+        totals: { runs: 8, active_minutes: 20, tokens: 500_000, cost_usd: 0.5 },
+        by_role: [{ role: 'builder', runs: 8, active_minutes: 20, tokens: 500_000, cost_usd: 0.5, time_pct: 100, tokens_pct: 100, cost_pct: 100 }]
+      }
+    ]
+  }
+
+  const store = m.createStore({ rest: async () => payload })
+  try {
+    await store.fetchLoops()
+    const tree = render(m.LoopsPage({ store }))
+    const rows = slot(tree, 'loop-portfolio-row')
+    const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+
+    const bbBadges = slot(byLane.babybear, 'human-concurrency-pin-badge')
+    assert.equal(bbBadges.length, 1)
+    assert.equal(text(bbBadges[0]), 'Pinned: 12 by david · watch-main paused (no TTL)')
+    assert.equal(bbBadges[0].props.style.color, '#f59e0b')
+
+    const hermesBadges = slot(byLane.hermes, 'human-concurrency-pin-badge')
+    assert.equal(hermesBadges.length, 1)
+    assert.match(text(hermesBadges[0]), /^Pinned: 8 by david · watch-main paused \(expires in \d+[mhd]\)$/)
+
+    assert.equal(slot(byLane['watch-throttled'], 'human-concurrency-pin-badge').length, 0)
+    assert.equal(slot(byLane.coglet, 'human-concurrency-pin-badge').length, 0)
+  } finally {
+    store.dispose()
+  }
+})

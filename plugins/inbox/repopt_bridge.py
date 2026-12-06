@@ -380,6 +380,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
             "max_concurrent_runs": None,
             "max_concurrent_runs_reason": None,
             "max_concurrent_runs_set_by": None,
+            "max_concurrent_runs_expires_at": None,
             "concurrency_capped": False,
             "paused": False,
             "settled": 0,
@@ -434,6 +435,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
         "max_concurrent_runs": ln.get("max_concurrent_runs"),
         "max_concurrent_runs_reason": ln.get("max_concurrent_runs_reason"),
         "max_concurrent_runs_set_by": ln.get("max_concurrent_runs_set_by"),
+        "max_concurrent_runs_expires_at": ln.get("max_concurrent_runs_expires_at"),
         "concurrency_capped": bool(ln.get("concurrency_capped")),
         "paused": paused,
         "settled": settled,
@@ -1165,12 +1167,18 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
             or "active"
         )
         entry_status = "paused" if raw_status == "paused" else "active"
-        policy_fields = _extract_role_policy(raw_aurora_lanes.get(lname))
+        raw_ln = raw_aurora_lanes.get(lname)
+        raw_ln_dict = raw_ln if isinstance(raw_ln, dict) else {}
+        policy_fields = _extract_role_policy(raw_ln)
         project_role_mixes.append({
             "lane": lname,
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
+            "max_concurrent_runs": raw_ln_dict.get("max_concurrent_runs"),
+            "max_concurrent_runs_set_by": raw_ln_dict.get("max_concurrent_runs_set_by"),
+            "max_concurrent_runs_reason": raw_ln_dict.get("max_concurrent_runs_reason"),
+            "max_concurrent_runs_expires_at": raw_ln_dict.get("max_concurrent_runs_expires_at"),
             **policy_fields,
             **rmix,
             "role_roi": rmix.get("role_roi") if isinstance(rmix.get("role_roi"), dict) else None,
