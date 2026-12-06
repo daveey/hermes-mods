@@ -1046,3 +1046,70 @@ test('isHumanConcurrencyPin and LoopsPage render human pin badge for david and h
     store.dispose()
   }
 })
+
+test('Aurora-only lanes and uncapped loops display live counts and roll into Live Execution KPI', async () => {
+  const payload = {
+    available: true,
+    cp_available: true,
+    window: '7d',
+    loops: [
+      {
+        lane: 'babybear',
+        repo_name: 'babybear',
+        done: 40,
+        total: 50,
+        pct: 80,
+        running: 9,
+        scheduled: 2,
+        blocked: 10,
+        max_concurrent_runs: 16,
+        status: 'active'
+      },
+      {
+        lane: 'hermes',
+        repo_name: 'daveey-hermes',
+        done: 853,
+        total: 881,
+        pct: 97,
+        running: 5,
+        scheduled: 2,
+        blocked: 21,
+        max_concurrent_runs: null,
+        status: 'active'
+      }
+    ],
+    lanes_without_loop: [
+      { lane: 'default', name: 'default', running: 6, scheduled: 1, blocked: 31, max_concurrent_runs: null, status: 'active' },
+      { lane: 'research', name: 'research', running: 0, scheduled: 0, blocked: 0, max_concurrent_runs: null, status: 'active' },
+      { lane: 'capped-lane', name: 'capped-lane', running: 2, scheduled: 0, blocked: 0, max_concurrent_runs: 8, status: 'active' }
+    ],
+    project_role_mixes: [
+      { lane: 'babybear', title: 'babybear', has_loop: true, status: 'active', totals: { runs: 100, active_minutes: 300, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 100, active_minutes: 300 }] },
+      { lane: 'hermes', title: 'hermes', has_loop: true, status: 'active', totals: { runs: 80, active_minutes: 250, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 80, active_minutes: 250 }] },
+      { lane: 'default', title: 'default', has_loop: false, status: 'active', totals: { runs: 60, active_minutes: 200, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 60, active_minutes: 200 }] },
+      { lane: 'research', title: 'research', has_loop: false, status: 'active', totals: { runs: 5, active_minutes: 10, tokens: 100, cost_usd: 0 }, by_role: [{ role: 'builder', runs: 5, active_minutes: 10 }] },
+      { lane: 'capped-lane', title: 'capped-lane', has_loop: false, status: 'active', totals: { runs: 10, active_minutes: 20, tokens: 100, cost_usd: 0 }, by_role: [{ role: 'builder', runs: 10, active_minutes: 20 }] }
+    ]
+  }
+
+  const store = m.createStore({ rest: async () => payload })
+  try {
+    await store.fetchLoops()
+    const tree = render(m.LoopsPage({ store }))
+    const kpiExec = text(slot(tree, 'portfolio-kpi-execution')[0])
+    // 9 (babybear) + 5 (hermes) + 6 (default) + 0 (research) + 2 (capped-lane) = 22 active out of 16 + 8 = 24 capped slots
+    assert.match(kpiExec, /22\/24 active/)
+    // scheduled: 2 + 2 + 1 = 5; blocked: 10 + 21 + 31 = 62
+    assert.match(kpiExec, /5 scheduled · 62 blocked/)
+
+    const rows = slot(tree, 'loop-portfolio-row')
+    const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+    assert.equal(text(slot(byLane.babybear, 'project-live-cell')[0]), '9/16↻')
+    assert.equal(text(slot(byLane.hermes, 'project-live-cell')[0]), '5↻')
+    assert.equal(text(slot(byLane.default, 'project-live-cell')[0]), '6↻')
+    assert.equal(text(slot(byLane['capped-lane'], 'project-live-cell')[0]), '2/8↻')
+    assert.equal(text(slot(byLane.research, 'project-live-cell')[0]), '—')
+  } finally {
+    store.dispose()
+  }
+})
