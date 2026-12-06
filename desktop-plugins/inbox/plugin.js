@@ -9564,39 +9564,7 @@ export function LoopsPage({ store }) {
   }
 
   const activeWin = typeof loopsWindow === 'string' && loopsWindow ? loopsWindow : str(loopsData?.window || '7d')
-  const factoryShare = (() => {
-    if (loopsData?.factory_share && typeof loopsData.factory_share === 'object') return loopsData.factory_share
-    let hermesMin = 0, productMin = 0, defaultMin = 0
-    let hermesRuns = 0, productRuns = 0, defaultRuns = 0
-    const FACTORY = new Set(['hermes', 'hermes-cp', 'hermes-mods', 'hermes-state', 'control-plane', 'infra', 'ops'])
-    for (const pm of projectRoleMixes) {
-      const ln = str(pm?.lane).trim().toLowerCase()
-      const mins = Number(pm?.totals?.active_minutes) || 0
-      const runs = Number(pm?.totals?.runs) || 0
-      if (mins <= 0 && runs <= 0) continue
-      if (FACTORY.has(ln)) { hermesMin += mins; hermesRuns += runs }
-      else if (!ln || ln === 'default' || ln === '<none>') { defaultMin += mins; defaultRuns += runs }
-      else { productMin += mins; productRuns += runs }
-    }
-    const totalMin = hermesMin + productMin + defaultMin
-    const totalRuns = hermesRuns + productRuns + defaultRuns
-    if (totalMin <= 0 && totalRuns <= 0) return null
-    const denom = totalMin > 0 ? totalMin : totalRuns
-    return {
-      window: activeWin,
-      hermes_minutes: hermesMin,
-      product_minutes: productMin,
-      default_minutes: defaultMin,
-      total_minutes: totalMin,
-      hermes_runs: hermesRuns,
-      product_runs: productRuns,
-      default_runs: defaultRuns,
-      total_runs: totalRuns,
-      hermes_pct: Math.round(((totalMin > 0 ? hermesMin : hermesRuns) / denom) * 1000) / 10,
-      product_pct: Math.round(((totalMin > 0 ? productMin : productRuns) / denom) * 1000) / 10,
-      default_pct: Math.round(((totalMin > 0 ? defaultMin : defaultRuns) / denom) * 1000) / 10
-    }
-  })()
+  const factoryShare = loopsData?.factory_share && typeof loopsData.factory_share === 'object' ? loopsData.factory_share : null
   const toggleProjectExpand = lane => {
     setExpandedProjects(prev => ({ ...prev, [lane]: !prev[lane] }))
   }

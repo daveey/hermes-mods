@@ -896,6 +896,20 @@ test('Portfolio table renders fixed traffic-light Status column and updates Thro
         { bucket: 1, runs: win === '1h' ? 10 : 80, active_minutes: win === '1h' ? 30 : 400, tokens: 700_000, cost_usd: 1.2 }
       ]
     },
+    factory_share: {
+      window: win,
+      hermes_minutes: win === '1h' ? 15 : 180,
+      product_minutes: win === '1h' ? 30 : 420,
+      default_minutes: 0,
+      total_minutes: win === '1h' ? 45 : 600,
+      hermes_runs: win === '1h' ? 4 : 36,
+      product_runs: win === '1h' ? 10 : 84,
+      default_runs: 0,
+      total_runs: win === '1h' ? 14 : 120,
+      hermes_pct: win === '1h' ? 33.3 : 30.0,
+      product_pct: win === '1h' ? 66.7 : 70.0,
+      default_pct: 0.0
+    },
     loops: [
       ...SAMPLE_LOOPS.loops,
       {
