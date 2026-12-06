@@ -1076,10 +1076,40 @@ test('Aurora-only lanes and uncapped loops display live counts and roll into Liv
         blocked: 21,
         max_concurrent_runs: null,
         status: 'active'
+      },
+      {
+        lane: 'zero-capped',
+        repo_name: 'zero-capped',
+        done: 2,
+        total: 5,
+        pct: 40,
+        running: 1,
+        scheduled: 0,
+        blocked: 0,
+        max_concurrent_runs: 0,
+        status: 'active'
+      },
+      {
+        lane: 'unlinked-loop',
+        repo_name: 'unlinked-loop',
+        done: 0,
+        total: 4,
+        pct: 0,
+        running: 0,
+        scheduled: 0,
+        blocked: 0,
+        max_concurrent_runs: null,
+        status: 'missing_lane'
       }
     ],
     lanes_without_loop: [
+      // Duplicate of a configured loop must not double-count KPIs
+      { lane: 'babybear', name: 'babybear', running: 9, scheduled: 2, blocked: 10, max_concurrent_runs: 16, status: 'active' },
+      // Duplicate entries inside lanes_without_loop must not double-count
       { lane: 'default', name: 'default', running: 6, scheduled: 1, blocked: 31, max_concurrent_runs: null, status: 'active' },
+      { lane: 'default', name: 'default', running: 6, scheduled: 1, blocked: 31, max_concurrent_runs: null, status: 'active' },
+      // Active Aurora-only lane absent from project_role_mixes (e.g. 1h window with no completed runs yet)
+      { lane: 'fresh-active', name: 'fresh-active', running: 3, scheduled: 0, blocked: 0, max_concurrent_runs: null, status: 'active' },
       { lane: 'research', name: 'research', running: 0, scheduled: 0, blocked: 0, max_concurrent_runs: null, status: 'active' },
       { lane: 'capped-lane', name: 'capped-lane', running: 2, scheduled: 0, blocked: 0, max_concurrent_runs: 8, status: 'active' }
     ],
@@ -1097,8 +1127,8 @@ test('Aurora-only lanes and uncapped loops display live counts and roll into Liv
     await store.fetchLoops()
     const tree = render(m.LoopsPage({ store }))
     const kpiExec = text(slot(tree, 'portfolio-kpi-execution')[0])
-    // 9 (babybear) + 5 (hermes) + 6 (default) + 0 (research) + 2 (capped-lane) = 22 active out of 16 + 8 = 24 capped slots
-    assert.match(kpiExec, /22\/24 active/)
+    // 9 (babybear) + 5 (hermes) + 1 (zero-capped) + 6 (default) + 3 (fresh-active) + 2 (capped-lane) = 26 active out of 16 + 0 + 8 = 24 capped slots
+    assert.match(kpiExec, /26\/24 active/)
     // scheduled: 2 + 2 + 1 = 5; blocked: 10 + 21 + 31 = 62
     assert.match(kpiExec, /5 scheduled · 62 blocked/)
 
@@ -1106,10 +1136,39 @@ test('Aurora-only lanes and uncapped loops display live counts and roll into Liv
     const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
     assert.equal(text(slot(byLane.babybear, 'project-live-cell')[0]), '9/16↻')
     assert.equal(text(slot(byLane.hermes, 'project-live-cell')[0]), '5↻')
+    assert.equal(slot(byLane.hermes, 'project-status-badge')[0].props.title, '5 active')
+    assert.equal(text(slot(byLane['zero-capped'], 'project-live-cell')[0]), '1/0↻')
+    assert.equal(slot(byLane['zero-capped'], 'loop-throttled-badge').length, 1)
+    assert.equal(text(slot(byLane['unlinked-loop'], 'project-live-cell')[0]), '—')
     assert.equal(text(slot(byLane.default, 'project-live-cell')[0]), '6↻')
+    assert.equal(text(slot(byLane.default, 'project-lane-badge')[0]), 'running')
+    assert.ok(byLane['fresh-active'], 'active Aurora-only lane absent from project_role_mixes still renders a row')
+    assert.equal(text(slot(byLane['fresh-active'], 'project-live-cell')[0]), '3↻')
     assert.equal(text(slot(byLane['capped-lane'], 'project-live-cell')[0]), '2/8↻')
     assert.equal(text(slot(byLane.research, 'project-live-cell')[0]), '—')
+    assert.equal(text(slot(byLane.research, 'project-lane-badge')[0]), 'lane')
   } finally {
     store.dispose()
+  }
+
+  // All-uncapped payload formats KPI as "N active" rather than "N/0 active"
+  const uncappedStore = m.createStore({
+    rest: async () => ({
+      available: true,
+      cp_available: true,
+      window: '7d',
+      loops: [{ lane: 'hermes', done: 10, total: 12, pct: 83, running: 4, scheduled: 0, blocked: 0, max_concurrent_runs: null, status: 'active' }],
+      lanes_without_loop: [{ lane: 'default', running: 2, scheduled: 0, blocked: 0, max_concurrent_runs: null, status: 'active' }],
+      project_role_mixes: []
+    })
+  })
+  try {
+    await uncappedStore.fetchLoops()
+    const tree = render(m.LoopsPage({ store: uncappedStore }))
+    const kpiExec = text(slot(tree, 'portfolio-kpi-execution')[0])
+    assert.match(kpiExec, /Live Execution6 active/)
+    assert.doesNotMatch(kpiExec, /6\/0 active/)
+  } finally {
+    uncappedStore.dispose()
   }
 })
