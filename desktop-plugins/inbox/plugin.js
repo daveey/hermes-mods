@@ -1190,7 +1190,7 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [] })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
@@ -1764,6 +1764,7 @@ export function createStore(ctx) {
         loops: Array.isArray(chosen.loops) ? chosen.loops : [],
         workers: Array.isArray(chosen.workers) ? chosen.workers : [],
         role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
+        factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
         project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
         role_policy_presets: rawPresets,
         rolePolicyPresets: rawPresets,
@@ -9541,6 +9542,39 @@ export function LoopsPage({ store }) {
   }
 
   const activeWin = typeof loopsWindow === 'string' && loopsWindow ? loopsWindow : str(loopsData?.window || '7d')
+  const factoryShare = (() => {
+    if (loopsData?.factory_share && typeof loopsData.factory_share === 'object') return loopsData.factory_share
+    let hermesMin = 0, productMin = 0, defaultMin = 0
+    let hermesRuns = 0, productRuns = 0, defaultRuns = 0
+    const FACTORY = new Set(['hermes', 'hermes-cp', 'hermes-mods', 'hermes-state', 'control-plane', 'infra', 'ops'])
+    for (const pm of projectRoleMixes) {
+      const ln = str(pm?.lane).trim().toLowerCase()
+      const mins = Number(pm?.totals?.active_minutes) || 0
+      const runs = Number(pm?.totals?.runs) || 0
+      if (mins <= 0 && runs <= 0) continue
+      if (FACTORY.has(ln)) { hermesMin += mins; hermesRuns += runs }
+      else if (!ln || ln === 'default' || ln === '<none>') { defaultMin += mins; defaultRuns += runs }
+      else { productMin += mins; productRuns += runs }
+    }
+    const totalMin = hermesMin + productMin + defaultMin
+    const totalRuns = hermesRuns + productRuns + defaultRuns
+    if (totalMin <= 0 && totalRuns <= 0) return null
+    const denom = totalMin > 0 ? totalMin : totalRuns
+    return {
+      window: activeWin,
+      hermes_minutes: hermesMin,
+      product_minutes: productMin,
+      default_minutes: defaultMin,
+      total_minutes: totalMin,
+      hermes_runs: hermesRuns,
+      product_runs: productRuns,
+      default_runs: defaultRuns,
+      total_runs: totalRuns,
+      hermes_pct: Math.round(((totalMin > 0 ? hermesMin : hermesRuns) / denom) * 1000) / 10,
+      product_pct: Math.round(((totalMin > 0 ? productMin : productRuns) / denom) * 1000) / 10,
+      default_pct: Math.round(((totalMin > 0 ? defaultMin : defaultRuns) / denom) * 1000) / 10
+    }
+  })()
   const toggleProjectExpand = lane => {
     setExpandedProjects(prev => ({ ...prev, [lane]: !prev[lane] }))
   }
@@ -9797,7 +9831,39 @@ export function LoopsPage({ store }) {
                     children: `${totalRootBlockers} root blockers${totalPendingSpecs > 0 ? ` · ${totalPendingSpecs} pending specs` : ''}`
                   })
                 ]
-              })
+              }),
+              factoryShare
+                ? jsxs('div', {
+                    'data-slot': 'portfolio-kpi-factory-share',
+                    'data-window': activeWin,
+                    title: `Hermes (factory): ${fmtRoleMinutes(factoryShare.hermes_minutes)} (${factoryShare.hermes_pct}%) · Product: ${fmtRoleMinutes(factoryShare.product_minutes)} (${factoryShare.product_pct}%)${factoryShare.default_pct > 0 ? ` · Default/unclassified: ${fmtRoleMinutes(factoryShare.default_minutes)} (${factoryShare.default_pct}%)` : ''}`,
+                    style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)', display: 'flex', flexDirection: 'column', gap: 6 },
+                    children: [
+                      jsx('div', { style: { fontSize: '0.68rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: `Hermes Share (${activeWin})` }),
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'baseline', gap: 6, fontSize: '1.05rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' },
+                        children: [
+                          jsx('span', { style: { color: factoryShare.hermes_pct > 40 ? '#f59e0b' : '#22c55e' }, children: `${factoryShare.hermes_pct}%` }),
+                          jsx('span', { style: { fontSize: '0.72rem', fontWeight: 500, color: C.muted }, children: `Hermes · ${factoryShare.product_pct}% Product` })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { display: 'flex', height: 5, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' },
+                        children: [
+                          jsx('div', { style: { width: `${factoryShare.product_pct}%`, background: '#22c55e' } }),
+                          jsx('div', { style: { width: `${factoryShare.hermes_pct}%`, background: '#f59e0b' } }),
+                          factoryShare.default_pct > 0
+                            ? jsx('div', { style: { width: `${factoryShare.default_pct}%`, background: '#94a3b8' } })
+                            : null
+                        ]
+                      }),
+                      jsx('div', {
+                        style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                        children: `${fmtRoleMinutes(factoryShare.hermes_minutes)} Hermes · ${fmtRoleMinutes(factoryShare.product_minutes)} Product${factoryShare.default_pct > 0 ? ` · ${factoryShare.default_pct}% default` : ''}`
+                      })
+                    ]
+                  })
+                : null
             ]
           })
         : null,
