@@ -1186,3 +1186,182 @@ test('Aurora-only lanes and uncapped loops display live counts and roll into Liv
     uncappedStore.dispose()
   }
 })
+
+test('LoopsPage renders loops-health-banner on stalled/failing health, hides when healthy, and renders per-row loop-heartbeat-pills', async () => {
+  // 1. Healthy payload: banner hidden, per-row heartbeat pills show OK states
+  const healthyStore = m.createStore({
+    rest: async () => ({
+      available: true,
+      cp_available: true,
+      window: '7d',
+      system_health: {
+        gateway: { service: 'hermes-gateway.service', active_state: 'active', sub_state: 'running', n_restarts: 0, crash_looping: false, degraded: false },
+        watch_main: { present: true, age_s: 120, stale: false, lanes: {} },
+        degraded_count: 0,
+        alerts: []
+      },
+      loops: [
+        {
+          lane: 'babybear',
+          repo_name: 'babybear',
+          done: 40,
+          total: 100,
+          pct: 40,
+          running: 4,
+          max_concurrent_runs: 8,
+          status: 'active',
+          health: {
+            manager: {
+              job_id: 'job-bb',
+              enabled: true,
+              interval_minutes: 120,
+              last_status: 'ok',
+              last_run_age_s: 1080,
+              last_success_age_s: 1080,
+              last_error: null,
+              consecutive_failures: 0,
+              stale: false
+            },
+            watch_main: {
+              ok: true,
+              action: 'steady',
+              main_state: 'green',
+              error: null,
+              consecutive_errors: 0,
+              age_s: 120,
+              stale: false
+            },
+            stalled: false,
+            status: 'ok'
+          }
+        }
+      ],
+      project_role_mixes: []
+    })
+  })
+  try {
+    await healthyStore.fetchLoops()
+    const tree = render(m.LoopsPage({ store: healthyStore }))
+    assert.equal(slot(tree, 'loops-health-banner').length, 0)
+    const pillsWrap = slot(tree, 'loop-heartbeat-pills')
+    assert.equal(pillsWrap.length, 1)
+    const mgrPill = slot(pillsWrap[0], 'heartbeat-pill-manager')[0]
+    const wmPill = slot(pillsWrap[0], 'heartbeat-pill-watch-main')[0]
+    assert.equal(mgrPill.props['data-health-state'], 'ok')
+    assert.equal(text(mgrPill), 'Mgr: OK 18m ago')
+    assert.equal(wmPill.props['data-health-state'], 'ok')
+    assert.equal(text(wmPill), 'CI Guard: OK 2m ago')
+  } finally {
+    healthyStore.dispose()
+  }
+
+  // 2. Degraded payload: banner visible with gateway + manager + watch-main alerts, per-row FAIL/ERR/STALE pills
+  const degradedStore = m.createStore({
+    rest: async () => ({
+      available: true,
+      cp_available: true,
+      window: '7d',
+      system_health: {
+        gateway: { service: 'hermes-gateway.service', active_state: 'active', sub_state: 'running', n_restarts: 7, uptime_s: 25, crash_looping: true, degraded: true },
+        watch_main: { present: true, age_s: 900, stale: true, lanes: {} },
+        degraded_count: 3,
+        alerts: [
+          { id: 'gateway', severity: 'error', source: 'gateway', lane: null, title: 'hermes-gateway.service crash-looping', detail: 'state=active/running, restarts=7, uptime=25s' },
+          { id: 'manager:babybear', severity: 'error', source: 'manager', lane: 'babybear', title: 'repo-manager-babybear failing (x3) · 6h stale', detail: 'Subscription quota unavailable' },
+          { id: 'watch-main:hermes', severity: 'warn', source: 'watch_main', lane: 'hermes', title: 'watch-main stale on hermes', detail: 'last run 15m ago (>10m)' }
+        ]
+      },
+      loops: [
+        {
+          lane: 'babybear',
+          repo_name: 'babybear',
+          done: 40,
+          total: 100,
+          pct: 40,
+          running: 0,
+          max_concurrent_runs: 8,
+          status: 'active',
+          health: {
+            manager: {
+              job_id: 'job-bb',
+              enabled: true,
+              interval_minutes: 120,
+              last_status: 'error',
+              last_run_age_s: 3600,
+              last_success_age_s: 21600,
+              last_error: 'Subscription quota unavailable',
+              consecutive_failures: 3,
+              stale: true
+            },
+            watch_main: {
+              ok: false,
+              action: 'error',
+              main_state: 'unknown',
+              error: 'gh api rate limit exceeded',
+              consecutive_errors: 1,
+              age_s: 120,
+              stale: false
+            },
+            stalled: true,
+            status: 'error'
+          }
+        },
+        {
+          lane: 'hermes',
+          repo_name: 'hermes',
+          done: 10,
+          total: 20,
+          pct: 50,
+          running: 1,
+          max_concurrent_runs: 4,
+          status: 'active',
+          health: {
+            manager: null,
+            watch_main: {
+              ok: true,
+              action: 'steady',
+              main_state: 'green',
+              error: null,
+              consecutive_errors: 0,
+              age_s: 900,
+              stale: true
+            },
+            stalled: true,
+            status: 'warn'
+          }
+        }
+      ],
+      project_role_mixes: []
+    })
+  })
+  try {
+    await degradedStore.fetchLoops()
+    const tree = render(m.LoopsPage({ store: degradedStore }))
+    const banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners.length, 1)
+    assert.equal(banners[0].props['data-severity'], 'error')
+    assert.match(text(banners[0]), /hermes-gateway\.service crash-looping/)
+    assert.match(text(banners[0]), /Subscription quota unavailable/)
+    assert.match(text(banners[0]), /watch-main stale on hermes/)
+    assert.equal(slot(banners[0], 'loops-health-alert-item').length, 3)
+
+    const rows = slot(tree, 'loop-portfolio-row')
+    const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+
+    const bbMgr = slot(byLane.babybear, 'heartbeat-pill-manager')[0]
+    assert.equal(bbMgr.props['data-health-state'], 'error')
+    assert.equal(text(bbMgr), 'Mgr: FAIL x3 · 6h stale')
+    assert.match(bbMgr.props.title, /Subscription quota unavailable/)
+
+    const bbWm = slot(byLane.babybear, 'heartbeat-pill-watch-main')[0]
+    assert.equal(bbWm.props['data-health-state'], 'error')
+    assert.equal(text(bbWm), 'CI Guard: ERR')
+    assert.match(bbWm.props.title, /gh api rate limit exceeded/)
+
+    const hermesWm = slot(byLane.hermes, 'heartbeat-pill-watch-main')[0]
+    assert.equal(hermesWm.props['data-health-state'], 'warn')
+    assert.match(text(hermesWm), /CI Guard: STALE/)
+  } finally {
+    degradedStore.dispose()
+  }
+})
