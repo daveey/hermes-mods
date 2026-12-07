@@ -1434,3 +1434,175 @@ test('LoopsPage renders loops-health-banner on stalled/failing health, hides whe
     degradedStore.dispose()
   }
 })
+
+test('LoopsPage renders fleet-saturation-bar with utilization thresholds and per-row loop-starved-pill / loop-burst-pill', async () => {
+  // 1. Amber (<50%) with starved + red-main badges and per-row STARVED / BURST pills
+  const amberStore = m.createStore({
+    rest: async () => ({
+      available: true,
+      cp_available: true,
+      window: '7d',
+      fleet_saturation: {
+        active_runs: 7,
+        ready_cards: 4,
+        total_cap: 20,
+        utilization_pct: 35.0,
+        starved_lanes: ['alpha'],
+        throttled_lanes: ['gamma']
+      },
+      loops: [
+        {
+          lane: 'alpha',
+          repo_name: 'alpha-repo',
+          done: 5,
+          total: 10,
+          pct: 50,
+          running: 1,
+          ready: 0,
+          max_concurrent_runs: 4,
+          status: 'active',
+          saturation: {
+            running: 1,
+            ready: 0,
+            cap: 4,
+            min_active_runs: 2,
+            research_cap: 2,
+            starved: true,
+            tier: 'ideate',
+            burst_active: false
+          }
+        },
+        {
+          lane: 'beta',
+          repo_name: 'beta-repo',
+          done: 8,
+          total: 10,
+          pct: 80,
+          running: 6,
+          ready: 2,
+          max_concurrent_runs: 8,
+          status: 'active',
+          saturation: {
+            running: 6,
+            ready: 2,
+            cap: 8,
+            min_active_runs: 2,
+            research_cap: 2,
+            starved: false,
+            tier: 'build',
+            burst_active: true
+          }
+        },
+        {
+          lane: 'gamma',
+          repo_name: 'gamma-repo',
+          done: 2,
+          total: 10,
+          pct: 20,
+          running: 0,
+          ready: 0,
+          max_concurrent_runs: 2,
+          status: 'active',
+          saturation: {
+            running: 0,
+            ready: 0,
+            cap: 2,
+            min_active_runs: 2,
+            research_cap: 2,
+            starved: false,
+            tier: 'fix_main',
+            burst_active: false
+          }
+        }
+      ],
+      project_role_mixes: []
+    })
+  })
+  try {
+    await amberStore.fetchLoops()
+    assert.deepEqual(amberStore.$loopsData.get().fleet_saturation.starved_lanes, ['alpha'])
+    const tree = render(m.LoopsPage({ store: amberStore }))
+    const bars = slot(tree, 'fleet-saturation-bar')
+    assert.equal(bars.length, 1)
+    assert.equal(bars[0].props['data-tone'], 'amber')
+    assert.equal(text(slot(bars[0], 'fleet-saturation-label')[0]), 'Fleet Saturation: 7 / 20 (35%)')
+    const fill = slot(bars[0], 'fleet-saturation-fill')[0]
+    assert.equal(fill.props.style.background, '#f59e0b')
+    assert.equal(fill.props.style.width, '35%')
+    assert.equal(text(slot(bars[0], 'fleet-saturation-starved-badge')[0]), '1 starved')
+    assert.equal(text(slot(bars[0], 'fleet-saturation-throttled-badge')[0]), '1 red-main')
+
+    const rows = slot(tree, 'loop-portfolio-row')
+    const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
+
+    const alphaStarved = slot(byLane.alpha, 'loop-starved-pill')
+    assert.equal(alphaStarved.length, 1)
+    assert.equal(text(alphaStarved[0]), 'STARVED')
+    assert.equal(alphaStarved[0].props.style.color, '#f59e0b')
+    assert.equal(slot(byLane.alpha, 'loop-burst-pill').length, 0)
+
+    const betaBurst = slot(byLane.beta, 'loop-burst-pill')
+    assert.equal(betaBurst.length, 1)
+    assert.equal(text(betaBurst[0]), 'BURST')
+    assert.equal(betaBurst[0].props.style.color, '#06b6d4')
+    assert.equal(slot(byLane.beta, 'loop-starved-pill').length, 0)
+
+    assert.equal(slot(byLane.gamma, 'loop-starved-pill').length, 0)
+    assert.equal(slot(byLane.gamma, 'loop-burst-pill').length, 0)
+  } finally {
+    amberStore.dispose()
+  }
+
+  // 2. Green (50-85%) and Blue (>85%) color bands, plus hidden when total_cap == 0
+  for (const [pct, expectedTone, expectedColor] of [
+    [70, 'green', '#22c55e'],
+    [92.5, 'blue', '#3b82f6']
+  ]) {
+    const s = m.createStore({
+      rest: async () => ({
+        available: true,
+        cp_available: true,
+        window: '7d',
+        fleet_saturation: {
+          active_runs: Math.round((pct / 100) * 20),
+          ready_cards: 2,
+          total_cap: 20,
+          utilization_pct: pct,
+          starved_lanes: [],
+          throttled_lanes: []
+        },
+        loops: [],
+        project_role_mixes: []
+      })
+    })
+    try {
+      await s.fetchLoops()
+      const tree = render(m.LoopsPage({ store: s }))
+      const bar = slot(tree, 'fleet-saturation-bar')[0]
+      assert.equal(bar.props['data-tone'], expectedTone)
+      assert.equal(slot(bar, 'fleet-saturation-fill')[0].props.style.background, expectedColor)
+      assert.equal(slot(bar, 'fleet-saturation-starved-badge').length, 0)
+      assert.equal(slot(bar, 'fleet-saturation-throttled-badge').length, 0)
+    } finally {
+      s.dispose()
+    }
+  }
+
+  const zeroCapStore = m.createStore({
+    rest: async () => ({
+      available: true,
+      cp_available: true,
+      window: '7d',
+      fleet_saturation: { active_runs: 2, ready_cards: 0, total_cap: 0, utilization_pct: null, starved_lanes: [], throttled_lanes: [] },
+      loops: [],
+      project_role_mixes: []
+    })
+  })
+  try {
+    await zeroCapStore.fetchLoops()
+    const tree = render(m.LoopsPage({ store: zeroCapStore }))
+    assert.equal(slot(tree, 'fleet-saturation-bar').length, 0)
+  } finally {
+    zeroCapStore.dispose()
+  }
+})
