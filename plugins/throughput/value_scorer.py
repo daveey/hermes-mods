@@ -578,6 +578,7 @@ class ValueScorer:
         card_hints: dict[str, list[str]] = {}
         cards_out: list[dict[str, Any]] = []
         penalties_recorded = 0
+        pending_penalty_events: list[tuple[str, dict[str, Any]]] = []
         existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
         detail_fetches = 0
 
@@ -672,19 +673,20 @@ class ValueScorer:
             m_nc = _NONCONVERGING_RE.search(title)
             if m_nc:
                 ref_tid = m_nc.group(1)
-                if self.store.record_event(
+                pending_penalty_events.append((
                     f"rework:card:{ref_tid}:nonconverging:{tid}",
-                    item_id=make_item_id("card", ref_tid),
-                    item_kind="card",
-                    event_kind="rework",
-                    delta=-1.5,
-                    raw_score=1.5,
-                    gateway=gw,
-                    title=title,
-                    rationale=f"Non-converging card triggered replan ({tid})",
-                    created_at=created_at,
-                ):
-                    penalties_recorded += 1
+                    dict(
+                        item_id=make_item_id("card", ref_tid),
+                        item_kind="card",
+                        event_kind="rework",
+                        delta=-1.5,
+                        raw_score=1.5,
+                        gateway=gw,
+                        title=title,
+                        rationale=f"Non-converging card triggered replan ({tid})",
+                        created_at=created_at,
+                    ),
+                ))
 
             # Abandoned failed card.
             if status == "archived" and cons_fail >= 2 and completed_at is not None:
@@ -692,19 +694,20 @@ class ValueScorer:
                 if not is_ov:
                     base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
                     pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
-                    if self.store.record_event(
+                    pending_penalty_events.append((
                         f"failure:card:{tid}:abandoned",
-                        item_id=item_id,
-                        item_kind="card",
-                        event_kind="failure",
-                        delta=pen,
-                        raw_score=abs(pen),
-                        gateway=gw,
-                        title=title,
-                        rationale=f"Archived after {cons_fail} consecutive failures",
-                        created_at=completed_at,
-                    ):
-                        penalties_recorded += 1
+                        dict(
+                            item_id=item_id,
+                            item_kind="card",
+                            event_kind="failure",
+                            delta=pen,
+                            raw_score=abs(pen),
+                            gateway=gw,
+                            title=title,
+                            rationale=f"Archived after {cons_fail} consecutive failures",
+                            created_at=completed_at,
+                        ),
+                    ))
 
             # Run-level failure/rework penalties from card detail runs.
             if runs:
@@ -721,33 +724,44 @@ class ValueScorer:
                         if rstat in HARD_FAILURE_RUN_STATUSES or rout in HARD_FAILURE_RUN_STATUSES:
                             base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
                             pen = -min(4.0, max(1.0, round(0.5 * base, 1)))
-                            if self.store.record_event(
+                            pending_penalty_events.append((
                                 f"failure:card:{tid}:run:{rid}",
-                                item_id=item_id,
-                                item_kind="card",
-                                event_kind="failure",
-                                delta=pen,
-                                raw_score=abs(pen),
-                                gateway=rgw,
-                                title=title,
-                                rationale=f"Card run failed ({rout or rstat})",
-                                created_at=rts,
-                            ):
-                                penalties_recorded += 1
+                                dict(
+                                    item_id=item_id,
+                                    item_kind="card",
+                                    event_kind="failure",
+                                    delta=pen,
+                                    raw_score=abs(pen),
+                                    gateway=rgw,
+                                    title=title,
+                                    rationale=f"Card run failed ({rout or rstat})",
+                                    created_at=rts,
+                                ),
+                            ))
                         elif rstat in REWORK_RUN_STATUSES or rout in REWORK_RUN_STATUSES:
-                            if self.store.record_event(
+                            pending_penalty_events.append((
                                 f"rework:card:{tid}:run:{rid}",
-                                item_id=item_id,
-                                item_kind="card",
-                                event_kind="rework",
-                                delta=-1.5,
-                                raw_score=1.5,
-                                gateway=rgw,
-                                title=title,
-                                rationale="Review requested rework on card",
-                                created_at=rts,
-                            ):
-                                penalties_recorded += 1
+                                dict(
+                                    item_id=item_id,
+                                    item_kind="card",
+                                    event_kind="rework",
+                                    delta=-1.5,
+                                    raw_score=1.5,
+                                    gateway=rgw,
+                                    title=title,
+                                    rationale="Review requested rework on card",
+                                    created_at=rts,
+                                ),
+                            ))
+
+        if pending_penalty_events:
+            seen_events = self.store.existing_event_ids(ev_id for ev_id, _ in pending_penalty_events)
+            for ev_id, ev_kwargs in pending_penalty_events:
+                if ev_id in seen_events:
+                    continue
+                seen_events.add(ev_id)
+                if self.store.record_event(ev_id, **ev_kwargs):
+                    penalties_recorded += 1
 
         overhead_only_sessions = any_card_sessions - delegated_sessions
         return cards_out, delegated_sessions, penalties_recorded, overhead_only_sessions, card_hints
@@ -1906,6 +1920,22 @@ def _stop_stale_threads() -> None:
                 ev.set()
 
 
+def _should_run_background_scorer(root: Path) -> bool:
+    """Return False on remote Aurora-primary clients where hermes-hub already scores the shared Aurora ledger."""
+    if os.environ.get(OFF_ENV):
+        return False
+    eff_root = Path(root)
+    if (eff_root / "throughput-aurora-source.json").is_file():
+        return True
+    cfg = aurora_config(eff_root)
+    if cfg is None:
+        return True
+    from urllib.parse import urlparse
+
+    host = (urlparse(cfg[0]).hostname or "").strip().lower()
+    return host in ("", "127.0.0.1", "localhost", "::1")
+
+
 def _loop(stop: threading.Event, root: Path) -> None:
     lock_path = value_path(root).parent / "value-scorer.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1963,11 +1993,18 @@ def _loop(stop: threading.Event, root: Path) -> None:
                 pass
             return None
 
-        scorer = ValueScorer(root, known_machines=_known, local_gateway=_local_gw)
-        log.info("throughput: value scorer running on %s every %ss (pid %s)", value_path(root), INTERVAL_S, os.getpid())
+        scorer: Optional[ValueScorer] = None
         while not stop.is_set():
-            if not os.environ.get(OFF_ENV):
+            if _should_run_background_scorer(root):
                 try:
+                    if scorer is None:
+                        scorer = ValueScorer(root, known_machines=_known, local_gateway=_local_gw)
+                        log.info(
+                            "throughput: value scorer running on %s every %ss (pid %s)",
+                            value_path(root),
+                            INTERVAL_S,
+                            os.getpid(),
+                        )
                     scorer.tick()
                 except Exception:
                     log.exception("throughput: value scorer tick failed")

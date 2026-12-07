@@ -46,15 +46,15 @@ class RepoGuardsWorkflow(unittest.TestCase):
             str(ROOT / "tests"), pattern="test_guard_decision_reload.py",
             top_level_dir=str(ROOT / "tests"),
         )
-        self.assertEqual(suite.countTestCases(), 10,
-                         "all five reload scenarios for both remaining guards must run under unittest")
+        self.assertEqual(suite.countTestCases(), 5,
+                         "all five reload scenarios for live-checkout-guard must run under unittest")
 
     def test_plugin_only_diff_selects_guard(self):
         """Dry run of GitHub's push filter for a plugin-only diff: no paths filter => the job runs,
         and its discover over tests/ collects the sqlite mode=ro guard."""
         on = _section(self.text, "on")
         filtered = any(re.match(r"\s*paths:", ln) for ln in on)
-        changed = ["plugins/push-guard/__init__.py"]
+        changed = ["plugins/live-checkout-guard/__init__.py"]
         self.assertTrue(not filtered and changed, "plugin-only push would skip repo-guards")
         loader = unittest.TestLoader()
         names = {t.id() for s in loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT / "tests"))

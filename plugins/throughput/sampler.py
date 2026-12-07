@@ -440,11 +440,76 @@ def read_incremental(db: Path, cur: DbCursor, now: float, models: bool):
 
 # --- sampler -------------------------------------------------------------------------------------------
 
-def default_registry() -> Optional[Mapping]:
+def _aurora_workers_registry(root: Optional[Path]) -> Optional[Mapping]:
+    """Read per-worker cumulative counters from Aurora CP ``GET /v1/workers/usage`` on the designated Aurora sampler.
+
+    Replaces the retired ``hermes_cli.kanban_worker_node.registry()`` on current-core Aurora hosts so
+    ``worker-a*`` (and other active Aurora workers) continue writing ``tokens_io`` / ``tokens_cache`` /
+    ``sess_in`` / ``sess_out`` minute rows to ``aux_throughput_minutes``. Scoped to the host owning
+    ``throughput-aurora-source.json`` so remote Desktop gateways do not duplicate fleet worker counter writes.
+    """
+    eff_root = Path(root) if root is not None else hermes_root()
+    source = eff_root / "throughput-aurora-source.json"
+    try:
+        owner = json.loads(source.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(owner, Mapping):
+        return None
+    me_gw = str(owner.get("gateway") or "").strip()
+    if not me_gw or owner.get("scope") != "aurora_sessions":
+        return None
+    from . import store as store_mod
+
+    cfg = store_mod._aurora_throughput_config(series_path(eff_root))
+    if cfg is None:
+        return {"me": me_gw, "machines": {}}
+    url, token, _ns = cfg
+    resp = store_mod._cp_request(url, token, "GET", "/v1/workers/usage")
+    workers = resp.get("workers") if isinstance(resp, Mapping) else None
+    if not isinstance(workers, list):
+        return {"me": me_gw, "machines": {}}
+    machines: dict[str, dict] = {}
+    for w in workers:
+        if not isinstance(w, Mapping):
+            continue
+        wid = str(w.get("worker_id") or "").strip()
+        if not wid or wid == me_gw:
+            continue
+        if str(w.get("status") or "").strip().lower() == "offline":
+            continue
+        raw_seen = w.get("last_seen_at")
+        at_ts: Optional[float] = None
+        if isinstance(raw_seen, str) and raw_seen.strip():
+            try:
+                s = raw_seen.strip()
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                dt = datetime.fromisoformat(s)
+                if dt.tzinfo is not None:
+                    at_ts = dt.timestamp()
+            except (ValueError, OverflowError):
+                at_ts = None
+        if at_ts is None:
+            continue
+        machines[wid] = {
+            "metrics": {
+                "at": at_ts,
+                "tokens_io_total": w.get("tokens_io_total"),
+                "tokens_cache_total": w.get("tokens_cache_total"),
+                "tokens_by_model": w.get("tokens_by_model"),
+                "sessions_started_total": w.get("runs_started_total"),
+                "sessions_ended_total": w.get("runs_ended_total"),
+            }
+        }
+    return {"me": me_gw, "machines": machines}
+
+
+def default_registry(root: Optional[Path] = None) -> Optional[Mapping]:
     try:
         from hermes_cli import kanban_worker_node
     except ImportError:
-        return None
+        return _aurora_workers_registry(root)
     return kanban_worker_node.registry()
 
 
@@ -454,7 +519,7 @@ class Sampler:
                  clock: Callable[[], float] = time.time):
         self.root = Path(root)
         self.store = store or Store(series_path(self.root))
-        self.registry = registry
+        self.registry = (lambda: default_registry(self.root)) if registry is default_registry else registry
         self.clock = clock
         self._snap: Optional[dict[str, dict[str, tuple[int, int]]]] = None  # {db: {sid: (io, cache)}}
         self._snap_minute: Optional[int] = None

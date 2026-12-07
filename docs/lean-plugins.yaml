@@ -31,16 +31,10 @@ load_bearing:
     role: Quota-vs-traffic split chip and model routing weight synchronization
 
 disabled_for_burnin:
-  # Remaining reactive *-guard plugins (4)
+  # Remaining reactive *-guard plugins (2)
   - name: chrome-recycle-guard
     category: guard
     reason: Reactive Chrome recycle guard
   - name: live-checkout-guard
     category: guard
     reason: Reactive live-checkout edit guard
-  - name: push-guard
-    category: guard
-    reason: Reactive git push/PR merge guard
-  - name: ship-only-guard
-    category: guard
-    reason: Reactive worker ship-only guard

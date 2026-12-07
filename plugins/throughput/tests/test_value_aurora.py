@@ -220,3 +220,195 @@ def test_real_cp_backfill_rejects_divergent_value_event_lineage(local_cp):
         assert len(current.item_events(item)) == 2
     finally:
         pg.close()
+
+
+def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch):
+    import http.client
+    import io
+    import json as _json
+    import urllib.error
+    import urllib.request
+    from throughput_under_test.pg_bridge import CPPostgresConnection
+
+    conn = CPPostgresConnection('http://127.0.0.1:9', 'tok', 'throughput_value')
+
+    def _raise_timeout(req, timeout=None):
+        raise TimeoutError('timed out')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', _raise_timeout)
+    with pytest.raises(sqlite3.OperationalError, match='timed out'):
+        conn._post('/exec', {'sql': 'SELECT 1'})
+
+    def _raise_disconnect(req, timeout=None):
+        raise http.client.RemoteDisconnected('Remote end closed connection without response')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', _raise_disconnect)
+    with pytest.raises(sqlite3.OperationalError, match='Remote end closed connection'):
+        conn._post('/exec', {'sql': 'SELECT 1'})
+
+    conn._tx_id = 'tx_stale_123'
+
+    def _raise_tx_not_found(req, timeout=None):
+        body = io.BytesIO(_json.dumps({'detail': 'transaction_not_found'}).encode('utf-8'))
+        raise urllib.error.HTTPError(req.full_url, 404, 'Not Found', hdrs=None, fp=body)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', _raise_tx_not_found)
+    with pytest.raises(sqlite3.OperationalError, match='transaction_not_found'):
+        conn._post('/tx/tx_stale_123/exec', {'sql': 'SELECT 1'})
+    assert conn._tx_id is None
+
+
+def test_value_store_avoids_write_tx_for_reads_and_single_shot_writes(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from throughput_under_test import value_store as VSM
+
+    backing = sqlite3.connect(tmp_path / 'backing.sqlite')
+    backing.row_factory = sqlite3.Row
+    tx_calls: list[bool] = []
+    direct_execs: list[str] = []
+
+    class FakePGConn:
+        def __init__(self, *, read_only: bool = False):
+            self.read_only = read_only
+            self.in_tx = False
+            self._cm = None
+
+        @contextmanager
+        def transaction(self, *, read_only: Optional[bool] = None):
+            eff_ro = self.read_only if read_only is None else bool(read_only)
+            tx_calls.append(eff_ro)
+            self.in_tx = True
+            try:
+                with backing:
+                    yield self
+            finally:
+                self.in_tx = False
+
+        def __enter__(self):
+            self._cm = self.transaction()
+            return self._cm.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            assert self._cm is not None
+            return self._cm.__exit__(exc_type, exc, tb)
+
+        def execute(self, sql, params=()):
+            if not self.in_tx:
+                direct_execs.append(sql.strip().split()[0].upper())
+                with backing:
+                    return backing.execute(sql, tuple(params))
+            return backing.execute(sql, tuple(params))
+
+        def executescript(self, script):
+            return backing.executescript(script)
+
+        def close(self):
+            pass
+
+    from typing import Optional
+
+    monkeypatch.setitem(
+        VSM._PG,
+        'open_store',
+        lambda *args, read_only=False, **kwargs: FakePGConn(read_only=read_only),
+    )
+    try:
+        store = ValueStore(tmp_path / 'cache/throughput/value.sqlite')
+        tx_calls.clear()
+        direct_execs.clear()
+
+        store.set_meta('k1', 'v1')
+        assert store.get_meta('k1') == 'v1'
+        assert store.record_event(
+            'ev:1',
+            item_id='card:t1',
+            item_kind='card',
+            event_kind='failure',
+            delta=-1.5,
+            raw_score=1.5,
+            gateway='hub',
+            title='Card 1',
+            rationale='failed',
+            created_at=100.0,
+        )
+        assert store.existing_event_ids(['ev:1', 'ev:2']) == {'ev:1'}
+        # None of set_meta / get_meta / record_event / existing_event_ids opened any /tx/begin transaction!
+        assert tx_calls == []
+        assert len(direct_execs) == 4
+
+        # Multi-step apply_override DOES open a write transaction (read_only=False).
+        store.apply_override('card:t1', 5.0, reason='human', now=110.0)
+        assert tx_calls == [False]
+    finally:
+        backing.close()
+
+
+def test_aurora_card_penalties_skip_existing_events_and_remote_scorer_gate(tmp_path, monkeypatch):
+    from throughput_under_test import value_scorer as VS
+
+    store = ValueStore(tmp_path / 'isolated.sqlite')
+    assert store.record_event(
+        'failure:card:c1:run:r_old',
+        item_id='card:c1',
+        item_kind='card',
+        event_kind='failure',
+        delta=-1.5,
+        raw_score=1.5,
+        gateway='worker-a1',
+        title='Card 1',
+        rationale='old failure',
+        created_at=100.0,
+    )
+
+    def _fake_fetcher(path, params=None):
+        if path == '/v1/cards':
+            return {
+                'cards': [
+                    {
+                        'id': 'c1',
+                        'title': 'Card 1',
+                        'status': 'ready',
+                        'created_at': '2026-12-07T00:00:00Z',
+                        'updated_at': '2026-12-07T00:10:00Z',
+                        'run_count': 2,
+                        'consecutive_failures': 1,
+                    }
+                ]
+            }
+        if path == '/v1/cards/c1':
+            return {
+                'card': {'id': 'c1'},
+                'runs': [
+                    {'id': 'r_old', 'status': 'failed', 'worker_id': 'worker-a1', 'ended_at': '2026-12-07T00:05:00Z'},
+                    {'id': 'r_new', 'status': 'failed', 'worker_id': 'worker-a1', 'ended_at': '2026-12-07T00:09:00Z'},
+                ],
+                'comments': [],
+            }
+        raise AssertionError(f'unexpected path {path}')
+
+    scorer = VS.ValueScorer(tmp_path, store=store, local_gateway=lambda: 'hub', aurora_fetcher=_fake_fetcher)
+    real_record = store.record_event
+    spy_calls: list[str] = []
+
+    def _spy_record(event_id, **kw):
+        spy_calls.append(event_id)
+        return real_record(event_id, **kw)
+
+    monkeypatch.setattr(store, 'record_event', _spy_record)
+    _cards, _deleg, penalties, _ovh, _hints = scorer._read_cards_aurora(0.0, 2000000000.0)
+    assert spy_calls == ['failure:card:c1:run:r_new']
+    assert penalties == 1
+
+    # Remote Aurora-primary client without throughput-aurora-source.json skips background scorer ticks.
+    monkeypatch.delenv(VS.OFF_ENV, raising=False)
+    monkeypatch.setattr(VS, 'aurora_config', lambda r: ('http://cp.example.invalid:8780', 'tok'))
+    assert VS._should_run_background_scorer(tmp_path) is False
+
+    # Loopback CP or throughput-aurora-source.json owner or non-Aurora host DOES run background scorer.
+    monkeypatch.setattr(VS, 'aurora_config', lambda r: None)
+    assert VS._should_run_background_scorer(tmp_path) is True
+    monkeypatch.setattr(VS, 'aurora_config', lambda r: ('http://127.0.0.1:8780', 'tok'))
+    assert VS._should_run_background_scorer(tmp_path) is True
+    monkeypatch.setattr(VS, 'aurora_config', lambda r: ('http://cp.example.invalid:8780', 'tok'))
+    (tmp_path / 'throughput-aurora-source.json').write_text('{"gateway":"hub","scope":"aurora_sessions"}')
+    assert VS._should_run_background_scorer(tmp_path) is True

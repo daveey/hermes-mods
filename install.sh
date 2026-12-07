@@ -57,7 +57,7 @@ place() { # src dst
 }
 
 echo "agent plugins -> $H/plugins"
-for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-guard lanes orchestrator kanban-honest-done session-repair __pycache__; do
+for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-guard lanes orchestrator kanban-honest-done session-repair push-guard ship-only-guard core-update __pycache__; do
   if [ -L "$H/plugins/$legacy" ]; then
     rm "$H/plugins/$legacy"
     echo "  $legacy: retired, removed symlink"

@@ -30,6 +30,7 @@ def test_retired_shadow_has_no_card_authority(api, tmp_path, monkeypatch):
     shadow.parent.mkdir(parents=True)
     shadow.write_bytes(b'retired shadow must not be opened')
     reader = api.CoreReaders(state_db=tmp_path / 'state.db')
+    assert not hasattr(reader, '_shadow_path')
     monkeypatch.setattr(reader, 'boards', lambda: [])
     assert reader.card('old-card', 'default') is None
     assert reader.board_paths() == reader.external_paths() == []

@@ -3,6 +3,7 @@
 Routing and live-Aurora test isolation are enforced by sqlite_cp.py.
 """
 from __future__ import annotations
+import http.client
 import json
 import re
 import sqlite3
@@ -141,10 +142,12 @@ class CPPostgresConnection:
                 err = {"detail": body_text}
             ecls = err.get("error_class")
             detail = err.get("detail") or body_text
+            if detail == "transaction_not_found":
+                self._tx_id = None
             if ecls == "IntegrityError" or exc.code == 409:
                 raise sqlite3.IntegrityError(detail) from None
             raise sqlite3.OperationalError(detail) from None
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise sqlite3.OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:

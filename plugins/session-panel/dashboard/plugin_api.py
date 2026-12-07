@@ -325,9 +325,6 @@ class CoreReaders:
         with self._unavailable_lock:
             return frozenset(self._unavailable_hits)
 
-    def _shadow_path(self, slug: str) -> Path:
-        return self._state_db.parent / 'kanban' / 'sync-shadow' / f'{slug}.db'
-
     @staticmethod
     def _env_aurora_primary() -> bool:
         return os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -367,13 +364,7 @@ class CoreReaders:
 
     @staticmethod
     def _is_legacy_kanban_sqlite_path(path: Path) -> bool:
-        p = Path(path)
-        name = p.name
-        if name in ('kanban.db', 'origin-ledger.db', 'origin-work.db', 'hub.db'):
-            return True
-        if name.endswith('.db') and p.parent.name in ('sync-shadow', 'sync-links'):
-            return True
-        return False
+        return Path(path).name == 'kanban.db'
 
     # files
     def boards(self) -> list[tuple[str, Path]]:
@@ -970,29 +961,18 @@ class CoreReaders:
         return set()
 
     def watch_directories(self):
+        profiles = self.state_db().parent / 'profiles'
         if self._aurora_kanban_active():
-            profiles = self.state_db().parent / 'profiles'
             roots = [self.state_db().parent, profiles]
             if profiles.is_dir():
                 roots.extend(p for p in profiles.iterdir() if p.is_dir())
             return roots
         from hermes_cli import kanban_db
-        try:
-            from hermes_cli import kanban_db_sync
-            links_dir = kanban_db_sync.LINKS_DIR
-            shadow_dir = kanban_db_sync.SHADOW_DIR
-        except ImportError:
-            links_dir = 'sync-links'
-            shadow_dir = 'sync-shadow'
         root = kanban_db.kanban_home()
         boards = kanban_db.boards_root()
-        # Directory-entry events discover new named/link-only boards. Their
-        # writes are then watched by exact file name; unrelated logs don't wake us.
-        roots = [root, boards, root / 'kanban' / links_dir,
-                 root / 'kanban' / shadow_dir]
+        roots = [root, boards]
         if boards.is_dir():
             roots.extend(p for p in boards.iterdir() if p.is_dir())
-        profiles = self.state_db().parent / 'profiles'
         roots.append(profiles)
         if profiles.is_dir():
             roots.extend(p for p in profiles.iterdir() if p.is_dir())

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-PLUGINS = "push-guard live-checkout-guard".split()
+PLUGINS = "live-checkout-guard".split()
 ROOT = Path(__file__).resolve().parents[1]
 
 

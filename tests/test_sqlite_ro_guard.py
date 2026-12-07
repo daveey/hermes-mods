@@ -203,8 +203,6 @@ class SqliteRoGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = _wal_db_without_sidecars(tmp)
             for rel in (
-                "plugins/core-update/blockers.py",
-                "plugins/core-update/summary.py",
                 "plugins/user-terminal/__init__.py",
                 "plugins/session-mentions/relay_files.py",
                 "plugins/session-rotate/core.py",

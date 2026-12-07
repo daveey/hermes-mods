@@ -1,6 +1,0 @@
-name: core-update
-version: 0.1.0
-description: >
-  Serves local version, commit history and force-update progress to the Hub panel.
-  Uses the attested updater and only quits Desktop for a prepared bundle swap.
-author: daveey
