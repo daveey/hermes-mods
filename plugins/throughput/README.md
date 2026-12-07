@@ -82,9 +82,20 @@ query. After verifying that only one gateway owns the CP session store, create
 `<hermes root>/throughput-aurora-source.json` containing
 `{"gateway": "YOUR_REGISTRY_NAME", "scope": "aurora_sessions"}` on that owner only.
 Do not enable this if multiple execution hosts write sessions into that store:
-it would misattribute fleet usage. Registry sampling of other hosts is unchanged.
+it would misattribute fleet usage. Registry sampling remains available on older cores.
 
-Each minute uses one aggregate CP read, then the existing CP throughput counter
+The assigned Aurora-primary owner also reads `GET /v1/workers/usage` once per
+minute and feeds its per-worker token/model counters into the existing Store
+counter-delta path. This replaces the retired Board registry as the source for
+Aurora worker token series. It does not map run counts to session counts. Only
+online workers seen within 180 seconds with at least one usage-reporting run are
+sampled; malformed or stale CP replies and outages remain missing. The first
+reading is a baseline; no historical outage is filled with invented zeroes.
+Tests: `tests/test_aurora_sampler.py` covers worker deltas/model attribution,
+assignment, stale/offline/unmeasured workers, malformed responses, and worker
+sampling when the separate session read fails.
+
+Session sampling uses one aggregate CP read each minute, then the existing CP throughput counter
 writes. First observations establish a baseline, negative deltas count zero,
 and outages/malformed replies remain missing rather than fabricated zeroes.
 Archived, hidden and child sessions count. Cache totals come from session

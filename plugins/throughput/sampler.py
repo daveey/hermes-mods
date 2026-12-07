@@ -640,6 +640,61 @@ class Sampler:
                     continue
                 self.store.observe_counter(name, metric, minute, float(value), at_f)
 
+    def sample_workers(self, me: str, minute: int) -> None:
+        """Sample CP run counters on the assigned collector, not the retired Board registry.
+
+        The assignment also prevents multiple gateways from advancing the same
+        fleet baselines. Offline/stale workers and workers without usage reports
+        remain missing; an HTTP success alone must not fabricate a zero series.
+        Run counts are deliberately not mapped onto session counts.
+        """
+        from . import store as store_mod
+        source = self.root / "throughput-aurora-source.json"
+        try:
+            owner = json.loads(source.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if owner != {"gateway": me, "scope": "aurora_sessions"}:
+            raise ValueError("Aurora throughput session-store ownership mismatch")
+        config = store_mod._aurora_throughput_config(self.store.path)
+        if config is None:
+            raise RuntimeError("Worker sampling requires the Aurora throughput store")
+        url, token, _namespace = config
+        data = store_mod._cp_request(url, token, "GET", "/v1/workers/usage")
+        observed = datetime.fromisoformat(data["at"])
+        if observed.tzinfo is None or not -5 <= self.clock() - observed.timestamp() <= INTERVAL_S:
+            raise ValueError("Invalid Aurora worker observation timestamp")
+        if not isinstance(data.get("workers"), list):
+            raise ValueError("Invalid Aurora workers response")
+        machines = {}
+        for worker in data["workers"]:
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name or name in machines:
+                raise ValueError("Invalid Aurora worker identity")
+            if worker.get("status") != "online":
+                continue
+            seen = datetime.fromisoformat(worker["last_seen_at"])
+            if seen.tzinfo is None or not -5 <= self.clock() - seen.timestamp() <= 180:
+                continue
+            reporting = worker.get("runs_reporting_usage")
+            if isinstance(reporting, bool) or not isinstance(reporting, int) or reporting <= 0:
+                continue
+            metrics: dict = {"at": observed.timestamp()}
+            for field in ("tokens_io_total", "tokens_cache_total"):
+                value = worker.get(field)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError("Invalid Aurora worker counter: " + field)
+                metrics[field] = value
+            models = worker.get("tokens_by_model")
+            if not isinstance(models, dict) or any(
+                    not isinstance(pair, list) or len(pair) != 2 or any(
+                        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+                        for v in pair) for pair in models.values()):
+                raise ValueError("Invalid Aurora worker model counters")
+            metrics["tokens_by_model"] = models
+            machines[name] = {"metrics": metrics}
+        self.sample_registry({"machines": machines}, "", minute)
+
     def sample_aurora(self, me: str, minute: int) -> None:
         """Sample an explicitly assigned Aurora session store, never a fleet total by accident.
 
@@ -715,7 +770,7 @@ class Sampler:
             log.info("throughput: registry unavailable: %s", exc)
             reg = None
         me = self.me(reg)
-        local_steps = ((lambda: self.sample_aurora(me, minute),) if _aurora_primary_enabled_for(self.root) else
+        local_steps = ((lambda: self.sample_aurora(me, minute), lambda: self.sample_workers(me, minute)) if _aurora_primary_enabled_for(self.root) else
                        (lambda: self.sample_local_tokens(me, minute), lambda: self.sample_local_sessions(me, minute)))
         for step in (*local_steps, lambda: self.sample_registry(reg, me, minute), lambda: self.sample_slots(me, now),
                      lambda: self.write_fleet_limit(now)):
