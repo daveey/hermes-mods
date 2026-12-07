@@ -264,7 +264,12 @@ class Service:
         latest: Dict[str, Any] = store.latest() or {}
         range_s = RANGES[range_key]
         names = [r.repo for r in cfg.repos]
-        tp = store.throughput(names, range_s, now)
+        snap_repos = {r['repo']: r for r in (latest or {}).get('repos') or []}
+        train_repos = {
+            rc.repo for rc in cfg.repos
+            if (snap_repos.get(rc.repo) or {}).get('mode', rc.mode) == 'merge_train'
+        }
+        tp = store.throughput(names, range_s, now, train_repos=train_repos)
         tb = store.time_breakdown(names, range_s, now)
         peaks = store.peaks(names, range_s, now)
         last_error = store.get_meta('last_error')
@@ -276,7 +281,6 @@ class Service:
             stale_reason = (last_error or {}).get('error') or 'no_recent_poll'
         elif last_error:
             stale_reason = last_error.get('error')
-        snap_repos = {r['repo']: r for r in (latest or {}).get('repos') or []}
         bottlenecks = (latest or {}).get('bottlenecks') or []
         repos = []
         for rc in cfg.repos:

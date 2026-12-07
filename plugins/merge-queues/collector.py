@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover
 
 MAX_ENTRIES = 50
 MAX_OPEN = 20
-MAX_CONTEXTS = 45
+MAX_CONTEXTS = 100
 MAX_JOB_RUNS = 8
 MAX_DONE_RUNS = 4
 MAX_TRAIN_FILES = 50
@@ -80,10 +80,12 @@ def build_query(repos, merged_since: Dict[str, float]) -> str:
             fields.append(
                 f'mergeQueue(branch: {_q(r.branch)}) {{ url configuration {{ mergingStrategy mergeMethod maximumEntriesToMerge }} '
                 f'entries(first: {MAX_ENTRIES}) {{ totalCount nodes {{ position state enqueuedAt '
-                f'headCommit {{ oid statusCheckRollup {{ state contexts(first: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }} }} '
+                f'headCommit {{ oid statusCheckRollup {{ state contexts(last: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }} }} '
                 f'pullRequest {{ number title url headRefName }} }} }} }}')
+        # StatusContext nodes sit at the tail of statusCheckRollup.contexts after CheckRun nodes;
+        # requesting the last MAX_CONTEXTS keeps required status checks visible even on large CI matrices.
         rollup = ('statusCheckRollup { state }' if r.mode == 'native_mq' else
-                  f'statusCheckRollup {{ state contexts(first: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }}')
+                  f'statusCheckRollup {{ state contexts(last: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }}')
         if r.mode in ('auto', 'pr_queue'):
             extra_pr = (
                 ' body mergeable mergeStateStatus reviewDecision'
