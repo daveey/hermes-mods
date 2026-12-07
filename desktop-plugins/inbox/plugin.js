@@ -8852,95 +8852,23 @@ export function LoopsPage({ store }) {
   const toggleHealthBanner = () => setHealthBannerMinimized(v => !v)
   const renderHealthBanner = () => {
     if (healthAlerts.length === 0) return null
-    if (healthBannerMinimized) {
-      return jsxs('div', {
-        'data-slot': 'loops-health-banner',
-        'data-severity': hasErrorAlert ? 'error' : 'warn',
-        'data-minimized': 'true',
-        role: 'alert',
-        title: healthBannerTooltip,
-        onClick: () => toggleHealthBanner(),
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          padding: '7px 12px',
-          borderRadius: 10,
-          border: `1px solid color-mix(in srgb, ${healthBannerTone} 55%, var(--border))`,
-          background: `color-mix(in srgb, ${healthBannerTone} 10%, transparent)`,
-          fontSize: '0.75rem',
-          cursor: 'pointer',
-          overflow: 'hidden',
-          flexShrink: 0
-        },
-        children: [
-          jsxs('button', {
-            type: 'button',
-            'data-action': 'toggle-health-banner',
-            'aria-expanded': 'false',
-            'aria-label': `${healthBannerTitle} (${healthBannerCountLabel}) — click to expand`,
-            onClick: e => { e?.stopPropagation?.(); toggleHealthBanner() },
-            style: {
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              background: 'transparent',
-              border: 'none',
-              padding: 0,
-              fontFamily: 'inherit',
-              color: healthBannerTone,
-              fontWeight: 700,
-              fontSize: '0.75rem',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-              flexShrink: 0
-            },
-            children: [
-              jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.72rem', width: 10, flexShrink: 0 }, children: '▸' }),
-              jsx('span', { children: healthBannerTitle }),
-              jsx('span', {
-                style: {
-                  fontSize: '0.66rem',
-                  fontWeight: 650,
-                  padding: '1px 7px',
-                  borderRadius: 999,
-                  border: `1px solid color-mix(in srgb, ${healthBannerTone} 50%, transparent)`,
-                  fontVariantNumeric: 'tabular-nums'
-                },
-                children: healthBannerCountLabel
-              })
-            ]
-          }),
-          jsx('span', {
-            'data-slot': 'loops-health-inline-summary',
-            style: {
-              flex: 1,
-              minWidth: 0,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              color: C.muted,
-              fontSize: '0.72rem'
-            },
-            children: healthBannerInlineSummary
-          })
-        ]
-      })
-    }
+    const min = healthBannerMinimized
     return jsxs('div', {
       'data-slot': 'loops-health-banner',
       'data-severity': hasErrorAlert ? 'error' : 'warn',
-      'data-minimized': 'false',
+      'data-minimized': min ? 'true' : 'false',
       role: 'alert',
+      ...(min ? { title: healthBannerTooltip } : {}),
       onClick: () => {
-        const sel = typeof globalThis.getSelection === 'function' ? String(globalThis.getSelection() || '') : ''
-        if (!sel) toggleHealthBanner()
+        if (!min) {
+          const sel = typeof globalThis.getSelection === 'function' ? String(globalThis.getSelection() || '') : ''
+          if (sel) return
+        }
+        toggleHealthBanner()
       },
       style: {
         display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-        padding: '10px 12px',
+        ...(min ? { alignItems: 'center', gap: 8, padding: '7px 12px', overflow: 'hidden' } : { flexDirection: 'column', gap: 6, padding: '10px 12px' }),
         borderRadius: 10,
         border: `1px solid color-mix(in srgb, ${healthBannerTone} 55%, var(--border))`,
         background: `color-mix(in srgb, ${healthBannerTone} 10%, transparent)`,
@@ -8952,26 +8880,25 @@ export function LoopsPage({ store }) {
         jsxs('button', {
           type: 'button',
           'data-action': 'toggle-health-banner',
-          'aria-expanded': 'true',
-          'aria-label': `${healthBannerTitle} (${healthBannerCountLabel}) — click to collapse`,
+          'aria-expanded': min ? 'false' : 'true',
+          'aria-label': `${healthBannerTitle} (${healthBannerCountLabel}) — click to ${min ? 'expand' : 'collapse'}`,
           onClick: e => { e?.stopPropagation?.(); toggleHealthBanner() },
           style: {
-            display: 'flex',
-            width: '100%',
-            textAlign: 'left',
+            display: min ? 'inline-flex' : 'flex',
+            ...(min ? { whiteSpace: 'nowrap', flexShrink: 0 } : { width: '100%', textAlign: 'left' }),
             alignItems: 'center',
             gap: 6,
             background: 'transparent',
             border: 'none',
             padding: 0,
             fontFamily: 'inherit',
+            color: healthBannerTone,
             fontWeight: 700,
             fontSize: '0.75rem',
-            color: healthBannerTone,
             cursor: 'pointer'
           },
           children: [
-            jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.72rem', width: 10, flexShrink: 0 }, children: '▾' }),
+            jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.72rem', width: 10, flexShrink: 0 }, children: min ? '▸' : '▾' }),
             jsx('span', { children: healthBannerTitle }),
             jsx('span', {
               style: {
@@ -8986,36 +8913,39 @@ export function LoopsPage({ store }) {
             })
           ]
         }),
-        jsxs('div', {
-          'data-slot': 'loops-health-alert-list',
-          style: { display: 'flex', flexDirection: 'column', gap: 4 },
-          children: healthAlerts.map((alert, idx) => {
-            const isErr = str(alert.severity).toLowerCase() === 'error'
-            const toneColor = isErr ? '#ef4444' : '#f59e0b'
-            return jsxs('div', {
-              'data-slot': 'loops-health-alert-item',
-              'data-severity': isErr ? 'error' : 'warn',
-              'data-source': str(alert.source || 'system'),
-              style: { display: 'flex', alignItems: 'baseline', gap: 7, flexWrap: 'wrap', fontSize: '0.73rem' },
-              children: [
-                jsx('span', {
-                  style: {
-                    width: 6,
-                    height: 6,
-                    borderRadius: '50%',
-                    background: toneColor,
-                    flexShrink: 0,
-                    alignSelf: 'center'
-                  }
-                }),
-                jsx('strong', { style: { color: toneColor, fontWeight: 650 }, children: str(alert.title || alert.id || 'Health issue') }),
-                alert.detail
-                  ? jsx('span', { style: { color: C.muted, wordBreak: 'break-word' }, children: `— ${str(alert.detail)}` })
-                  : null
-              ]
-            }, str(alert.id || idx))
-          })
-        })
+        min
+          ? jsx('span', {
+              'data-slot': 'loops-health-inline-summary',
+              style: {
+                flex: 1,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                color: C.muted,
+                fontSize: '0.72rem'
+              },
+              children: healthBannerInlineSummary
+            })
+          : jsxs('div', {
+              'data-slot': 'loops-health-alert-list',
+              style: { display: 'flex', flexDirection: 'column', gap: 4 },
+              children: healthAlerts.map((alert, idx) => {
+                const isErr = str(alert.severity).toLowerCase() === 'error'
+                const toneColor = isErr ? '#ef4444' : '#f59e0b'
+                return jsxs('div', {
+                  'data-slot': 'loops-health-alert-item',
+                  'data-severity': isErr ? 'error' : 'warn',
+                  'data-source': str(alert.source || 'system'),
+                  style: { display: 'flex', alignItems: 'baseline', gap: 7, flexWrap: 'wrap', fontSize: '0.73rem' },
+                  children: [
+                    jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: toneColor, flexShrink: 0, alignSelf: 'center' } }),
+                    jsx('strong', { style: { color: toneColor, fontWeight: 650 }, children: str(alert.title || alert.id || 'Health issue') }),
+                    alert.detail ? jsx('span', { style: { color: C.muted, wordBreak: 'break-word' }, children: `— ${str(alert.detail)}` }) : null
+                  ]
+                }, str(alert.id || idx))
+              })
+            })
       ]
     })
   }
