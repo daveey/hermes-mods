@@ -78,6 +78,21 @@ body or timestamps. Only `failed` → `vetoed` is a permitted correction, adding
 Update without replacing unrelated conversation messages. A user-archived visible chat is
 not corrected. `outcome(key)` exposes `resolved_by` and `resolved_at`.
 
+On Aurora-primary homes, outcome reads treat the Inbox store as the authority for recorded
+decisions and lifecycle. Session snapshot enrichment still reflects sidebar changes when
+readable. If the session/message API raises typed `AuthorityRefusal` (including an unowned
+legacy session or a foreign physical owner), the decision remains readable with
+`"session_snapshot": {"status": "unavailable", "reason": "authority_refusal"}`. The stored
+lifecycle is retained rather than inferred archived from an unreadable session. `revision`,
+`message_count`, and `last_message_id` are then null: this is not a CAS/mutation snapshot.
+No alternate-owner retry, local session fallback, or ownership mutation occurs. Missing keys
+remain not found; Inbox-store errors and non-authority session errors still fail closed.
+Conditional posts and settlement do not opt into this degraded read.
+
+Tests: `tests/test_aurora_primary.py` covers unowned/foreign-owner refusal, recorded decisions,
+no message hydration or mutation, strict writer snapshots, missing keys, Inbox-store errors,
+message refusal, and non-authority session errors.
+
 Update, session finalization and sidecar attribution share the existing attached SQLite
 transaction. Exceptions/process interruption before commit roll back together; retries
 following commit are no-ops. As with conditional posting, SQLite WAL does not guarantee
