@@ -199,6 +199,22 @@ def _aurora_allowed_in_items() -> bool:
     return True
 
 
+def _map_named_profiles(st, fn, empty):
+    """Run ``fn(name, home)`` across named profiles concurrently, swallowing per-profile errors."""
+    profiles = list(st.profile_homes(st._home())[1:])
+    if not profiles:
+        return []
+    def _safe(name_home):
+        try:
+            return fn(*name_home)
+        except Exception:
+            return empty()
+    if len(profiles) == 1:
+        return [_safe(profiles[0])]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
+        return list(pool.map(_safe, profiles))
+
+
 def _all_items() -> list:
     st = _store()
     own = _profile()
@@ -208,23 +224,8 @@ def _all_items() -> list:
     except Exception:
         log.warning("inbox: default profile items list failed", exc_info=True)
     if own == "default":  # the root dashboard also lists what its named profiles posted
-        profiles = list(st.profile_homes(st._home())[1:])
-        if len(profiles) <= 1:
-            for name, home in profiles:
-                try:
-                    out += [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
-                except Exception:
-                    continue
-        else:
-            def _load_profile(name_home):
-                name, home = name_home
-                try:
-                    return [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
-                except Exception:
-                    return []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-                for chunk in pool.map(_load_profile, profiles):
-                    out += chunk
+        for chunk in _map_named_profiles(st, lambda name, home: [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()], list):
+            out += chunk
     return out
 
 
@@ -257,23 +258,8 @@ def _all_social_sessions(prof: str) -> list:
     except Exception:
         log.debug("inbox: social_sessions failed", exc_info=True)
     if prof == "default":
-        profiles = list(st.profile_homes(st._home())[1:])
-        if len(profiles) <= 1:
-            for name, home in profiles:
-                try:
-                    out += [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
-                except Exception:
-                    continue
-        else:
-            def _load_social(name_home):
-                name, home = name_home
-                try:
-                    return [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
-                except Exception:
-                    return []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-                for chunk in pool.map(_load_social, profiles):
-                    out += chunk
+        for chunk in _map_named_profiles(st, lambda name, home: [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()], list):
+            out += chunk
     return out
 
 
@@ -281,23 +267,8 @@ def _all_discussions(prof: str) -> dict[str, str]:
     st = _store()
     out: dict[str, str] = {}
     if prof == "default":
-        profiles = list(st.profile_homes(st._home())[1:])
-        if len(profiles) <= 1:
-            for _, home in profiles:
-                try:
-                    out.update(st.Inbox.for_home(home).list_discussions())
-                except Exception:
-                    continue
-        else:
-            def _load_disc(name_home):
-                _, home = name_home
-                try:
-                    return st.Inbox.for_home(home).list_discussions()
-                except Exception:
-                    return {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-                for chunk in pool.map(_load_disc, profiles):
-                    out.update(chunk)
+        for chunk in _map_named_profiles(st, lambda _name, home: st.Inbox.for_home(home).list_discussions(), dict):
+            out.update(chunk)
     try:
         out.update(st.Inbox().list_discussions())
     except Exception:
