@@ -1332,7 +1332,7 @@ class CoreReaders:
         """Hydrate a BFS frontier of ``(card_id, board)`` pairs concurrently under Aurora HTTP mode."""
         if not items:
             return []
-        if len(items) == 1 or not (self._aurora_primary() or self._env_aurora_kanban()):
+        if len(items) == 1 or not self._aurora_kanban_active():
             return [self.card(cid, board) for cid, board in items]
         import concurrent.futures
         scope = self._batch_scope()
