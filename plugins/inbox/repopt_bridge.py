@@ -1531,6 +1531,11 @@ def _collect_loop_heartbeats(
         }
 
 
+_RESTORE_CAP_RE = re.compile(r"\[restore_cap=(\d+)\]")
+_LANE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
+_SATURATE_TIMEOUT_S = 45.0
+
+
 def _opt_nonneg_int(val: Any) -> Optional[int]:
     if val is None or isinstance(val, bool):
         return None
@@ -1539,6 +1544,40 @@ def _opt_nonneg_int(val: Any) -> Optional[int]:
         return iv if iv >= 0 else None
     except (TypeError, ValueError):
         return None
+
+
+def _extract_restore_cap(reason: Any) -> Optional[int]:
+    if not isinstance(reason, str) or not reason:
+        return None
+    m = _RESTORE_CAP_RE.search(reason)
+    if m is None:
+        return None
+    return _opt_nonneg_int(m.group(1))
+
+
+def _count_md_backlog_dir(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    try:
+        return sum(1 for p in directory.glob("*.md") if p.is_file() and p.name.lower() != "readme.md")
+    except OSError:
+        return 0
+
+
+def _count_local_repo_backlog(repo_dir: Optional[Path]) -> dict[str, Optional[int]]:
+    if repo_dir is None:
+        return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
+    try:
+        docs_dir = repo_dir / "docs"
+        if not docs_dir.is_dir():
+            return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
+        return {
+            "ideas_count": _count_md_backlog_dir(docs_dir / "ideas"),
+            "proposed_count": _count_md_backlog_dir(docs_dir / "specs" / "proposed"),
+            "active_specs_count": _count_md_backlog_dir(docs_dir / "specs" / "active"),
+        }
+    except OSError:
+        return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
 
 
 def _parse_manifest_concurrency_yaml(path: Path) -> dict[str, int]:
@@ -1617,8 +1656,11 @@ def _compute_lane_saturation(
     paused: bool,
     missing_lane: bool,
     set_by: Optional[str],
+    set_reason: Optional[str] = None,
     wm_entry: Optional[dict[str, Any]],
     manifest_conc: Optional[dict[str, Any]],
+    repo_dir: Optional[Path] = None,
+    has_loop: bool = True,
 ) -> dict[str, Any]:
     wm = wm_entry if isinstance(wm_entry, dict) else {}
     wm_sat = wm.get("saturation") if isinstance(wm.get("saturation"), dict) else {}
@@ -1637,27 +1679,73 @@ def _compute_lane_saturation(
         research_cap = 2
 
     starved = bool(not paused and not missing_lane and (running + ready) < min_active_runs)
+    floor_met = bool(not paused and not missing_lane and (running + ready) >= min_active_runs)
+
+    raw_main_state = str(wm.get("main_state") or "").strip().lower()
+    reason_str = str(set_reason or "").strip()
+    if raw_main_state:
+        main_state: Optional[str] = raw_main_state
+    elif "red_main_cap" in reason_str.lower():
+        main_state = "red"
+    else:
+        main_state = None
 
     raw_tier = wm_sat.get("tier")
     if raw_tier is not None and str(raw_tier).strip():
         tier = str(raw_tier).strip()
-    elif str(wm.get("main_state") or "").strip().lower() == "red":
+    elif main_state == "red":
         tier = "fix_main"
+    elif paused:
+        tier = "paused"
     elif starved:
         tier = "ideate"
     else:
         tier = "build"
 
-    burst_active = bool(wm_sat.get("burst_active")) or str(set_by or "").strip() == "repopt:saturate"
+    set_by_str = str(set_by or "").strip()
+    restore_cap = _extract_restore_cap(reason_str)
+    burst_by_actor = set_by_str == "repopt:saturate" and (
+        restore_cap is None or (cap is not None and cap > restore_cap)
+    )
+    burst_active = bool(wm_sat.get("burst_active")) or burst_by_actor
+
+    ideas_count = _opt_nonneg_int(wm_sat.get("ideas_count"))
+    proposed_count = _opt_nonneg_int(wm_sat.get("proposed_count"))
+    active_specs_count = _opt_nonneg_int(wm_sat.get("active_specs_count"))
+    if (
+        has_loop
+        and repo_dir is not None
+        and ideas_count is None
+        and proposed_count is None
+        and active_specs_count is None
+    ):
+        local_backlog = _count_local_repo_backlog(repo_dir)
+        ideas_count = local_backlog["ideas_count"]
+        proposed_count = local_backlog["proposed_count"]
+        active_specs_count = local_backlog["active_specs_count"]
+
+    utilization_pct = round((running / cap) * 100.0, 1) if (cap is not None and cap > 0) else None
+    red_main_research_active = bool(has_loop and (main_state == "red" or tier == "fix_main") and research_cap > 0)
+
     return {
         "running": running,
         "ready": ready,
         "cap": cap,
+        "utilization_pct": utilization_pct,
         "min_active_runs": min_active_runs,
         "research_cap": research_cap,
         "starved": starved,
+        "floor_met": floor_met,
         "tier": tier,
+        "main_state": main_state,
+        "red_main_research_active": red_main_research_active,
         "burst_active": burst_active,
+        "restore_cap": restore_cap,
+        "set_by": set_by_str or None,
+        "set_reason": reason_str or None,
+        "ideas_count": ideas_count,
+        "proposed_count": proposed_count,
+        "active_specs_count": active_specs_count,
     }
 
 
@@ -1939,19 +2027,22 @@ def _compute_loops_and_repos(
         raw_ln = raw_aurora_lanes.get(lname)
         raw_ln_dict = raw_ln if isinstance(raw_ln, dict) else {}
         policy_fields = _extract_role_policy(raw_ln)
+        src_counts = loop_entry or aurora_entry or {}
         project_role_mixes.append({
             "lane": lname,
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
-            "running": int((loop_entry or aurora_entry or {}).get("running") or 0),
-            "ready": int((loop_entry or aurora_entry or {}).get("ready") or 0),
-            "blocked": int((loop_entry or aurora_entry or {}).get("blocked") or 0),
+            "running": int(src_counts.get("running") or 0),
+            "ready": int(src_counts.get("ready") or 0),
+            "scheduled": int(src_counts.get("scheduled") or 0),
+            "blocked": int(src_counts.get("blocked") or 0),
             "cb_tripped": int((loop_entry or {}).get("cb_tripped") or 0),
             "concurrency_capped": bool((loop_entry or aurora_entry or raw_ln_dict).get("concurrency_capped")),
             "tokens_per_sec": tokens_per_sec_by_lane.get(lname, 0.0),
             "tokens_per_min": tokens_per_min_by_lane.get(lname, 0.0),
             "needs_you": max(needs_you_by_lane.get(lname, 0), int((loop_entry or {}).get("needs_you") or 0), int((aurora_entry or {}).get("needs_you") or 0)),
+            "paused": bool(src_counts.get("paused")),
             "max_concurrent_runs": raw_ln_dict.get("max_concurrent_runs"),
             "max_concurrent_runs_set_by": raw_ln_dict.get("max_concurrent_runs_set_by"),
             "max_concurrent_runs_reason": raw_ln_dict.get("max_concurrent_runs_reason"),
@@ -2005,6 +2096,8 @@ def _compute_loops_and_repos(
         entry["health"] = health
         wm_entry = health.get("watch_main") if isinstance(health.get("watch_main"), dict) else None
         manifest_conc = _read_manifest_concurrency(entry, repopt)
+        raw_rp = entry.get("repo_path")
+        repo_dir_cand = Path(str(raw_rp)).expanduser() if raw_rp else None
         sat = _compute_lane_saturation(
             running=int(entry.get("running") or 0),
             ready=int(entry.get("ready") or 0),
@@ -2012,8 +2105,11 @@ def _compute_loops_and_repos(
             paused=bool(entry.get("paused")) or str(entry.get("status") or "") == "paused",
             missing_lane=str(entry.get("status") or "") == "missing_lane",
             set_by=entry.get("max_concurrent_runs_set_by"),
+            set_reason=entry.get("max_concurrent_runs_reason"),
             wm_entry=wm_entry,
             manifest_conc=manifest_conc,
+            repo_dir=repo_dir_cand,
+            has_loop=True,
         )
         entry["saturation"] = sat
         saturation_by_lane[lname] = sat
@@ -2034,8 +2130,11 @@ def _compute_loops_and_repos(
                 paused=bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused",
                 missing_lane=False,
                 set_by=a_entry.get("max_concurrent_runs_set_by"),
+                set_reason=a_entry.get("max_concurrent_runs_reason"),
                 wm_entry=wm_entry,
                 manifest_conc=None,
+                repo_dir=None,
+                has_loop=False,
             )
             a_entry["saturation"] = sat
             saturation_by_lane[name] = sat
@@ -2325,6 +2424,75 @@ def _compute_loop_view(
             else:
                 rr_obj.setdefault("role_roi", None)
 
+    if isinstance(view, dict):
+        raw_ln_obj = captured_lane.get("lane") if isinstance(captured_lane.get("lane"), dict) else {}
+        ln_summary = _lane_summary(raw_ln_obj if raw_ln_obj else None)
+        wm_health = _collect_watch_main_health(home, time.time())
+        wm_lanes = wm_health.get("lanes") if isinstance(wm_health.get("lanes"), dict) else {}
+        wm_entry = wm_lanes.get(lane_name) if isinstance(wm_lanes.get(lane_name), dict) else None
+        manifest_conc = _read_manifest_concurrency(matched_loop, repopt)
+        is_missing = str(view.get("lane_status") or "") == "missing_lane"
+        header_obj = view.get("header") if isinstance(view.get("header"), dict) else {}
+        conc_obj = header_obj.get("concurrency") if isinstance(header_obj.get("concurrency"), dict) else None
+        tel_obj = view.get("telemetry") if isinstance(view.get("telemetry"), dict) else {}
+        metrics_obj = tel_obj.get("metrics") if isinstance(tel_obj.get("metrics"), dict) else {}
+
+        eff_running = (
+            ln_summary["running"]
+            if raw_ln_obj
+            else int(
+                (conc_obj or {}).get("running")
+                or (conc_obj or {}).get("active")
+                or metrics_obj.get("running")
+                or 0
+            )
+        )
+        eff_ready = (
+            ln_summary["ready"]
+            if raw_ln_obj
+            else int((header_obj.get("pipeline") or {}).get("next_up") or 0)
+        )
+        eff_cap = _opt_nonneg_int(
+            raw_ln_obj.get("max_concurrent_runs")
+            if raw_ln_obj
+            else (conc_obj or {}).get("max")
+        )
+        eff_paused = bool(
+            raw_ln_obj.get("paused")
+            if raw_ln_obj
+            else header_obj.get("lane_paused")
+        )
+        eff_set_by = raw_ln_obj.get("max_concurrent_runs_set_by") or (conc_obj or {}).get("set_by")
+        eff_set_reason = raw_ln_obj.get("max_concurrent_runs_reason") or (conc_obj or {}).get("reason")
+        eff_expires_at = raw_ln_obj.get("max_concurrent_runs_expires_at") or (conc_obj or {}).get("expires_at")
+
+        sat_obj = _compute_lane_saturation(
+            running=eff_running,
+            ready=eff_ready,
+            cap=eff_cap,
+            paused=eff_paused,
+            missing_lane=is_missing,
+            set_by=eff_set_by,
+            set_reason=eff_set_reason,
+            wm_entry=wm_entry,
+            manifest_conc=manifest_conc,
+            repo_dir=matched_path,
+            has_loop=bool(matched_loop),
+        )
+        view["saturation"] = sat_obj
+        if not isinstance(conc_obj, dict) and not is_missing and isinstance(view.get("header"), dict) and raw_ln_obj:
+            conc_obj = {"running": eff_running, "max": eff_cap}
+            view["header"]["concurrency"] = conc_obj
+        if isinstance(conc_obj, dict):
+            if eff_set_by is not None:
+                conc_obj.setdefault("set_by", eff_set_by)
+            if eff_set_reason is not None:
+                conc_obj["reason"] = eff_set_reason
+            if eff_expires_at is not None:
+                conc_obj["expires_at"] = eff_expires_at
+            conc_obj["restore_cap"] = sat_obj.get("restore_cap")
+            conc_obj["burst_active"] = sat_obj.get("burst_active")
+
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
@@ -2458,6 +2626,8 @@ def _validate_code_repo_dir(repo_path: str) -> Path:
     raw = str(repo_path or "").strip()
     if not raw:
         raise ValueError("repo_path is required")
+    if "\x00" in raw or raw.startswith("-"):
+        raise ValueError("invalid repo_path")
     if ".." in Path(raw).parts:
         raise ValueError("repo_path must not contain '..'")
     code_root = _code_root().expanduser().resolve()
@@ -2467,6 +2637,272 @@ def _validate_code_repo_dir(repo_path: str) -> Path:
     if not target.is_dir():
         raise ValueError(f"repo_path is not an existing directory: {target}")
     return target
+
+
+def _validate_repopt_repo_dir(repo_path: str) -> Path:
+    target = _validate_code_repo_dir(repo_path)
+    if not (
+        (target / ".repopt" / "repo-loop.yaml").is_file()
+        or (target / ".hermes" / "repo-loop.yaml").is_file()
+    ):
+        raise ValueError(f"repository has no .repopt/repo-loop.yaml manifest: {target}")
+    return target
+
+
+def _merge_saturation_into_watch_status(hermes_home: Path, repos_map: dict[str, Any]) -> None:
+    """Best-effort atomic update of per-lane `saturation` in an existing `repopt-watch-main-status.json`."""
+    if not isinstance(repos_map, dict) or not repos_map:
+        return
+    status_path = Path(hermes_home).expanduser() / "state" / "repopt-watch-main-status.json"
+    try:
+        if not status_path.is_file():
+            return
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            return
+        container_key = "repos" if isinstance(existing.get("repos"), dict) else ("lanes" if isinstance(existing.get("lanes"), dict) else None)
+        if container_key is None:
+            return
+        container = dict(existing[container_key])
+        changed = False
+        for lname, rinfo in repos_map.items():
+            if not isinstance(rinfo, dict):
+                continue
+            prev_entry = container.get(lname)
+            if not isinstance(prev_entry, dict):
+                continue
+            next_entry = dict(prev_entry)
+            prev_sat = dict(next_entry["saturation"]) if isinstance(next_entry.get("saturation"), dict) else {}
+            for k in (
+                "min_active_runs",
+                "research_cap",
+                "starved",
+                "tier",
+                "burst_active",
+                "ideas_count",
+                "proposed_count",
+                "active_specs_count",
+            ):
+                if k in rinfo and rinfo[k] is not None:
+                    prev_sat[k] = rinfo[k]
+            next_entry["saturation"] = prev_sat
+            container[lname] = next_entry
+            changed = True
+        if not changed:
+            return
+        updated_payload = {**existing, container_key: container}
+        import tempfile
+
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(status_path.parent),
+                prefix=f".{status_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                tf.write(json.dumps(updated_payload, indent=2) + "\n")
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, status_path)
+        except Exception:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    except Exception:
+        log.debug("repopt_bridge: failed merging saturation into %s", status_path, exc_info=True)
+
+
+def run_loops_saturate(
+    hermes_home: Path,
+    payload: Optional[dict[str, Any]] = None,
+    *,
+    runner: Optional[Callable[[list[str], dict[str, str], float], Any]] = None,
+) -> dict[str, Any]:
+    """Run `repopt saturate <repo_paths...> --execute --json` for one lane or all watched repos."""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    raw_lane = payload.get("lane")
+    lane_filter: Optional[str] = None
+    if raw_lane is not None:
+        if isinstance(raw_lane, bool) or not isinstance(raw_lane, str):
+            raise ValueError("lane must be a string")
+        cleaned_lane = raw_lane.strip()
+        if cleaned_lane:
+            if not _LANE_NAME_RE.fullmatch(cleaned_lane):
+                raise ValueError(f"invalid lane '{cleaned_lane}'")
+            lane_filter = cleaned_lane
+
+    if "repo_path" in payload and payload["repo_path"] is not None:
+        if not isinstance(payload["repo_path"], str):
+            raise ValueError("repo_path must be a string")
+    if "repo_paths" in payload and payload["repo_paths"] is not None:
+        if not isinstance(payload["repo_paths"], list) or any(not isinstance(x, str) for x in payload["repo_paths"]):
+            raise ValueError("repo_paths must be a list of strings")
+
+    home = Path(hermes_home).expanduser()
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+
+    discovered = _discover_loops(home, repopt)
+    watched_by_lane: dict[str, Path] = {}
+    watched_lane_by_path: dict[Path, str] = {}
+    watched_ordered: list[tuple[str, Path]] = []
+    for lp in discovered:
+        if not isinstance(lp, dict):
+            continue
+        lname = str(lp.get("lane") or "").strip()
+        raw_rp = str(lp.get("repo_path") or "").strip()
+        if not lname or not raw_rp:
+            continue
+        try:
+            valid_dir = _validate_repopt_repo_dir(raw_rp)
+        except ValueError:
+            log.warning("repopt_bridge: skipping invalid discovered loop repo_path=%r for lane=%r", raw_rp, lname)
+            continue
+        if valid_dir not in watched_lane_by_path:
+            watched_by_lane[lname] = valid_dir
+            watched_lane_by_path[valid_dir] = lname
+            watched_ordered.append((lname, valid_dir))
+
+    repo_dirs: list[Path] = []
+    target_lanes: list[str] = []
+
+    raw_single_path = str(payload.get("repo_path") or "").strip() if isinstance(payload.get("repo_path"), str) else ""
+    raw_multi_paths = payload.get("repo_paths") if isinstance(payload.get("repo_paths"), list) else None
+
+    if raw_single_path or raw_multi_paths is not None:
+        explicit_inputs = ([raw_single_path] if raw_single_path else []) + [
+            str(x).strip() for x in (raw_multi_paths or []) if str(x).strip()
+        ]
+        if not explicit_inputs:
+            raise ValueError("repo_paths must not be empty")
+        for candidate in explicit_inputs:
+            validated = _validate_repopt_repo_dir(candidate)
+            matched_lname = watched_lane_by_path.get(validated)
+            if matched_lname is None:
+                raise ValueError(f"repository is not a registered watched loop: {validated}")
+            if lane_filter and matched_lname != lane_filter:
+                raise ValueError(f"repo_path {validated} belongs to lane '{matched_lname}', expected '{lane_filter}'")
+            if validated not in repo_dirs:
+                repo_dirs.append(validated)
+                target_lanes.append(matched_lname)
+    elif lane_filter is not None:
+        matched_dir = watched_by_lane.get(lane_filter)
+        if matched_dir is None:
+            raise KeyError(f"unknown lane: {lane_filter}")
+        repo_dirs.append(matched_dir)
+        target_lanes.append(lane_filter)
+    else:
+        for lname, vdir in watched_ordered:
+            repo_dirs.append(vdir)
+            target_lanes.append(lname)
+
+    if not repo_dirs:
+        raise ValueError("no configured repopt repositories found")
+
+    cmd: list[str] = [
+        _find_repopt_bin(),
+        "saturate",
+        *[str(p) for p in repo_dirs],
+        "--execute",
+        "--json",
+    ]
+
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(home)
+    cp_cfg = _cp_config(home)
+    if cp_cfg is not None:
+        cp_url, cp_token = cp_cfg
+        cp_mod = _aurora_cp()
+        if cp_url:
+            env[cp_mod.URL_KEYS[0]] = cp_url
+        if cp_token:
+            env[cp_mod.TOKEN_KEYS[0]] = cp_token
+
+    try:
+        if runner is not None:
+            proc = runner(cmd, env, _SATURATE_TIMEOUT_S)
+        else:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_SATURATE_TIMEOUT_S,
+                check=False,
+            )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"repopt saturate timed out after {int(_SATURATE_TIMEOUT_S)}s") from exc
+    except FileNotFoundError as exc:
+        raise RuntimeError("repopt CLI binary not found") from exc
+
+    rc = getattr(proc, "returncode", 0)
+    stdout_str = str(getattr(proc, "stdout", "") or "").strip()
+    stderr_str = str(getattr(proc, "stderr", "") or "").strip()
+
+    parsed: Optional[dict[str, Any]] = None
+    if stdout_str:
+        try:
+            loaded = json.loads(stdout_str)
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except ValueError:
+            parsed = None
+
+    if isinstance(rc, int) and rc != 0:
+        detail = (
+            str(parsed.get("error")).strip()
+            if isinstance(parsed, dict) and parsed.get("error")
+            else (stderr_str or stdout_str or f"exit {rc}")[:500]
+        )
+        raise RuntimeError(f"repopt saturate failed: {detail}")
+
+    if parsed is None:
+        raise RuntimeError("repopt saturate returned invalid JSON output")
+
+    if parsed.get("ok") is False:
+        detail = str(parsed.get("error") or "saturation evaluation failed").strip()
+        raise RuntimeError(f"repopt saturate failed: {detail}")
+
+    repos_map = parsed.get("repos") if isinstance(parsed.get("repos"), dict) else {}
+    _merge_saturation_into_watch_status(home, repos_map)
+    invalidate_cache()
+
+    actions: list[dict[str, Any]] = []
+    spawned_cards: list[dict[str, Any]] = []
+    for lname, rinfo in repos_map.items():
+        if not isinstance(rinfo, dict):
+            continue
+        for act in rinfo.get("actions") or ():
+            if not isinstance(act, dict):
+                continue
+            act_rec = {"lane": lname, **act}
+            actions.append(act_rec)
+            if act.get("kind") == "spawn_card":
+                spawned_cards.append(act_rec)
+
+    return {
+        "ok": True,
+        "lane": lane_filter,
+        "lanes": target_lanes,
+        "repo_paths": [str(p) for p in repo_dirs],
+        "spawned_cards": spawned_cards,
+        "spawned_count": len(spawned_cards),
+        "actions": actions,
+        "fleet": parsed.get("fleet"),
+        "repos": repos_map,
+        "plan": parsed,
+    }
 
 
 def _resolve_repo_dir(hermes_home: Path, payload: dict[str, Any]) -> tuple[Path, Optional[str]]:

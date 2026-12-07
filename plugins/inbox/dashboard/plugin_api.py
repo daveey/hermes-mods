@@ -1274,3 +1274,16 @@ async def loop_spec_decision(
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
     return await asyncio.to_thread(_run_loop_op, lambda: _repopt().decide_proposed_spec(inbox.home, payload))
+
+
+@router.post("/loops/saturate")
+async def loop_saturate(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().run_loops_saturate(inbox.home, payload))

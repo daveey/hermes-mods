@@ -1,15 +1,20 @@
 """Unit tests for `plugins/inbox/repopt_bridge.py` and `/loops*` FastAPI routes."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -1722,6 +1727,15 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     create_repo_idea=lambda h, payload: {"ok": True, "slug": "my-idea", "path": "docs/ideas/my-idea.md"},
                     run_repo_doctor=lambda h, payload: {"ok": True, "lane": payload.get("lane")},
                     decide_proposed_spec=lambda h, payload: {"ok": True, "decision": payload.get("decision")},
+                    run_loops_saturate=lambda h, payload: (
+                        (_ for _ in ()).throw(KeyError("unknown lane: missing"))
+                        if payload.get("lane") == "missing"
+                        else (_ for _ in ()).throw(ValueError("invalid lane"))
+                        if payload.get("lane") == "../bad"
+                        else (_ for _ in ()).throw(RuntimeError("repopt saturate timed out after 45s"))
+                        if payload.get("lane") == "timeout"
+                        else {"ok": True, "lane": payload.get("lane"), "spawned_count": 1, "spawned_cards": [{"lane": payload.get("lane") or "alpha", "tier": "promote"}]}
+                    ),
                     mirror_discuss_comment=_fake_mirror,
                 )
 
@@ -1805,6 +1819,19 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                         200,
                     )
 
+                    r_sat_all = client.post("/loops/saturate")
+                    self.assertEqual(r_sat_all.status_code, 200)
+                    self.assertIsNone(r_sat_all.json()["lane"])
+                    self.assertEqual(r_sat_all.json()["spawned_count"], 1)
+
+                    r_sat_one = client.post("/loops/saturate", json={"lane": "alpha"})
+                    self.assertEqual(r_sat_one.status_code, 200)
+                    self.assertEqual(r_sat_one.json()["lane"], "alpha")
+
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "../bad"}).status_code, 400)
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "missing"}).status_code, 404)
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "timeout"}).status_code, 503)
+
                     r = client.post(
                         "/discuss",
                         json={
@@ -1855,6 +1882,35 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     self.assertEqual(r_dec.status_code, 200)
                     self.assertEqual(len(decompose_calls), 1)
                     self.assertEqual(decompose_calls[0]["choice_id"], "approve_build")
+
+                    # POST /loops/saturate covers 200 (empty body + lane), 400 invalid payload/lane, 404 unknown lane, and 503 timeout
+                    saturate_calls: list[dict] = []
+
+                    def _fake_saturate(home_arg, payload_arg):
+                        saturate_calls.append(dict(payload_arg))
+                        lane_val = payload_arg.get("lane")
+                        if lane_val == "bad/lane":
+                            raise ValueError("invalid lane name")
+                        if lane_val == "missing":
+                            raise KeyError("unknown lane: missing")
+                        if lane_val == "timeout":
+                            raise RuntimeError("repopt saturate timed out after 45s")
+                        return {"ok": True, "lane": lane_val, "spawned_count": 1, "spawned_cards": [{"lane": lane_val or "alpha"}]}
+
+                    fake_repopt.run_loops_saturate = _fake_saturate
+                    r_sat_all = client.post("/loops/saturate")
+                    self.assertEqual(r_sat_all.status_code, 200)
+                    self.assertEqual(r_sat_all.json()["spawned_count"], 1)
+                    self.assertEqual(saturate_calls[-1], {})
+
+                    r_sat_lane = client.post("/loops/saturate", json={"lane": "alpha"})
+                    self.assertEqual(r_sat_lane.status_code, 200)
+                    self.assertEqual(r_sat_lane.json()["lane"], "alpha")
+
+                    self.assertEqual(client.post("/loops/saturate", json=["not-a-dict"]).status_code, 422)
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "bad/lane"}).status_code, 400)
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "missing"}).status_code, 404)
+                    self.assertEqual(client.post("/loops/saturate", json={"lane": "timeout"}).status_code, 503)
         finally:
             sys.modules.pop("_test_inbox_plugin_api_loops", None)
 
@@ -2575,6 +2631,336 @@ class LoopHeartbeatsTests(unittest.TestCase):
         unlinked_aurora = {ln["lane"]: ln for ln in results[0]["lanes_without_loop"]}
         self.assertIn("health", unlinked_aurora["default"], "lanes_without_loop carries health from aurora_lanes")
         self.assertIn("saturation", unlinked_aurora["default"], "lanes_without_loop carries saturation from aurora_lanes")
+
+    def test_rich_saturation_telemetry_backlog_restore_cap_and_aurora_only_parity(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        code_root.mkdir(parents=True, exist_ok=True)
+
+        # alpha: red main with backlog in watch-main status + red_main_research_active
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+
+        # beta: elastic burst with [restore_cap=4] + local docs/ backlog fallback
+        beta = code_root / "beta-repo"
+        _make_git_dir(beta)
+        _write_minimal_repopt(beta, lane="beta", slug="softmax-universe/beta-repo")
+        (beta / "docs" / "ideas").mkdir(parents=True, exist_ok=True)
+        (beta / "docs" / "ideas" / "README.md").write_text("# Ideas\n", encoding="utf-8")
+        (beta / "docs" / "ideas" / "idea-1.md").write_text("# Idea 1\n", encoding="utf-8")
+        (beta / "docs" / "ideas" / "idea-2.md").write_text("# Idea 2\n", encoding="utf-8")
+        (beta / "docs" / "specs" / "proposed").mkdir(parents=True, exist_ok=True)
+        (beta / "docs" / "specs" / "proposed" / "prop-1.md").write_text("# Prop 1\n", encoding="utf-8")
+        (beta / "docs" / "specs" / "active").mkdir(parents=True, exist_ok=True)
+        (beta / "docs" / "specs" / "active" / "act-1.md").write_text("# Act 1\n", encoding="utf-8")
+        (beta / "docs" / "specs" / "active" / "act-2.md").write_text("# Act 2\n", encoding="utf-8")
+        (beta / "docs" / "specs" / "active" / "act-3.md").write_text("# Act 3\n", encoding="utf-8")
+
+        (self.home / "state").mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "state" / "repopt-watch-main-status.json").write_text(
+            json.dumps({
+                "updated_at": now_iso,
+                "repos": {
+                    "alpha": {
+                        "ok": True,
+                        "main_state": "red",
+                        "action": "throttled",
+                        "last_run_at": now_iso,
+                        "saturation": {
+                            "min_active_runs": 2,
+                            "research_cap": 2,
+                            "starved": True,
+                            "tier": "fix_main",
+                            "burst_active": False,
+                            "ideas_count": 12,
+                            "proposed_count": 3,
+                            "active_specs_count": 4,
+                        },
+                    },
+                    "beta": {
+                        "ok": True,
+                        "main_state": "green",
+                        "action": "noop_green",
+                        "last_run_at": now_iso,
+                        "saturation": {
+                            "min_active_runs": 2,
+                            "research_cap": 3,
+                            "starved": False,
+                            "tier": "burst_build",
+                            "burst_active": True,
+                        },
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        lanes_payload = [
+            {
+                "name": "alpha",
+                "title": "Alpha",
+                "paused": False,
+                "running": 1,
+                "ready": 0,
+                "max_concurrent_runs": 1,
+                "max_concurrent_runs_set_by": "repopt:watch-main",
+                "max_concurrent_runs_reason": "red_main_cap=1 [restore_cap=6]",
+                "total": 10,
+            },
+            {
+                "name": "beta",
+                "title": "Beta",
+                "paused": False,
+                "running": 6,
+                "ready": 3,
+                "max_concurrent_runs": 8,
+                "max_concurrent_runs_set_by": "repopt:saturate",
+                "max_concurrent_runs_reason": "saturation_burst: util=0.35 ready=5 [restore_cap=4]",
+                "total": 20,
+            },
+            {
+                "name": "ops-aurora",
+                "title": "Ops Aurora",
+                "paused": False,
+                "running": 3,
+                "ready": 2,
+                "max_concurrent_runs": 6,
+                "max_concurrent_runs_set_by": "repopt:saturate",
+                "max_concurrent_runs_reason": "saturation_burst: util=0.40 ready=4 [restore_cap=2]",
+                "total": 15,
+            },
+        ]
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {"lanes": lanes_payload}
+            return {
+                "window_days": 7,
+                "by_role": [
+                    {
+                        "role": "builder",
+                        "runs": 4,
+                        "completed_runs": 4,
+                        "active_work_seconds": 600.0,
+                        "input_tokens": 1000,
+                        "output_tokens": 500,
+                        "cost_usd": 0.5,
+                    }
+                ],
+                "role_series": {},
+            }
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_fake_get)
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            res = self.bridge.list_loops_and_repos(self.home)
+            self.bridge.invalidate_cache()
+            beta_view = self.bridge.get_loop_view(self.home, "beta")
+
+        loops_by = {lp["lane"]: lp for lp in res["loops"]}
+        a_sat = loops_by["alpha"]["saturation"]
+        self.assertEqual(a_sat["tier"], "fix_main")
+        self.assertEqual(a_sat["main_state"], "red")
+        self.assertTrue(a_sat["red_main_research_active"])
+        self.assertEqual(a_sat["restore_cap"], 6)
+        self.assertEqual(a_sat["ideas_count"], 12)
+        self.assertEqual(a_sat["proposed_count"], 3)
+        self.assertEqual(a_sat["active_specs_count"], 4)
+        self.assertEqual(a_sat["utilization_pct"], 100.0)
+        self.assertFalse(a_sat["floor_met"])
+
+        b_sat = loops_by["beta"]["saturation"]
+        self.assertEqual(b_sat["tier"], "burst_build")
+        self.assertTrue(b_sat["burst_active"])
+        self.assertEqual(b_sat["restore_cap"], 4)
+        self.assertEqual(b_sat["utilization_pct"], 75.0)
+        self.assertTrue(b_sat["floor_met"])
+        # Local docs/ fallback when watch-main status omitted backlog counts
+        self.assertEqual(b_sat["ideas_count"], 2)
+        self.assertEqual(b_sat["proposed_count"], 1)
+        self.assertEqual(b_sat["active_specs_count"], 3)
+
+        # Aurora-only lane parity across lanes_without_loop, aurora_lanes, and project_role_mixes
+        lwl_by = {ln["lane"]: ln for ln in res["lanes_without_loop"]}
+        pms_by = {pm["lane"]: pm for pm in res["project_role_mixes"]}
+        for holder in (lwl_by["ops-aurora"], res["aurora_lanes"]["ops-aurora"], pms_by["ops-aurora"]):
+            self.assertEqual(holder["running"], 3)
+            self.assertEqual(holder["ready"], 2)
+            self.assertIn("health", holder)
+            o_sat = holder["saturation"]
+            self.assertEqual(o_sat["running"], 3)
+            self.assertEqual(o_sat["ready"], 2)
+            self.assertEqual(o_sat["cap"], 6)
+            self.assertEqual(o_sat["utilization_pct"], 50.0)
+            self.assertEqual(o_sat["min_active_runs"], 2)
+            self.assertTrue(o_sat["floor_met"])
+            self.assertTrue(o_sat["burst_active"])
+            self.assertEqual(o_sat["restore_cap"], 2)
+            self.assertIsNone(o_sat["ideas_count"])
+
+        # get_loop_view enriches view.saturation and view.header.concurrency attribution
+        self.assertEqual(beta_view["saturation"]["tier"], "burst_build")
+        self.assertEqual(beta_view["saturation"]["restore_cap"], 4)
+        self.assertTrue(beta_view["saturation"]["burst_active"])
+        self.assertEqual(beta_view["header"]["concurrency"]["restore_cap"], 4)
+        self.assertTrue(beta_view["header"]["concurrency"]["burst_active"])
+        self.assertIn("[restore_cap=4]", beta_view["header"]["concurrency"]["reason"])
+
+    def test_run_loops_saturate_executes_validates_paths_and_invalidates_cache(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        code_root.mkdir(parents=True, exist_ok=True)
+
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+
+        beta = code_root / "beta-repo"
+        _make_git_dir(beta)
+        _write_minimal_repopt(beta, lane="beta", slug="softmax-universe/beta-repo")
+
+        unconfigured = code_root / "plain-repo"
+        _make_git_dir(unconfigured)
+
+        outside = Path(self.tmp.name) / "outside-repo"
+        _make_git_dir(outside)
+        _write_minimal_repopt(outside, lane="outside", slug="softmax-universe/outside")
+
+        (self.home / "state").mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status_file = self.home / "state" / "repopt-watch-main-status.json"
+        status_file.write_text(
+            json.dumps({
+                "updated_at": now_iso,
+                "repos": {
+                    "alpha": {
+                        "ok": True,
+                        "main_state": "green",
+                        "last_run_at": now_iso,
+                        "saturation": {"starved": True, "tier": "idle", "ideas_count": 1, "proposed_count": 0, "active_specs_count": 0},
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:8780", "secret-cp-token"),
+            URL_KEYS=("HERMES_AURORA_CP_URL",),
+            TOKEN_KEYS=("HERMES_AURORA_CP_TOKEN",),
+        )
+        fake_repopt = _build_fake_repoptimizer()
+
+        recorded_calls: list[tuple[list[str], dict[str, str], float]] = []
+
+        def _fake_runner(cmd: list[str], env: dict[str, str], timeout_s: float):
+            recorded_calls.append((list(cmd), dict(env), timeout_s))
+            out_json = {
+                "ok": True,
+                "execute": True,
+                "fleet": {"running": 3, "ready": 4, "total_cap": 12, "utilization": 0.25, "starved_lanes": []},
+                "repos": {
+                    "alpha": {
+                        "lane": "alpha",
+                        "tier": "ideate_research",
+                        "starved": False,
+                        "burst_active": False,
+                        "min_active_runs": 2,
+                        "research_cap": 2,
+                        "ideas_count": 2,
+                        "proposed_count": 0,
+                        "active_specs_count": 1,
+                        "actions": [
+                            {
+                                "kind": "spawn_card",
+                                "tier": "ideate_research",
+                                "lane": "alpha",
+                                "title": "scout: performance research & ideation on alpha [repopt:saturate:ideate_research]",
+                                "executed": True,
+                            }
+                        ],
+                    }
+                },
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(out_json), stderr="")
+
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+            mock.patch.object(self.bridge, "_find_repopt_bin", return_value="/usr/local/bin/repopt"),
+        ):
+            # Seed caches to verify invalidation
+            with self.bridge._CACHE_LOCK:
+                self.bridge._LIST_CACHE["seed"] = (time.monotonic(), {"seeded": True})
+                self.bridge._VIEW_CACHE[(str(self.home), "alpha", None)] = (time.monotonic(), {"seeded": True})
+
+            # 1. All watched repos
+            res_all = self.bridge.run_loops_saturate(self.home, {}, runner=_fake_runner)
+            self.assertTrue(res_all["ok"])
+            self.assertIsNone(res_all["lane"])
+            self.assertEqual(res_all["lanes"], ["alpha", "beta"])
+            self.assertEqual(res_all["repo_paths"], [str(alpha.resolve()), str(beta.resolve())])
+            self.assertEqual(res_all["spawned_count"], 1)
+            self.assertEqual(res_all["spawned_cards"][0]["tier"], "ideate_research")
+
+            cmd0, env0, timeout0 = recorded_calls[0]
+            self.assertEqual(
+                cmd0,
+                ["/usr/local/bin/repopt", "saturate", str(alpha.resolve()), str(beta.resolve()), "--execute", "--json"],
+            )
+            self.assertEqual(env0["HERMES_AURORA_CP_URL"], "http://127.0.0.1:8780")
+            self.assertEqual(env0["HERMES_AURORA_CP_TOKEN"], "secret-cp-token")
+            self.assertEqual(timeout0, 45.0)
+
+            with self.bridge._CACHE_LOCK:
+                self.assertEqual(len(self.bridge._LIST_CACHE), 0)
+                self.assertEqual(len(self.bridge._VIEW_CACHE), 0)
+
+            # Watch-main status file merged fresh saturation snapshot
+            merged_status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(merged_status["repos"]["alpha"]["saturation"]["tier"], "ideate_research")
+            self.assertEqual(merged_status["repos"]["alpha"]["saturation"]["ideas_count"], 2)
+            self.assertFalse(merged_status["repos"]["alpha"]["saturation"]["starved"])
+
+            # 2. Single lane refill
+            res_alpha = self.bridge.run_loops_saturate(self.home, {"lane": "alpha"}, runner=_fake_runner)
+            self.assertEqual(res_alpha["lane"], "alpha")
+            self.assertEqual(res_alpha["lanes"], ["alpha"])
+            self.assertEqual(
+                recorded_calls[1][0],
+                ["/usr/local/bin/repopt", "saturate", str(alpha.resolve()), "--execute", "--json"],
+            )
+
+            # 3. Strict validation rejections
+            with self.assertRaises(KeyError):
+                self.bridge.run_loops_saturate(self.home, {"lane": "nonexistent-lane"}, runner=_fake_runner)
+            for bad_payload in (
+                "not-a-dict",
+                {"lane": "../etc/passwd"},
+                {"lane": "--execute"},
+                {"lane": True},
+                {"repo_path": "../outside-repo"},
+                {"repo_path": str(outside)},
+                {"repo_path": "--flag-injection"},
+                {"repo_path": str(unconfigured)},
+                {"repo_paths": []},
+            ):
+                with self.assertRaises(ValueError):
+                    self.bridge.run_loops_saturate(self.home, bad_payload, runner=_fake_runner)  # type: ignore[arg-type]
+
+            # 4. Bounded timeout surfaces clean RuntimeError (503 in plugin_api)
+            def _timeout_runner(cmd, env, timeout_s):
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
+
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.bridge.run_loops_saturate(self.home, {"lane": "alpha"}, runner=_timeout_runner)
 
 
 if __name__ == "__main__":
