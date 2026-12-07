@@ -628,12 +628,37 @@ class Feed:
         cards: dict[str, dict] = {}
         queue = [(str(t.get('id')), str(t.get('board') or 'default'), t, 0) for t in tasks if t.get('id')]
         seen: set[str] = set()
+        qualified = getattr(r, 'card_ref', None)
+        batch_fn = None if callable(qualified) else getattr(r, 'cards_batch', None)
         while queue and len(cards) < CHAIN_CARDS:
+            if callable(batch_fn) and len(queue) > 1:
+                budget = CHAIN_CARDS - len(cards)
+                wave = []
+                while queue and len(wave) < budget:
+                    item = queue.pop(0)
+                    cid = item[0]
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    wave.append(item)
+                if not wave:
+                    continue
+                fetched = timed('cards_s', batch_fn, [(cid, board) for cid, board, _, _ in wave])
+                for (cid, board, row, depth), rec in zip(wave, fetched):
+                    if rec is None:
+                        continue
+                    cards[cid] = rec
+                    status = ((rec.get('detail') or {}).get('task') or {}).get('status')
+                    if depth >= CHAIN_DEPTH or status in TERMINAL or status == 'running':
+                        continue
+                    for ref in chain_refs(row, rec.get('detail')):
+                        if ref not in seen:
+                            queue.append((ref, rec.get('board') or board, None, depth + 1))
+                continue
             cid, board, row, depth = queue.pop(0)
             if cid in seen:
                 continue
             seen.add(cid)
-            qualified = getattr(r, 'card_ref', None)
             rec = timed('cards_s', qualified, cid, board, row) if callable(qualified) else timed('cards_s', r.card, cid, board)
             if rec is None:
                 continue

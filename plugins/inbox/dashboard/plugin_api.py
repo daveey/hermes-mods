@@ -36,6 +36,7 @@ another door (core's sidebar) touches state.db only: the Desktop's 5-minute safe
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import importlib.util
 import logging
@@ -201,13 +202,29 @@ def _aurora_allowed_in_items() -> bool:
 def _all_items() -> list:
     st = _store()
     own = _profile()
-    out = [dict(_public(r), profile=own) for r in st.Inbox().list()]
+    out = []
+    try:
+        out = [dict(_public(r), profile=own) for r in st.Inbox().list()]
+    except Exception:
+        log.warning("inbox: default profile items list failed", exc_info=True)
     if own == "default":  # the root dashboard also lists what its named profiles posted
-        for name, home in st.profile_homes(st._home())[1:]:
-            try:
-                out += [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
-            except Exception:
-                continue
+        profiles = list(st.profile_homes(st._home())[1:])
+        if len(profiles) <= 1:
+            for name, home in profiles:
+                try:
+                    out += [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
+                except Exception:
+                    continue
+        else:
+            def _load_profile(name_home):
+                name, home = name_home
+                try:
+                    return [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
+                except Exception:
+                    return []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
+                for chunk in pool.map(_load_profile, profiles):
+                    out += chunk
     return out
 
 
@@ -240,11 +257,23 @@ def _all_social_sessions(prof: str) -> list:
     except Exception:
         log.debug("inbox: social_sessions failed", exc_info=True)
     if prof == "default":
-        for name, home in st.profile_homes(st._home())[1:]:
-            try:
-                out += [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
-            except Exception:
-                continue
+        profiles = list(st.profile_homes(st._home())[1:])
+        if len(profiles) <= 1:
+            for name, home in profiles:
+                try:
+                    out += [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
+                except Exception:
+                    continue
+        else:
+            def _load_social(name_home):
+                name, home = name_home
+                try:
+                    return [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
+                except Exception:
+                    return []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
+                for chunk in pool.map(_load_social, profiles):
+                    out += chunk
     return out
 
 
@@ -252,11 +281,23 @@ def _all_discussions(prof: str) -> dict[str, str]:
     st = _store()
     out: dict[str, str] = {}
     if prof == "default":
-        for _, home in st.profile_homes(st._home())[1:]:
-            try:
-                out.update(st.Inbox.for_home(home).list_discussions())
-            except Exception:
-                continue
+        profiles = list(st.profile_homes(st._home())[1:])
+        if len(profiles) <= 1:
+            for _, home in profiles:
+                try:
+                    out.update(st.Inbox.for_home(home).list_discussions())
+                except Exception:
+                    continue
+        else:
+            def _load_disc(name_home):
+                _, home = name_home
+                try:
+                    return st.Inbox.for_home(home).list_discussions()
+                except Exception:
+                    return {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
+                for chunk in pool.map(_load_disc, profiles):
+                    out.update(chunk)
     try:
         out.update(st.Inbox().list_discussions())
     except Exception:
@@ -424,10 +465,15 @@ async def ping() -> Dict[str, Any]:
 async def items() -> Dict[str, Any]:
     def _gather():
         prof = _profile()
-        rows = _all_items()
-        asks_rows, asks_ok = _all_asks(prof)
-        social_rows = _all_social_sessions(prof)
-        discussions = _all_discussions(prof)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_items = pool.submit(contextvars.copy_context().run, _all_items)
+            f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof)
+            f_social = pool.submit(contextvars.copy_context().run, _all_social_sessions, prof)
+            f_disc = pool.submit(contextvars.copy_context().run, _all_discussions, prof)
+            rows = f_items.result()
+            asks_rows, asks_ok = f_asks.result()
+            social_rows = f_social.result()
+            discussions = f_disc.result()
         return rows, asks_rows, asks_ok, social_rows, discussions, prof
 
     rows, asks_rows, asks_ok, social_rows, discussions, prof = await asyncio.to_thread(_gather)
