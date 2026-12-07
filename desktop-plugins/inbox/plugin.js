@@ -21,7 +21,6 @@ import {
   atom,
   host,
   SIDEBAR_SECTIONS_AREA,
-  SidebarSectionRow,
   TRANSCRIPT_DIRECTIVE_AREA,
   useValue
 } from '@hermes/plugin-sdk'
@@ -39,7 +38,6 @@ export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
 export const TITLEBAR_CENTER_AREA = sdk.TITLEBAR_AREAS?.center || 'titleBar.center'
 export const SIDEBAR_SECTIONS = SIDEBAR_SECTIONS_AREA || sdk.SIDEBAR_SECTIONS_AREA || 'sidebar.sections'
 export const PANES_AREA = sdk.PANES_AREA || 'panes'
-export const SESSION_ROW_TRAILING_AREA = sdk.SESSION_ROW_AREAS?.trailing || 'sessionRow.trailing'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
 export const ATTENTION_PATH = '/attention'
@@ -119,15 +117,16 @@ export const INBOX_SELECTION_CSS = [
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
   '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *{-webkit-user-select:text;user-select:text}',
   '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *{-webkit-user-select:none;user-select:none}',
-  '[data-session-row]:has([data-project-inbox-row]), li:has([data-project-inbox-row]), div:has(> [data-slot="session-status-stripe"]):has([data-project-inbox-row]) { display: none !important; }',
+  '[data-sidebar-session-id="needs_you_inbox"],[data-sidebar-session-id$=":needs_you_inbox"],[data-sidebar-session-id^="project_inbox_"],[data-sidebar-session-id*=":project_inbox_"]{display:none!important}',
+  '[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]:not([data-sidebar-session-id="needs_you_inbox"]):not([data-sidebar-session-id$=":needs_you_inbox"]):not([data-sidebar-session-id^="project_inbox_"]):not([data-sidebar-session-id*=":project_inbox_"]))){display:none!important}',
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
-  '[data-slot="needs-you-toggle-pill"],[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
-  '[data-slot="needs-you-toggle-pill"]:hover,[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
-  '[data-slot="needs-you-toggle-pill"][aria-pressed="true"]:hover,[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
+  '[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
+  '[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
   '[data-slot="horizontal-mail-row"]{transition:background-color 100ms ease,border-color 100ms ease}',
   '[data-slot="horizontal-mail-row"]:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)!important}',
   '[data-slot="horizontal-mail-row"][aria-selected="true"]{background:color-mix(in srgb,var(--accent) 11%,transparent)!important}',
@@ -1264,9 +1263,7 @@ export function createStore(ctx) {
 
   // Horizontal Mail Top-Drawer state (starts collapsed on boot; auto-expands when items arrive)
   const $drawerCollapsed = atom(true)
-  const $drawerPinnedEmpty = atom(false)
   let userCollapsedDrawer = false
-  let userPinnedOpenWhenEmpty = false
 
   // Sidebar Lanes section state (persisted open/collapsed)
   const $lanesOpen = atom(ctx.storage?.get?.('lanesOpen', true) ?? true)
@@ -1375,11 +1372,9 @@ export function createStore(ctx) {
     const prevCount = ($attention.get() || []).length
     prevAttentionByUid = new Map(liveAll.map(e => [e.uid, e]))
     if (prevCount === 0 && all.length > 0 && !userCollapsedDrawer) {
-      userPinnedOpenWhenEmpty = false
-      $drawerPinnedEmpty.set(false)
       $drawerCollapsed.set(false)
       $attention.set(all)
-    } else if (all.length === 0 && !userPinnedOpenWhenEmpty && !$drawerCollapsed.get()) {
+    } else if (all.length === 0 && !$drawerCollapsed.get()) {
       $attention.set(all)
       $drawerCollapsed.set(true)
     } else {
@@ -1654,8 +1649,6 @@ export function createStore(ctx) {
     void patchSessionFenced(api, item, via, { unread: false }).catch(e => log('mark read failed', item.session_id, str(e && e.message ? e.message : e)))
   }
 
-  const paneVis = paneId => (typeof host.paneVisibility === 'function' ? host.paneVisibility(paneId) : null)
-
   const recordNonAttentionRoute = path => {
     if (!path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) return
     $lastSessionRoute.set(path)
@@ -1691,29 +1684,13 @@ export function createStore(ctx) {
     const next = Boolean(val)
     if (next) {
       userCollapsedDrawer = true
-      userPinnedOpenWhenEmpty = false
-      $drawerPinnedEmpty.set(false)
       $drawerCollapsed.set(true)
       return
     }
     userCollapsedDrawer = false
-    userPinnedOpenWhenEmpty = ($attention.get() || []).length === 0
-    $drawerPinnedEmpty.set(userPinnedOpenWhenEmpty)
     $drawerCollapsed.set(false)
     host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-  }
-
-  const toggleNeedsYouDrawer = () => {
-    const visAtom = paneVis(NEEDS_YOU_DRAWER_PANE_ID)
-    const paneVisible = visAtom ? Boolean(visAtom.get?.()) : true
-    const collapsed = Boolean($drawerCollapsed.get())
-    if (paneVisible && !collapsed) {
-      setDrawerCollapsed(true)
-      return false
-    }
-    setDrawerCollapsed(false)
-    return true
   }
 
   const selectFromDrawer = uid => {
@@ -1831,81 +1808,103 @@ export function createStore(ctx) {
   }
 
   let loopsFetchSeq = 0
+  let loopsInflight = null
+  let loopsInflightWin = ''
+  let loopsInflightLoud = false
   const fetchLoops = async ({ silent = false, window = null, force = false } = {}) => {
-    const seq = ++loopsFetchSeq
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
+    if (!force && loopsInflight && loopsInflightWin === win) {
+      if (!silent && !loopsInflightLoud) {
+        loopsInflightLoud = true
+        $loopsLoading.set(true)
+      }
+      return loopsInflight
+    }
+    const seq = ++loopsFetchSeq
+    loopsInflightWin = win
+    loopsInflightLoud = !silent || Boolean($loopsLoading.get())
     if (!silent) $loopsLoading.set(true)
     $loopsError.set('')
-    const routed = routedGateway()
-    const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
-    const qs = []
-    if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
-    if (force) qs.push('refresh=1')
-    const loopsPath = qs.length > 0 ? `/loops?${qs.join('&')}` : '/loops'
-    let chosen = null
-    let chosenGw = routed
-    let primaryErr = null
-    let lastErr = null
-    for (const gw of gws) {
-      try {
-        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
-        const res = await ctx.rest(loopsPath, opts)
-        if (seq !== loopsFetchSeq) return $loopsData.get()
-        if (res && typeof res === 'object') {
-          const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
-          const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
-          const chosenHasProjMix = Array.isArray(chosen?.project_role_mixes) && chosen.project_role_mixes.length > 0
-          if (!chosen || (!chosen.available && !chosenHasProjMix && hasProjMix)) {
-            chosen = res
-            chosenGw = gw
+    const run = (async () => {
+      const routed = routedGateway()
+      const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
+      const qs = []
+      if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
+      if (force) qs.push('refresh=1')
+      const loopsPath = qs.length > 0 ? `/loops?${qs.join('&')}` : '/loops'
+      let chosen = null
+      let chosenGw = routed
+      let primaryErr = null
+      let lastErr = null
+      for (const gw of gws) {
+        try {
+          const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
+          const res = await ctx.rest(loopsPath, opts)
+          if (seq !== loopsFetchSeq) return $loopsData.get()
+          if (res && typeof res === 'object') {
+            const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
+            const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
+            const chosenHasProjMix = Array.isArray(chosen?.project_role_mixes) && chosen.project_role_mixes.length > 0
+            if (!chosen || (!chosen.available && !chosenHasProjMix && hasProjMix)) {
+              chosen = res
+              chosenGw = gw
+            }
+            if (res.available || hasLoops) {
+              chosen = res
+              chosenGw = gw
+              break
+            }
           }
-          if (res.available || hasLoops) {
-            chosen = res
-            chosenGw = gw
-            break
-          }
+        } catch (e) {
+          if (gw === routed && !primaryErr) primaryErr = e
+          lastErr = e
         }
-      } catch (e) {
-        if (gw === routed && !primaryErr) primaryErr = e
-        lastErr = e
       }
-    }
-    if (seq !== loopsFetchSeq) return $loopsData.get()
-    if (chosen) {
-      const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
-        ? chosen.role_policy_presets
-        : null
-      $loopsGateway.set(chosenGw)
-      $loopsData.set({
-        available: Boolean(chosen.available),
-        cp_available: Boolean(chosen.cp_available),
-        window: str(chosen.window || win),
-        loops: Array.isArray(chosen.loops) ? chosen.loops : [],
-        workers: Array.isArray(chosen.workers) ? chosen.workers : [],
-        role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
-        factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
-        project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
-        role_policy_presets: rawPresets,
-        rolePolicyPresets: rawPresets,
-        lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
-        aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
-        unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
-        system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
-        fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
-      })
-    } else if (primaryErr || lastErr) {
-      const prev = $loopsData.get()
-      const hasPrev = (Array.isArray(prev?.loops) && prev.loops.length > 0) || (Array.isArray(prev?.project_role_mixes) && prev.project_role_mixes.length > 0)
-      if (!hasPrev) {
-        const errToShow = (primaryErr && !/^\s*404\b/.test(str(primaryErr?.message || primaryErr)))
-          ? primaryErr
-          : (lastErr || primaryErr)
-        $loopsError.set(str(errToShow?.message || errToShow))
+      if (seq !== loopsFetchSeq) return $loopsData.get()
+      if (chosen) {
+        const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
+          ? chosen.role_policy_presets
+          : null
+        $loopsGateway.set(chosenGw)
+        $loopsData.set({
+          available: Boolean(chosen.available),
+          cp_available: Boolean(chosen.cp_available),
+          window: str(chosen.window || win),
+          loops: Array.isArray(chosen.loops) ? chosen.loops : [],
+          workers: Array.isArray(chosen.workers) ? chosen.workers : [],
+          role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
+          factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
+          project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
+          role_policy_presets: rawPresets,
+          rolePolicyPresets: rawPresets,
+          lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
+          aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
+          unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
+          system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
+          fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
+        })
+      } else if (primaryErr || lastErr) {
+        const prev = $loopsData.get()
+        const hasPrev = (Array.isArray(prev?.loops) && prev.loops.length > 0) || (Array.isArray(prev?.project_role_mixes) && prev.project_role_mixes.length > 0)
+        if (!hasPrev) {
+          const errToShow = (primaryErr && !/^\s*404\b/.test(str(primaryErr?.message || primaryErr)))
+            ? primaryErr
+            : (lastErr || primaryErr)
+          $loopsError.set(str(errToShow?.message || errToShow))
+        }
       }
-    }
-    if (!silent) $loopsLoading.set(false)
-    return $loopsData.get()
+      return $loopsData.get()
+    })().finally(() => {
+      if (seq === loopsFetchSeq) {
+        if (loopsInflightLoud) $loopsLoading.set(false)
+        loopsInflight = null
+        loopsInflightWin = ''
+        loopsInflightLoud = false
+      }
+    })
+    loopsInflight = run
+    return run
   }
 
   const setLoopsWindow = win => {
@@ -3529,7 +3528,6 @@ export function createStore(ctx) {
     $currentRoutePath,
     $lastSessionRoute,
     $drawerCollapsed,
-    $drawerPinnedEmpty,
     $lanesOpen,
     $loopsData,
     $loopsWindow,
@@ -3565,7 +3563,6 @@ export function createStore(ctx) {
     openInAttention,
     openInboxTab,
     setDrawerCollapsed,
-    toggleNeedsYouDrawer,
     selectFromDrawer,
     setOnLoopsRoute,
     fetchLoops,
@@ -6513,15 +6510,9 @@ export function AttentionLoopProvenance({ store, entry }) {
   })
 }
 
-// ── Synthetic project_inbox_<lane> / needs_you_inbox Row Marker ─────────────
-
-export function ProjectInboxRowMarker(props) {
-  const sid = str(props?.sessionId || props?.session?.id || props?.session?.session_id || props?.id || '').trim()
-  if (!/(^|:)(?:project_inbox_|needs_you_inbox$)/.test(sid)) return null
-  return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
-}
-
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
+
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 26px 26px 28px 38px'
 
 export function fmtLaneTokensPerSec(v) {
   const n = Number(v)
@@ -6530,6 +6521,17 @@ export function fmtLaneTokensPerSec(v) {
   if (n >= 10) return `${Math.round(n)} tok/s`
   if (n >= 1) return `${n.toFixed(1).replace(/\.0$/, '')} tok/s`
   return '<1 tok/s'
+}
+
+/** Compact unitless tok/m cell value (column header carries the `tok/m` unit). */
+export function fmtLaneTokensPerMin(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  if (n >= 999_500) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 100_000) return `${Math.round(n / 1000)}k`
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  if (n >= 1) return String(Math.round(n))
+  return '<1'
 }
 
 export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
@@ -6587,9 +6589,29 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const al = extraByLane.get(lane) || null
     const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null) || (al?.role_mix && typeof al.role_mix === 'object' ? al.role_mix : null)
     const totals = rm?.totals || {}
-    const title = str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane)
-    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? 0) || 0
+    const rawTitle = str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane).trim() || lane
+    const title = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawTitle) ? rawTitle.split('/')[1] : rawTitle
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? 0) || 0
+    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? 0) || 0
+    const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
+    const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
+    const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs)
+    const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
     const isPaused = Boolean(lp?.paused ?? al?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
+    const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
+      || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
+      || (al?.health && typeof al.health === 'object' ? al.health : null)
+    const wm = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
+    const setBy = str(lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? pm?.max_concurrent_runs_set_by).trim()
+    const throttleReason = str(lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? pm?.max_concurrent_runs_reason).trim()
+    const isThrottled = !missingLane && !isPaused && (
+      Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
+      || lp?.limiter?.kind === 'concurrency'
+      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
+      || str(wm?.main_state).toLowerCase() === 'red'
+      || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
+    )
+    const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
     const hasHold = Boolean(nextGate?.hasHumanHold)
     const backendNeedsYou = Math.max(
@@ -6601,18 +6623,21 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       ? liveCount
       : Math.max(liveCount, backendNeedsYou)
 
+    const explicitTpm = lp?.tokens_per_min ?? pm?.tokens_per_min ?? al?.tokens_per_min
     const explicitTps = lp?.tokens_per_sec ?? pm?.tokens_per_sec ?? al?.tokens_per_sec
-    let tokensPerSec = 0
-    if (explicitTps != null && Number.isFinite(Number(explicitTps)) && Number(explicitTps) >= 0) {
-      tokensPerSec = Number(explicitTps)
+    let tokensPerMin = 0
+    if (explicitTpm != null && Number.isFinite(Number(explicitTpm)) && Number(explicitTpm) >= 0) {
+      tokensPerMin = Number(explicitTpm)
+    } else if (explicitTps != null && Number.isFinite(Number(explicitTps)) && Number(explicitTps) >= 0) {
+      tokensPerMin = Math.round(Number(explicitTps) * 60 * 10) / 10
     } else if (rm) {
       const pts = Array.isArray(rm.series) ? rm.series : []
       if (pts.length > 0 && pts[pts.length - 1] && typeof pts[pts.length - 1] === 'object') {
-        const bucketSec = Math.max(1, (winHours * 3600) / pts.length)
+        const bucketMin = Math.max(1 / 60, (winHours * 60) / pts.length)
         const lastTok = Number(pts[pts.length - 1].tokens ?? 0) || 0
-        if (lastTok > 0) tokensPerSec = Math.round((lastTok / bucketSec) * 10) / 10
+        if (lastTok > 0) tokensPerMin = Math.round((lastTok / bucketMin) * 10) / 10
       } else if ((Number(totals.tokens) || 0) > 0 && winHours > 0) {
-        tokensPerSec = Math.round(((Number(totals.tokens) || 0) / (winHours * 3600)) * 10) / 10
+        tokensPerMin = Math.round(((Number(totals.tokens) || 0) / (winHours * 60)) * 10) / 10
       }
     }
 
@@ -6621,10 +6646,18 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       title,
       hasLoop: Boolean(lp),
       running,
+      ready,
+      maxSlots,
+      blocked,
+      cbTripped,
       needsYou,
-      tokensPerSec,
+      tokensPerMin,
+      tokensPerSec: Math.round((tokensPerMin / 60) * 10) / 10,
       totalTokens: Number(totals.tokens ?? 0) || 0,
-      isPaused
+      isPaused,
+      isThrottled,
+      throttleReason,
+      isStuck
     }
   })
 
@@ -6632,7 +6665,9 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     if ((a.needsYou > 0) !== (b.needsYou > 0)) return a.needsYou > 0 ? -1 : 1
     if (b.needsYou !== a.needsYou) return b.needsYou - a.needsYou
     if (b.running !== a.running) return b.running - a.running
-    if (b.tokensPerSec !== a.tokensPerSec) return b.tokensPerSec - a.tokensPerSec
+    if (a.isThrottled !== b.isThrottled) return a.isThrottled ? -1 : 1
+    if (b.tokensPerMin !== a.tokensPerMin) return b.tokensPerMin - a.tokensPerMin
+    if (b.blocked !== a.blocked) return b.blocked - a.blocked
     if (a.hasLoop !== b.hasLoop) return a.hasLoop ? -1 : 1
     if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens
     return a.lane.localeCompare(b.lane)
@@ -6662,7 +6697,25 @@ export function LanesSidebarSection({ store }) {
 
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const totalRunning = rows.reduce((s, r) => s + r.running, 0)
+  const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
+  const fleetCap = Number(loopsData?.fleet_saturation?.total_cap ?? 0) || 0
+  const totalMaxSlots = rowMaxSum > 0 ? rowMaxSum : fleetCap
+  const totalBlocked = rows.reduce((s, r) => s + Math.max(r.blocked, r.cbTripped), 0)
+  const totalCbTripped = rows.reduce((s, r) => s + r.cbTripped, 0)
+  const throttledCount = rows.filter(r => r.isThrottled).length
   const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
+
+  const colHdrStyle = align => ({
+    textAlign: align,
+    fontSize: '0.575rem',
+    fontWeight: 600,
+    letterSpacing: '0.06em',
+    textTransform: 'uppercase',
+    color: 'var(--ui-text-tertiary, var(--muted-foreground))',
+    lineHeight: 1.2,
+    userSelect: 'none',
+    whiteSpace: 'nowrap'
+  })
 
   return jsxs('div', {
     'data-slot': 'sidebar-lanes-section',
@@ -6678,7 +6731,7 @@ export function LanesSidebarSection({ store }) {
             'aria-pressed': onLoops && loopsMode === 'portfolio' ? 'true' : 'false',
             title: 'Open global Repo & Campaign Loops view (⌘⇧L)',
             onClick: () => store.openLoopsPortfolio?.(),
-            className: 'flex min-w-0 items-center gap-2 pl-2 bg-transparent text-left leading-none cursor-pointer',
+            className: 'flex min-w-0 items-center gap-1.5 pl-2 bg-transparent text-left leading-none cursor-pointer',
             style: { border: 0, paddingRight: 4 },
             children: [
               jsx('span', {
@@ -6687,27 +6740,68 @@ export function LanesSidebarSection({ store }) {
                 style: { color: 'var(--theme-primary, var(--accent))' }
               }),
               jsx('span', {
-                className: 'min-w-0 truncate text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
+                className: 'shrink-0 text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
                 children: 'Lanes'
               }),
-              totalRunning > 0
+              (totalRunning > 0 || totalMaxSlots > 0)
                 ? jsx('span', {
                     'data-slot': 'lanes-header-running',
-                    style: { fontSize: '0.65rem', fontWeight: 650, color: '#22c55e', fontVariantNumeric: 'tabular-nums' },
-                    children: `${totalRunning}↻`
+                    title: totalMaxSlots > 0
+                      ? `${totalRunning} running of ${totalMaxSlots} active max slots`
+                      : `${totalRunning} running`,
+                    style: {
+                      fontSize: '0.64rem',
+                      fontWeight: 650,
+                      color: totalRunning > 0 ? '#22c55e' : C.muted,
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: totalMaxSlots > 0 ? `${totalRunning}/${totalMaxSlots}↻` : `${totalRunning}↻`
+                  })
+                : null,
+              totalBlocked > 0
+                ? jsx('span', {
+                    'data-slot': 'lanes-header-blocked',
+                    title: `${totalBlocked} blocked or stuck cards${totalCbTripped > 0 ? ` (${totalCbTripped} CB tripped)` : ''}`,
+                    style: {
+                      fontSize: '0.62rem',
+                      fontWeight: totalCbTripped > 0 ? 700 : 500,
+                      color: totalCbTripped > 0 ? '#ef4444' : C.muted,
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: `${totalBlocked} blk`
+                  })
+                : null,
+              throttledCount > 0
+                ? jsx('span', {
+                    'data-slot': 'lanes-header-throttled',
+                    title: `${throttledCount} lane${throttledCount === 1 ? '' : 's'} concurrency-throttled`,
+                    style: {
+                      padding: '1px 4px',
+                      borderRadius: 4,
+                      background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
+                      color: '#f59e0b',
+                      fontSize: '0.58rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: `${throttledCount} throt`
                   })
                 : null,
               totalNeedsYou > 0
                 ? jsx('span', {
                     'data-slot': 'lanes-header-needs-you',
                     style: {
-                      padding: '0 5px',
+                      padding: '1px 5px',
                       borderRadius: 999,
                       background: 'color-mix(in srgb, #ef4444 18%, transparent)',
                       color: '#ef4444',
-                      fontSize: '0.625rem',
+                      fontSize: '0.6rem',
                       fontWeight: 700,
-                      fontVariantNumeric: 'tabular-nums'
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
                     },
                     children: `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'}`
                   })
@@ -6725,96 +6819,192 @@ export function LanesSidebarSection({ store }) {
               e?.stopPropagation?.()
               store.toggleLanesOpen?.()
             },
-            className: 'grid size-5 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground cursor-pointer',
+            className: 'grid size-5 shrink-0 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground cursor-pointer',
             style: { border: 0, background: 'transparent', fontSize: '0.6875rem', marginRight: 2 },
             children: lanesOpen ? '▾' : '▸'
           })
         ]
       }),
       lanesOpen
-        ? jsx('div', {
+        ? jsxs('div', {
             'data-slot': 'lanes-section-list',
             className: 'scrollbar-fade flex max-h-72 flex-col gap-px overflow-x-hidden overflow-y-auto overscroll-contain pb-1.75 compact:max-h-none compact:overflow-visible',
-            children: rows.map(row => {
-              const tpsLabel = fmtLaneTokensPerSec(row.tokensPerSec)
-              const active = Boolean(onLoops && loopsMode === 'detail' && selectedLane === row.lane)
-              const accentColor = row.needsYou > 0
-                ? '#ef4444'
-                : row.running > 0
-                  ? '#22c55e'
-                  : row.isPaused
-                    ? '#f59e0b'
-                    : undefined
-              const tipParts = [
-                row.title,
-                `${row.running} running`,
-                row.needsYou > 0 ? `${row.needsYou} needing your input` : null,
-                tpsLabel || null,
-                row.isPaused ? 'paused' : null
-              ].filter(Boolean)
-
-              const metaNode = jsxs('span', {
-                'data-slot': 'lane-row-status',
-                'data-lane': row.lane,
+            children: [
+              jsxs('div', {
+                'data-slot': 'lanes-column-headers',
+                'aria-hidden': 'true',
                 style: {
-                  display: 'inline-flex',
+                  display: 'grid',
+                  gridTemplateColumns: LANES_GRID_COLS,
+                  columnGap: 6,
                   alignItems: 'center',
-                  gap: 5,
-                  fontVariantNumeric: 'tabular-nums',
-                  whiteSpace: 'nowrap'
+                  padding: '1px 8px 3px'
                 },
                 children: [
-                  row.running > 0
-                    ? jsx('span', {
-                        'data-slot': 'lane-row-running',
-                        style: { color: '#22c55e', fontWeight: 650 },
-                        children: `${row.running}↻`
-                      })
-                    : null,
-                  row.needsYou > 0
-                    ? jsx('span', {
-                        'data-slot': 'lane-row-needs-you',
-                        style: {
-                          padding: '0 4px',
-                          borderRadius: 999,
-                          background: 'color-mix(in srgb, #ef4444 18%, transparent)',
-                          color: '#ef4444',
-                          fontWeight: 700,
-                          fontSize: '0.625rem'
-                        },
-                        children: `${row.needsYou} ask${row.needsYou === 1 ? '' : 's'}`
-                      })
-                    : null,
-                  tpsLabel
-                    ? jsx('span', {
-                        'data-slot': 'lane-row-velocity',
-                        style: { color: C.muted },
-                        children: tpsLabel
-                      })
-                    : (row.running === 0 && row.needsYou === 0
-                        ? jsx('span', {
-                            'data-slot': 'lane-row-idle',
-                            style: { color: row.isPaused ? '#f59e0b' : C.muted, opacity: 0.75 },
-                            children: row.isPaused ? 'paused' : 'idle'
-                          })
-                        : null)
+                  jsx('span', { style: { ...colHdrStyle('left'), paddingLeft: 14 }, children: 'lane' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Running processes now', children: 'run' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Max concurrent slots', children: 'max' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Blocked or stuck cards', children: 'blk' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
-              })
+              }),
+              ...rows.map(row => {
+                const tpmCell = fmtLaneTokensPerMin(row.tokensPerMin)
+                const active = Boolean(onLoops && loopsMode === 'detail' && selectedLane === row.lane)
+                const blkCount = Math.max(row.blocked, row.cbTripped)
+                const dotColor = row.needsYou > 0
+                  ? '#ef4444'
+                  : (row.isThrottled || row.isPaused || row.isStuck)
+                    ? '#f59e0b'
+                    : row.running > 0
+                      ? '#22c55e'
+                      : 'var(--ui-text-quaternary, rgba(255,255,255,0.28))'
+                const tipParts = [
+                  row.title,
+                  row.maxSlots != null ? `${row.running}/${row.maxSlots} running` : `${row.running} running`,
+                  row.needsYou > 0 ? `${row.needsYou} needing your input` : null,
+                  row.isThrottled ? `throttled${row.throttleReason ? `: ${row.throttleReason}` : ''}` : null,
+                  blkCount > 0 ? `${blkCount} blocked${row.cbTripped > 0 ? ` (${row.cbTripped} CB tripped)` : ''}` : null,
+                  row.tokensPerMin > 0 ? `${tpmCell} tok/m` : null,
+                  row.isPaused ? 'paused' : null
+                ].filter(Boolean)
 
-              return jsx(
-                SidebarSectionRow,
-                {
-                  label: row.title,
-                  active,
-                  strong: row.needsYou > 0,
-                  accentColor,
-                  tip: tipParts.join(' · '),
-                  meta: metaNode,
-                  onSelect: () => store.openLoopDetail?.(row.lane, 'progress')
-                },
-                row.lane
-              )
-            })
+                const cellNumStyle = (color, weight = 400, opacity = 1) => ({
+                  textAlign: 'right',
+                  fontSize: '0.6875rem',
+                  fontWeight: weight,
+                  fontVariantNumeric: 'tabular-nums',
+                  color,
+                  opacity,
+                  whiteSpace: 'nowrap',
+                  lineHeight: 1.2
+                })
+
+                return jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-slot': 'lane-table-row',
+                    'data-lane': row.lane,
+                    'data-active': active ? 'true' : undefined,
+                    'data-throttled': row.isThrottled ? 'true' : undefined,
+                    'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
+                    title: tipParts.join(' · '),
+                    onClick: () => store.openLoopDetail?.(row.lane, 'progress'),
+                    className: `group/contrib-row w-full min-h-[1.625rem] rounded-md pl-2 pr-2 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover) focus-visible:bg-(--chrome-action-hover) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40${active ? ' bg-(--chrome-action-hover)' : ''}`,
+                    style: {
+                      display: 'grid',
+                      gridTemplateColumns: LANES_GRID_COLS,
+                      columnGap: 6,
+                      alignItems: 'center',
+                      border: 0
+                    },
+                    children: [
+                      jsxs('span', {
+                        'data-slot': 'lane-col-name',
+                        style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                        children: [
+                          jsx('span', {
+                            'aria-hidden': 'true',
+                            style: {
+                              width: 5,
+                              height: 5,
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              marginLeft: 1,
+                              marginRight: 2,
+                              background: dotColor
+                            }
+                          }),
+                          jsx('span', {
+                            className: `min-w-0 truncate text-[0.8125rem] leading-[1.35] group-hover/contrib-row:text-foreground${row.needsYou > 0 || active ? ' font-semibold text-foreground' : ' text-(--ui-text-secondary)'}`,
+                            children: row.title
+                          }),
+                          row.needsYou > 0
+                            ? jsx('span', {
+                                'data-slot': 'lane-row-needs-you',
+                                style: {
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 999,
+                                  background: 'color-mix(in srgb, #ef4444 18%, transparent)',
+                                  color: '#ef4444',
+                                  fontWeight: 700,
+                                  fontSize: '0.6rem',
+                                  fontVariantNumeric: 'tabular-nums',
+                                  lineHeight: 1.35
+                                },
+                                children: `!${row.needsYou}`
+                              })
+                            : null,
+                          row.isThrottled
+                            ? jsx('span', {
+                                'data-slot': 'lane-row-throttled',
+                                style: {
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 4,
+                                  background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
+                                  color: '#f59e0b',
+                                  fontWeight: 700,
+                                  fontSize: '0.575rem',
+                                  lineHeight: 1.35
+                                },
+                                children: 'throt'
+                              })
+                            : row.isPaused
+                              ? jsx('span', {
+                                  'data-slot': 'lane-row-paused',
+                                  style: {
+                                    flexShrink: 0,
+                                    color: '#f59e0b',
+                                    opacity: 0.85,
+                                    fontWeight: 600,
+                                    fontSize: '0.58rem'
+                                  },
+                                  children: 'pause'
+                                })
+                              : null
+                        ]
+                      }),
+                      jsx('span', {
+                        'data-slot': 'lane-col-run',
+                        style: row.running > 0
+                          ? cellNumStyle(row.isThrottled ? '#f59e0b' : '#22c55e', 650, 1)
+                          : cellNumStyle(C.muted, 400, 0.45),
+                        children: String(row.running)
+                      }),
+                      jsx('span', {
+                        'data-slot': 'lane-col-max',
+                        style: row.isThrottled
+                          ? cellNumStyle('#f59e0b', 700, 1)
+                          : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
+                        children: row.maxSlots != null ? String(row.maxSlots) : '—'
+                      }),
+                      jsx('span', {
+                        'data-slot': 'lane-col-blk',
+                        style: blkCount <= 0
+                          ? cellNumStyle(C.muted, 400, 0.4)
+                          : (row.needsYou > 0 || row.cbTripped > 0)
+                            ? cellNumStyle('#ef4444', 700, 1)
+                            : row.isStuck
+                              ? cellNumStyle('#f59e0b', 650, 1)
+                              : cellNumStyle(C.muted, 400, 0.9),
+                        children: blkCount > 0 ? String(blkCount) : '—'
+                      }),
+                      jsx('span', {
+                        'data-slot': 'lane-col-tpm',
+                        style: row.tokensPerMin > 0
+                          ? cellNumStyle('var(--ui-text-secondary, var(--foreground))', 400, 0.92)
+                          : cellNumStyle(C.muted, 400, 0.4),
+                        children: tpmCell
+                      })
+                    ]
+                  },
+                  row.lane
+                )
+              })
+            ]
           })
         : null
     ]
@@ -11486,8 +11676,7 @@ export default {
     const syncDrawerPane = () => {
       const count = (store.$attention.get() || []).length
       const collapsed = Boolean(store.$drawerCollapsed.get())
-      const pinnedEmpty = Boolean(store.$drawerPinnedEmpty.get())
-      const shouldShow = count > 0 || (!collapsed && pinnedEmpty)
+      const shouldShow = count > 0
       const nextHeight = collapsed ? '30px' : '178px'
       if (!shouldShow) {
         if (typeof unregisterDrawerPane === 'function') {
@@ -11529,22 +11718,14 @@ export default {
     syncDrawerPane()
     const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)
     const offAttentionDrawer = store.$attention.listen?.(syncDrawerPane)
-    const offPinnedDrawer = store.$drawerPinnedEmpty.listen?.(syncDrawerPane)
     ctx.onDispose?.(() => {
       offCollapsedDrawer?.()
       offAttentionDrawer?.()
-      offPinnedDrawer?.()
       if (typeof unregisterDrawerPane === 'function') {
         unregisterDrawerPane()
         unregisterDrawerPane = null
         registeredDrawerHeight = null
       }
-    })
-    ctx.register({
-      id: 'project-inbox-row-marker',
-      area: SESSION_ROW_TRAILING_AREA,
-      order: 90,
-      render: props => jsx(ProjectInboxRowMarker, { ...props, store })
     })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
     ctx.register({ id: 'loops-page', area: ROUTES_AREA, data: { path: LOOPS_PATH }, render: () => jsx(LoopsPage, { store }) })

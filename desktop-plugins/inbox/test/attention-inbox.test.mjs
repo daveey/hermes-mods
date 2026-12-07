@@ -512,8 +512,9 @@ test('syncInboxSelectionStyle mounts and cleanly removes stylesheet including pr
     const el = m.syncInboxSelectionStyle(true)
     assert.ok(el)
     assert.equal(children.length, 1)
-    assert.match(el.textContent, /\[data-session-row\]:has\(\[data-project-inbox-row\]\)/)
-    assert.match(el.textContent, /li:has\(\[data-project-inbox-row\]\)/)
+    assert.match(el.textContent, /\[data-sidebar-session-id="needs_you_inbox"\]/)
+    assert.match(el.textContent, /\[data-sidebar-session-id\^="project_inbox_"\]/)
+    assert.equal(el.textContent.includes('needs-you-toggle-pill'), false, 'no orphaned needs-you-toggle-pill CSS')
     m.syncInboxSelectionStyle(false)
     assert.equal(children.length, 0)
   } finally {
@@ -2601,18 +2602,15 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     const loopsRouteReg = registrations.find(r => r.id === 'loops-page' && r.area === 'routes')
     assert.ok(loopsRouteReg && loopsRouteReg.data.path === '/loops', 'registers exact single-segment /loops route')
 
-    const rowMarkerReg = registrations.find(r => r.id === 'project-inbox-row-marker' && r.area === 'sessionRow.trailing')
-    assert.ok(rowMarkerReg, 'registers ProjectInboxRowMarker in sessionRow.trailing')
-    const synthMarker = render(rowMarkerReg.render({ sessionId: 'project_inbox_babybear' }))
-    assert.equal(synthMarker.props['data-project-inbox-row'], 'project_inbox_babybear')
-    const gwSynthMarker = render(rowMarkerReg.render({ sessionId: 'hub:project_inbox_babybear' }))
-    assert.equal(gwSynthMarker.props['data-project-inbox-row'], 'hub:project_inbox_babybear')
-    const needsYouMarker = render(rowMarkerReg.render({ sessionId: 'needs_you_inbox' }))
-    assert.equal(needsYouMarker.props['data-project-inbox-row'], 'needs_you_inbox')
-    const gwNeedsYouMarker = render(rowMarkerReg.render({ sessionId: 'hub:needs_you_inbox' }))
-    assert.equal(gwNeedsYouMarker.props['data-project-inbox-row'], 'hub:needs_you_inbox')
-    assert.equal(render(rowMarkerReg.render({ sessionId: 'sess-normal-1' })), null)
-    assert.ok(m.INBOX_SELECTION_CSS.includes('data-project-inbox-row'), 'INBOX_SELECTION_CSS hides synthetic project_inbox / needs_you_inbox rows')
+    assert.equal(
+      registrations.some(r => r.area === 'sessionRow.trailing'),
+      false,
+      'no per-row sessionRow.trailing React component needed; CSS hides synthetic rows via data-sidebar-session-id'
+    )
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-sidebar-session-id="needs_you_inbox"'), 'hides needs_you_inbox via core data-sidebar-session-id attribute')
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-sidebar-session-id$=":needs_you_inbox"'), 'hides gateway-scoped needs_you_inbox')
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-sidebar-session-id^="project_inbox_"'), 'hides project_inbox_* rows')
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-session-pin-drop'), 'collapses PINNED drop group when only synthetic rows are pinned')
 
     // 2. Calm Titlebar omits top-left Needs You button completely and renders ONLY Loops pill [12↻]
     const navTabReg = registrations.find(r => r.id === 'nav-tabs' && r.area === 'titleBar.center')
@@ -2626,20 +2624,24 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.ok(loopsPill, 'renders Loops pill')
     assert.equal(text(slot(barTree, 'loops-nav-badge')[0]), '12↻')
 
-    // 2b. Left sidebar Lanes section (`sidebar.sections`): renders project rows with running, needs-you, and tok/s; row click -> lane detail; header click -> global /loops
+    // 2b. Left sidebar Lanes section (`sidebar.sections`): fixed-column table (`lane | run | max | blk | tok/m`); row click -> lane detail; header click -> global /loops
     const lanesReg = registrations.find(r => r.id === 'lanes-section' && r.area === 'sidebar.sections')
     assert.ok(lanesReg, 'registers LanesSidebarSection in sidebar.sections')
     const lanesTree = render(lanesReg.render())
     assert.equal(slot(lanesTree, 'sidebar-lanes-section').length, 1)
-    assert.equal(text(slot(lanesTree, 'lanes-header-running')[0]), '12↻')
+    assert.match(text(slot(lanesTree, 'lanes-header-running')[0]), /^12(?:\/\d+)?↻$/)
     assert.equal(text(slot(lanesTree, 'lanes-header-needs-you')[0]), '1 ask')
-    const laneRows = all(lanesTree, n => n && n.type === 'SidebarSectionRow')
+    const colHdrs = slot(lanesTree, 'lanes-column-headers')[0]
+    assert.ok(colHdrs, 'renders fixed-column header strip')
+    assert.equal(colHdrs.props.style.gridTemplateColumns, m.LANES_GRID_COLS)
+    assert.equal(text(colHdrs), 'lanerunmaxblktok/m')
+    const laneRows = slot(lanesTree, 'lane-table-row')
     assert.equal(laneRows.length, 1)
-    assert.equal(laneRows[0].props.label, 'babybear')
-    const bbStatus = render(laneRows[0].props.meta)
-    assert.match(text(bbStatus), /12↻/)
-    assert.match(text(bbStatus), /1 ask/)
-    laneRows[0].props.onSelect()
+    assert.equal(laneRows[0].props.style.gridTemplateColumns, m.LANES_GRID_COLS, 'rows share exact gridTemplateColumns with header strip')
+    assert.match(text(slot(laneRows[0], 'lane-col-name')[0]), /babybear/)
+    assert.equal(text(slot(laneRows[0], 'lane-row-needs-you')[0]), '!1')
+    assert.equal(text(slot(laneRows[0], 'lane-col-run')[0]), '12')
+    laneRows[0].props.onClick()
     assert.equal(fakeWin.location.hash, '#/loops')
     assert.equal(store.$loopsMode.get(), 'detail')
     assert.equal(store.$selectedLoopLane.get(), 'babybear')
@@ -2932,29 +2934,34 @@ test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on ite
     assert.equal(activeDrawerPanes, 0, 'disposes top drawer pane on auto-collapse')
     assert.equal(paneDisposals, 1)
 
-    // 4. Manual toggleNeedsYouDrawer (e.g. ⌘⇧I) when empty pins drawer open across empty refreshes, then Hide disposes it
-    store.toggleNeedsYouDrawer()
-    assert.equal(store.$drawerCollapsed.get(), false, 'manual toggle opens empty drawer')
-    assert.equal(activeDrawerPanes, 1, 're-registers drawer pane on manual open')
-    assert.equal(currentDrawerReg.data.height, '178px')
-    await store.refresh()
-    assert.equal(store.$drawerCollapsed.get(), false, 'stays pinned open when user explicitly opened while empty')
-    assert.equal(activeDrawerPanes, 1)
-
-    // 5. Clicking Hide while empty collapses & disposes pane; when new items arrive after explicit Hide, keeps collapsed at 30px bar so user can expand on the right
-    const openDrawerTree = render(currentDrawerReg.render())
-    const hideBtn = all(openDrawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse')[0]
-    assert.ok(hideBtn && text(hideBtn) === 'Hide')
-    hideBtn.props.onClick()
-    assert.equal(store.$drawerCollapsed.get(), true, 'Hide button collapses drawer')
-    assert.equal(activeDrawerPanes, 0, 'Hide button while empty disposes drawer pane')
-
+    // 4. Items arrive again -> auto-expands; clicking Hide collapses to slim 30px right-pane bar while items > 0, and stays at 30px across subsequent refreshes
     serverAsks = [
       { ask_id: 'ask-auto-2', card_id: 'c_auto_2', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Another PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }
     ]
     await store.refresh()
-    assert.equal(store.$drawerCollapsed.get(), true, 'respects explicit user Hide when new items arrive')
+    assert.equal(store.$drawerCollapsed.get(), false)
+    assert.equal(activeDrawerPanes, 1)
+    assert.equal(currentDrawerReg.data.height, '178px')
+
+    const openDrawerTree = render(currentDrawerReg.render())
+    const hideBtn = all(openDrawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse')[0]
+    assert.ok(hideBtn && text(hideBtn) === 'Hide')
+    hideBtn.props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), true, 'Hide button collapses drawer to 30px bar')
     assert.equal(activeDrawerPanes, 1, 'mounts slim 30px collapsed Needs You header on right pane when items > 0')
+    assert.equal(currentDrawerReg.data.height, '30px')
+    assert.equal(currentDrawerReg.data.maxHeight, '30px')
+
+    // Dropping to 0 and re-arriving still respects explicit user Hide at 30px bar
+    serverAsks = []
+    await store.refresh()
+    assert.equal(activeDrawerPanes, 0, 'disposes drawer completely when items drop to 0')
+    serverAsks = [
+      { ask_id: 'ask-auto-3', card_id: 'c_auto_3', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Third PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }
+    ]
+    await store.refresh()
+    assert.equal(store.$drawerCollapsed.get(), true, 'respects explicit user Hide when new items arrive')
+    assert.equal(activeDrawerPanes, 1)
     assert.equal(currentDrawerReg.data.height, '30px')
 
     // Clicking ▸ Needs You on the 30px right-pane header re-opens drawer to 178px
@@ -3136,12 +3143,15 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(m.ensureSingleLeftSidebarPanel(fakeWin), false, 'idempotent once migrated so ⌘K Bots toggle stays respected')
     assert.equal(reloads, 1)
 
-    // 2. fmtLaneTokensPerSec formatting
+    // 2. fmtLaneTokensPerMin (unitless tabular tok/m cells) & fmtLaneTokensPerSec
+    assert.equal(m.fmtLaneTokensPerMin(1_240_000), '1.2M')
+    assert.equal(m.fmtLaneTokensPerMin(127_400), '127k')
+    assert.equal(m.fmtLaneTokensPerMin(65_784), '65.8k')
+    assert.equal(m.fmtLaneTokensPerMin(1722), '1.7k')
+    assert.equal(m.fmtLaneTokensPerMin(660.2), '660')
+    assert.equal(m.fmtLaneTokensPerMin(0.4), '<1')
+    assert.equal(m.fmtLaneTokensPerMin(0), '—')
     assert.equal(m.fmtLaneTokensPerSec(1096.4), '1.1k tok/s')
-    assert.equal(m.fmtLaneTokensPerSec(136.2), '136 tok/s')
-    assert.equal(m.fmtLaneTokensPerSec(4.5), '4.5 tok/s')
-    assert.equal(m.fmtLaneTokensPerSec(0.4), '<1 tok/s')
-    assert.equal(m.fmtLaneTokensPerSec(0), '')
 
     // 3. LanesSidebarSection + fetchLoops primary error / fallback guard
     let failAll = false
@@ -3170,12 +3180,12 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
             cp_available: true,
             window: '7d',
             loops: [
-              { lane: 'hermes', title: 'hermes', running: 5, tokens_per_sec: 1096.4, needs_you: 0 },
-              { lane: 'chromax', title: 'Chromax', running: 1, tokens_per_sec: 136.2, needs_you: 1 }
+              { lane: 'hermes', title: 'hermes', running: 5, max_concurrent_runs: 1, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'red_main_cap', concurrency_capped: true, blocked: 53, tokens_per_min: 65_784, needs_you: 0 },
+              { lane: 'chromax', title: 'Chromax', running: 1, max_concurrent_runs: 6, blocked: 6, tokens_per_min: 8172, needs_you: 1 }
             ],
             project_role_mixes: [],
             lanes_without_loop: [
-              { lane: 'default', name: 'default', title: 'default', running: 3, tokens_per_sec: 45.0, needs_you: 1 }
+              { lane: 'default', name: 'default', title: 'default', running: 3, max_concurrent_runs: null, blocked: 7, tokens_per_sec: 45.0, needs_you: 1 }
             ]
           }
         }
@@ -3199,35 +3209,90 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(store.$loopsData.get().loops.length, 2)
 
     const secTree = render(m.LanesSidebarSection({ store }))
-    const rows = all(secTree, n => n && n.type === 'SidebarSectionRow')
-    assert.deepEqual(rows.map(r => r.props.label), ['default', 'Chromax', 'hermes'], 'sorts lanes needing input first, then by running/velocity')
-    assert.match(text(render(rows[0].props.meta)), /3↻.*1 ask.*45 tok\/s/)
-    assert.match(text(render(rows[1].props.meta)), /1↻.*1 ask.*136 tok\/s/)
-    assert.match(text(render(rows[2].props.meta)), /5↻.*1\.1k tok\/s/)
+    assert.equal(text(slot(secTree, 'lanes-header-running')[0]), '9/7↻', 'header shows total running / total max slots')
+    assert.equal(text(slot(secTree, 'lanes-header-blocked')[0]), '66 blk', 'header shows total blocked cards')
+    assert.equal(text(slot(secTree, 'lanes-header-throttled')[0]), '1 throt', 'header flags throttled lanes')
+    assert.equal(text(slot(secTree, 'lanes-header-needs-you')[0]), '2 asks', 'header flags lanes needing attention')
+
+    const rows = slot(secTree, 'lane-table-row')
+    assert.deepEqual(rows.map(r => r.props['data-lane']), ['default', 'chromax', 'hermes'], 'sorts lanes needing input first, then by running/throttled/velocity')
+    // Row 0: default (uncapped max -> '—', 45 tok/s * 60 = 2.7k tok/m, !1 attention pill)
+    assert.equal(text(slot(rows[0], 'lane-row-needs-you')[0]), '!1')
+    assert.equal(text(slot(rows[0], 'lane-col-run')[0]), '3')
+    assert.equal(text(slot(rows[0], 'lane-col-max')[0]), '—')
+    assert.equal(text(slot(rows[0], 'lane-col-blk')[0]), '7')
+    assert.equal(text(slot(rows[0], 'lane-col-tpm')[0]), '2.7k')
+    // Row 1: chromax (1/6 running, 6 blocked, 8.2k tok/m, !1 attention pill)
+    assert.equal(text(slot(rows[1], 'lane-row-needs-you')[0]), '!1')
+    assert.equal(text(slot(rows[1], 'lane-col-run')[0]), '1')
+    assert.equal(text(slot(rows[1], 'lane-col-max')[0]), '6')
+    assert.equal(text(slot(rows[1], 'lane-col-blk')[0]), '6')
+    assert.equal(text(slot(rows[1], 'lane-col-tpm')[0]), '8.2k')
+    // Row 2: hermes (5/1 throttled by repopt:watch-main -> throt badge, 53 blocked, 65.8k tok/m, no repeated unit suffix)
+    assert.equal(rows[2].props['data-throttled'], 'true')
+    assert.equal(text(slot(rows[2], 'lane-row-throttled')[0]), 'throt')
+    assert.equal(text(slot(rows[2], 'lane-col-run')[0]), '5')
+    assert.equal(text(slot(rows[2], 'lane-col-max')[0]), '1')
+    assert.equal(text(slot(rows[2], 'lane-col-blk')[0]), '53')
+    assert.equal(text(slot(rows[2], 'lane-col-tpm')[0]), '65.8k')
+    assert.equal(text(slot(rows[2], 'lane-col-tpm')[0]).includes('tok'), false, 'row velocity cell omits repeated unit text')
 
     // Clicking Aurora-only lane opens detail view and populates lane selector
-    rows[0].props.onSelect()
+    rows[0].props.onClick()
     assert.equal(store.$loopsMode.get(), 'detail')
     assert.equal(store.$selectedLoopLane.get(), 'default')
     const detailTree = render(m.LoopsPage({ store }))
     const selOpts = all(slot(detailTree, 'loops-lane-select')[0], n => n && n.type === 'option').map(o => o.props.value)
     assert.ok(selOpts.includes('default'), 'detail lane selector includes Aurora-only lane')
 
-    // Toggle caret collapses Lanes rows without changing route/mode
+    // Toggle caret collapses Lanes rows & column headers without changing route/mode
     slot(secTree, 'lanes-section-toggle')[0].props.onClick({ stopPropagation() {} })
     assert.equal(store.$lanesOpen.get(), false)
     assert.equal(stored.lanesOpen, false)
     const collapsedSec = render(m.LanesSidebarSection({ store }))
-    assert.equal(all(collapsedSec, n => n && n.type === 'SidebarSectionRow').length, 0)
+    assert.equal(slot(collapsedSec, 'lane-table-row').length, 0)
+    assert.equal(slot(collapsedSec, 'lanes-column-headers').length, 0)
 
-    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy
+    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy, owner/repo slugs strip owner/, and watch-main green restore is NOT marked throttled
     const mgRows = m.buildSidebarLaneRows({
-      loopsData: { loops: [{ lane: 'chromax', title: 'Chromax', running: 1, needs_you: 2, tokens_per_sec: 50 }] },
+      loopsData: {
+        loops: [
+          { lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 },
+          { lane: 'babybear', title: 'babybear', running: 4, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false }
+        ]
+      },
       loopsGateway: 'hub-gw',
       attention: [{ uid: 'local-tweet', category: 'tweets', raw: {} }],
       asksHealthy: { local: true, 'hub-gw': false }
     })
     assert.equal(mgRows[0].needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
+    assert.equal(mgRows[0].title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
+    const bbRestored = mgRows.find(r => r.lane === 'babybear')
+    assert.equal(bbRestored.isThrottled, false, 'watch-main main_green_restore must not falsely mark lane as throttled')
+
+    // Concurrent fetchLoops calls for the same window coalesce into a single REST request and upgrade loading state
+    let loopsRestCalls = 0
+    let resolveLoopsRest = null
+    const coalesceStore = m.createStore({
+      rest: path => {
+        if (path === '/loops') {
+          loopsRestCalls += 1
+          return new Promise(resolve => { resolveLoopsRest = resolve })
+        }
+        return Promise.resolve({ items: [], asks: [], asks_ok: true, social_sessions: [] })
+      }
+    })
+    const p1 = coalesceStore.fetchLoops({ silent: true })
+    assert.equal(coalesceStore.$loopsLoading.get(), false)
+    const p2 = coalesceStore.fetchLoops({ silent: false })
+    assert.equal(coalesceStore.$loopsLoading.get(), true, 'loud caller upgrades in-flight silent fetchLoops to loading=true')
+    const p3 = coalesceStore.fetchLoops({ silent: true })
+    assert.equal(loopsRestCalls, 1, 'coalesces concurrent /loops fetches into 1 backend request')
+    resolveLoopsRest({ available: true, cp_available: true, window: '7d', loops: [{ lane: 'hermes', title: 'hermes', running: 1 }] })
+    await Promise.all([p1, p2, p3])
+    assert.equal(coalesceStore.$loopsLoading.get(), false, 'clears loading once coalesced flight settles')
+    assert.equal(coalesceStore.$loopsData.get().loops.length, 1)
+    coalesceStore.dispose()
 
     store.dispose()
   } finally {
