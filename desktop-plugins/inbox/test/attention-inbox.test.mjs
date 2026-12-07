@@ -2939,3 +2939,41 @@ test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on ite
     host.state.focusedStoredSessionId = prevFocus
   }
 })
+
+test('refresh() preserves previously loaded asks when a subsequent /items poll times out or fails', async () => {
+  const prevActive = host.activeConnectionId
+  const prevGws = host.state.gateways
+  host.activeConnectionId = () => 'hub-gw'
+  host.state.gateways = { get: () => [{ id: 'hub-gw', kind: 'ssh' }] }
+  let shouldFail = false
+  const store = m.createStore({
+    refreshTimeoutMs: 50,
+    rest: (path) => {
+      if (path === '/items') {
+        if (shouldFail) return Promise.reject(new Error('timeout'))
+        return Promise.resolve({
+          items: [],
+          asks: [{ ask_id: 'ask-keep', card_id: 't_keep', session_id: 's_keep', title: 'Keep visible on transient error', created_at: 100 }],
+          asks_ok: true,
+          social_sessions: []
+        })
+      }
+      return Promise.resolve({ ok: true })
+    }
+  })
+  try {
+    await store.refresh()
+    assert.equal(store.$attention.get().length, 1)
+    assert.equal(store.$asksHealthy.get()['hub-gw'], true)
+
+    shouldFail = true
+    await store.refresh()
+    assert.equal(store.$attention.get().length, 1, 'transient /items error must not wipe already-loaded asks')
+    assert.equal(store.$attention.get()[0].ask_id, 'ask-keep')
+    assert.equal(store.$asksHealthy.get()['hub-gw'], false, 'transient /items error still marks asksHealthy=false')
+  } finally {
+    store.dispose()
+    host.activeConnectionId = prevActive
+    host.state.gateways = prevGws
+  }
+})

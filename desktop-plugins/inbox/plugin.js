@@ -1419,7 +1419,8 @@ export function createStore(ctx) {
             return ans
           })
           .catch(() => {
-            const ans = { gateway, items: [], asks: [], asks_ok: false, social_sessions: [], failed: true }
+            const snap = snapshotAnswer(gateway)
+            const ans = { ...snap, asks_ok: false, failed: true }
             resolvedByGw.set(gateway, ans)
             return ans
           })
