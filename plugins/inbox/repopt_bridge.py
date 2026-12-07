@@ -32,7 +32,7 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
-_TTL_S = 10.0
+_TTL_S = 45.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
 
 _HELPER_LOCK = threading.Lock()
@@ -1787,10 +1787,52 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
             if isinstance(rmix, dict) and rmix.get("by_role"):
                 role_mix_by_lane[lname] = rmix
 
+    tokens_per_sec_by_lane: dict[str, float] = {}
+    for lname, rmix in role_mix_by_lane.items():
+        pts = rmix.get("series") if isinstance(rmix.get("series"), list) else []
+        if pts and isinstance(pts[-1], dict):
+            bucket_s = max(1.0, (float(win_hours) * 3600.0) / float(len(pts)))
+            last_tok = int(pts[-1].get("tokens") or 0)
+            if last_tok > 0:
+                tokens_per_sec_by_lane[lname] = round(last_tok / bucket_s, 1)
+                continue
+        tot_tok = int((rmix.get("totals") or {}).get("tokens") or 0)
+        if tot_tok > 0 and win_hours > 0:
+            tokens_per_sec_by_lane[lname] = round(tot_tok / (float(win_hours) * 3600.0), 1)
+
+    needs_you_by_lane: dict[str, int] = {}
+    if cp_cfg is not None:
+        base_url, token = cp_cfg
+        try:
+            asks_resp = _aurora_cp().get(base_url, token, "/v1/asks", timeout=4.0)
+            asks_list = asks_resp.get("asks") if isinstance(asks_resp, dict) else None
+            if isinstance(asks_list, list):
+                for ask in asks_list:
+                    if not isinstance(ask, dict):
+                        continue
+                    ctx_obj = ask.get("context") if isinstance(ask.get("context"), dict) else {}
+                    card_obj = ask.get("card") if isinstance(ask.get("card"), dict) else {}
+                    sid = str(ask.get("session_id") or "").strip()
+                    inbox_ln = sid[len("project_inbox_"):] if sid.startswith("project_inbox_") else ""
+                    ask_lane = str(
+                        ask.get("lane")
+                        or ctx_obj.get("lane")
+                        or card_obj.get("lane")
+                        or inbox_ln
+                    ).strip()
+                    if ask_lane:
+                        needs_you_by_lane[ask_lane] = needs_you_by_lane.get(ask_lane, 0) + 1
+        except Exception:
+            log.debug("repopt_bridge: GET /v1/asks failed", exc_info=True)
+
     loops_by_lane: dict[str, dict[str, Any]] = {}
     for entry in loops:
         lname = str(entry.get("lane") or "").strip()
         if lname:
+            ng = entry.get("next_gate")
+            has_hold = bool(isinstance(ng, dict) and ng.get("hasHumanHold"))
+            entry["tokens_per_sec"] = tokens_per_sec_by_lane.get(lname, 0.0)
+            entry["needs_you"] = max(needs_you_by_lane.get(lname, 0), 1 if has_hold else 0)
             loops_by_lane[lname] = entry
             if lname in role_mix_by_lane:
                 entry["role_mix"] = role_mix_by_lane[lname]
@@ -1799,12 +1841,16 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
     for name in sorted(raw_aurora_lanes):
         raw_ln = raw_aurora_lanes[name]
         summary = _lane_summary(raw_ln)
+        ng = summary.get("next_gate")
+        has_hold = bool(isinstance(ng, dict) and ng.get("hasHumanHold"))
         aurora_entry: dict[str, Any] = {
             **raw_ln,
             **summary,
             "name": name,
             "lane": name,
             "has_loop": name in configured_lanes,
+            "tokens_per_sec": tokens_per_sec_by_lane.get(name, 0.0),
+            "needs_you": max(needs_you_by_lane.get(name, 0), int((loops_by_lane.get(name) or {}).get("needs_you") or 0), 1 if has_hold else 0),
         }
         if name in role_mix_by_lane:
             aurora_entry["role_mix"] = role_mix_by_lane[name]
@@ -1843,6 +1889,8 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
+            "tokens_per_sec": tokens_per_sec_by_lane.get(lname, 0.0),
+            "needs_you": max(needs_you_by_lane.get(lname, 0), int((loop_entry or {}).get("needs_you") or 0), int((aurora_entry or {}).get("needs_you") or 0)),
             "max_concurrent_runs": raw_ln_dict.get("max_concurrent_runs"),
             "max_concurrent_runs_set_by": raw_ln_dict.get("max_concurrent_runs_set_by"),
             "max_concurrent_runs_reason": raw_ln_dict.get("max_concurrent_runs_reason"),
