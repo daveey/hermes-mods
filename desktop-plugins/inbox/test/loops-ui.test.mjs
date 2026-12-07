@@ -614,6 +614,34 @@ test('fetchLoops does not short-circuit on non-repopt gateway that only has proj
   }
 })
 
+test('fetchLoops preserves primary gateway timeout/5xx error instead of overwriting with fallback 404', async () => {
+  const prevState = host.state
+  const prevActive = host.activeConnectionId
+  host.activeConnectionId = () => 'hermes-hub'
+  host.state = {
+    gateways: { get: () => [{ id: 'hermes-hub' }, { id: 'local-mac' }] }
+  }
+  const timeoutsSeen = []
+  const store = m.createStore({
+    rest: async (_path, opts = {}) => {
+      timeoutsSeen.push(opts.timeoutMs)
+      const gw = opts.connectionId || 'hermes-hub'
+      if (gw === 'hermes-hub') throw new Error('Request timed out')
+      throw new Error('404: {"detail":"Not Found"}')
+    }
+  })
+  try {
+    await store.fetchLoops()
+    assert.equal(store.$loopsError.get(), 'Request timed out')
+    assert.equal(timeoutsSeen.length, 2)
+    assert.ok(timeoutsSeen.every(t => t >= 20_000))
+  } finally {
+    store.dispose()
+    host.state = prevState
+    host.activeConnectionId = prevActive
+  }
+})
+
 test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and store.updateLaneRolePolicy saves via PUT', async () => {
   assert.equal(m.ROLE_COLOR_MAP.manager, '#6366f1')
   assert.equal(m.roleColor('manager'), '#6366f1')

@@ -778,6 +778,46 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(res["role_mix"]["totals"]["tokens"], 2_000_000)
         self.assertEqual(res["role_mix"]["totals"]["cost_usd"], 10.0)
 
+    def test_list_loops_shares_lanes_and_workers_and_skips_duplicate_7d_role_mix_retry(self) -> None:
+        self._setup_sample_repos()
+        calls: list[str] = []
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            calls.append(path)
+            if path == "/v1/lanes":
+                return {"lanes": [{"name": "alpha", "title": "Alpha Loop", "paused": False, "running": 1, "total": 5}]}
+            if path == "/v1/workers":
+                return {"workers": [{"worker_id": "w1", "status": "idle"}]}
+            if path == "/v1/lanes/alpha/role-telemetry":
+                raise TimeoutError("simulated timeout")
+            return {}
+
+        seen_shared: list[dict] = []
+
+        def _fake_view(home, lane, campaign_id=None, *, _discovered=None, _raw_lane=None, _shared_responses=None):
+            if _shared_responses is not None:
+                seen_shared.append(dict(_shared_responses))
+            return {"version": 2, "lane": lane, "lane_status": "active", "telemetry": {"roleMix": None}}
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=_fake_get,
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "get_loop_view", side_effect=_fake_view),
+        ):
+            self.bridge.list_loops_and_repos(self.hermes_home, window="7d")
+
+        # /v1/lanes and /v1/workers are fetched once and shared; 7d role-telemetry is not retried after get_loop_view
+        self.assertEqual(calls.count("/v1/lanes"), 1)
+        self.assertEqual(calls.count("/v1/workers"), 1)
+        self.assertEqual(calls.count("/v1/lanes/alpha/role-telemetry"), 0)
+        self.assertTrue(seen_shared)
+        self.assertIn("/v1/lanes", seen_shared[0])
+        self.assertIn("/v1/workers", seen_shared[0])
+
     def test_role_policy_propagation_and_manager_role_metadata(self) -> None:
         self._setup_sample_repos()
         lanes_calls = 0
