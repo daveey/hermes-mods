@@ -1328,6 +1328,25 @@ export function createStore(ctx) {
   let again = false
   let readGen = 0
   const shownGen = new Map()
+  // Track optimistically dismissed asks (dedupeKey -> { minPass, gateway }) so in-flight or stale
+  // background polls cannot resurrect a card while POST /decide or /card-action is still committing.
+  const pendingAskDismissals = new Map()
+  const filterPendingAsks = (asks, pass, { prune = false, failedGateways = null, gateway = null } = {}) => {
+    if (!pendingAskDismissals.size) return asks
+    const filtered = asks.filter(a => {
+      const entry = pendingAskDismissals.get(askDedupeKey(a))
+      return !entry || pass >= entry.minPass
+    })
+    if (prune) {
+      for (const [key, entry] of pendingAskDismissals) {
+        if (pass < entry.minPass) continue
+        if (gateway && entry.gateway && entry.gateway !== gateway) continue
+        if (failedGateways && entry.gateway && failedGateways.has(entry.gateway)) continue
+        pendingAskDismissals.delete(key)
+      }
+    }
+    return filtered
+  }
   const feeds = new Map()
   const noteFeed = (gateway, feed) => {
     if (typeof feed !== 'string' || !feed) return
@@ -1388,7 +1407,7 @@ export function createStore(ctx) {
         }
       }
       $asksHealthy.set(nextHealth)
-      $asks.set(mergeAsks(partial))
+      $asks.set(filterPendingAsks(mergeAsks(partial), pass))
       $socialSessions.set(mergeSocialSessions(partial))
       $items.set(mergeItems(partial))
     }
@@ -1444,8 +1463,9 @@ export function createStore(ctx) {
           }
         }
         if (discChanged) $discussionsByGw.set(nextDiscByGw)
+        const failedGateways = new Set(answers.filter(a => a.failed).map(a => a.gateway))
         $asksHealthy.set(nextHealth)
-        $asks.set(mergeAsks(answers))
+        $asks.set(filterPendingAsks(mergeAsks(answers), pass, { prune: true, failedGateways }))
         $socialSessions.set(mergeSocialSessions(answers))
         $items.set(mergeItems(answers))
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
@@ -1491,7 +1511,7 @@ export function createStore(ctx) {
           $discussionsByGw.set({ ...($discussionsByGw.get() || {}), [gateway]: r.discussions })
         }
         $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
-        $asks.set(nextAsks)
+        $asks.set(filterPendingAsks(nextAsks, mine, { prune: true, gateway }))
         $socialSessions.set(nextSocial)
         $items.set(live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
@@ -2284,15 +2304,24 @@ export function createStore(ctx) {
   const runOptimisticAskAction = async (entry, fn, errorTitle) => {
     const profileQ = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
     const dedupe = askDedupeKey(entry.raw || entry)
+    const entryGw = entry.gateway || entry.raw?.gateway || null
     stopVerifyAsk(entry.uid)
     advanceSelectionFrom(entry.uid)
     const prevAsks = $asks.get()
+    pendingAskDismissals.set(dedupe, { minPass: Infinity, gateway: entryGw })
     $asks.set(prevAsks.filter(a => askDedupeKey(a) !== dedupe && a !== entry.raw))
     if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
     $busy.set(entry.uid)
     try {
-      return await fn({ profileQ, prevAsks })
+      const ok = await fn({ profileQ, prevAsks })
+      if (ok) {
+        pendingAskDismissals.set(dedupe, { minPass: readGen + 1, gateway: entryGw })
+      } else {
+        pendingAskDismissals.delete(dedupe)
+      }
+      return ok
     } catch (e) {
+      pendingAskDismissals.delete(dedupe)
       $asks.set(prevAsks)
       host.notifyError?.(e, errorTitle)
       return false
