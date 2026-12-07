@@ -1771,7 +1771,8 @@ export function createStore(ctx) {
         rolePolicyPresets: rawPresets,
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
         aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
-        unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
+        unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
+        system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null
       })
     } else if (lastErr) {
       $loopsError.set(str(lastErr?.message || lastErr))
@@ -9665,6 +9666,9 @@ export function LoopsPage({ store }) {
       max_concurrent_runs_reason: pinReason,
       max_concurrent_runs_expires_at: pinExpiresAt
     })
+    const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
+      || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
+      || (al?.health && typeof al.health === 'object' ? al.health : null)
     return {
       lane,
       title: str(lp?.title || lp?.repo_name || pm?.title || lane),
@@ -9673,6 +9677,7 @@ export function LoopsPage({ store }) {
       auroraLane: al,
       projMix: pm,
       roleMix: rm,
+      health,
       totals,
       settled,
       total,
@@ -9706,6 +9711,21 @@ export function LoopsPage({ store }) {
     return (Number(b.totals?.runs) || 0) - (Number(a.totals?.runs) || 0) || a.lane.localeCompare(b.lane)
   })
   const stuckProjectsCount = unifiedProjects.filter(p => p.isStuck).length
+  const systemHealth = loopsData?.system_health && typeof loopsData.system_health === 'object' ? loopsData.system_health : null
+  const healthAlerts = Array.isArray(systemHealth?.alerts) ? systemHealth.alerts.filter(a => a && typeof a === 'object') : []
+  const hasErrorAlert = healthAlerts.some(a => str(a.severity).toLowerCase() === 'error')
+  const fmtHeartbeatAge = (ageS, isoTs) => {
+    let sec = Number.isFinite(Number(ageS)) && ageS !== null && ageS !== '' ? Number(ageS) : NaN
+    if (!Number.isFinite(sec) && isoTs) {
+      const parsed = Date.parse(str(isoTs))
+      if (Number.isFinite(parsed)) sec = Math.max(0, (Date.now() - parsed) / 1000)
+    }
+    if (!Number.isFinite(sec) || sec < 0) return ''
+    if (sec < 60) return '<1m'
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h`
+    return `${Math.floor(sec / 86400)}d`
+  }
   const portfolioMixTotals = portfolioRoleMix?.totals || null
   const portfolioMixSeries = Array.isArray(portfolioRoleMix?.series) && portfolioRoleMix.series.length >= 2 ? portfolioRoleMix.series : []
   const UNIFIED_GRID_COLS = 'minmax(108px, 136px) 104px 104px 62px minmax(78px, 1fr) 96px 58px 74px 66px 64px 32px'
@@ -9788,6 +9808,73 @@ export function LoopsPage({ store }) {
         ]
       }),
       loopsError ? jsx('div', { style: { color: '#ef4444', fontSize: '0.78rem' }, children: loopsError }) : null,
+
+      // System Health / Stall Alert Banner (rendered when gateway, watch-main, or repo-manager crons are degraded)
+      healthAlerts.length > 0
+        ? jsxs('div', {
+            'data-slot': 'loops-health-banner',
+            'data-severity': hasErrorAlert ? 'error' : 'warn',
+            role: 'alert',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid color-mix(in srgb, ${hasErrorAlert ? '#ef4444' : '#f59e0b'} 55%, var(--border))`,
+              background: `color-mix(in srgb, ${hasErrorAlert ? '#ef4444' : '#f59e0b'} 10%, transparent)`,
+              fontSize: '0.75rem'
+            },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, color: hasErrorAlert ? '#ef4444' : '#f59e0b' },
+                children: [
+                  jsx('span', { children: hasErrorAlert ? '⚠ System Health Alert' : '⚠ Loop Stall Warning' }),
+                  jsx('span', {
+                    style: {
+                      fontSize: '0.66rem',
+                      fontWeight: 650,
+                      padding: '1px 7px',
+                      borderRadius: 999,
+                      border: `1px solid color-mix(in srgb, ${hasErrorAlert ? '#ef4444' : '#f59e0b'} 50%, transparent)`,
+                      fontVariantNumeric: 'tabular-nums'
+                    },
+                    children: `${healthAlerts.length} ${healthAlerts.length === 1 ? 'issue' : 'issues'}`
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 4 },
+                children: healthAlerts.map((alert, idx) => {
+                  const isErr = str(alert.severity).toLowerCase() === 'error'
+                  const toneColor = isErr ? '#ef4444' : '#f59e0b'
+                  return jsxs('div', {
+                    'data-slot': 'loops-health-alert-item',
+                    'data-severity': isErr ? 'error' : 'warn',
+                    'data-source': str(alert.source || 'system'),
+                    style: { display: 'flex', alignItems: 'baseline', gap: 7, flexWrap: 'wrap', fontSize: '0.73rem' },
+                    children: [
+                      jsx('span', {
+                        style: {
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          background: toneColor,
+                          flexShrink: 0,
+                          alignSelf: 'center'
+                        }
+                      }),
+                      jsx('strong', { style: { color: toneColor, fontWeight: 650 }, children: str(alert.title || alert.id || 'Health issue') }),
+                      alert.detail
+                        ? jsx('span', { style: { color: C.muted, wordBreak: 'break-word' }, children: `— ${str(alert.detail)}` })
+                        : null
+                    ]
+                  }, str(alert.id || idx))
+                })
+              })
+            ]
+          })
+        : null,
 
       // Portfolio KPI Summary Strip
       loops.length > 0
@@ -9974,12 +10061,15 @@ export function LoopsPage({ store }) {
               }, 'hdr'),
               ...unifiedProjects.map(item => {
                 const {
-                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, totals,
+                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, totals,
                   settled, total, pct, running, hasMaxCap, maxR, scheduled, blocked,
                   cbTripped, missingLane, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge,
                   pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
                 } = item
+                const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
+                const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
+                const hasHeartbeats = Boolean(mgrHealth || wmHealth)
                 const policySource = projMix || (!missingLane ? loop : null) || auroraLane
                 const isExpanded = Boolean(expandedProjects[lane])
                 const closedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
@@ -10165,6 +10255,110 @@ export function LoopsPage({ store }) {
                           : jsx('span', { children: '' })
                       ]
                     }),
+
+                    // Compact Heartbeat Pills (Manager cron + watch-main CI Guard)
+                    hasHeartbeats
+                      ? jsxs('div', {
+                          'data-slot': 'loop-heartbeat-pills',
+                          'data-lane': lane,
+                          style: {
+                            display: 'flex',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            padding: '0 12px 6px 27px',
+                            marginTop: -3
+                          },
+                          children: [
+                            mgrHealth
+                              ? (() => {
+                                  const enabled = mgrHealth.enabled !== false
+                                  const consec = Number(mgrHealth.consecutive_failures ?? 0) || 0
+                                  const isFail = enabled && consec >= 1
+                                  const isStale = enabled && !isFail && Boolean(mgrHealth.stale)
+                                  const ageRef = isFail || isStale
+                                    ? fmtHeartbeatAge(mgrHealth.last_success_age_s ?? mgrHealth.last_run_age_s, mgrHealth.last_success_at || mgrHealth.last_run_at)
+                                    : fmtHeartbeatAge(mgrHealth.last_run_age_s ?? mgrHealth.last_success_age_s, mgrHealth.last_run_at || mgrHealth.last_success_at)
+                                  const color = isFail ? '#ef4444' : (isStale ? '#f59e0b' : (enabled ? '#22c55e' : C.muted))
+                                  const label = isFail
+                                    ? `Mgr: FAIL x${consec}${ageRef ? ` · ${ageRef} stale` : (mgrHealth.stale ? ' · stale' : '')}`
+                                    : isStale
+                                      ? `Mgr: STALE${ageRef ? ` · ${ageRef}` : ''}`
+                                      : enabled
+                                        ? `Mgr: OK${ageRef ? ` ${ageRef} ago` : ''}`
+                                        : 'Mgr: paused'
+                                  const tipParts = [
+                                    mgrHealth.last_error ? `Error: ${str(mgrHealth.last_error)}` : '',
+                                    mgrHealth.job_id ? `Job: ${str(mgrHealth.job_id)}` : '',
+                                    mgrHealth.last_status ? `Status: ${str(mgrHealth.last_status)}` : '',
+                                    mgrHealth.last_run_at ? `Last run: ${str(mgrHealth.last_run_at)}` : '',
+                                    mgrHealth.last_success_at ? `Last OK: ${str(mgrHealth.last_success_at)}` : ''
+                                  ].filter(Boolean)
+                                  return jsx('span', {
+                                    'data-slot': 'heartbeat-pill-manager',
+                                    'data-health-state': isFail ? 'error' : (isStale ? 'warn' : (enabled ? 'ok' : 'paused')),
+                                    title: tipParts.join(' · ') || label,
+                                    style: {
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      border: `1px solid color-mix(in srgb, ${color} ${isFail || isStale ? 55 : 35}%, transparent)`,
+                                      background: `color-mix(in srgb, ${color} ${isFail ? 14 : (isStale ? 11 : 7)}%, transparent)`,
+                                      color,
+                                      fontSize: '0.63rem',
+                                      fontWeight: isFail || isStale ? 700 : 600,
+                                      fontVariantNumeric: 'tabular-nums',
+                                      whiteSpace: 'nowrap'
+                                    },
+                                    children: label
+                                  })
+                                })()
+                              : null,
+                            wmHealth
+                              ? (() => {
+                                  const consec = Number(wmHealth.consecutive_errors ?? 0) || 0
+                                  const isErr = wmHealth.ok === false || Boolean(wmHealth.error) || consec >= 1
+                                  const isStale = !isErr && Boolean(wmHealth.stale)
+                                  const ageRef = fmtHeartbeatAge(wmHealth.age_s, wmHealth.last_run_at || wmHealth.last_ok_at)
+                                  const color = isErr ? '#ef4444' : (isStale ? '#f59e0b' : '#22c55e')
+                                  const label = isErr
+                                    ? `CI Guard: ERR${consec > 1 ? ` x${consec}` : ''}`
+                                    : isStale
+                                      ? `CI Guard: STALE${ageRef ? ` (${ageRef})` : ''}`
+                                      : `CI Guard: OK${ageRef ? ` ${ageRef} ago` : ''}`
+                                  const tipParts = [
+                                    wmHealth.error ? `Error: ${str(wmHealth.error)}` : '',
+                                    wmHealth.main_state ? `main=${str(wmHealth.main_state)}` : '',
+                                    wmHealth.action ? `action=${str(wmHealth.action)}` : '',
+                                    wmHealth.last_run_at ? `Last run: ${str(wmHealth.last_run_at)}` : ''
+                                  ].filter(Boolean)
+                                  return jsx('span', {
+                                    'data-slot': 'heartbeat-pill-watch-main',
+                                    'data-health-state': isErr ? 'error' : (isStale ? 'warn' : 'ok'),
+                                    title: tipParts.join(' · ') || label,
+                                    style: {
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      border: `1px solid color-mix(in srgb, ${color} ${isErr || isStale ? 55 : 35}%, transparent)`,
+                                      background: `color-mix(in srgb, ${color} ${isErr ? 14 : (isStale ? 11 : 7)}%, transparent)`,
+                                      color,
+                                      fontSize: '0.63rem',
+                                      fontWeight: isErr || isStale ? 700 : 600,
+                                      fontVariantNumeric: 'tabular-nums',
+                                      whiteSpace: 'nowrap'
+                                    },
+                                    children: label
+                                  })
+                                })()
+                              : null
+                          ]
+                        })
+                      : null,
 
                     // Inline Expanded Details Drawer (burnup, pipeline, blockers, role breakdown, policy bar, nav links)
                     hasHumanPin
