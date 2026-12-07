@@ -6,6 +6,7 @@ kept too, so any process on the Hermes root (not only the collecting one) can se
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -21,6 +22,18 @@ RETENTION_S = 7 * 86400
 SEEN_RETENTION_S = 14 * 86400
 RANGES = {'6h': 6 * 3600, '24h': 86400, '7d': 7 * 86400}
 MAX_GROUPS = 8
+_TRAIN_PR_COUNT_RE = re.compile(r'\b(\d+)\s+PRs?\b', re.IGNORECASE)
+
+
+def _train_pr_count(title: Optional[str]) -> int:
+    """Count constituent PRs represented by a merged train PR title (e.g. 'merge train abc: 3 PRs')."""
+    if title:
+        m = _TRAIN_PR_COUNT_RE.search(title)
+        if m:
+            n = int(m.group(1))
+            if n > 0:
+                return n
+    return 1
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS snapshots (minute INTEGER NOT NULL, repo TEXT NOT NULL, depth INTEGER NOT NULL,
@@ -134,34 +147,52 @@ class Store:
         body['generated_at'] = row[0]
         return body
 
-    def throughput(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+    def throughput(self, repos: Iterable[str], range_s: int, now: Optional[float] = None, *,
+                   train_repos: Optional[Iterable[str]] = None) -> Dict[str, Dict]:
         """Per repo: merged in range / 6h / 24h, merges per hour, cycle median + p90 (queue entry, else creation, to merge)."""
         now = now or self.clock()
         repos = list(repos)
+        train_repo_set = set(train_repos or ())
         out: Dict[str, Dict[str, Any]] = {r: dict(merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0, cycle_median_s=None,
                        cycle_p90_s=None, cycle_n=0) for r in repos}
         with self._conn() as c:
             rows = c.execute(
-                'SELECT m.repo, m.merged_at, COALESCE(q.enqueued_at, m.created_at) FROM merged m '
+                'SELECT m.repo, m.merged_at, COALESCE(q.enqueued_at, m.created_at), m.title, m.train FROM merged m '
                 'LEFT JOIN queue_seen q ON q.repo = m.repo AND q.number = m.number '
-                'WHERE m.merged_at >= ? AND m.train = 0', (now - max(range_s, 86400),)).fetchall()
-        cycles: Dict[str, List[float]] = {r: [] for r in repos}
-        everything: List[float] = []
-        for repo, merged_at, start in rows:
+                'WHERE m.merged_at >= ?', (now - max(range_s, 86400),)).fetchall()
+        non_train_by_repo: Dict[str, List[tuple]] = {r: [] for r in repos}
+        train_by_repo: Dict[str, List[tuple]] = {r: [] for r in repos}
+        for repo, merged_at, start, title, is_train in rows:
             if repo not in out:
                 continue
-            o = out[repo]
-            age = now - merged_at
-            if age <= 6 * 3600:
-                o['merged_6h'] += 1
-            if age <= 86400:
-                o['merged_24h'] += 1
-            if age <= range_s:
-                o['merged'] += 1
-                if start and merged_at >= start:
-                    cycles[repo].append(merged_at - start)
-                    everything.append(merged_at - start)
+            if is_train:
+                train_by_repo[repo].append((merged_at, start, title))
+            else:
+                non_train_by_repo[repo].append((merged_at, start, title))
+        cycles: Dict[str, List[float]] = {r: [] for r in repos}
+        everything: List[float] = []
         for repo, o in out.items():
+            non_train = non_train_by_repo[repo]
+            train = train_by_repo[repo]
+            if repo in train_repo_set:
+                counted = [(m_at, st, 1) for m_at, st, _ in non_train] + [
+                    (m_at, st, _train_pr_count(title)) for m_at, st, title in train
+                ]
+            elif non_train:
+                counted = [(m_at, st, 1) for m_at, st, _ in non_train]
+            else:
+                counted = [(m_at, st, _train_pr_count(title)) for m_at, st, title in train]
+            for merged_at, start, count in counted:
+                age = now - merged_at
+                if age <= 6 * 3600:
+                    o['merged_6h'] += count
+                if age <= 86400:
+                    o['merged_24h'] += count
+                if age <= range_s:
+                    o['merged'] += count
+                    if start and merged_at >= start:
+                        cycles[repo].append(merged_at - start)
+                        everything.append(merged_at - start)
             o['merges_per_hour'] = round(o['merged'] / (range_s / 3600), 2)
             o['cycle_median_s'], o['cycle_p90_s'] = pct(cycles[repo], .5), pct(cycles[repo], .9)
             o['cycle_n'] = len(cycles[repo])

@@ -1,7 +1,7 @@
 """SQLite history: retention, throughput/cycle math, time breakdown, and the Service view built on it."""
 from merge_queues_under_test import config
 from merge_queues_under_test.service import Service
-from merge_queues_under_test.store import RETENTION_S, Store, pct
+from merge_queues_under_test.store import RETENTION_S, Store, _train_pr_count, pct
 
 NOW = 1_800_000_000.0
 H = 3600
@@ -12,8 +12,8 @@ def snap(now=NOW, repos=(), merged=(), jobs=()):
                 rate_limit={'remaining': 4000})
 
 
-def m(n, created, merged, repo='acme/widgets', train=False):
-    return dict(repo=repo, number=n, created_at=created, merged_at=merged, title=f'PR {n}', train=train)
+def m(n, created, merged, repo='acme/widgets', train=False, title=None):
+    return dict(repo=repo, number=n, created_at=created, merged_at=merged, title=title if title is not None else f'PR {n}', train=train)
 
 
 def test_pct():
@@ -35,6 +35,65 @@ def test_throughput_windows_and_cycle_uses_queue_entry(tmp_path):
     t7 = s.throughput(['acme/widgets'], 7 * 86400, NOW)
     assert t7['acme/widgets']['merged'] == 3  # train PRs are not double counted
     assert t7['*']['merged'] == 3 and t7['acme/widgets']['merges_per_hour'] == round(3 / 168, 2)
+
+
+def test_train_pr_count_parsing():
+    assert _train_pr_count('merge train 73fce2c6f9: 3 PRs') == 3
+    assert _train_pr_count('merge train c11c1a6d5c: 1 PRs') == 1
+    assert _train_pr_count('merge train abc123: 1 PR') == 1
+    assert _train_pr_count('batch (4 PRs)') == 4
+    assert _train_pr_count('merge train abc: 0 PRs') == 1
+    assert _train_pr_count('PR 42') == 1
+    assert _train_pr_count(None) == 1
+
+
+def test_throughput_counts_merge_train_prs_from_titles_and_direct_merges(tmp_path):
+    s = Store(tmp_path / 'h.sqlite', clock=lambda: NOW)
+    s.record(snap(NOW, merged=[
+        m(2651, NOW - 2 * H, NOW - H, repo='acme/train', train=True, title='merge train 73fce2c6f9: 3 PRs'),
+        m(2656, NOW - 10 * H, NOW - 8 * H, repo='acme/train', train=True, title='merge train c11c1a6d5c: 1 PRs'),
+        m(2600, NOW - 3 * 86400, NOW - 2 * 86400, repo='acme/train', train=True, title='merge train f78835277c: 6 PRs'),
+    ]))
+    # Fallback works even without train_repos when only train rows exist.
+    t24 = s.throughput(['acme/train'], 86400, NOW)
+    assert t24['acme/train']['merged_6h'] == 3
+    assert t24['acme/train']['merged_24h'] == 4
+    assert t24['acme/train']['merged'] == 4
+    assert t24['acme/train']['merges_per_hour'] == round(4 / 24, 2)
+    assert t24['acme/train']['cycle_n'] == 2
+    assert t24['acme/train']['cycle_median_s'] == int(1.5 * H)  # median of 1h and 2h
+    assert t24['*']['merged'] == 4
+
+    # 7d window includes the 6-PR train from 2 days ago.
+    t7 = s.throughput(['acme/train'], 7 * 86400, NOW)
+    assert t7['acme/train']['merged'] == 10
+
+    # Adding a direct non-train hotfix on a merge_train repo counts both when train_repos is passed.
+    s.record(snap(NOW, merged=[
+        m(2660, NOW - 1800, NOW - 600, repo='acme/train', train=False, title='hotfix: revert broken migration'),
+    ]))
+    t24_explicit = s.throughput(['acme/train'], 86400, NOW, train_repos={'acme/train'})
+    assert t24_explicit['acme/train']['merged_6h'] == 4  # 3 from train + 1 hotfix
+    assert t24_explicit['acme/train']['merged_24h'] == 5
+    assert t24_explicit['acme/train']['merged'] == 5
+    assert t24_explicit['acme/train']['cycle_n'] == 3
+
+
+def test_service_status_passes_merge_train_repos_to_throughput(tmp_path):
+    _write_cfg(tmp_path, 'repos:\n  - {repo: acme/train, mode: merge_train}\n')
+    svc = Service(tmp_path, clock=lambda: NOW)
+    svc.store().record(snap(
+        repos=[dict(repo='acme/train', branch='main', mode='merge_train', depth=0, entries=[])],
+        merged=[
+            m(10, NOW - 2 * H, NOW - H, repo='acme/train', train=True, title='merge train deadbeef: 4 PRs'),
+            m(11, NOW - 1800, NOW - 600, repo='acme/train', train=False, title='hotfix'),
+        ],
+    ))
+    st = svc.status('24h')
+    assert st['repos'][0]['throughput']['merged'] == 5
+    assert st['repos'][0]['throughput']['merged_6h'] == 5
+    assert st['summary']['merged'] == 5
+    assert st['summary']['merged_24h'] == 5
 
 
 def test_queue_seen_updates_for_resubmitted_pr_and_keeps_first_seen_without_enqueued_at(tmp_path):

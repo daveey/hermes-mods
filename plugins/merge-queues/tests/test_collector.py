@@ -287,11 +287,35 @@ def test_pr_queue_ignores_hermes_review_reply_comments_and_marks_blocked_repo_se
 
 def test_graphql_query_stays_within_502_complexity_budget():
     assert collector.MAX_OPEN <= 20
-    assert collector.MAX_CONTEXTS <= 45
+    assert collector.MAX_CONTEXTS == 100
     q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'},
-                                  {'repo': 'acme/train', 'mode': 'merge_train'}).repos, {})
+                                  {'repo': 'acme/train', 'mode': 'merge_train'},
+                                  {'repo': 'acme/native', 'mode': 'native_mq'}).repos, {})
+    assert 'contexts(last: 100)' in q
+    assert 'contexts(first:' not in q
     assert 'reviews(last: 5)' in q and 'comments(last: 5)' in q
     assert 'reviews(last: 10)' not in q and 'comments(last: 10)' not in q
+
+
+def test_pr_queue_sees_tail_status_context_with_50_plus_check_runs():
+    contexts = [check_run(f'job-{i}', conclusion='SUCCESS') for i in range(55)]
+    contexts.append({'__typename': 'StatusContext', 'context': 'antigravity/reviewed-merge',
+                     'state': 'SUCCESS', 'createdAt': collector.iso(NOW - 30)})
+    p = pr(323, NOW - 600, auto=NOW - 300, roll=rollup('SUCCESS', *contexts))
+    p['mergeable'] = 'MERGEABLE'
+    p['mergeStateStatus'] = 'CLEAN'
+    p['reviewDecision'] = 'APPROVED'
+    p['reviews'] = {'nodes': []}
+    p['comments'] = {'nodes': []}
+    p['commits']['nodes'][0]['commit']['committedDate'] = collector.iso(NOW - 100)
+    t = FakeTransport(graphql={'r0': repo_node(mq=False, open_prs=[p])},
+                      rest={'/repos/acme/widgets/actions/runs': {'workflow_runs': []}})
+    col, _ = make(t)
+    r = col.collect(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue',
+                         'required_contexts': ['antigravity/reviewed-merge']}))['repos'][0]
+    assert r['entries'][0]['state'] == 'MERGEABLE'
+    assert r['entries'][0].get('hold_reason') is None
+    assert r['entries'][0]['checks']['total'] == 56
 
 
 def test_graphql_502_falls_back_to_per_repo_queries():
