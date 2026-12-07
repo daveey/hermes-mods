@@ -15,7 +15,7 @@ export async function resolve(spec, ctx, next) {
     'export const SidebarSection = props => ({ type: "SidebarSection", props });' +
     'export const SidebarSectionRow = props => ({ type: "SidebarSectionRow", props });' +
     'export const useValue = a => a.get();'), shortCircuit: true }
-  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[typeof v==="function"?v():v,()=>{}];export const useEffect=fn=>{globalThis.__onUseEffect?.(fn)};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>(globalThis.__useState?globalThis.__useState(v):[typeof v==="function"?v():v,()=>{}]);export const useEffect=fn=>{globalThis.__onUseEffect?.(fn)};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
   return next(spec, ctx)
 }`))
 
@@ -1334,16 +1334,84 @@ test('LoopsPage renders loops-health-banner on stalled/failing health, hides whe
       project_role_mixes: []
     })
   })
+  const hookSlots = []
+  let hookCursor = 0
+  const renderStateful = fn => {
+    hookCursor = 0
+    globalThis.__useState = init => {
+      const idx = hookCursor++
+      if (!(idx in hookSlots)) hookSlots[idx] = typeof init === 'function' ? init() : init
+      const set = next => {
+        hookSlots[idx] = typeof next === 'function' ? next(hookSlots[idx]) : next
+      }
+      return [hookSlots[idx], set]
+    }
+    try {
+      return render(fn())
+    } finally {
+      globalThis.__useState = undefined
+    }
+  }
+  const prevGetSelection = globalThis.getSelection
   try {
     await degradedStore.fetchLoops()
-    const tree = render(m.LoopsPage({ store: degradedStore }))
-    const banners = slot(tree, 'loops-health-banner')
+    // Starts minimized on a single line
+    let tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    let banners = slot(tree, 'loops-health-banner')
     assert.equal(banners.length, 1)
     assert.equal(banners[0].props['data-severity'], 'error')
+    assert.equal(banners[0].props['data-minimized'], 'true')
+    const toggleBtnMin = byAction(banners[0], 'toggle-health-banner')
+    assert.equal(toggleBtnMin.length, 1)
+    assert.equal(toggleBtnMin[0].props['aria-expanded'], 'false')
+    assert.equal(slot(banners[0], 'loops-health-alert-item').length, 0)
+    const inlineSummary = slot(banners[0], 'loops-health-inline-summary')
+    assert.equal(inlineSummary.length, 1)
+    assert.equal(inlineSummary[0].props.style.whiteSpace, 'nowrap')
+    assert.equal(inlineSummary[0].props.style.overflow, 'hidden')
+    assert.equal(inlineSummary[0].props.style.textOverflow, 'ellipsis')
+    assert.match(text(inlineSummary[0]), /hermes-gateway\.service crash-looping · repo-manager-babybear failing \(x3\) · 6h stale · watch-main stale on hermes/)
+    assert.match(banners[0].props.title, /Subscription quota unavailable/)
+
+    // Click minimized banner -> expands full multi-line alert list
+    banners[0].props.onClick()
+    tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'false')
+    const toggleBtnExp = byAction(banners[0], 'toggle-health-banner')
+    assert.equal(toggleBtnExp.length, 1)
+    assert.equal(toggleBtnExp[0].props['aria-expanded'], 'true')
+    assert.equal(slot(banners[0], 'loops-health-inline-summary').length, 0)
     assert.match(text(banners[0]), /hermes-gateway\.service crash-looping/)
     assert.match(text(banners[0]), /Subscription quota unavailable/)
     assert.match(text(banners[0]), /watch-main stale on hermes/)
     assert.equal(slot(banners[0], 'loops-health-alert-item').length, 3)
+
+    // Drag-selecting error text inside expanded banner must not accidentally collapse it
+    globalThis.getSelection = () => 'Subscription quota unavailable'
+    banners[0].props.onClick()
+    tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'false')
+
+    // Click expanded banner (with no text selection) -> collapses back to single line
+    globalThis.getSelection = () => ''
+    banners[0].props.onClick()
+    tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'true')
+    assert.equal(slot(banners[0], 'loops-health-alert-item').length, 0)
+    assert.equal(slot(banners[0], 'loops-health-inline-summary').length, 1)
+
+    // Header toggle button also expands and collapses cleanly without double-toggling
+    byAction(banners[0], 'toggle-health-banner')[0].props.onClick({ stopPropagation() {} })
+    tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'false')
+    byAction(banners[0], 'toggle-health-banner')[0].props.onClick({ stopPropagation() {} })
+    tree = renderStateful(() => m.LoopsPage({ store: degradedStore }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'true')
 
     const rows = slot(tree, 'loop-portfolio-row')
     const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
@@ -1362,6 +1430,7 @@ test('LoopsPage renders loops-health-banner on stalled/failing health, hides whe
     assert.equal(hermesWm.props['data-health-state'], 'warn')
     assert.match(text(hermesWm), /CI Guard: STALE/)
   } finally {
+    globalThis.getSelection = prevGetSelection
     degradedStore.dispose()
   }
 })
