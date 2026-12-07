@@ -1328,6 +1328,43 @@ class CoreReaders:
             cards[key] = value
         return copy.deepcopy(cards[key])
 
+    def cards_batch(self, items: list[tuple[str, str]]) -> list[Optional[dict]]:
+        """Hydrate a BFS frontier of ``(card_id, board)`` pairs concurrently under Aurora HTTP mode."""
+        if not items:
+            return []
+        if len(items) == 1 or not (self._aurora_primary() or self._env_aurora_kanban()):
+            return [self.card(cid, board) for cid, board in items]
+        import concurrent.futures
+        scope = self._batch_scope()
+        cards_cache = None
+        if scope is not None:
+            held = getattr(self._local, 'pass_reads', None)
+            cards_cache = held['cards'] if held is not None else scope['cards']
+        results: list[Optional[dict]] = [None] * len(items)
+        misses: list[tuple[str, str]] = []
+        miss_positions: dict[tuple[str, str], list[int]] = {}
+        for idx, (cid, board) in enumerate(items):
+            key = (cid, board)
+            if cards_cache is not None and key in cards_cache:
+                results[idx] = copy.deepcopy(cards_cache[key])
+            else:
+                if key not in miss_positions:
+                    misses.append(key)
+                    miss_positions[key] = []
+                miss_positions[key].append(idx)
+        if misses:
+            def _fetch(key: tuple[str, str]):
+                return key, self._card(key[0], key[1])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(misses))) as pool:
+                for key, value in pool.map(_fetch, misses):
+                    if value is None:
+                        continue
+                    if cards_cache is not None:
+                        cards_cache[key] = value
+                    for idx in miss_positions[key]:
+                        results[idx] = copy.deepcopy(value)
+        return results
+
     _MAX_CARD_COMMENTS = 10
 
     @classmethod
