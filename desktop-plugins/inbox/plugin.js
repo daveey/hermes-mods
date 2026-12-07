@@ -6528,7 +6528,7 @@ export function fmtLaneTokensPerSec(v) {
   return '<1 tok/s'
 }
 
-export function buildSidebarLaneRows({ loopsData, attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
+export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
   const ld = loopsData && typeof loopsData === 'object' ? loopsData : {}
   const loops = Array.isArray(ld.loops) ? ld.loops : []
   const projectRoleMixes = Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : []
@@ -6560,7 +6560,10 @@ export function buildSidebarLaneRows({ loopsData, attention = [], asksHealthy = 
   ].filter(Boolean))]
 
   const liveNeedsYouByLane = new Map()
-  const anyAsksLoaded = Boolean(asksHealthy && typeof asksHealthy === 'object' && Object.values(asksHealthy).some(Boolean))
+  const gwKey = str(loopsGateway).trim()
+  const loopsGwAsksHealthy = gwKey
+    ? Boolean(asksHealthy && typeof asksHealthy === 'object' && asksHealthy[gwKey] === true)
+    : Boolean(asksHealthy && typeof asksHealthy === 'object' && Object.values(asksHealthy).some(Boolean))
   if (Array.isArray(attention)) {
     for (const entry of attention) {
       if (!entry || entry.resolvedByAgent) continue
@@ -6590,9 +6593,9 @@ export function buildSidebarLaneRows({ loopsData, attention = [], asksHealthy = 
       hasHold ? 1 : 0
     )
     const liveCount = liveNeedsYouByLane.get(lane.toLowerCase()) || 0
-    const needsYou = anyAsksLoaded || (Array.isArray(attention) && attention.length > 0)
+    const needsYou = loopsGwAsksHealthy
       ? liveCount
-      : backendNeedsYou
+      : Math.max(liveCount, backendNeedsYou)
 
     const explicitTps = lp?.tokens_per_sec ?? pm?.tokens_per_sec ?? al?.tokens_per_sec
     let tokensPerSec = 0
@@ -6635,6 +6638,7 @@ export function buildSidebarLaneRows({ loopsData, attention = [], asksHealthy = 
 
 export function LanesSidebarSection({ store }) {
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
+  const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
   const attention = useValue(store.$attention)
   const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
   const lanesOpen = Boolean(useValue(store.$lanesOpen || FALLBACK_BOOL_ATOM))
@@ -6645,6 +6649,7 @@ export function LanesSidebarSection({ store }) {
 
   const rows = buildSidebarLaneRows({
     loopsData,
+    loopsGateway: typeof loopsGateway === 'string' ? loopsGateway : '',
     attention,
     asksHealthy,
     matchLoopForEntry: store.matchLoopForEntry
@@ -11401,6 +11406,7 @@ export default {
           placement: 'main',
           dock: { pane: 'workspace', pos: 'top', enforce: true },
           height: nextHeight,
+          ...(collapsed ? { minHeight: '30px', maxHeight: '30px' } : {}),
           headerVeto: true,
           collapsible: true,
           hideOnly: true

@@ -2264,6 +2264,7 @@ class LoopHeartbeatsTests(unittest.TestCase):
                     "lanes": [
                         {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
                         {"name": "default", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": None},
+                        {"name": "idle_lane", "paused": True, "running": 0, "ready": 0, "max_concurrent_runs": 4},
                     ]
                 }
             if path == "/v1/asks":
@@ -2286,6 +2287,12 @@ class LoopHeartbeatsTests(unittest.TestCase):
                     "by_role": [{"role": "builder", "runs": 2, "completed_runs": 2, "input_tokens": 100000, "output_tokens": 8000, "active_work_seconds": 300, "cost_usd": 0.4}],
                     "role_series": {"builder": [{"bucket": 0, "runs": 0, "tokens": 0}, {"bucket": 1, "runs": 2, "tokens": 6048000}]},
                 }
+            if path == "/v1/lanes/idle_lane/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 5, "completed_runs": 5, "input_tokens": 900000, "output_tokens": 100000, "active_work_seconds": 1200, "cost_usd": 2.0}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 5, "tokens": 1000000}, {"bucket": 1, "runs": 0, "tokens": 0}]},
+                }
             return {}
 
         fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
@@ -2307,6 +2314,11 @@ class LoopHeartbeatsTests(unittest.TestCase):
         def_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "default")
         self.assertEqual(def_lane["tokens_per_sec"], 20.0)
         self.assertEqual(def_lane["needs_you"], 1)
+
+        idle_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "idle_lane")
+        # Latest bucket has 0 tokens -> must report 0.0 tok/s (not 7d average) so paused/idle displays properly
+        self.assertEqual(idle_lane["tokens_per_sec"], 0.0)
+        self.assertEqual(idle_lane["needs_you"], 0)
 
         pm_by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
         self.assertEqual(pm_by_lane["alpha"]["tokens_per_sec"], 100.0)

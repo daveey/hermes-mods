@@ -1795,10 +1795,10 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
             last_tok = int(pts[-1].get("tokens") or 0)
             if last_tok > 0:
                 tokens_per_sec_by_lane[lname] = round(last_tok / bucket_s, 1)
-                continue
-        tot_tok = int((rmix.get("totals") or {}).get("tokens") or 0)
-        if tot_tok > 0 and win_hours > 0:
-            tokens_per_sec_by_lane[lname] = round(tot_tok / (float(win_hours) * 3600.0), 1)
+        else:
+            tot_tok = int((rmix.get("totals") or {}).get("tokens") or 0)
+            if tot_tok > 0 and win_hours > 0:
+                tokens_per_sec_by_lane[lname] = round(tot_tok / (float(win_hours) * 3600.0), 1)
 
     needs_you_by_lane: dict[str, int] = {}
     if cp_cfg is not None:

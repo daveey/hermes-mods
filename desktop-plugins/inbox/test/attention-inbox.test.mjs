@@ -2701,6 +2701,7 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.equal(store.$drawerCollapsed.get(), true)
     const latestDrawerReg = [...registrations].reverse().find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
     assert.equal(latestDrawerReg.data.height, '30px', 'keeps 30px collapsed section header on right pane while items > 0')
+    assert.equal(latestDrawerReg.data.maxHeight, '30px', 'clamps maxHeight to 30px so prior sash drag heightOverride cannot stretch collapsed bar')
     const collapsedDrawerTree = render(latestDrawerReg.render())
     assert.equal(collapsedDrawerTree.props['data-collapsed'], 'true')
     const splitFallbackTree = render(m.AttentionInboxPage({ store }))
@@ -3218,6 +3219,15 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(stored.lanesOpen, false)
     const collapsedSec = render(m.LanesSidebarSection({ store }))
     assert.equal(all(collapsedSec, n => n && n.type === 'SidebarSectionRow').length, 0)
+
+    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy
+    const mgRows = m.buildSidebarLaneRows({
+      loopsData: { loops: [{ lane: 'chromax', title: 'Chromax', running: 1, needs_you: 2, tokens_per_sec: 50 }] },
+      loopsGateway: 'hub-gw',
+      attention: [{ uid: 'local-tweet', category: 'tweets', raw: {} }],
+      asksHealthy: { local: true, 'hub-gw': false }
+    })
+    assert.equal(mgRows[0].needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
 
     store.dispose()
   } finally {
