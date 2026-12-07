@@ -1705,3 +1705,84 @@ test('fetchLoops passes refresh=1 when force is true', async () => {
     store.dispose()
   }
 })
+
+test('LoopsPage shows loops-health-banner in header on loop detail and setup pages when alerts exist, and hides when healthy', async () => {
+  const alertsPayload = {
+    available: true,
+    cp_available: true,
+    window: '7d',
+    system_health: {
+      degraded_count: 2,
+      alerts: [
+        { id: 'manager:babybear', severity: 'error', source: 'manager', lane: 'babybear', title: 'repo-manager-babybear failing (x1) · 1h stale', detail: 'GatewayUnavailableError: Gateway draining: not_ready' },
+        { id: 'starved:chromax', severity: 'warn', source: 'saturation', lane: 'chromax', title: 'chromax starved (0+0 < floor 2)', detail: 'running=0, ready=0, floor=2' }
+      ]
+    },
+    loops: [{ lane: 'babybear', repo_name: 'babybear', done: 10, total: 20, pct: 50, running: 1, max_concurrent_runs: 4, status: 'active' }],
+    project_role_mixes: []
+  }
+  const viewPayload = {
+    version: 2,
+    header: { title: 'babybear', repo_name: 'babybear', concurrency: { running: 1, max: 4 }, lane_paused: false },
+    active: [],
+    telemetry: { metrics: { done: 10, running: 1, total: 20 }, burnSeries: [], groups: [], cards: [] }
+  }
+  const store = m.createStore({
+    rest: async path => (path.startsWith('/loops/view') ? viewPayload : alertsPayload)
+  })
+  const hookSlots = []
+  let hookCursor = 0
+  const renderStateful = fn => {
+    hookCursor = 0
+    globalThis.__useState = init => {
+      const idx = hookCursor++
+      if (!(idx in hookSlots)) hookSlots[idx] = typeof init === 'function' ? init() : init
+      const set = next => { hookSlots[idx] = typeof next === 'function' ? next(hookSlots[idx]) : next }
+      return [hookSlots[idx], set]
+    }
+    try {
+      return render(fn())
+    } finally {
+      globalThis.__useState = undefined
+    }
+  }
+  try {
+    await store.fetchLoops()
+    store.openLoopDetail('babybear', 'progress')
+    await store.fetchLoopView('babybear')
+
+    // Detail mode: banner renders immediately below loops-detail-topbar, starts minimized
+    let tree = renderStateful(() => m.LoopsPage({ store }))
+    assert.equal(tree.props['data-mode'], 'detail')
+    const topChildren = tree.props.children.filter(Boolean)
+    assert.equal(topChildren[0].props['data-slot'], 'loops-detail-topbar')
+    assert.equal(topChildren[1].props['data-slot'], 'loops-health-banner')
+    let banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners.length, 1)
+    assert.equal(banners[0].props['data-severity'], 'error')
+    assert.equal(banners[0].props['data-minimized'], 'true')
+    assert.match(text(banners[0]), /repo-manager-babybear failing/)
+
+    // Clicking banner on detail page expands full alert list
+    banners[0].props.onClick()
+    tree = renderStateful(() => m.LoopsPage({ store }))
+    banners = slot(tree, 'loops-health-banner')
+    assert.equal(banners[0].props['data-minimized'], 'false')
+    assert.equal(slot(banners[0], 'loops-health-alert-item').length, 2)
+
+    // Setup mode also renders the health banner when alerts exist
+    store.openLoopSetup('')
+    tree = renderStateful(() => m.LoopsPage({ store }))
+    assert.equal(tree.props['data-mode'], 'setup')
+    assert.equal(slot(tree, 'loops-health-banner').length, 1)
+
+    // Healthy payload hides banner on detail page
+    store.$loopsData.set({ ...alertsPayload, system_health: { degraded_count: 0, alerts: [] } })
+    store.openLoopDetail('babybear', 'progress')
+    tree = renderStateful(() => m.LoopsPage({ store }))
+    assert.equal(tree.props['data-mode'], 'detail')
+    assert.equal(slot(tree, 'loops-health-banner').length, 0)
+  } finally {
+    store.dispose()
+  }
+})
