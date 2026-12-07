@@ -1128,6 +1128,7 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
             consec = 0
         if (not ok or err_str) and consec == 0:
             consec = 1
+        raw_sat = entry.get("saturation")
         lanes_out[lname] = {
             "ok": ok,
             "action": str(entry["action"]).strip() if entry.get("action") else None,
@@ -1138,6 +1139,7 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
             "last_ok_at": last_ok_at,
             "age_s": lane_age_s,
             "stale": lane_stale,
+            "saturation": dict(raw_sat) if isinstance(raw_sat, dict) else None,
         }
 
     return {
@@ -1497,6 +1499,136 @@ def _collect_loop_heartbeats(
         }
 
 
+def _opt_nonneg_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+        return iv if iv >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_manifest_concurrency_yaml(path: Path) -> dict[str, int]:
+    """Minimal indentation-aware parser for top-level `concurrency:` scalar fields (no PyYAML)."""
+    out: dict[str, int] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    in_conc = False
+    conc_indent: Optional[int] = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        s = stripped.strip()
+        if not in_conc:
+            if indent == 0 and s == "concurrency:":
+                in_conc = True
+                conc_indent = None
+            continue
+        if indent == 0:
+            break
+        if conc_indent is None:
+            conc_indent = indent
+        if indent < conc_indent:
+            break
+        if indent == conc_indent and ":" in s:
+            k, v = s.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in ("min_active_runs", "research_cap") and v:
+                parsed = _opt_nonneg_int(v)
+                if parsed is not None:
+                    out[k] = parsed
+    return out
+
+
+def _read_manifest_concurrency(loop_entry: Optional[dict[str, Any]], repopt: Any) -> dict[str, Any]:
+    if not isinstance(loop_entry, dict):
+        return {}
+    if isinstance(loop_entry.get("concurrency"), dict):
+        return loop_entry["concurrency"]
+    manifest_inline = loop_entry.get("manifest")
+    if isinstance(manifest_inline, dict) and isinstance(manifest_inline.get("concurrency"), dict):
+        return manifest_inline["concurrency"]
+    raw_rp = loop_entry.get("repo_path")
+    if not raw_rp:
+        return {}
+    repo_dir = Path(str(raw_rp)).expanduser()
+    if repopt is not None:
+        try:
+            lr = _repopt_submod(repopt, "loop_registry")
+            read_fn = getattr(lr, "read_manifest", None)
+            if callable(read_fn):
+                manifest, _ = read_fn(str(repo_dir))
+                if isinstance(manifest, dict) and isinstance(manifest.get("concurrency"), dict):
+                    return manifest["concurrency"]
+        except Exception:
+            pass
+    for rel in (".repopt/repo-loop.yaml", ".hermes/repo-loop.yaml"):
+        candidate = repo_dir / rel
+        if candidate.is_file():
+            parsed = _parse_manifest_concurrency_yaml(candidate)
+            if parsed:
+                return parsed
+    return {}
+
+
+def _compute_lane_saturation(
+    *,
+    running: int,
+    ready: int,
+    cap: Optional[int],
+    paused: bool,
+    missing_lane: bool,
+    set_by: Optional[str],
+    wm_entry: Optional[dict[str, Any]],
+    manifest_conc: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    wm = wm_entry if isinstance(wm_entry, dict) else {}
+    wm_sat = wm.get("saturation") if isinstance(wm.get("saturation"), dict) else {}
+    m_conc = manifest_conc if isinstance(manifest_conc, dict) else {}
+
+    min_active_runs = _opt_nonneg_int(wm_sat.get("min_active_runs"))
+    if min_active_runs is None:
+        min_active_runs = _opt_nonneg_int(m_conc.get("min_active_runs"))
+    if min_active_runs is None:
+        min_active_runs = 2
+
+    research_cap = _opt_nonneg_int(wm_sat.get("research_cap"))
+    if research_cap is None:
+        research_cap = _opt_nonneg_int(m_conc.get("research_cap"))
+    if research_cap is None:
+        research_cap = 2
+
+    starved = bool(not paused and not missing_lane and (running + ready) < min_active_runs)
+
+    raw_tier = wm_sat.get("tier")
+    if raw_tier is not None and str(raw_tier).strip():
+        tier = str(raw_tier).strip()
+    elif str(wm.get("main_state") or "").strip().lower() == "red":
+        tier = "fix_main"
+    elif starved:
+        tier = "ideate"
+    else:
+        tier = "build"
+
+    burst_active = bool(wm_sat.get("burst_active")) or str(set_by or "").strip() == "repopt:saturate"
+    return {
+        "running": running,
+        "ready": ready,
+        "cap": cap,
+        "min_active_runs": min_active_runs,
+        "research_cap": research_cap,
+        "starved": starved,
+        "tier": tier,
+        "burst_active": burst_active,
+    }
+
+
 def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     home = Path(hermes_home).expanduser()
@@ -1730,17 +1862,116 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
             return h
         return {"manager": None, "watch_main": None, "stalled": False, "status": "ok"}
 
+    saturation_by_lane: dict[str, dict[str, Any]] = {}
     for entry in loops:
         lname = str(entry.get("lane") or "").strip()
-        if lname:
-            entry["health"] = _lane_health(lname)
+        if not lname:
+            continue
+        health = _lane_health(lname)
+        entry["health"] = health
+        wm_entry = health.get("watch_main") if isinstance(health.get("watch_main"), dict) else None
+        manifest_conc = _read_manifest_concurrency(entry, repopt)
+        sat = _compute_lane_saturation(
+            running=int(entry.get("running") or 0),
+            ready=int(entry.get("ready") or 0),
+            cap=_opt_nonneg_int(entry.get("max_concurrent_runs")),
+            paused=bool(entry.get("paused")) or str(entry.get("status") or "") == "paused",
+            missing_lane=str(entry.get("status") or "") == "missing_lane",
+            set_by=entry.get("max_concurrent_runs_set_by"),
+            wm_entry=wm_entry,
+            manifest_conc=manifest_conc,
+        )
+        entry["saturation"] = sat
+        saturation_by_lane[lname] = sat
+
+    for name, a_entry in aurora_lanes.items():
+        if not name:
+            continue
+        health = _lane_health(name)
+        a_entry["health"] = health
+        if name in saturation_by_lane:
+            a_entry["saturation"] = saturation_by_lane[name]
+        else:
+            wm_entry = health.get("watch_main") if isinstance(health.get("watch_main"), dict) else None
+            sat = _compute_lane_saturation(
+                running=int(a_entry.get("running") or 0),
+                ready=int(a_entry.get("ready") or 0),
+                cap=_opt_nonneg_int(a_entry.get("max_concurrent_runs")),
+                paused=bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused",
+                missing_lane=False,
+                set_by=a_entry.get("max_concurrent_runs_set_by"),
+                wm_entry=wm_entry,
+                manifest_conc=None,
+            )
+            a_entry["saturation"] = sat
+            saturation_by_lane[name] = sat
+
     for pm in project_role_mixes:
         lname = str(pm.get("lane") or "").strip()
         if lname:
             pm["health"] = _lane_health(lname)
-    for name, a_entry in aurora_lanes.items():
-        if name:
-            a_entry["health"] = _lane_health(name)
+            if lname in saturation_by_lane:
+                pm["saturation"] = saturation_by_lane[lname]
+
+    fleet_active_runs = 0
+    fleet_ready_cards = 0
+    fleet_total_cap = 0
+    for a_entry in aurora_lanes.values():
+        if bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused":
+            continue
+        fleet_active_runs += int(a_entry.get("running") or 0)
+        fleet_ready_cards += int(a_entry.get("ready") or 0)
+        raw_cap = a_entry.get("max_concurrent_runs")
+        if raw_cap is not None and not isinstance(raw_cap, bool):
+            try:
+                cap_int = int(raw_cap)
+                if cap_int > 0:
+                    fleet_total_cap += cap_int
+            except (TypeError, ValueError):
+                pass
+
+    starved_lanes: list[str] = []
+    throttled_lanes: list[str] = []
+    seen_loop_lanes: set[str] = set()
+    for entry in loops:
+        lname = str(entry.get("lane") or "").strip()
+        if not lname or lname in seen_loop_lanes:
+            continue
+        seen_loop_lanes.add(lname)
+        sat = entry.get("saturation") if isinstance(entry.get("saturation"), dict) else {}
+        if sat.get("starved"):
+            starved_lanes.append(lname)
+        wm = (entry.get("health") or {}).get("watch_main") if isinstance(entry.get("health"), dict) else None
+        if isinstance(wm, dict) and str(wm.get("main_state") or "").strip().lower() == "red":
+            throttled_lanes.append(lname)
+
+    starved_lanes.sort()
+    throttled_lanes.sort()
+
+    if isinstance(system_health, dict) and isinstance(system_health.get("alerts"), list):
+        for lname in starved_lanes:
+            sat = saturation_by_lane.get(lname) or {}
+            s_run = int(sat.get("running") or 0)
+            s_ready = int(sat.get("ready") or 0)
+            s_floor = int(sat.get("min_active_runs") or 2)
+            system_health["alerts"].append({
+                "id": f"saturation:{lname}",
+                "severity": "warn",
+                "source": "saturation",
+                "lane": lname,
+                "title": f"{lname} starved ({s_run}+{s_ready} < floor {s_floor})",
+                "detail": f"running={s_run}, ready={s_ready}, floor={s_floor}",
+            })
+        system_health["degraded_count"] = len(system_health["alerts"])
+
+    fleet_saturation = {
+        "active_runs": fleet_active_runs,
+        "ready_cards": fleet_ready_cards,
+        "total_cap": fleet_total_cap,
+        "utilization_pct": round((fleet_active_runs / fleet_total_cap) * 100.0, 1) if fleet_total_cap > 0 else None,
+        "starved_lanes": starved_lanes,
+        "throttled_lanes": throttled_lanes,
+    }
 
     result = {
         "available": repopt is not None,
@@ -1757,6 +1988,7 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
         "aurora_lanes": aurora_lanes,
         "unconfigured_repos": unconfigured_repos,
         "system_health": system_health,
+        "fleet_saturation": fleet_saturation,
     }
     with _CACHE_LOCK:
         _LIST_CACHE[cache_key] = (time.monotonic(), result)

@@ -2041,7 +2041,7 @@ class LoopHeartbeatsTests(unittest.TestCase):
         fake_cp = SimpleNamespace(
             config=lambda home: ("http://127.0.0.1:9999", "tok"),
             get=lambda base, tok, path, params=None, timeout=6.0: (
-                {"lanes": [{"name": "alpha", "title": "Alpha", "paused": False, "running": 1, "total": 5}]}
+                {"lanes": [{"name": "alpha", "title": "Alpha", "paused": False, "running": 1, "ready": 1, "total": 5}]}
                 if path == "/v1/lanes"
                 else {
                     "window_days": 7,
@@ -2068,6 +2068,189 @@ class LoopHeartbeatsTests(unittest.TestCase):
             self.assertTrue(obj["health"]["stalled"])
             self.assertEqual(obj["health"]["manager"]["consecutive_failures"], 2)
             self.assertEqual(obj["health"]["manager"]["last_error"], "boom 2")
+
+    def test_fleet_saturation_per_lane_saturation_and_starved_alerts(self) -> None:
+        from datetime import datetime, timezone
+        import json
+
+        code_root = Path(self.tmp.name) / "code"
+        # alpha: starved by manifest concurrency.min_active_runs=3 (running=1, ready=1 -> 2 < 3)
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+        (alpha / ".repopt" / "repo-loop.yaml").write_text(
+            "version: 2\nlane: alpha\nrepo: softmax-universe/alpha-repo\nconcurrency:\n  min_active_runs: 3\n  research_cap: 4\n",
+            encoding="utf-8",
+        )
+        # beta: healthy + burst_active via max_concurrent_runs_set_by == "repopt:saturate"
+        beta = code_root / "beta-repo"
+        _make_git_dir(beta)
+        _write_minimal_repopt(beta, lane="beta", slug="softmax-universe/beta-repo")
+        # gamma: red main + starved via watch-main saturation.min_active_runs=4 + burst_active via status file
+        gamma = code_root / "gamma-repo"
+        _make_git_dir(gamma)
+        _write_minimal_repopt(gamma, lane="gamma", slug="softmax-universe/gamma-repo")
+        # delta: paused lane (must be excluded from fleet totals and not marked starved)
+        delta = code_root / "delta-repo"
+        _make_git_dir(delta)
+        _write_minimal_repopt(delta, lane="delta", slug="softmax-universe/delta-repo")
+
+        (self.home / "state").mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "state" / "repopt-watch-main-status.json").write_text(
+            json.dumps({
+                "updated_at": now_iso,
+                "repos": {
+                    "gamma": {
+                        "ok": True,
+                        "main_state": "red",
+                        "action": "throttle",
+                        "last_run_at": now_iso,
+                        "saturation": {
+                            "min_active_runs": 4,
+                            "research_cap": 1,
+                            "tier": "fix_main",
+                            "burst_active": True,
+                        },
+                    },
+                    "beta": {
+                        "ok": True,
+                        "main_state": "green",
+                        "last_run_at": now_iso,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        lanes_payload = [
+            {"name": "alpha", "title": "Alpha", "paused": False, "running": 1, "ready": 1, "max_concurrent_runs": 4, "total": 10},
+            {
+                "name": "beta",
+                "title": "Beta",
+                "paused": False,
+                "running": 5,
+                "ready": 2,
+                "max_concurrent_runs": 8,
+                "max_concurrent_runs_set_by": "repopt:saturate",
+                "total": 10,
+            },
+            {"name": "gamma", "title": "Gamma", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": 2, "total": 10},
+            {"name": "delta", "title": "Delta", "paused": True, "running": 0, "ready": 0, "max_concurrent_runs": 6, "total": 10},
+            # Aurora-only active lane rolls into fleet_saturation totals but not starved_lanes
+            {"name": "ops", "title": "Ops", "paused": False, "running": 2, "ready": 3, "max_concurrent_runs": 6, "total": 10},
+        ]
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {"lanes": lanes_payload}
+            return {
+                "window_days": 7,
+                "by_role": [
+                    {
+                        "role": "builder",
+                        "runs": 2,
+                        "completed_runs": 2,
+                        "active_work_seconds": 300.0,
+                        "input_tokens": 500,
+                        "output_tokens": 250,
+                        "cost_usd": 0.25,
+                    }
+                ],
+                "role_series": {},
+            }
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_fake_get)
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            res = self.bridge.list_loops_and_repos(self.home)
+
+        fs = res["fleet_saturation"]
+        # Non-paused Aurora lanes: alpha(1r,1rd,4c) + beta(5r,2rd,8c) + gamma(1r,0rd,2c) + ops(2r,3rd,6c)
+        self.assertEqual(fs["active_runs"], 9)
+        self.assertEqual(fs["ready_cards"], 6)
+        self.assertEqual(fs["total_cap"], 20)
+        self.assertEqual(fs["utilization_pct"], 45.0)
+        self.assertEqual(fs["starved_lanes"], ["alpha", "gamma"])
+        self.assertEqual(fs["throttled_lanes"], ["gamma"])
+
+        loops_by = {lp["lane"]: lp for lp in res["loops"]}
+        pms_by = {pm["lane"]: pm for pm in res["project_role_mixes"]}
+
+        # alpha: manifest min_active_runs=3, research_cap=4, starved=True, tier=ideate, burst_active=False
+        for obj in (loops_by["alpha"], pms_by["alpha"]):
+            sat = obj["saturation"]
+            self.assertEqual(sat["running"], 1)
+            self.assertEqual(sat["ready"], 1)
+            self.assertEqual(sat["cap"], 4)
+            self.assertEqual(sat["min_active_runs"], 3)
+            self.assertEqual(sat["research_cap"], 4)
+            self.assertTrue(sat["starved"])
+            self.assertEqual(sat["tier"], "ideate")
+            self.assertFalse(sat["burst_active"])
+
+        # beta: default min_active_runs=2, not starved, burst_active via repopt:saturate, tier=build
+        for obj in (loops_by["beta"], pms_by["beta"]):
+            sat = obj["saturation"]
+            self.assertEqual(sat["min_active_runs"], 2)
+            self.assertEqual(sat["research_cap"], 2)
+            self.assertFalse(sat["starved"])
+            self.assertEqual(sat["tier"], "build")
+            self.assertTrue(sat["burst_active"])
+
+        # gamma: watch-main override min_active_runs=4, research_cap=1, starved=True, tier=fix_main, burst_active=True
+        for obj in (loops_by["gamma"], pms_by["gamma"]):
+            sat = obj["saturation"]
+            self.assertEqual(sat["min_active_runs"], 4)
+            self.assertEqual(sat["research_cap"], 1)
+            self.assertTrue(sat["starved"])
+            self.assertEqual(sat["tier"], "fix_main")
+            self.assertTrue(sat["burst_active"])
+
+        # delta: paused -> not starved
+        self.assertFalse(loops_by["delta"]["saturation"]["starved"])
+
+        # Starved-lane warning alerts in system_health
+        sat_alerts = [a for a in res["system_health"]["alerts"] if a.get("source") == "saturation"]
+        self.assertEqual(len(sat_alerts), 2)
+        by_lane_alert = {a["lane"]: a for a in sat_alerts}
+        self.assertEqual(by_lane_alert["alpha"]["severity"], "warn")
+        self.assertEqual(by_lane_alert["alpha"]["title"], "alpha starved (1+1 < floor 3)")
+        self.assertEqual(by_lane_alert["gamma"]["severity"], "warn")
+        self.assertEqual(by_lane_alert["gamma"]["title"], "gamma starved (1+0 < floor 4)")
+        self.assertEqual(res["system_health"]["degraded_count"], len(res["system_health"]["alerts"]))
+        self.assertGreaterEqual(res["system_health"]["degraded_count"], 2)
+
+    def test_fleet_saturation_zero_cap_returns_none_utilization(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        code_root.mkdir(parents=True, exist_ok=True)
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=lambda base, tok, path, params=None, timeout=6.0: (
+                {"lanes": [{"name": "uncapped", "paused": False, "running": 3, "ready": 1, "max_concurrent_runs": None}]}
+                if path == "/v1/lanes"
+                else {"window_days": 7, "by_role": [], "role_series": {}}
+            ),
+        )
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            res = self.bridge.list_loops_and_repos(self.home)
+
+        fs = res["fleet_saturation"]
+        self.assertEqual(fs["active_runs"], 3)
+        self.assertEqual(fs["ready_cards"], 1)
+        self.assertEqual(fs["total_cap"], 0)
+        self.assertIsNone(fs["utilization_pct"])
 
 
 if __name__ == "__main__":

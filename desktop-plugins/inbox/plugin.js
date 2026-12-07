@@ -1190,7 +1190,7 @@ export function createStore(ctx) {
   let userPinnedOpenWhenEmpty = false
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [] })
+  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null, fleet_saturation: null })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
@@ -1792,7 +1792,8 @@ export function createStore(ctx) {
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
         aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
         unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
-        system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null
+        system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
+        fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
       })
     } else if (lastErr) {
       $loopsError.set(str(lastErr?.message || lastErr))
@@ -9699,6 +9700,9 @@ export function LoopsPage({ store }) {
     const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
+    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
+      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
+      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
     return {
       lane,
       title: str(lp?.title || lp?.repo_name || pm?.title || lane),
@@ -9708,6 +9712,7 @@ export function LoopsPage({ store }) {
       projMix: pm,
       roleMix: rm,
       health,
+      saturation,
       totals,
       settled,
       total,
@@ -9742,6 +9747,22 @@ export function LoopsPage({ store }) {
   })
   const stuckProjectsCount = unifiedProjects.filter(p => p.isStuck).length
   const systemHealth = loopsData?.system_health && typeof loopsData.system_health === 'object' ? loopsData.system_health : null
+  const fleetSaturation = loopsData?.fleet_saturation && typeof loopsData.fleet_saturation === 'object' ? loopsData.fleet_saturation : null
+  const fleetSatTotalCap = Number(fleetSaturation?.total_cap ?? 0) || 0
+  const fleetSatActiveRuns = Number(fleetSaturation?.active_runs ?? 0) || 0
+  const fleetSatUtilPct = fleetSatTotalCap > 0
+    ? (Number.isFinite(Number(fleetSaturation?.utilization_pct)) && fleetSaturation?.utilization_pct !== null
+        ? Number(fleetSaturation.utilization_pct)
+        : Math.round((fleetSatActiveRuns / fleetSatTotalCap) * 1000) / 10)
+    : null
+  const fleetSatColor = fleetSatUtilPct === null
+    ? C.muted
+    : (fleetSatUtilPct < 50 ? '#f59e0b' : (fleetSatUtilPct <= 85 ? '#22c55e' : '#3b82f6'))
+  const fleetSatTone = fleetSatUtilPct === null
+    ? 'muted'
+    : (fleetSatUtilPct < 50 ? 'amber' : (fleetSatUtilPct <= 85 ? 'green' : 'blue'))
+  const fleetSatStarved = Array.isArray(fleetSaturation?.starved_lanes) ? fleetSaturation.starved_lanes.filter(Boolean) : []
+  const fleetSatThrottled = Array.isArray(fleetSaturation?.throttled_lanes) ? fleetSaturation.throttled_lanes.filter(Boolean) : []
   const healthAlerts = Array.isArray(systemHealth?.alerts) ? systemHealth.alerts.filter(a => a && typeof a === 'object') : []
   const hasErrorAlert = healthAlerts.some(a => str(a.severity).toLowerCase() === 'error')
   const healthBannerTone = hasErrorAlert ? '#ef4444' : '#f59e0b'
@@ -10014,6 +10035,92 @@ export function LoopsPage({ store }) {
               }))
         : null,
 
+      // Compact Fleet Saturation Gauge Bar
+      fleetSatTotalCap > 0
+        ? jsxs('div', {
+            'data-slot': 'fleet-saturation-bar',
+            'data-tone': fleetSatTone,
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '7px 12px',
+              borderRadius: 10,
+              border: `1px solid ${C.border}`,
+              background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+              fontSize: '0.74rem'
+            },
+            children: [
+              jsx('span', {
+                'data-slot': 'fleet-saturation-label',
+                style: { fontWeight: 650, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+                children: `Fleet Saturation: ${fleetSatActiveRuns} / ${fleetSatTotalCap} (${fleetSatUtilPct}%)`
+              }),
+              jsx('div', {
+                'data-slot': 'fleet-saturation-track',
+                style: {
+                  flex: 1,
+                  minWidth: 110,
+                  height: 6,
+                  borderRadius: 999,
+                  background: 'color-mix(in srgb, var(--foreground) 10%, transparent)',
+                  overflow: 'hidden'
+                },
+                children: jsx('div', {
+                  'data-slot': 'fleet-saturation-fill',
+                  style: {
+                    width: `${Math.max(0, Math.min(100, Number(fleetSatUtilPct) || 0))}%`,
+                    height: '100%',
+                    borderRadius: 999,
+                    background: fleetSatColor
+                  }
+                })
+              }),
+              fleetSatStarved.length > 0
+                ? jsx('span', {
+                    'data-slot': 'fleet-saturation-starved-badge',
+                    title: `Starved lanes: ${fleetSatStarved.join(', ')}`,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: '1px 7px',
+                      borderRadius: 999,
+                      border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
+                      background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                      color: '#f59e0b',
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: `${fleetSatStarved.length} starved`
+                  })
+                : null,
+              fleetSatThrottled.length > 0
+                ? jsx('span', {
+                    'data-slot': 'fleet-saturation-throttled-badge',
+                    title: `Red-main throttled lanes: ${fleetSatThrottled.join(', ')}`,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: '1px 7px',
+                      borderRadius: 999,
+                      border: '1px solid color-mix(in srgb, #ef4444 55%, transparent)',
+                      background: 'color-mix(in srgb, #ef4444 12%, transparent)',
+                      color: '#ef4444',
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: `${fleetSatThrottled.length} red-main`
+                  })
+                : null
+            ]
+          })
+        : null,
+
       // Portfolio KPI Summary Strip
       loops.length > 0
         ? jsxs('div', {
@@ -10199,7 +10306,7 @@ export function LoopsPage({ store }) {
               }, 'hdr'),
               ...unifiedProjects.map(item => {
                 const {
-                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, totals,
+                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, saturation, totals,
                   settled, total, pct, running, hasMaxCap, maxR, scheduled, blocked,
                   cbTripped, missingLane, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge,
@@ -10207,7 +10314,9 @@ export function LoopsPage({ store }) {
                 } = item
                 const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
                 const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
-                const hasHeartbeats = Boolean(mgrHealth || wmHealth)
+                const isStarved = Boolean(saturation?.starved)
+                const isBurstActive = Boolean(saturation?.burst_active)
+                const hasHeartbeats = Boolean(mgrHealth || wmHealth || isStarved || isBurstActive)
                 const policySource = projMix || (!missingLane ? loop : null) || auroraLane
                 const isExpanded = Boolean(expandedProjects[lane])
                 const closedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
@@ -10493,6 +10602,54 @@ export function LoopsPage({ store }) {
                                     children: label
                                   })
                                 })()
+                              : null,
+                            isStarved
+                              ? jsx('span', {
+                                  'data-slot': 'loop-starved-pill',
+                                  'data-lane': lane,
+                                  title: `Starved: ${Number(saturation?.running ?? running) || 0}+${Number(saturation?.ready ?? 0) || 0} < floor ${Number(saturation?.min_active_runs ?? 2) || 2}`,
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
+                                    background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                                    color: '#f59e0b',
+                                    fontSize: '0.63rem',
+                                    fontWeight: 700,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: 'STARVED'
+                                })
+                              : null,
+                            isBurstActive
+                              ? jsx('span', {
+                                  'data-slot': 'loop-burst-pill',
+                                  'data-lane': lane,
+                                  title: [
+                                    'Burst capacity active',
+                                    saturation?.cap != null ? `cap=${saturation.cap}` : '',
+                                    saturation?.tier ? `tier=${str(saturation.tier)}` : ''
+                                  ].filter(Boolean).join(' · '),
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: '1px solid color-mix(in srgb, #06b6d4 55%, transparent)',
+                                    background: 'color-mix(in srgb, #06b6d4 12%, transparent)',
+                                    color: '#06b6d4',
+                                    fontSize: '0.63rem',
+                                    fontWeight: 700,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: 'BURST'
+                                })
                               : null
                           ]
                         })
