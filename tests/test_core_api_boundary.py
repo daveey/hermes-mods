@@ -38,7 +38,6 @@ ALL_ENABLED_MODS_PLUGINS = (
     "account-usage",
     "browser-focus",
     "compute-rentals",
-    "core-update",
     "hub-status",
     "inbox",
     "live-checkout-guard",
@@ -46,12 +45,10 @@ ALL_ENABLED_MODS_PLUGINS = (
     "mac-ops",
     "oauth-keepalive",
     "pool-llm",
-    "push-guard",
     "remote-screen",
     "runners",
     "session-mentions",
     "session-panel",
-    "ship-only-guard",
     "slack-workspace",
     "tailnet",
     "throughput",
@@ -437,7 +434,7 @@ class CoreApiBoundaryTests(unittest.TestCase):
         load_bearing = set(sections.get("load_bearing", []))
         disabled = set(sections.get("disabled_for_burnin", []))
         self.assertEqual(load_bearing, set(LOAD_BEARING_PLUGINS))
-        self.assertGreaterEqual(len(disabled), 4, "expected >=4 remaining guard plugins in disabled_for_burnin")
+        self.assertGreaterEqual(len(disabled), 2, "expected >=2 remaining guard plugins in disabled_for_burnin")
         self.assertEqual(load_bearing & disabled, set(), "plugin cannot be both load_bearing and disabled")
         for pname in sorted(load_bearing | disabled):
             self.assertTrue((PLUGINS_DIR / pname).is_dir(), f"manifest lists nonexistent plugin {pname!r}")

@@ -125,28 +125,39 @@ class ValueStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
-        with self._conn() as c:
+        with self._conn(single_shot=True) as c:
             c.execute("PRAGMA journal_mode=WAL").fetchone()
             c.executescript(SCHEMA)
+            c.execute("SELECT 1").fetchone()
 
     @contextlib.contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        c = _PG['open_store'](self.path, 'cache/throughput/value.sqlite',
-                              'HERMES_AURORA_VALUE', 'throughput_value')
+    def _conn(self, *, read_only: bool = False, single_shot: bool = False) -> Iterator[sqlite3.Connection]:
+        c = _PG['open_store'](
+            self.path,
+            'cache/throughput/value.sqlite',
+            'HERMES_AURORA_VALUE',
+            'throughput_value',
+            read_only=read_only,
+            timeout=20,
+        )
+        is_pg = c is not None
         if c is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             c = sqlite3.connect(str(self.path), timeout=10)
         c.row_factory = sqlite3.Row
         try:
-            with c:
+            if is_pg and (read_only or single_shot):
                 yield c
+            else:
+                with c:
+                    yield c
         finally:
             c.close()
 
     # --- items --------------------------------------------------------------------------------------
 
     def get_item(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             row = c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone()
             return dict(row) if row is not None else None
 
@@ -155,7 +166,7 @@ class ValueStore:
         if not ids:
             return {}
         out: dict[str, dict[str, Any]] = {}
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             for i in range(0, len(ids), 400):
                 part = ids[i:i + 400]
                 marks = ",".join("?" * len(part))
@@ -194,7 +205,7 @@ class ValueStore:
         est = None if est_value is None else clamp_score(est_value)
         settled = None if settled_value is None else clamp_score(settled_value)
         df = None if delivery_factor is None else clamp_delivery(delivery_factor)
-        with self._lock, self._conn() as c:
+        with self._lock, self._conn(single_shot=True) as c:
             c.execute(
                 """INSERT INTO value_items (
                     item_id, kind, title, gateway, parent_id, created_at, completed_at,
@@ -283,7 +294,7 @@ class ValueStore:
             "(event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?)"
         )
-        with self._lock, self._conn() as c:
+        with self._lock, self._conn(single_shot=True) as c:
             cur = c.execute(
                 sql,
                 (
@@ -300,7 +311,7 @@ class ValueStore:
         if not ids:
             return set()
         found: set[str] = set()
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             for i in range(0, len(ids), 400):
                 part = ids[i:i + 400]
                 marks = ",".join("?" * len(part))
@@ -309,7 +320,7 @@ class ValueStore:
         return found
 
     def events_in(self, since: float, until: float) -> list[dict[str, Any]]:
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             rows = c.execute(
                 "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
                 "FROM value_events WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC, event_id ASC",
@@ -319,7 +330,7 @@ class ValueStore:
 
     def recent_events(self, limit: int = 30) -> list[dict[str, Any]]:
         lim = max(1, min(500, int(limit)))
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             rows = c.execute(
                 "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
                 "FROM value_events ORDER BY created_at DESC, event_id DESC LIMIT ?",
@@ -329,7 +340,7 @@ class ValueStore:
 
     def item_events(self, item_id: str, limit: int = 20) -> list[dict[str, Any]]:
         lim = max(1, min(100, int(limit)))
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             rows = c.execute(
                 "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
                 "FROM value_events WHERE item_id=? ORDER BY created_at DESC, event_id DESC LIMIT ?",
@@ -338,7 +349,7 @@ class ValueStore:
             return [dict(r) for r in rows]
 
     def item_net_delta(self, item_id: str) -> float:
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             row = c.execute(
                 "SELECT COALESCE(SUM(delta), 0.0) FROM value_events WHERE item_id=?",
                 (item_id,),
@@ -347,7 +358,7 @@ class ValueStore:
 
     def item_settled_delta(self, item_id: str) -> float:
         """Sum of settled + human_override deltas currently credited for ``item_id``."""
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             row = c.execute(
                 "SELECT COALESCE(SUM(delta), 0.0) FROM value_events "
                 "WHERE item_id=? AND event_kind IN ('settled', 'human_override')",
@@ -461,7 +472,7 @@ class ValueStore:
         lim = max(0, min(50, int(limit)))
         if lim == 0:
             return []
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             rows = c.execute(
                 "SELECT item_id, kind, title, context_snippet, old_score, new_score, reason, created_at "
                 "FROM calibration_examples ORDER BY created_at DESC LIMIT ?",
@@ -472,7 +483,7 @@ class ValueStore:
     # --- summary / maintenance ----------------------------------------------------------------------
 
     def stats(self, since: float) -> dict[str, Any]:
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             pending = c.execute(
                 "SELECT COUNT(*) FROM value_items WHERE status IN ('pending', 'estimated') AND completed_at IS NOT NULL AND completed_at >= ?",
                 (float(since),),
@@ -506,7 +517,7 @@ class ValueStore:
 
     def card_breakdown(self, since: float, until: Optional[float] = None) -> dict[str, int]:
         """Count completed/settled product cards vs Hermes/meta overhead cards in ``[since, until)``."""
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             if until is None:
                 rows = c.execute(
                     "SELECT item_id, title, status, settled_value, scorer_model "
@@ -540,12 +551,12 @@ class ValueStore:
         }
 
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
-        with self._conn() as c:
+        with self._conn(read_only=True) as c:
             row = c.execute("SELECT value FROM value_meta WHERE key=?", (key,)).fetchone()
             return row[0] if row is not None else default
 
     def set_meta(self, key: str, value: str) -> None:
-        with self._lock, self._conn() as c:
+        with self._lock, self._conn(single_shot=True) as c:
             c.execute(
                 "INSERT INTO value_meta(key, value) VALUES (?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -122,15 +122,11 @@ PR landing uses a **high-risk-only review policy** (fail-closed):
   2. **Money / Spend**: billing, budget, cost, pricing, payment, invoices, Stripe, subscriptions, quota, compute/GPU rentals, rate-limiting/pacing.
   3. **DB Schema / Cutover**: SQL/DDL, migrations, Alembic/Flyway/Prisma, schema/cutover/backfill, Aurora/RDS/Postgres, persistence schema.
   4. **Live-Deploy / Infra / CI**: `.github/`, `deploy/`, `infra/`, `hosts/`, Terraform/Docker/systemd/launchd, `hermes-sync`, `update_*`, `scripts/ci/`, `core/patches/`, plugin enable lists.
-  5. **Policy / Review / Checkout Guards**: `ship-only-guard`, `push-guard`, `live-checkout-guard`, `kanban_selfwork_risk`, `hermes-core-wt-land`, `.githooks/`.
+  5. **Policy / Review / Checkout Guards**: `live-checkout-guard`, `kanban_selfwork_risk`, `hermes-core-wt-land`, `.githooks/`.
 
-Use `python3 plugins/push-guard/land.py --pr <number> --head <full-sha>` from the deployed checkout
-(or its absolute path); add `--review-task <done-card> --implementation-task <implementation-card>`
-for the installed Kanban review validator when landing a high-risk PR without GitHub approval. The helper merges immediately with an exact-head REST pin
-and reads the PR back. Raw CLI/REST/GraphQL/auto-merge calls are held by push-guard, even without a
-local push-guards.json. No server permissions change; the hook is agent-tool defense in depth, not
-an OS sandbox or an atomic server-side review/base lock. Direct pushes retain existing local suite
-gates and green-main-CI obligations. See `plugins/push-guard/README.md` for limits and tests.
+Branch protection and merge requirements are enforced by GitHub rulesets together with `live-checkout-guard`
+protecting live deployment checkouts. Direct pushes retain existing local suite gates (`.githooks/pre-push`)
+and green-main-CI obligations.
 
 Interactive Claude Code and Antigravity sessions (exempt from Hermes-worker ship-only gates) may land
 a `hermes-mods` PR directly after: (1) for high-risk PRs, an independent subagent review of the exact head posted as a PR
