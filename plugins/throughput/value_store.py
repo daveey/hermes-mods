@@ -125,6 +125,18 @@ class ValueStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        # CP owns the migrated schema; PRAGMA/executescript are bridge no-ops.
+        # Do not open a retained writer transaction (and global advisory lock)
+        # just to run them. A single-shot read validates availability, fails
+        # closed, and leaves no transaction ID/holder behind if startup exits.
+        c = _PG['open_store'](self.path, 'cache/throughput/value.sqlite',
+                              'HERMES_AURORA_VALUE', 'throughput_value', read_only=True)
+        if c is not None:
+            try:
+                c.execute('SELECT 1').fetchone()
+            finally:
+                c.close()
+            return
         with self._conn() as c:
             c.execute("PRAGMA journal_mode=WAL").fetchone()
             c.executescript(SCHEMA)

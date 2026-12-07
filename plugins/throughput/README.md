@@ -17,6 +17,14 @@ metadata and calibration examples. Multi-statement overrides are transactional;
 a transaction-scoped advisory lock preserves SQLite's cross-process write
 serialization. Unreachable CP or missing credentials fails closed, never to SQLite.
 Non-live fixture paths remain SQLite even with a feature flag set.
+CP `ValueStore` construction validates connectivity using one read-only,
+single-shot `SELECT 1`; CP migrations own schema setup, so construction neither
+opens a retained transaction nor acquires the writer advisory lock. The scorer
+logs initialization failures and retries after its stop-aware 60-second interval,
+instead of losing its background thread. This retries only read-only startup,
+not failed writes or ticks; normal store writes retain their transaction/lock
+boundary. `tests/test_value_startup.py` exercises the real loopback HTTP bridge,
+fail-closed startup, writer protocol, recovery and stop/lock cleanup.
 Configuration is environment, then `aurora-cp.env`, then `.env`;
 Live paths are permanently CP-backed: legacy feature/primary flags cannot
 restore SQLite. The adapter uses the self-contained `throughput/pg_bridge.py`;

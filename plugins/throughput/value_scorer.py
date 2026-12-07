@@ -1963,9 +1963,19 @@ def _loop(stop: threading.Event, root: Path) -> None:
                 pass
             return None
 
-        scorer = ValueScorer(root, known_machines=_known, local_gateway=_local_gw)
-        log.info("throughput: value scorer running on %s every %ss (pid %s)", value_path(root), INTERVAL_S, os.getpid())
+        scorer = None
         while not stop.is_set():
+            if scorer is None:
+                try:
+                    scorer = ValueScorer(root, known_machines=_known, local_gateway=_local_gw)
+                except Exception:
+                    # Initialization only: no scoring or ledger write has run.
+                    # Never replay a failed tick/unknown write as construction.
+                    log.exception("throughput: value scorer initialization failed; retrying in %ss", INTERVAL_S)
+                    if stop.wait(INTERVAL_S):
+                        return
+                    continue
+                log.info("throughput: value scorer running on %s every %ss (pid %s)", value_path(root), INTERVAL_S, os.getpid())
             if not os.environ.get(OFF_ENV):
                 try:
                     scorer.tick()
