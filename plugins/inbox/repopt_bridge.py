@@ -2,7 +2,7 @@
 
 Provides:
 - Dynamic loading of `repoptimizer` (no hard packaging dependency on core).
-- Thread-safe 10s TTL caching for unified loop lists and RepoLoopView v2 payloads.
+- Thread-safe 15s TTL single-flight caching for unified loop lists and RepoLoopView v2 payloads.
 - Safe repo discovery, bootstrap preview/apply, idea creation, doctor runs,
   proposed-spec approval/rejection, lane governor updates, and best-effort
   Inbox-to-Aurora card discussion comment mirroring.
@@ -44,8 +44,20 @@ _REPOPT_STAMP: Optional[tuple[str, int]] = None
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+_INFLIGHT_GUARD = threading.Lock()
+_LIST_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+_VIEW_INFLIGHT_LOCKS: dict[tuple[str, str, Optional[str]], threading.Lock] = {}
 _GATEWAY_HEALTH_TTL_S = 30.0
 _GATEWAY_HEALTH_CACHE: Optional[tuple[float, Optional[dict[str, Any]]]] = None
+
+
+def _key_lock(table: dict[Any, threading.Lock], key: Any) -> threading.Lock:
+    with _INFLIGHT_GUARD:
+        lk = table.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            table[key] = lk
+        return lk
 
 
 def _load_helper_vars(path):
@@ -1649,6 +1661,15 @@ def _compute_lane_saturation(
     }
 
 
+def _ask_lane(ask: dict[str, Any]) -> str:
+    ctx_obj = ask.get("context") if isinstance(ask.get("context"), dict) else {}
+    card_obj = ask.get("card") if isinstance(ask.get("card"), dict) else {}
+    sid = str(ask.get("session_id") or "").strip()
+    m = re.search(r"(?:^|:)project_inbox_(.+)$", sid)
+    inbox_ln = m.group(1) if m else ""
+    return str(ask.get("lane") or ctx_obj.get("lane") or card_obj.get("lane") or inbox_ln).strip()
+
+
 def list_loops_and_repos(
     hermes_home: Path,
     *,
@@ -1673,6 +1694,23 @@ def list_loops_and_repos(
             if hit is not None and (now - hit[0]) < _TTL_S:
                 return hit[1]
 
+    with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
+        if not force_refresh:
+            now = time.monotonic()
+            with _CACHE_LOCK:
+                hit = _LIST_CACHE.get(cache_key)
+                if hit is not None and (now - hit[0]) < _TTL_S:
+                    return hit[1]
+        return _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
+
+
+def _compute_loops_and_repos(
+    home: Path,
+    repopt: Any,
+    win: str,
+    win_hours: int,
+    cache_key: str,
+) -> dict[str, Any]:
     discovered = _discover_loops(home, repopt)
 
     cp_cfg = _cp_config(home)
@@ -1680,6 +1718,7 @@ def list_loops_and_repos(
     raw_aurora_lanes: dict[str, dict[str, Any]] = {}
     role_policy_presets: Optional[Any] = None
     shared_cp_responses: dict[str, dict[str, Any]] = {}
+    needs_you_by_lane: dict[str, int] = {}
     if cp_cfg is not None:
         base_url, token = cp_cfg
         try:
@@ -1701,6 +1740,17 @@ def list_loops_and_repos(
                         raw_aurora_lanes[name] = ln
         except Exception:
             log.debug("repopt_bridge: GET /v1/lanes failed", exc_info=True)
+        try:
+            asks_resp = _aurora_cp().get(base_url, token, "/v1/asks", timeout=4.0)
+            if isinstance(asks_resp, dict):
+                shared_cp_responses["/v1/asks"] = asks_resp
+                asks_list = asks_resp.get("asks")
+                if isinstance(asks_list, list):
+                    for ask in asks_list:
+                        if isinstance(ask, dict) and (ask_lane := _ask_lane(ask)):
+                            needs_you_by_lane[ask_lane] = needs_you_by_lane.get(ask_lane, 0) + 1
+        except Exception:
+            log.debug("repopt_bridge: GET /v1/asks failed", exc_info=True)
 
     configured_lanes: set[str] = set()
     configured_paths: set[Path] = set()
@@ -1717,10 +1767,11 @@ def list_loops_and_repos(
             except OSError:
                 pass
         summary = _lane_summary(raw_aurora_lanes.get(lane_name))
+        repo_short = str(lp.get("repo") or "").strip().rsplit("/", 1)[-1]
         loops.append({
             **lp,
             **summary,
-            "title": summary.get("title") or lp.get("repo") or lane_name,
+            "title": summary.get("title") or repo_short or lane_name,
         })
 
     fleet_workers: list[dict[str, Any]] = []
@@ -1820,42 +1871,22 @@ def list_loops_and_repos(
                 role_mix_by_lane[lname] = rmix
 
     tokens_per_sec_by_lane: dict[str, float] = {}
+    tokens_per_min_by_lane: dict[str, float] = {}
     for lname, rmix in role_mix_by_lane.items():
         pts = rmix.get("series") if isinstance(rmix.get("series"), list) else []
         if pts and isinstance(pts[-1], dict):
             bucket_s = max(1.0, (float(win_hours) * 3600.0) / float(len(pts)))
             last_tok = int(pts[-1].get("tokens") or 0)
             if last_tok > 0:
-                tokens_per_sec_by_lane[lname] = round(last_tok / bucket_s, 1)
+                raw_tps = last_tok / bucket_s
+                tokens_per_sec_by_lane[lname] = round(raw_tps, 1)
+                tokens_per_min_by_lane[lname] = round(raw_tps * 60.0, 1)
         else:
             tot_tok = int((rmix.get("totals") or {}).get("tokens") or 0)
             if tot_tok > 0 and win_hours > 0:
-                tokens_per_sec_by_lane[lname] = round(tot_tok / (float(win_hours) * 3600.0), 1)
-
-    needs_you_by_lane: dict[str, int] = {}
-    if cp_cfg is not None:
-        base_url, token = cp_cfg
-        try:
-            asks_resp = _aurora_cp().get(base_url, token, "/v1/asks", timeout=4.0)
-            asks_list = asks_resp.get("asks") if isinstance(asks_resp, dict) else None
-            if isinstance(asks_list, list):
-                for ask in asks_list:
-                    if not isinstance(ask, dict):
-                        continue
-                    ctx_obj = ask.get("context") if isinstance(ask.get("context"), dict) else {}
-                    card_obj = ask.get("card") if isinstance(ask.get("card"), dict) else {}
-                    sid = str(ask.get("session_id") or "").strip()
-                    inbox_ln = sid[len("project_inbox_"):] if sid.startswith("project_inbox_") else ""
-                    ask_lane = str(
-                        ask.get("lane")
-                        or ctx_obj.get("lane")
-                        or card_obj.get("lane")
-                        or inbox_ln
-                    ).strip()
-                    if ask_lane:
-                        needs_you_by_lane[ask_lane] = needs_you_by_lane.get(ask_lane, 0) + 1
-        except Exception:
-            log.debug("repopt_bridge: GET /v1/asks failed", exc_info=True)
+                raw_tps = tot_tok / (float(win_hours) * 3600.0)
+                tokens_per_sec_by_lane[lname] = round(raw_tps, 1)
+                tokens_per_min_by_lane[lname] = round(raw_tps * 60.0, 1)
 
     loops_by_lane: dict[str, dict[str, Any]] = {}
     for entry in loops:
@@ -1864,6 +1895,7 @@ def list_loops_and_repos(
             ng = entry.get("next_gate")
             has_hold = bool(isinstance(ng, dict) and ng.get("hasHumanHold"))
             entry["tokens_per_sec"] = tokens_per_sec_by_lane.get(lname, 0.0)
+            entry["tokens_per_min"] = tokens_per_min_by_lane.get(lname, 0.0)
             entry["needs_you"] = max(needs_you_by_lane.get(lname, 0), 1 if has_hold else 0)
             loops_by_lane[lname] = entry
             if lname in role_mix_by_lane:
@@ -1882,6 +1914,7 @@ def list_loops_and_repos(
             "lane": name,
             "has_loop": name in configured_lanes,
             "tokens_per_sec": tokens_per_sec_by_lane.get(name, 0.0),
+            "tokens_per_min": tokens_per_min_by_lane.get(name, 0.0),
             "needs_you": max(needs_you_by_lane.get(name, 0), int((loops_by_lane.get(name) or {}).get("needs_you") or 0), 1 if has_hold else 0),
         }
         if name in role_mix_by_lane:
@@ -1921,7 +1954,13 @@ def list_loops_and_repos(
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
+            "running": int((loop_entry or aurora_entry or {}).get("running") or 0),
+            "ready": int((loop_entry or aurora_entry or {}).get("ready") or 0),
+            "blocked": int((loop_entry or aurora_entry or {}).get("blocked") or 0),
+            "cb_tripped": int((loop_entry or {}).get("cb_tripped") or 0),
+            "concurrency_capped": bool((loop_entry or aurora_entry or raw_ln_dict).get("concurrency_capped")),
             "tokens_per_sec": tokens_per_sec_by_lane.get(lname, 0.0),
+            "tokens_per_min": tokens_per_min_by_lane.get(lname, 0.0),
             "needs_you": max(needs_you_by_lane.get(lname, 0), int((loop_entry or {}).get("needs_you") or 0), int((aurora_entry or {}).get("needs_you") or 0)),
             "max_concurrent_runs": raw_ln_dict.get("max_concurrent_runs"),
             "max_concurrent_runs_set_by": raw_ln_dict.get("max_concurrent_runs_set_by"),
@@ -2135,6 +2174,36 @@ def get_loop_view(
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
 
+    with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
+        if not force_refresh:
+            now = time.monotonic()
+            with _CACHE_LOCK:
+                hit = _VIEW_CACHE.get(cache_key)
+                if hit is not None and (now - hit[0]) < _TTL_S:
+                    return hit[1]
+        return _compute_loop_view(
+            home,
+            repopt,
+            lane_name,
+            camp,
+            cache_key,
+            _discovered=_discovered,
+            _raw_lane=_raw_lane,
+            _shared_responses=_shared_responses,
+        )
+
+
+def _compute_loop_view(
+    home: Path,
+    repopt: Any,
+    lane_name: str,
+    camp: Optional[str],
+    cache_key: tuple[str, str, Optional[str]],
+    *,
+    _discovered: Optional[list[dict[str, Any]]] = None,
+    _raw_lane: Optional[dict[str, Any]] = None,
+    _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
     discovered = _discovered if _discovered is not None else _discover_loops(home, repopt)
     matched_loop = next((lp for lp in discovered if lp.get("lane") == lane_name), None)
     matched_path: Optional[Path] = None
@@ -2147,6 +2216,7 @@ def get_loop_view(
     base_url = cp_cfg[0] if cp_cfg else None
     token = cp_cfg[1] if cp_cfg else None
     getter = _cp_getter(base_url, token) if base_url and token is not None else None
+    rt_path = f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/role-telemetry"
 
     captured_lane: dict[str, Any] = {}
     if isinstance(_raw_lane, dict):
@@ -2155,8 +2225,24 @@ def get_loop_view(
         _orig_getter = getter
 
         def _capturing_getter(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-            if not params and _shared_responses and path in _shared_responses:
-                res = _shared_responses[path]
+            if _shared_responses and path in _shared_responses:
+                if not params:
+                    res = _shared_responses[path]
+                elif path == "/v1/asks" and isinstance(_shared_responses[path], dict):
+                    shared_asks = _shared_responses[path]
+                    raw_list = shared_asks.get("asks") if isinstance(shared_asks.get("asks"), list) else []
+                    want_lane = str(params.get("lane") or "").strip()
+                    filtered = (
+                        [a for a in raw_list if isinstance(a, dict) and _ask_lane(a) == want_lane]
+                        if want_lane
+                        else list(raw_list)
+                    )
+                    lim = _opt_nonneg_int(params.get("limit"))
+                    if lim is not None and lim > 0:
+                        filtered = filtered[:lim]
+                    res = {**shared_asks, "asks": filtered, **({"lane": want_lane} if want_lane else {})}
+                else:
+                    res = _orig_getter(path, params=params)
             else:
                 res = _orig_getter(path, params=params)
             if path == "/v1/lanes" and isinstance(res, dict) and "lane" not in captured_lane:
@@ -2164,6 +2250,8 @@ def get_loop_view(
                     if isinstance(item, dict) and str(item.get("name") or "").strip() == lane_name:
                         captured_lane["lane"] = item
                         break
+            elif path == rt_path and isinstance(res, dict) and (not params or params.get("window_hours") in (None, 168)):
+                captured_lane["role_telemetry"] = res
             return res
 
         getter = _capturing_getter
@@ -2203,7 +2291,13 @@ def get_loop_view(
                 tel["rolesAndRoi"] = rr_obj
             rr_obj.update(policy_fields)
 
-            role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
+            if "role_telemetry" in captured_lane:
+                role_mix = _normalize_role_mix(captured_lane["role_telemetry"])
+                if isinstance(role_mix, dict):
+                    role_mix["window"] = "7d"
+                    role_mix["window_hours"] = 168
+            else:
+                role_mix = _fetch_lane_role_mix(base_url, token, lane_name)
             if role_mix is not None:
                 tel["roleMix"] = role_mix
                 if isinstance(role_mix.get("role_roi"), dict):

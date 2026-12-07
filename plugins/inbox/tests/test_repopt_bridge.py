@@ -2347,23 +2347,29 @@ class LoopHeartbeatsTests(unittest.TestCase):
             res = self.bridge.list_loops_and_repos(self.home)
 
         alpha_loop = next(lp for lp in res["loops"] if lp["lane"] == "alpha")
-        # 2 buckets over 168h -> 84h (302,400s) per bucket: 30,240,000 / 302,400 = 100.0 tok/s
+        # 2 buckets over 168h -> 84h (302,400s) per bucket: 30,240,000 / 302,400 = 100.0 tok/s (6000.0 tok/m)
         self.assertEqual(alpha_loop["tokens_per_sec"], 100.0)
+        self.assertEqual(alpha_loop["tokens_per_min"], 6000.0)
         self.assertEqual(alpha_loop["needs_you"], 2)
 
         def_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "default")
         self.assertEqual(def_lane["tokens_per_sec"], 20.0)
+        self.assertEqual(def_lane["tokens_per_min"], 1200.0)
         self.assertEqual(def_lane["needs_you"], 1)
 
         idle_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "idle_lane")
-        # Latest bucket has 0 tokens -> must report 0.0 tok/s (not 7d average) so paused/idle displays properly
+        # Latest bucket has 0 tokens -> must report 0.0 tok/s & 0.0 tok/m (not 7d average) so paused/idle displays properly
         self.assertEqual(idle_lane["tokens_per_sec"], 0.0)
+        self.assertEqual(idle_lane["tokens_per_min"], 0.0)
         self.assertEqual(idle_lane["needs_you"], 0)
 
         pm_by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
         self.assertEqual(pm_by_lane["alpha"]["tokens_per_sec"], 100.0)
+        self.assertEqual(pm_by_lane["alpha"]["tokens_per_min"], 6000.0)
+        self.assertEqual(pm_by_lane["alpha"]["running"], 2)
         self.assertEqual(pm_by_lane["alpha"]["needs_you"], 2)
         self.assertEqual(pm_by_lane["default"]["tokens_per_sec"], 20.0)
+        self.assertEqual(pm_by_lane["default"]["tokens_per_min"], 1200.0)
         self.assertEqual(pm_by_lane["default"]["needs_you"], 1)
 
     def test_extract_portfolio_telemetry_prefers_pipeline_running_and_projects_ci_mq(self):
@@ -2435,6 +2441,94 @@ class LoopHeartbeatsTests(unittest.TestCase):
             self.assertEqual(calls["lanes"], 2)
             self.assertEqual(r3["loops"][0]["running"], 4)
             self.assertEqual(r3["fleet_saturation"]["active_runs"], 4)
+
+    def test_singleflight_shared_asks_captured_role_telemetry_and_clean_repo_title(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+        unlinked = code_root / "repoptimizer"
+        _make_git_dir(unlinked)
+        _write_minimal_repopt(unlinked, lane="repoptimizer", slug="softmax-universe/repoptimizer")
+
+        call_lock = threading.Lock()
+        cp_calls: list[tuple[str, Any]] = []
+        entered_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _cp_get(base, tok, path, params=None, timeout=6.0):
+            with call_lock:
+                cp_calls.append((path, params))
+            if path == "/v1/lanes":
+                entered_evt.set()
+                release_evt.wait(timeout=3.0)
+                return {
+                    "lanes": [
+                        {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
+                    ]
+                }
+            if path == "/v1/asks":
+                return {
+                    "asks": [
+                        {"ask_id": "a1", "card": {"lane": "alpha"}},
+                        {"ask_id": "a2", "session_id": "hub:project_inbox_alpha"},
+                        {"ask_id": "a3", "lane": "other"},
+                    ]
+                }
+            if path == "/v1/workers":
+                return {"workers": []}
+            if path == "/v1/lanes/alpha/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 3, "completed_runs": 3, "input_tokens": 200000, "output_tokens": 50000, "active_work_seconds": 300, "cost_usd": 0.9}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 3, "tokens": 6048000}]},
+                }
+            return {}
+
+        seen_lane_asks: list[list[dict]] = []
+        fake_repopt = _build_fake_repoptimizer()
+        orig_build = fake_repopt.loop_view.build_unified_view
+
+        def _realistic_build(getter, lane_name, **kw):
+            base = orig_build(getter, lane_name, **kw)
+            if getter is not None and base.get("lane_status") != "missing_lane":
+                asks_for_lane = getter("/v1/asks", {"lane": lane_name, "limit": 500})
+                seen_lane_asks.append(list(asks_for_lane.get("asks") or []))
+                getter(f"/v1/lanes/{lane_name}/role-telemetry", None)
+            return base
+
+        fake_repopt.loop_view.build_unified_view = _realistic_build
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
+
+        results: list[dict] = []
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            t1 = threading.Thread(target=lambda: results.append(self.bridge.list_loops_and_repos(self.home)))
+            t2 = threading.Thread(target=lambda: results.append(self.bridge.list_loops_and_repos(self.home)))
+            t1.start()
+            self.assertTrue(entered_evt.wait(timeout=2.0))
+            t2.start()
+            release_evt.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(len(results), 2)
+        paths = [p for p, _ in cp_calls]
+        self.assertEqual(paths.count("/v1/lanes"), 1, "concurrent cold list_loops_and_repos calls coalesce via singleflight")
+        self.assertEqual(paths.count("/v1/asks"), 1, "shared /v1/asks response serves per-lane asks filter with 1 HTTP call")
+        self.assertEqual(paths.count("/v1/lanes/alpha/role-telemetry"), 1, "captured 7d role-telemetry avoids duplicate second fetch")
+        self.assertEqual(len(seen_lane_asks), 1)
+        self.assertEqual([a["ask_id"] for a in seen_lane_asks[0]], ["a1", "a2"])
+
+        loops_by = {lp["lane"]: lp for lp in results[0]["loops"]}
+        self.assertEqual(loops_by["repoptimizer"]["title"], "repoptimizer", "strips owner/ org prefix from missing_lane repo slug")
+        self.assertEqual(loops_by["alpha"]["needs_you"], 2)
+        self.assertEqual(loops_by["alpha"]["tokens_per_sec"], 10.0)
 
 
 if __name__ == "__main__":
