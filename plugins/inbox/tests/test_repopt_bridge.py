@@ -2366,6 +2366,21 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertEqual(pm_by_lane["default"]["tokens_per_sec"], 20.0)
         self.assertEqual(pm_by_lane["default"]["needs_you"], 1)
 
+    def test_extract_portfolio_telemetry_prefers_pipeline_running_and_projects_ci_mq(self):
+        view = {
+            "header": {
+                "pipeline": {"running": 1, "pr_ci": 2, "merge_queue": 1},
+                "concurrency": {"running": 1, "max": 4},
+                "counts": {"running": 1},
+            },
+            "telemetry": {
+                "metrics": {"total": 100, "done": 70, "running": 16, "scheduled": 3, "blocked": 10},
+            },
+        }
+        out, _ = self.bridge._extract_portfolio_telemetry(view, {"running": 1, "total": 100})
+        self.assertEqual(out["running"], 1)
+        self.assertEqual(out["in_ci_mq"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

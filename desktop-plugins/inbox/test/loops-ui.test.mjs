@@ -1648,7 +1648,9 @@ test('Lane detail renders compact layout with pipeline running and PR/CI counts'
             pipeline: { running: 3, pr_ci: 2, merge_queue: 1, next_up: 4, waiting: 12 },
             lane_paused: false
           },
-          active: [],
+          active: [
+            { id: 'c_pr_obj', title: 'Object PR Card', st: 'running', rc: 2, mr: 5, pr: { number: 2148, url: 'https://github.com/org/repo/pull/2148' } }
+          ],
           telemetry: {
             metrics: { done: 176, running: 11, total: 209, cbTrippedCount: 0, rollingEtaDays: 0.7, soakDays: 2 },
             burnSeries: [
@@ -1679,6 +1681,9 @@ test('Lane detail renders compact layout with pipeline running and PR/CI counts'
     const swimContainer = slot(tree, 'loops-swimlanes')[0]
     const swimGrid = swimContainer.props.children[1]
     assert.equal(swimGrid.props.style.display, 'grid')
+    const inflightRow = slot(tree, 'inflight-card-row')[0]
+    assert.match(text(inflightRow), /#2148/)
+    assert.doesNotMatch(text(inflightRow), /\[object Object\]/)
   } finally {
     store.dispose()
   }

@@ -502,9 +502,29 @@ def _extract_portfolio_telemetry(
         m_built = _opt_float(metrics, "builtPct")
         if m_built is not None:
             out["built_pct"] = round(m_built, 1)
-        m_run = _opt_int(metrics, "running")
+        header_pipeline = header.get("pipeline") if isinstance(header.get("pipeline"), dict) else {}
+        header_conc = header.get("concurrency") if isinstance(header.get("concurrency"), dict) else {}
+        header_counts = header.get("counts") if isinstance(header.get("counts"), dict) else {}
+        m_run = next(
+            (
+                v
+                for v in (
+                    _opt_int(header_pipeline, "running"),
+                    _opt_int(header_conc, "running"),
+                    _opt_int(header_conc, "active"),
+                    _opt_int(header_counts, "running"),
+                    _opt_int(metrics, "running"),
+                )
+                if v is not None
+            ),
+            None,
+        )
         if m_run is not None:
             out["running"] = m_run
+        p_ci = _opt_int(header_pipeline, "pr_ci")
+        p_mq = _opt_int(header_pipeline, "merge_queue")
+        if p_ci is not None or p_mq is not None:
+            out["in_ci_mq"] = (p_ci or 0) + (p_mq or 0)
         m_sched = _opt_int(metrics, "scheduled")
         if m_sched is not None:
             out["scheduled"] = m_sched

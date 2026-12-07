@@ -8296,6 +8296,7 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
   const settledLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptDone(p)).toFixed(1)}`).join(' ')
   const remainingLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptRem(p)).toFixed(1)}`).join(' ')
 
+  const areaPts = `${toX(0).toFixed(1)},${H - padB} ${settledLine} ${toX(pts.length - 1).toFixed(1)},${H - padB}`
   return jsxs('svg', {
     'data-slot': 'loops-burn-svg',
     'data-mode': 'burn',
@@ -8304,13 +8305,18 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
     style: { width: '100%', height: H, display: 'block' },
     children: [
       jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
+      jsx('polygon', { fill: '#22c55e', fillOpacity: 0.08, points: areaPts }),
       jsx('polyline', { fill: 'none', stroke: '#22c55e', strokeWidth: 2, vectorEffect: 'non-scaling-stroke', points: settledLine }),
-      jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 1.8, strokeDasharray: '4 3', vectorEffect: 'non-scaling-stroke', points: remainingLine }),
-      ...pts.map((p, i) =>
-        jsx('circle', { cx: toX(i), cy: toY(ptDone(p)), r: 2.5, fill: '#22c55e' }, `s-${i}`)
-      )
+      jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 1.8, strokeDasharray: '4 3', vectorEffect: 'non-scaling-stroke', points: remainingLine })
     ]
   })
+}
+
+const extractPrNum = obj => {
+  const p = obj?.pr ?? obj?.pr_number ?? null
+  if (p == null) return null
+  if (typeof p === 'object') return p.number ?? p.pr_number ?? p.id ?? null
+  return p
 }
 
 const LOOP_WINDOW_MS = {
@@ -8800,7 +8806,7 @@ export function LoopsPage({ store }) {
     const cardMs = c => str(c.ms ?? c.group ?? c.milestone ?? '')
     const cardRc = c => Number(c.rc ?? c.run_count ?? c.runs ?? 0) || 0
     const cardMr = c => Math.max(1, Number(c.mr ?? c.max_runs ?? 5) || 5)
-    const cardPr = c => c.pr ?? c.pr_number ?? null
+    const cardPr = extractPrNum
     const cardWait = c => str(c.wait?.note ?? c.wait_note ?? '')
     const cardWk = c => str(c.wk ?? c.worker ?? '')
     const fmtEta = v => {
@@ -9348,7 +9354,7 @@ export function LoopsPage({ store }) {
                             const bSt = str(b.st ?? b.status ?? 'todo').toLowerCase()
                             const bHold = Boolean(b.hold ?? b.hasHumanHold)
                             const bUnblocks = Number(b.transitiveUnblocks ?? b.fanout ?? b.downstreamCount ?? b.unblocks ?? 0) || 0
-                            const bPr = b.pr ?? b.pr_number ?? null
+                            const bPr = extractPrNum(b)
                             let badgeLabel = bSt
                             let badgeColor = loopToneColor(bSt)
                             if (bHold) {
@@ -11341,7 +11347,7 @@ export function LoopsPage({ store }) {
                 children: topCrossBlockers.map((b, idx) => {
                   const bSt = str(b.st ?? b.status ?? 'todo').toLowerCase()
                   const bHold = Boolean(b.hold ?? b.hasHumanHold)
-                  const bPr = b.pr ?? b.pr_number ?? null
+                  const bPr = extractPrNum(b)
                   let badgeLabel = bSt
                   let badgeColor = loopToneColor(bSt)
                   if (bHold) {
