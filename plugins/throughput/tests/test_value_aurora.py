@@ -260,6 +260,7 @@ def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch)
 
 def test_value_store_avoids_write_tx_for_reads_and_single_shot_writes(tmp_path, monkeypatch):
     from contextlib import contextmanager
+    from typing import Optional
     from throughput_under_test import value_store as VSM
 
     backing = sqlite3.connect(tmp_path / 'backing.sqlite')
@@ -304,8 +305,6 @@ def test_value_store_avoids_write_tx_for_reads_and_single_shot_writes(tmp_path, 
 
         def close(self):
             pass
-
-    from typing import Optional
 
     monkeypatch.setitem(
         VSM._PG,
