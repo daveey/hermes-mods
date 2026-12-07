@@ -1823,7 +1823,7 @@ export function createStore(ctx) {
     }
     const seq = ++loopsFetchSeq
     loopsInflightWin = win
-    loopsInflightLoud = !silent
+    loopsInflightLoud = !silent || Boolean($loopsLoading.get())
     if (!silent) $loopsLoading.set(true)
     $loopsError.set('')
     const run = (async () => {
@@ -6607,7 +6607,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const isThrottled = !missingLane && !isPaused && (
       Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
       || lp?.limiter?.kind === 'concurrency'
-      || setBy.toLowerCase() === 'repopt:watch-main'
+      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
       || str(wm?.main_state).toLowerCase() === 'red'
       || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
     )

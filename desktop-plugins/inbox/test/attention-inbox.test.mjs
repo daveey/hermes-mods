@@ -3253,15 +3253,22 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(slot(collapsedSec, 'lane-table-row').length, 0)
     assert.equal(slot(collapsedSec, 'lanes-column-headers').length, 0)
 
-    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy, and owner/repo slugs strip owner/
+    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy, owner/repo slugs strip owner/, and watch-main green restore is NOT marked throttled
     const mgRows = m.buildSidebarLaneRows({
-      loopsData: { loops: [{ lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 }] },
+      loopsData: {
+        loops: [
+          { lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 },
+          { lane: 'babybear', title: 'babybear', running: 4, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false }
+        ]
+      },
       loopsGateway: 'hub-gw',
       attention: [{ uid: 'local-tweet', category: 'tweets', raw: {} }],
       asksHealthy: { local: true, 'hub-gw': false }
     })
     assert.equal(mgRows[0].needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
     assert.equal(mgRows[0].title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
+    const bbRestored = mgRows.find(r => r.lane === 'babybear')
+    assert.equal(bbRestored.isThrottled, false, 'watch-main main_green_restore must not falsely mark lane as throttled')
 
     // Concurrent fetchLoops calls for the same window coalesce into a single REST request and upgrade loading state
     let loopsRestCalls = 0
