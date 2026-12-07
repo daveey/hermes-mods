@@ -330,7 +330,8 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   assert.equal(paletteReg.data.action, 'inbox.openAttention')
   assert.deepEqual(keybindReg.data.defaults, ['mod+shift+i'])
   assert.equal(keybindReg.data.category, 'navigation')
-  assert.equal(registrations.some(r => r.area === 'sidebar.sections' || r.area === 'sidebar.nav'), false, 'no legacy sidebar registrations')
+  assert.equal(registrations.some(r => r.area === 'sidebar.nav' || (r.area === 'sidebar.sections' && r.id === 'section')), false, 'no legacy inbox sidebar registrations')
+  assert.ok(registrations.some(r => r.area === 'sidebar.sections' && r.id === 'lanes-section'), 'registers Lanes section in sidebar.sections')
   assert.equal(registrations.some(r => /layout-legacy|layout-horizontal|session-tab|bots-tab/.test(r.id)), false, 'no legacy layout/tab registrations')
 
   // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (with profile + retainProfile!)
@@ -2593,6 +2594,7 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.ok(drawerReg, 'registers inbox:needs-you-drawer in panes area once items arrive')
     assert.deepEqual(drawerReg.data.dock, { pane: 'workspace', pos: 'top', enforce: true })
     assert.equal(drawerReg.data.height, '178px')
+    assert.equal(drawerReg.data.headerVeto, true, 'suppresses duplicate pane tab strip on Needs You right-pane section')
     assert.equal(drawerReg.data.collapsible, true)
     assert.equal(drawerReg.data.hideOnly, true)
 
@@ -2605,26 +2607,50 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.equal(synthMarker.props['data-project-inbox-row'], 'project_inbox_babybear')
     const gwSynthMarker = render(rowMarkerReg.render({ sessionId: 'hub:project_inbox_babybear' }))
     assert.equal(gwSynthMarker.props['data-project-inbox-row'], 'hub:project_inbox_babybear')
+    const needsYouMarker = render(rowMarkerReg.render({ sessionId: 'needs_you_inbox' }))
+    assert.equal(needsYouMarker.props['data-project-inbox-row'], 'needs_you_inbox')
+    const gwNeedsYouMarker = render(rowMarkerReg.render({ sessionId: 'hub:needs_you_inbox' }))
+    assert.equal(gwNeedsYouMarker.props['data-project-inbox-row'], 'hub:needs_you_inbox')
     assert.equal(render(rowMarkerReg.render({ sessionId: 'sess-normal-1' })), null)
-    assert.ok(m.INBOX_SELECTION_CSS.includes('data-project-inbox-row'), 'INBOX_SELECTION_CSS hides synthetic project_inbox rows')
+    assert.ok(m.INBOX_SELECTION_CSS.includes('data-project-inbox-row'), 'INBOX_SELECTION_CSS hides synthetic project_inbox / needs_you_inbox rows')
 
-    // 2. Calm Titlebar renders ONLY Needs You toggle pill [2] + Loops pill [12↻] (NO 1|2 switcher, NO legacy tabs, NO + button)
+    // 2. Calm Titlebar omits top-left Needs You button completely and renders ONLY Loops pill [12↻]
     const navTabReg = registrations.find(r => r.id === 'nav-tabs' && r.area === 'titleBar.center')
     assert.ok(navTabReg)
     const barTree = render(navTabReg.render())
     assert.equal(slot(barTree, 'inbox-nav-tab').length, 0, 'legacy 3-tab switcher removed')
     assert.equal(slot(barTree, 'inbox-nav-new').length, 0, 'duplicate + button removed')
     assert.equal(slot(barTree, 'layout-mode-switcher').length, 0, '1|2 layout switcher removed')
-    const togglePill = slot(barTree, 'needs-you-toggle-pill')[0]
-    assert.ok(togglePill, 'renders Needs You toggle pill')
-    assert.equal(togglePill.props['aria-pressed'], 'true')
-    assert.equal(text(slot(barTree, 'inbox-nav-badge')[0]), '2')
+    assert.equal(slot(barTree, 'needs-you-toggle-pill').length, 0, 'top-left Needs You pill removed')
     const loopsPill = slot(barTree, 'loops-nav-pill')[0]
     assert.ok(loopsPill, 'renders Loops pill')
     assert.equal(text(slot(barTree, 'loops-nav-badge')[0]), '12↻')
 
-    // 3. HorizontalMailDrawer renders rows, hides 0-count filter pills, single Hide button (no Compact/Expand), j/k nav, and row click -> /attention
+    // 2b. Left sidebar Lanes section (`sidebar.sections`): renders project rows with running, needs-you, and tok/s; row click -> lane detail; header click -> global /loops
+    const lanesReg = registrations.find(r => r.id === 'lanes-section' && r.area === 'sidebar.sections')
+    assert.ok(lanesReg, 'registers LanesSidebarSection in sidebar.sections')
+    const lanesTree = render(lanesReg.render())
+    assert.equal(slot(lanesTree, 'sidebar-lanes-section').length, 1)
+    assert.equal(text(slot(lanesTree, 'lanes-header-running')[0]), '12↻')
+    assert.equal(text(slot(lanesTree, 'lanes-header-needs-you')[0]), '1 ask')
+    const laneRows = all(lanesTree, n => n && n.type === 'SidebarSectionRow')
+    assert.equal(laneRows.length, 1)
+    assert.equal(laneRows[0].props.label, 'babybear')
+    const bbStatus = render(laneRows[0].props.meta)
+    assert.match(text(bbStatus), /12↻/)
+    assert.match(text(bbStatus), /1 ask/)
+    laneRows[0].props.onSelect()
+    assert.equal(fakeWin.location.hash, '#/loops')
+    assert.equal(store.$loopsMode.get(), 'detail')
+    assert.equal(store.$selectedLoopLane.get(), 'babybear')
+    slot(lanesTree, 'lanes-section-header')[0].props.onClick()
+    assert.equal(store.$loopsMode.get(), 'portfolio')
+    fakeWin.location.hash = '#/attention'
+
+    // 3. HorizontalMailDrawer renders section title + rows, hides 0-count filter pills, single Hide button, j/k nav, and row click -> /attention
     const drawerTree = render(drawerReg.render())
+    const drawerTitleBtn = all(drawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse-title')[0]
+    assert.ok(drawerTitleBtn && text(drawerTitleBtn) === '▾ Needs You')
     const drawerFilterBtns = all(drawerTree, n => n && n.type === 'button' && n.props?.['data-drawer-category'])
     assert.deepEqual(
       drawerFilterBtns.map(b => b.props['data-drawer-category']),
@@ -2670,17 +2696,24 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.equal(desktopApiCalls[0].body.card_id, 'c_nav_1')
     assert.deepEqual(openedSessions, ['card_sess_c_nav_1'])
 
-    // 6. Collapsing the drawer via Titlebar toggle falls /attention back to classic split view; clicking again reveals drawer
-    togglePill.props.onClick()
+    // 6. Collapsing the right-pane Needs You section shrinks it to the 30px header bar and falls /attention back to split view; clicking ▸ Needs You expands back to 178px
+    hideBtn.props.onClick()
     assert.equal(store.$drawerCollapsed.get(), true)
-    const collapsedDrawerTree = render(drawerReg.render())
+    const latestDrawerReg = [...registrations].reverse().find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
+    assert.equal(latestDrawerReg.data.height, '30px', 'keeps 30px collapsed section header on right pane while items > 0')
+    assert.equal(latestDrawerReg.data.maxHeight, '30px', 'clamps maxHeight to 30px so prior sash drag heightOverride cannot stretch collapsed bar')
+    const collapsedDrawerTree = render(latestDrawerReg.render())
     assert.equal(collapsedDrawerTree.props['data-collapsed'], 'true')
     const splitFallbackTree = render(m.AttentionInboxPage({ store }))
     assert.equal(slot(splitFallbackTree, 'attention-split-view').length, 1, 'falls back to split view when drawer collapsed')
     assert.equal(slot(splitFallbackTree, 'attention-queue').length, 1)
 
-    render(navTabReg.render()).props.children[0].props.onClick()
+    const expandBtn = all(collapsedDrawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-expand')[0]
+    assert.ok(expandBtn)
+    expandBtn.props.onClick()
     assert.equal(store.$drawerCollapsed.get(), false)
+    const reopenedDrawerReg = [...registrations].reverse().find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
+    assert.equal(reopenedDrawerReg.data.height, '178px')
     assert.ok(undismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
     assert.ok(revealCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
 
@@ -2899,35 +2932,38 @@ test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on ite
     assert.equal(activeDrawerPanes, 0, 'disposes top drawer pane on auto-collapse')
     assert.equal(paneDisposals, 1)
 
-    // 4. Manual Needs You toggle when empty pins drawer open across empty refreshes, then toggles closed
-    const navTabReg = registrations.find(r => r.id === 'nav-tabs')
-    const barClosed = render(navTabReg.render())
-    slot(barClosed, 'needs-you-toggle-pill')[0].props.onClick()
-    assert.equal(store.$drawerCollapsed.get(), false, 'manual click opens empty drawer')
+    // 4. Manual toggleNeedsYouDrawer (e.g. ⌘⇧I) when empty pins drawer open across empty refreshes, then Hide disposes it
+    store.toggleNeedsYouDrawer()
+    assert.equal(store.$drawerCollapsed.get(), false, 'manual toggle opens empty drawer')
     assert.equal(activeDrawerPanes, 1, 're-registers drawer pane on manual open')
+    assert.equal(currentDrawerReg.data.height, '178px')
     await store.refresh()
     assert.equal(store.$drawerCollapsed.get(), false, 'stays pinned open when user explicitly opened while empty')
     assert.equal(activeDrawerPanes, 1)
 
-    // 5. Clicking Hide inside the drawer collapses & disposes pane and suppresses auto-expand on subsequent arrival
+    // 5. Clicking Hide while empty collapses & disposes pane; when new items arrive after explicit Hide, keeps collapsed at 30px bar so user can expand on the right
     const openDrawerTree = render(currentDrawerReg.render())
     const hideBtn = all(openDrawerTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-collapse')[0]
     assert.ok(hideBtn && text(hideBtn) === 'Hide')
     hideBtn.props.onClick()
     assert.equal(store.$drawerCollapsed.get(), true, 'Hide button collapses drawer')
-    assert.equal(activeDrawerPanes, 0, 'Hide button disposes drawer pane')
+    assert.equal(activeDrawerPanes, 0, 'Hide button while empty disposes drawer pane')
 
     serverAsks = [
       { ask_id: 'ask-auto-2', card_id: 'c_auto_2', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Another PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }
     ]
     await store.refresh()
     assert.equal(store.$drawerCollapsed.get(), true, 'respects explicit user Hide when new items arrive')
-    assert.equal(activeDrawerPanes, 0)
+    assert.equal(activeDrawerPanes, 1, 'mounts slim 30px collapsed Needs You header on right pane when items > 0')
+    assert.equal(currentDrawerReg.data.height, '30px')
 
-    // Manual toggle re-opens drawer
-    slot(render(navTabReg.render()), 'needs-you-toggle-pill')[0].props.onClick()
+    // Clicking ▸ Needs You on the 30px right-pane header re-opens drawer to 178px
+    const slimTree = render(currentDrawerReg.render())
+    const slimExpand = all(slimTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'drawer-expand')[0]
+    slimExpand.props.onClick()
     assert.equal(store.$drawerCollapsed.get(), false)
     assert.equal(activeDrawerPanes, 1)
+    assert.equal(currentDrawerReg.data.height, '178px')
   } finally {
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
@@ -3052,5 +3088,153 @@ test('decideAsk suppresses stale background refresh() polls while POST /decide i
     store.dispose()
     host.activeConnectionId = prevActive
     host.state.gateways = prevGws
+  }
+})
+
+test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav, and fetchLoops primary error guard', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevActive = host.activeConnectionId
+  const prevGws = host.state.gateways
+  const prevNavigate = host.navigate
+
+  const mem = new Map([
+    ['hermes.desktop.cardStatusFilter', '["red"]'],
+    ['hermes.desktop.layoutTree.v2', JSON.stringify({
+      type: 'split',
+      orientation: 'row',
+      children: [
+        { type: 'group', id: 'g-left', panes: ['sessions', 'hermes-bots:pane'], active: 'sessions', tabStrip: 'always' },
+        { type: 'group', id: 'g-main', panes: ['workspace'], active: 'workspace' }
+      ]
+    })]
+  ])
+  let reloads = 0
+  const fakeWin = {
+    location: { hash: '#/', search: '', reload() { reloads += 1 } },
+    localStorage: {
+      getItem: k => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => { mem.set(k, String(v)) },
+      removeItem: k => { mem.delete(k) }
+    }
+  }
+  try {
+    globalThis.window = fakeWin
+    globalThis.document = { hidden: false, documentElement: { dataset: {} } }
+    host.activeConnectionId = () => 'hub-gw'
+    host.state.gateways = { get: () => [{ id: 'hub-gw', kind: 'ssh' }, { id: 'mini-gw', kind: 'ssh' }] }
+    host.navigate = p => { fakeWin.location.hash = `#${p}` }
+
+    // 1. One-time single-panel migration hides hermes-bots:pane, clears cardStatusFilter, and strips tabStrip pin
+    assert.equal(m.ensureSingleLeftSidebarPanel(fakeWin), true)
+    assert.deepEqual(JSON.parse(mem.get('hermes.desktop.hiddenStripTabs.v1')), ['hermes-bots:pane'])
+    assert.deepEqual(JSON.parse(mem.get('hermes.desktop.hiddenStripTabs.v1.simple')), ['hermes-bots:pane'])
+    assert.equal(mem.has('hermes.desktop.cardStatusFilter'), false)
+    const cleanedTree = JSON.parse(mem.get('hermes.desktop.layoutTree.v2'))
+    assert.equal(cleanedTree.children[0].tabStrip, undefined)
+    assert.equal(reloads, 1)
+    assert.equal(m.ensureSingleLeftSidebarPanel(fakeWin), false, 'idempotent once migrated so ⌘K Bots toggle stays respected')
+    assert.equal(reloads, 1)
+
+    // 2. fmtLaneTokensPerSec formatting
+    assert.equal(m.fmtLaneTokensPerSec(1096.4), '1.1k tok/s')
+    assert.equal(m.fmtLaneTokensPerSec(136.2), '136 tok/s')
+    assert.equal(m.fmtLaneTokensPerSec(4.5), '4.5 tok/s')
+    assert.equal(m.fmtLaneTokensPerSec(0.4), '<1 tok/s')
+    assert.equal(m.fmtLaneTokensPerSec(0), '')
+
+    // 3. LanesSidebarSection + fetchLoops primary error / fallback guard
+    let failAll = false
+    const stored = {}
+    const store = m.createStore({
+      storage: { get: (k, f) => (k in stored ? stored[k] : f), set: (k, v) => { stored[k] = v } },
+      rest: async (path, opts) => {
+        if (path === '/items') {
+          return {
+            items: [],
+            asks: [
+              { ask_id: 'a-chr', card_id: 'c1', session_id: 'hub:project_inbox_chromax', title: 'Approve Chromax?', choices: [{ id: 'ok', label: 'OK', recommended: true }] },
+              { ask_id: 'a-def', card_id: 'c2', lane: 'default', session_id: 'needs_you_inbox', title: 'Approve default?', choices: [{ id: 'ok', label: 'OK', recommended: true }] }
+            ],
+            asks_ok: true,
+            social_sessions: []
+          }
+        }
+        if (path.startsWith('/loops')) {
+          if (failAll) {
+            if (opts?.connectionId === 'mini-gw') throw new Error("404: {'detail': 'Not Found'}")
+            throw new Error('Request timed out on hub-gw')
+          }
+          return {
+            available: true,
+            cp_available: true,
+            window: '7d',
+            loops: [
+              { lane: 'hermes', title: 'hermes', running: 5, tokens_per_sec: 1096.4, needs_you: 0 },
+              { lane: 'chromax', title: 'Chromax', running: 1, tokens_per_sec: 136.2, needs_you: 1 }
+            ],
+            project_role_mixes: [],
+            lanes_without_loop: [
+              { lane: 'default', name: 'default', title: 'default', running: 3, tokens_per_sec: 45.0, needs_you: 1 }
+            ]
+          }
+        }
+        return { ok: true }
+      }
+    })
+
+    failAll = true
+    await store.fetchLoops()
+    assert.match(store.$loopsError.get(), /hub-gw/, 'prefers primary gateway error over secondary gateway 404 when cold')
+
+    failAll = false
+    await store.refresh()
+    await store.fetchLoops()
+    assert.equal(store.$loopsError.get(), '')
+
+    // Subsequent transient failure preserves hydrated loops without clobbering with 404
+    failAll = true
+    await store.fetchLoops()
+    assert.equal(store.$loopsError.get(), '', 'preserves loaded loopsData without flashing 404 on transient error')
+    assert.equal(store.$loopsData.get().loops.length, 2)
+
+    const secTree = render(m.LanesSidebarSection({ store }))
+    const rows = all(secTree, n => n && n.type === 'SidebarSectionRow')
+    assert.deepEqual(rows.map(r => r.props.label), ['default', 'Chromax', 'hermes'], 'sorts lanes needing input first, then by running/velocity')
+    assert.match(text(render(rows[0].props.meta)), /3↻.*1 ask.*45 tok\/s/)
+    assert.match(text(render(rows[1].props.meta)), /1↻.*1 ask.*136 tok\/s/)
+    assert.match(text(render(rows[2].props.meta)), /5↻.*1\.1k tok\/s/)
+
+    // Clicking Aurora-only lane opens detail view and populates lane selector
+    rows[0].props.onSelect()
+    assert.equal(store.$loopsMode.get(), 'detail')
+    assert.equal(store.$selectedLoopLane.get(), 'default')
+    const detailTree = render(m.LoopsPage({ store }))
+    const selOpts = all(slot(detailTree, 'loops-lane-select')[0], n => n && n.type === 'option').map(o => o.props.value)
+    assert.ok(selOpts.includes('default'), 'detail lane selector includes Aurora-only lane')
+
+    // Toggle caret collapses Lanes rows without changing route/mode
+    slot(secTree, 'lanes-section-toggle')[0].props.onClick({ stopPropagation() {} })
+    assert.equal(store.$lanesOpen.get(), false)
+    assert.equal(stored.lanesOpen, false)
+    const collapsedSec = render(m.LanesSidebarSection({ store }))
+    assert.equal(all(collapsedSec, n => n && n.type === 'SidebarSectionRow').length, 0)
+
+    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy
+    const mgRows = m.buildSidebarLaneRows({
+      loopsData: { loops: [{ lane: 'chromax', title: 'Chromax', running: 1, needs_you: 2, tokens_per_sec: 50 }] },
+      loopsGateway: 'hub-gw',
+      attention: [{ uid: 'local-tweet', category: 'tweets', raw: {} }],
+      asksHealthy: { local: true, 'hub-gw': false }
+    })
+    assert.equal(mgRows[0].needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
+
+    store.dispose()
+  } finally {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    host.activeConnectionId = prevActive
+    host.state.gateways = prevGws
+    host.navigate = prevNavigate
   }
 })

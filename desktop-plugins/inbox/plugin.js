@@ -20,6 +20,8 @@
 import {
   atom,
   host,
+  SIDEBAR_SECTIONS_AREA,
+  SidebarSectionRow,
   TRANSCRIPT_DIRECTIVE_AREA,
   useValue
 } from '@hermes/plugin-sdk'
@@ -34,6 +36,7 @@ export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
 export const TITLEBAR_CENTER_AREA = sdk.TITLEBAR_AREAS?.center || 'titleBar.center'
+export const SIDEBAR_SECTIONS = SIDEBAR_SECTIONS_AREA || sdk.SIDEBAR_SECTIONS_AREA || 'sidebar.sections'
 export const PANES_AREA = sdk.PANES_AREA || 'panes'
 export const SESSION_ROW_TRAILING_AREA = sdk.SESSION_ROW_AREAS?.trailing || 'sessionRow.trailing'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
@@ -42,6 +45,8 @@ export const ATTENTION_PATH = '/attention'
 export const LOOPS_PATH = '/loops'
 export const NEEDS_YOU_DRAWER_PANE_ID = 'inbox:needs-you-drawer'
 export const SESSIONS_PANE_ID = 'sessions'
+export const BOTS_PANE_ID = 'hermes-bots:pane'
+export const SINGLE_LEFT_PANEL_KEY = 'hermes.inbox.singleLeftPanel.v1'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
 const EMPTY_LOOPS_ATOM = atom({ loops: [] })
@@ -151,6 +156,78 @@ export function isAuxiliaryDesktopWindow() {
 
 export function isPortalShellActive() {
   return typeof document !== 'undefined' && document.documentElement?.dataset?.shell === 'portal'
+}
+
+/** One-time migration: hide `hermes-bots:pane` from the left sidebar tab strip (keeping Bots reachable via ⌘K)
+ *  and clear any forced `tabStrip` pin on the `sessions` zone so the left sidebar renders as a single tabless panel. */
+export function ensureSingleLeftSidebarPanel(win = typeof window !== 'undefined' ? window : null) {
+  if (!win || isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
+  let storage = null
+  try {
+    storage = win.localStorage || null
+  } catch {
+    storage = null
+  }
+  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') {
+    host.setStripTabHidden?.(BOTS_PANE_ID, true)
+    return false
+  }
+  try {
+    if (storage.getItem(SINGLE_LEFT_PANEL_KEY) === '1') return false
+    let newlyHidBots = false
+    for (const key of ['hermes.desktop.hiddenStripTabs.v1', 'hermes.desktop.hiddenStripTabs.v1.simple']) {
+      let arr = []
+      try {
+        const parsed = JSON.parse(storage.getItem(key) || '[]')
+        if (Array.isArray(parsed)) arr = parsed.filter(x => typeof x === 'string' && x)
+      } catch {}
+      if (!arr.includes(BOTS_PANE_ID)) {
+        arr.push(BOTS_PANE_ID)
+        storage.setItem(key, JSON.stringify(arr))
+        if (key === 'hermes.desktop.hiddenStripTabs.v1') newlyHidBots = true
+      }
+    }
+    try { storage.removeItem?.('hermes.desktop.cardStatusFilter') } catch {}
+    try { storage.removeItem?.('hermes.desktop.cardNoCardsFilter') } catch {}
+    const clearSessionsTabStripPin = node => {
+      if (!node || typeof node !== 'object') return false
+      if (node.type === 'group' && Array.isArray(node.panes)) {
+        if (node.panes.includes(SESSIONS_PANE_ID) && node.tabStrip) {
+          delete node.tabStrip
+          return true
+        }
+        return false
+      }
+      if (Array.isArray(node.children)) {
+        let changed = false
+        for (const ch of node.children) {
+          if (clearSessionsTabStripPin(ch)) changed = true
+        }
+        return changed
+      }
+      return false
+    }
+    for (const treeKey of ['hermes.desktop.layoutTree.v2', 'hermes.desktop.layoutTree.v2.simple']) {
+      try {
+        const raw = storage.getItem(treeKey)
+        if (!raw) continue
+        const tree = JSON.parse(raw)
+        if (clearSessionsTabStripPin(tree)) {
+          storage.setItem(treeKey, JSON.stringify(tree))
+          newlyHidBots = true
+        }
+      } catch {}
+    }
+    storage.setItem(SINGLE_LEFT_PANEL_KEY, '1')
+    if (typeof host.setStripTabHidden === 'function') {
+      host.setStripTabHidden(BOTS_PANE_ID, true)
+    } else if (newlyHidBots && typeof win.location?.reload === 'function') {
+      win.location.reload()
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
@@ -1186,8 +1263,18 @@ export function createStore(ctx) {
 
   // Horizontal Mail Top-Drawer state (starts collapsed on boot; auto-expands when items arrive)
   const $drawerCollapsed = atom(true)
+  const $drawerPinnedEmpty = atom(false)
   let userCollapsedDrawer = false
   let userPinnedOpenWhenEmpty = false
+
+  // Sidebar Lanes section state (persisted open/collapsed)
+  const $lanesOpen = atom(ctx.storage?.get?.('lanesOpen', true) ?? true)
+  const setLanesOpen = val => {
+    const next = Boolean(val)
+    $lanesOpen.set(next)
+    ctx.storage?.set?.('lanesOpen', next)
+  }
+  const toggleLanesOpen = () => setLanesOpen(!$lanesOpen.get())
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
   const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null, fleet_saturation: null })
@@ -1286,17 +1373,21 @@ export function createStore(ctx) {
       : liveAll
     const prevCount = ($attention.get() || []).length
     prevAttentionByUid = new Map(liveAll.map(e => [e.uid, e]))
-    $attention.set(all)
+    if (prevCount === 0 && all.length > 0 && !userCollapsedDrawer) {
+      userPinnedOpenWhenEmpty = false
+      $drawerPinnedEmpty.set(false)
+      $drawerCollapsed.set(false)
+      $attention.set(all)
+    } else if (all.length === 0 && !userPinnedOpenWhenEmpty && !$drawerCollapsed.get()) {
+      $attention.set(all)
+      $drawerCollapsed.set(true)
+    } else {
+      $attention.set(all)
+    }
     if (all.length && (!curSel || !all.some(e => e.uid === curSel))) {
       $selectedUid.set(all[0].uid)
     } else if (!all.length && curSel) {
       $selectedUid.set(null)
-    }
-    if (prevCount === 0 && all.length > 0 && !userCollapsedDrawer) {
-      userPinnedOpenWhenEmpty = false
-      $drawerCollapsed.set(false)
-    } else if (all.length === 0 && !userPinnedOpenWhenEmpty && !$drawerCollapsed.get()) {
-      $drawerCollapsed.set(true)
     }
   }
 
@@ -1600,11 +1691,13 @@ export function createStore(ctx) {
     if (next) {
       userCollapsedDrawer = true
       userPinnedOpenWhenEmpty = false
+      $drawerPinnedEmpty.set(false)
       $drawerCollapsed.set(true)
       return
     }
     userCollapsedDrawer = false
     userPinnedOpenWhenEmpty = ($attention.get() || []).length === 0
+    $drawerPinnedEmpty.set(userPinnedOpenWhenEmpty)
     $drawerCollapsed.set(false)
     host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
@@ -1752,7 +1845,7 @@ export function createStore(ctx) {
     let lastErr = null
     for (const gw of gws) {
       try {
-        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 20_000 } : { timeoutMs: 20_000 }
+        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
         const res = await ctx.rest(loopsPath, opts)
         if (seq !== loopsFetchSeq) return $loopsData.get()
         if (res && typeof res === 'object') {
@@ -1798,10 +1891,14 @@ export function createStore(ctx) {
         fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
       })
     } else if (primaryErr || lastErr) {
-      const errToShow = (primaryErr && !/^\s*404\b/.test(str(primaryErr?.message || primaryErr)))
-        ? primaryErr
-        : (lastErr || primaryErr)
-      $loopsError.set(str(errToShow?.message || errToShow))
+      const prev = $loopsData.get()
+      const hasPrev = (Array.isArray(prev?.loops) && prev.loops.length > 0) || (Array.isArray(prev?.project_role_mixes) && prev.project_role_mixes.length > 0)
+      if (!hasPrev) {
+        const errToShow = (primaryErr && !/^\s*404\b/.test(str(primaryErr?.message || primaryErr)))
+          ? primaryErr
+          : (lastErr || primaryErr)
+        $loopsError.set(str(errToShow?.message || errToShow))
+      }
     }
     if (!silent) $loopsLoading.set(false)
     return $loopsData.get()
@@ -2068,21 +2165,38 @@ export function createStore(ctx) {
     const ctxObj = raw.context && typeof raw.context === 'object' ? raw.context : {}
     const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}
     const sid = str(entry.session_id || '')
-    const inboxLane = sid.startsWith('project_inbox_') ? sid.slice('project_inbox_'.length) : ''
-    const explicitLane = str(raw.lane || ctxObj.lane || meta.lane || inboxLane).trim()
-    const loops = $loopsData.get()?.loops || []
+    const inboxMatch = sid.match(/(?:^|:)project_inbox_(.+)$/)
+    const inboxLane = inboxMatch ? inboxMatch[1] : ''
+    const cardObj = raw.card && typeof raw.card === 'object' ? raw.card : {}
+    const explicitLane = str(raw.lane || ctxObj.lane || meta.lane || cardObj.lane || inboxLane).trim()
+    const ld = $loopsData.get() || {}
+    const loops = Array.isArray(ld.loops) ? ld.loops : []
+    const extraLanes = [
+      ...(Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : []),
+      ...(Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop : [])
+    ]
     let loop = explicitLane
       ? loops.find(l => str(l.lane).toLowerCase() === explicitLane.toLowerCase()) || null
       : null
-    if (!loop && entry.origin) {
+    let matchedExtra = !loop && explicitLane
+      ? extraLanes.find(l => str(l.lane || l.name).toLowerCase() === explicitLane.toLowerCase()) || null
+      : null
+    if (!loop && !matchedExtra && entry.origin) {
       const origLower = str(entry.origin).toLowerCase()
       loop = loops.find(l => {
         const ln = str(l.lane).toLowerCase()
         const rn = str(l.repo_name || l.name).toLowerCase()
         return (ln && origLower.includes(ln)) || (rn && origLower.includes(rn))
       }) || null
+      if (!loop) {
+        matchedExtra = extraLanes.find(l => {
+          const ln = str(l.lane || l.name).toLowerCase()
+          const tl = str(l.title).toLowerCase()
+          return (ln && origLower.includes(ln)) || (tl && origLower.includes(tl))
+        }) || null
+      }
     }
-    const lane = explicitLane || str(loop?.lane).trim()
+    const lane = explicitLane || str(loop?.lane || matchedExtra?.lane || matchedExtra?.name).trim()
     if (!lane) return null
     const view = $loopViewByLane.get()?.[lane] || null
     const cid = str(entry.card_id).trim()
@@ -3411,6 +3525,8 @@ export function createStore(ctx) {
     $currentRoutePath,
     $lastSessionRoute,
     $drawerCollapsed,
+    $drawerPinnedEmpty,
+    $lanesOpen,
     $loopsData,
     $loopsWindow,
     $loopsGateway,
@@ -3461,6 +3577,8 @@ export function createStore(ctx) {
     openLoopsPortfolio,
     openLoopDetail,
     openLoopSetup,
+    setLanesOpen,
+    toggleLanesOpen,
     matchLoopForEntry,
     syncRouteState,
     markRead,
@@ -6210,23 +6328,17 @@ export function CardVettingBadge({ store, entry }) {
 }
 
 export function TitlebarNavTabs({ store }) {
-  const attention = useValue(store.$attention)
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
-  const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const hostDrawerAtom = typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null
-  const drawerVisAtom = hostDrawerAtom || FALLBACK_BOOL_ATOM
-  const drawerVisVal = useValue(drawerVisAtom)
-  const drawerVisible = hostDrawerAtom ? Boolean(drawerVisVal) : true
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
 
   if (isAuxiliaryDesktopWindow() || isPortalShellActive()) return null
 
-  const count = Array.isArray(attention) ? attention.length : 0
-  const drawerOpen = drawerVisible && !drawerCollapsed
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
+  const extraList = Array.isArray(loopsData?.lanes_without_loop) ? loopsData.lanes_without_loop : []
   const runningLoops = loopsList.reduce((acc, l) => acc + (Number(l?.running ?? l?.active_runs ?? 0) || 0), 0)
+    + extraList.reduce((acc, l) => acc + (Number(l?.running ?? l?.active_runs ?? 0) || 0), 0)
   const loopsBadge = runningLoops > 0 ? `${runningLoops}↻` : loopsList.length > 0 ? `${loopsList.length}↻` : ''
 
   const pillStyle = active => ({
@@ -6258,40 +6370,6 @@ export function TitlebarNavTabs({ store }) {
       WebkitAppRegion: 'no-drag'
     },
     children: [
-      jsxs('button', {
-        type: 'button',
-        'data-slot': 'needs-you-toggle-pill',
-        'data-action': 'toggle-needs-you-drawer',
-        'aria-pressed': drawerOpen ? 'true' : 'false',
-        title: drawerOpen ? 'Hide Needs You top drawer (⌘⇧I)' : 'Show Needs You top drawer (⌘⇧I)',
-        style: pillStyle(drawerOpen),
-        onPointerDown: e => e?.stopPropagation?.(),
-        onClick: () => store.toggleNeedsYouDrawer?.(),
-        children: [
-          jsx('span', { 'aria-hidden': true, style: { fontSize: '0.6875rem', opacity: 0.8 }, children: drawerOpen ? '▾' : '▸' }),
-          jsx('span', { children: 'Needs You' }),
-          count > 0
-            ? jsx('span', {
-                'data-slot': 'inbox-nav-badge',
-                style: {
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  minWidth: 15,
-                  height: 15,
-                  padding: '0 4px',
-                  borderRadius: 999,
-                  fontSize: '0.625rem',
-                  fontWeight: 700,
-                  fontVariantNumeric: 'tabular-nums',
-                  background: C.accent,
-                  color: 'var(--accent-foreground, white)'
-                },
-                children: String(count)
-              })
-            : null
-        ]
-      }),
       jsxs('button', {
         type: 'button',
         'data-slot': 'loops-nav-pill',
@@ -6431,12 +6509,312 @@ export function AttentionLoopProvenance({ store, entry }) {
   })
 }
 
-// ── Synthetic project_inbox_<lane> Row Marker ───────────────────────────────
+// ── Synthetic project_inbox_<lane> / needs_you_inbox Row Marker ─────────────
 
 export function ProjectInboxRowMarker(props) {
   const sid = str(props?.sessionId || props?.session?.id || props?.session?.session_id || props?.id || '').trim()
-  if (!/(^|:)project_inbox_/.test(sid)) return null
+  if (!/(^|:)(?:project_inbox_|needs_you_inbox$)/.test(sid)) return null
   return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
+}
+
+// ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
+
+export function fmtLaneTokensPerSec(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k tok/s`
+  if (n >= 10) return `${Math.round(n)} tok/s`
+  if (n >= 1) return `${n.toFixed(1).replace(/\.0$/, '')} tok/s`
+  return '<1 tok/s'
+}
+
+export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
+  const ld = loopsData && typeof loopsData === 'object' ? loopsData : {}
+  const loops = Array.isArray(ld.loops) ? ld.loops : []
+  const projectRoleMixes = Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : []
+  const lanesWithoutLoop = Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop : []
+
+  const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
+  const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
+  const projMixByLane = new Map(projectRoleMixes.map(p => [str(p.lane), p]))
+  const extraByLane = new Map()
+  for (const l of lanesWithoutLoop) {
+    const ln = str(l?.lane || l?.name).trim()
+    if (!ln || loopByLane.has(ln) || extraByLane.has(ln)) continue
+    extraByLane.set(ln, l)
+  }
+  const activeExtraNames = [...extraByLane.entries()]
+    .filter(([, l]) => (Number(l.running ?? l.active_runs ?? 0) || 0) > 0
+      || (Number(l.scheduled ?? 0) || 0) > 0
+      || (Number(l.blocked ?? 0) || 0) > 0
+      || (Number(l.needs_you ?? 0) || 0) > 0
+      || parseMaxCap(l.max_concurrent_runs) !== null
+      || Boolean(l.paused)
+      || l.status === 'paused')
+    .map(([ln]) => ln)
+
+  const laneOrder = [...new Set([
+    ...loops.map(l => str(l.lane)),
+    ...projectRoleMixes.map(p => str(p.lane)),
+    ...activeExtraNames
+  ].filter(Boolean))]
+
+  const liveNeedsYouByLane = new Map()
+  const gwKey = str(loopsGateway).trim()
+  const loopsGwAsksHealthy = gwKey
+    ? Boolean(asksHealthy && typeof asksHealthy === 'object' && asksHealthy[gwKey] === true)
+    : Boolean(asksHealthy && typeof asksHealthy === 'object' && Object.values(asksHealthy).some(Boolean))
+  if (Array.isArray(attention)) {
+    for (const entry of attention) {
+      if (!entry || entry.resolvedByAgent) continue
+      const matched = typeof matchLoopForEntry === 'function' ? matchLoopForEntry(entry) : null
+      const raw = entry.raw && typeof entry.raw === 'object' ? entry.raw : {}
+      const ctxObj = raw.context && typeof raw.context === 'object' ? raw.context : {}
+      const ln = str(matched?.lane || raw.lane || ctxObj.lane).trim().toLowerCase()
+      if (ln) liveNeedsYouByLane.set(ln, (liveNeedsYouByLane.get(ln) || 0) + 1)
+    }
+  }
+
+  const winHours = ld.window === '1h' ? 1 : ld.window === '1d' ? 24 : ld.window === '30d' ? 720 : 168
+
+  const rows = laneOrder.map(lane => {
+    const lp = loopByLane.get(lane) || null
+    const pm = projMixByLane.get(lane) || null
+    const al = extraByLane.get(lane) || null
+    const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null) || (al?.role_mix && typeof al.role_mix === 'object' ? al.role_mix : null)
+    const totals = rm?.totals || {}
+    const title = str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane)
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? 0) || 0
+    const isPaused = Boolean(lp?.paused ?? al?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
+    const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
+    const hasHold = Boolean(nextGate?.hasHumanHold)
+    const backendNeedsYou = Math.max(
+      Number(lp?.needs_you ?? pm?.needs_you ?? al?.needs_you ?? 0) || 0,
+      hasHold ? 1 : 0
+    )
+    const liveCount = liveNeedsYouByLane.get(lane.toLowerCase()) || 0
+    const needsYou = loopsGwAsksHealthy
+      ? liveCount
+      : Math.max(liveCount, backendNeedsYou)
+
+    const explicitTps = lp?.tokens_per_sec ?? pm?.tokens_per_sec ?? al?.tokens_per_sec
+    let tokensPerSec = 0
+    if (explicitTps != null && Number.isFinite(Number(explicitTps)) && Number(explicitTps) >= 0) {
+      tokensPerSec = Number(explicitTps)
+    } else if (rm) {
+      const pts = Array.isArray(rm.series) ? rm.series : []
+      if (pts.length > 0 && pts[pts.length - 1] && typeof pts[pts.length - 1] === 'object') {
+        const bucketSec = Math.max(1, (winHours * 3600) / pts.length)
+        const lastTok = Number(pts[pts.length - 1].tokens ?? 0) || 0
+        if (lastTok > 0) tokensPerSec = Math.round((lastTok / bucketSec) * 10) / 10
+      } else if ((Number(totals.tokens) || 0) > 0 && winHours > 0) {
+        tokensPerSec = Math.round(((Number(totals.tokens) || 0) / (winHours * 3600)) * 10) / 10
+      }
+    }
+
+    return {
+      lane,
+      title,
+      hasLoop: Boolean(lp),
+      running,
+      needsYou,
+      tokensPerSec,
+      totalTokens: Number(totals.tokens ?? 0) || 0,
+      isPaused
+    }
+  })
+
+  rows.sort((a, b) => {
+    if ((a.needsYou > 0) !== (b.needsYou > 0)) return a.needsYou > 0 ? -1 : 1
+    if (b.needsYou !== a.needsYou) return b.needsYou - a.needsYou
+    if (b.running !== a.running) return b.running - a.running
+    if (b.tokensPerSec !== a.tokensPerSec) return b.tokensPerSec - a.tokensPerSec
+    if (a.hasLoop !== b.hasLoop) return a.hasLoop ? -1 : 1
+    if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens
+    return a.lane.localeCompare(b.lane)
+  })
+  return rows
+}
+
+export function LanesSidebarSection({ store }) {
+  const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
+  const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
+  const attention = useValue(store.$attention)
+  const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
+  const lanesOpen = Boolean(useValue(store.$lanesOpen || FALLBACK_BOOL_ATOM))
+  const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
+  const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
+  const loopsMode = useValue(store.$loopsMode || FALLBACK_BOOL_ATOM)
+  const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
+
+  const rows = buildSidebarLaneRows({
+    loopsData,
+    loopsGateway: typeof loopsGateway === 'string' ? loopsGateway : '',
+    attention,
+    asksHealthy,
+    matchLoopForEntry: store.matchLoopForEntry
+  })
+  if (!rows.length) return null
+
+  const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
+  const totalRunning = rows.reduce((s, r) => s + r.running, 0)
+  const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
+
+  return jsxs('div', {
+    'data-slot': 'sidebar-lanes-section',
+    className: 'shrink-0 p-0 pb-1',
+    children: [
+      jsxs('div', {
+        className: 'group/section flex shrink-0 items-center justify-between pb-1 pt-1.5',
+        children: [
+          jsxs('button', {
+            type: 'button',
+            'data-slot': 'lanes-section-header',
+            'data-action': 'open-loops-portfolio',
+            'aria-pressed': onLoops && loopsMode === 'portfolio' ? 'true' : 'false',
+            title: 'Open global Repo & Campaign Loops view (⌘⇧L)',
+            onClick: () => store.openLoopsPortfolio?.(),
+            className: 'flex min-w-0 items-center gap-2 pl-2 bg-transparent text-left leading-none cursor-pointer',
+            style: { border: 0, paddingRight: 4 },
+            children: [
+              jsx('span', {
+                'aria-hidden': 'true',
+                className: 'dither inline-block size-2 shrink-0 rounded-[1px]',
+                style: { color: 'var(--theme-primary, var(--accent))' }
+              }),
+              jsx('span', {
+                className: 'min-w-0 truncate text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
+                children: 'Lanes'
+              }),
+              totalRunning > 0
+                ? jsx('span', {
+                    'data-slot': 'lanes-header-running',
+                    style: { fontSize: '0.65rem', fontWeight: 650, color: '#22c55e', fontVariantNumeric: 'tabular-nums' },
+                    children: `${totalRunning}↻`
+                  })
+                : null,
+              totalNeedsYou > 0
+                ? jsx('span', {
+                    'data-slot': 'lanes-header-needs-you',
+                    style: {
+                      padding: '0 5px',
+                      borderRadius: 999,
+                      background: 'color-mix(in srgb, #ef4444 18%, transparent)',
+                      color: '#ef4444',
+                      fontSize: '0.625rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums'
+                    },
+                    children: `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'}`
+                  })
+                : null
+            ]
+          }),
+          jsx('button', {
+            type: 'button',
+            'data-slot': 'lanes-section-toggle',
+            'data-action': 'toggle-lanes-section',
+            'aria-label': lanesOpen ? 'Collapse Lanes' : 'Expand Lanes',
+            'aria-expanded': lanesOpen ? 'true' : 'false',
+            title: lanesOpen ? 'Collapse Lanes list' : 'Expand Lanes list',
+            onClick: e => {
+              e?.stopPropagation?.()
+              store.toggleLanesOpen?.()
+            },
+            className: 'grid size-5 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground cursor-pointer',
+            style: { border: 0, background: 'transparent', fontSize: '0.6875rem', marginRight: 2 },
+            children: lanesOpen ? '▾' : '▸'
+          })
+        ]
+      }),
+      lanesOpen
+        ? jsx('div', {
+            'data-slot': 'lanes-section-list',
+            className: 'scrollbar-fade flex max-h-72 flex-col gap-px overflow-x-hidden overflow-y-auto overscroll-contain pb-1.75 compact:max-h-none compact:overflow-visible',
+            children: rows.map(row => {
+              const tpsLabel = fmtLaneTokensPerSec(row.tokensPerSec)
+              const active = Boolean(onLoops && loopsMode === 'detail' && selectedLane === row.lane)
+              const accentColor = row.needsYou > 0
+                ? '#ef4444'
+                : row.running > 0
+                  ? '#22c55e'
+                  : row.isPaused
+                    ? '#f59e0b'
+                    : undefined
+              const tipParts = [
+                row.title,
+                `${row.running} running`,
+                row.needsYou > 0 ? `${row.needsYou} needing your input` : null,
+                tpsLabel || null,
+                row.isPaused ? 'paused' : null
+              ].filter(Boolean)
+
+              const metaNode = jsxs('span', {
+                'data-slot': 'lane-row-status',
+                'data-lane': row.lane,
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontVariantNumeric: 'tabular-nums',
+                  whiteSpace: 'nowrap'
+                },
+                children: [
+                  row.running > 0
+                    ? jsx('span', {
+                        'data-slot': 'lane-row-running',
+                        style: { color: '#22c55e', fontWeight: 650 },
+                        children: `${row.running}↻`
+                      })
+                    : null,
+                  row.needsYou > 0
+                    ? jsx('span', {
+                        'data-slot': 'lane-row-needs-you',
+                        style: {
+                          padding: '0 4px',
+                          borderRadius: 999,
+                          background: 'color-mix(in srgb, #ef4444 18%, transparent)',
+                          color: '#ef4444',
+                          fontWeight: 700,
+                          fontSize: '0.625rem'
+                        },
+                        children: `${row.needsYou} ask${row.needsYou === 1 ? '' : 's'}`
+                      })
+                    : null,
+                  tpsLabel
+                    ? jsx('span', {
+                        'data-slot': 'lane-row-velocity',
+                        style: { color: C.muted },
+                        children: tpsLabel
+                      })
+                    : (row.running === 0 && row.needsYou === 0
+                        ? jsx('span', {
+                            'data-slot': 'lane-row-idle',
+                            style: { color: row.isPaused ? '#f59e0b' : C.muted, opacity: 0.75 },
+                            children: row.isPaused ? 'paused' : 'idle'
+                          })
+                        : null)
+                ]
+              })
+
+              return jsx(
+                SidebarSectionRow,
+                {
+                  label: row.title,
+                  active,
+                  strong: row.needsYou > 0,
+                  accentColor,
+                  tip: tipParts.join(' · '),
+                  meta: metaNode,
+                  onSelect: () => store.openLoopDetail?.(row.lane, 'progress')
+                },
+                row.lane
+              )
+            })
+          })
+        : null
+    ]
+  })
 }
 
 // ── Horizontal Mail Top-Drawer (`inbox:needs-you-drawer`) ───────────────────
@@ -6588,6 +6966,26 @@ export function HorizontalMailDrawer({ store }) {
           overflowX: 'auto'
         },
         children: [
+          jsx('button', {
+            type: 'button',
+            'data-action': 'drawer-collapse-title',
+            onClick: () => store.setDrawerCollapsed?.(true),
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              border: 0,
+              background: 'transparent',
+              color: 'var(--foreground)',
+              fontWeight: 650,
+              fontSize: '0.75rem',
+              cursor: 'pointer',
+              padding: 0,
+              whiteSpace: 'nowrap',
+              flexShrink: 0
+            },
+            children: '▾ Needs You'
+          }),
           jsx('span', {
             'data-slot': 'drawer-count-badge',
             style: {
@@ -8499,9 +8897,21 @@ export function LoopsPage({ store }) {
               value: selectedLane,
               onChange: e => store.openLoopDetail?.(e.target.value, selectedTab),
               style: { height: 26, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.8rem', fontWeight: 600 },
-              children: (loops.length ? loops : [{ lane: selectedLane }]).map(l =>
-                jsx('option', { value: l.lane, children: str(l.title || l.repo_name || l.lane) }, l.lane)
-              )
+              children: (() => {
+                const seenOpt = new Set()
+                const opts = []
+                const addOpt = (ln, lbl) => {
+                  const k = str(ln).trim()
+                  if (!k || seenOpt.has(k)) return
+                  seenOpt.add(k)
+                  opts.push({ lane: k, label: str(lbl || k) })
+                }
+                for (const l of loops) addOpt(l.lane, l.title || l.repo_name || l.lane)
+                for (const p of projectRoleMixes) addOpt(p.lane, p.title || p.lane)
+                for (const l of (Array.isArray(loopsData?.lanes_without_loop) ? loopsData.lanes_without_loop : [])) addOpt(l.lane || l.name, l.title || l.lane || l.name)
+                addOpt(selectedLane, selectedLane)
+                return opts.map(o => jsx('option', { value: o.lane, children: o.label }, o.lane))
+              })()
             }),
             jsx('button', { type: 'button', className: BTN, 'data-action': 'open-manager-log', onClick: () => setShowManagerLog(v => !v), children: 'Manager Log' }),
             jsx('button', { type: 'button', className: BTN, 'data-action': 'open-new-idea', style: ACCENT, onClick: () => setShowIdeaModal(v => !v), children: '+ New Idea' }),
@@ -10910,6 +11320,7 @@ export default {
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
+    ensureSingleLeftSidebarPanel()
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
     ctx.onDispose?.(() => store.dispose())
@@ -10961,17 +11372,28 @@ export default {
       })
     }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
+    ctx.register({ id: 'lanes-section', area: SIDEBAR_SECTIONS, order: 5, render: () => jsx(LanesSidebarSection, { store }) })
     let unregisterDrawerPane = null
+    let registeredDrawerHeight = null
     const syncDrawerPane = () => {
-      const shouldShow = !Boolean(store.$drawerCollapsed.get())
+      const count = (store.$attention.get() || []).length
+      const collapsed = Boolean(store.$drawerCollapsed.get())
+      const pinnedEmpty = Boolean(store.$drawerPinnedEmpty.get())
+      const shouldShow = count > 0 || (!collapsed && pinnedEmpty)
+      const nextHeight = collapsed ? '30px' : '178px'
       if (!shouldShow) {
         if (typeof unregisterDrawerPane === 'function') {
           unregisterDrawerPane()
           unregisterDrawerPane = null
+          registeredDrawerHeight = null
         }
         return
       }
-      if (unregisterDrawerPane) return
+      if (unregisterDrawerPane && registeredDrawerHeight === nextHeight) return
+      if (typeof unregisterDrawerPane === 'function') {
+        unregisterDrawerPane()
+        unregisterDrawerPane = null
+      }
       const dispose = ctx.register({
         id: 'needs-you-drawer',
         area: PANES_AREA,
@@ -10983,23 +11405,31 @@ export default {
           tabTitleText: () => 'Needs You',
           placement: 'main',
           dock: { pane: 'workspace', pos: 'top', enforce: true },
-          height: '178px',
+          height: nextHeight,
+          ...(collapsed ? { minHeight: '30px', maxHeight: '30px' } : {}),
+          headerVeto: true,
           collapsible: true,
           hideOnly: true
         },
         render: () => jsx(HorizontalMailDrawer, { store })
       })
       unregisterDrawerPane = typeof dispose === 'function' ? dispose : () => {}
+      registeredDrawerHeight = nextHeight
       host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-      host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      if (!collapsed) host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     }
     syncDrawerPane()
     const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)
+    const offAttentionDrawer = store.$attention.listen?.(syncDrawerPane)
+    const offPinnedDrawer = store.$drawerPinnedEmpty.listen?.(syncDrawerPane)
     ctx.onDispose?.(() => {
       offCollapsedDrawer?.()
+      offAttentionDrawer?.()
+      offPinnedDrawer?.()
       if (typeof unregisterDrawerPane === 'function') {
         unregisterDrawerPane()
         unregisterDrawerPane = null
+        registeredDrawerHeight = null
       }
     })
     ctx.register({

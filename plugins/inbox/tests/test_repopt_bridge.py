@@ -2252,6 +2252,80 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertEqual(fs["total_cap"], 0)
         self.assertIsNone(fs["utilization_pct"])
 
+    def test_list_loops_populates_tokens_per_sec_and_needs_you_per_lane(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+
+        def _cp_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
+                        {"name": "default", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": None},
+                        {"name": "idle_lane", "paused": True, "running": 0, "ready": 0, "max_concurrent_runs": 4},
+                    ]
+                }
+            if path == "/v1/asks":
+                return {
+                    "asks": [
+                        {"ask_id": "a1", "lane": "alpha"},
+                        {"ask_id": "a2", "session_id": "project_inbox_alpha"},
+                        {"ask_id": "a3", "context": {"lane": "default"}},
+                    ]
+                }
+            if path == "/v1/lanes/alpha/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 4, "completed_runs": 4, "input_tokens": 360000, "output_tokens": 72000, "active_work_seconds": 600, "cost_usd": 1.2}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 1, "tokens": 0}, {"bucket": 1, "runs": 3, "tokens": 30240000}]},
+                }
+            if path == "/v1/lanes/default/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 2, "completed_runs": 2, "input_tokens": 100000, "output_tokens": 8000, "active_work_seconds": 300, "cost_usd": 0.4}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 0, "tokens": 0}, {"bucket": 1, "runs": 2, "tokens": 6048000}]},
+                }
+            if path == "/v1/lanes/idle_lane/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 5, "completed_runs": 5, "input_tokens": 900000, "output_tokens": 100000, "active_work_seconds": 1200, "cost_usd": 2.0}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 5, "tokens": 1000000}, {"bucket": 1, "runs": 0, "tokens": 0}]},
+                }
+            return {}
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            res = self.bridge.list_loops_and_repos(self.home)
+
+        alpha_loop = next(lp for lp in res["loops"] if lp["lane"] == "alpha")
+        # 2 buckets over 168h -> 84h (302,400s) per bucket: 30,240,000 / 302,400 = 100.0 tok/s
+        self.assertEqual(alpha_loop["tokens_per_sec"], 100.0)
+        self.assertEqual(alpha_loop["needs_you"], 2)
+
+        def_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "default")
+        self.assertEqual(def_lane["tokens_per_sec"], 20.0)
+        self.assertEqual(def_lane["needs_you"], 1)
+
+        idle_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "idle_lane")
+        # Latest bucket has 0 tokens -> must report 0.0 tok/s (not 7d average) so paused/idle displays properly
+        self.assertEqual(idle_lane["tokens_per_sec"], 0.0)
+        self.assertEqual(idle_lane["needs_you"], 0)
+
+        pm_by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
+        self.assertEqual(pm_by_lane["alpha"]["tokens_per_sec"], 100.0)
+        self.assertEqual(pm_by_lane["alpha"]["needs_you"], 2)
+        self.assertEqual(pm_by_lane["default"]["tokens_per_sec"], 20.0)
+        self.assertEqual(pm_by_lane["default"]["needs_you"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
