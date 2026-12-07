@@ -1634,3 +1634,52 @@ test('LoopsPage renders fleet-saturation-bar with utilization thresholds and per
     zeroCapStore.dispose()
   }
 })
+
+test('Lane detail renders compact layout with pipeline running and PR/CI counts', async () => {
+  const store = m.createStore({
+    rest: async path => {
+      if (path.startsWith('/loops/view')) {
+        return {
+          version: 2,
+          header: {
+            title: 'craftmax',
+            repo_name: 'craftmax',
+            concurrency: { running: 3, max: 4 },
+            pipeline: { running: 3, pr_ci: 2, merge_queue: 1, next_up: 4, waiting: 12 },
+            lane_paused: false
+          },
+          active: [],
+          telemetry: {
+            metrics: { done: 176, running: 11, total: 209, cbTrippedCount: 0, rollingEtaDays: 0.7, soakDays: 2 },
+            burnSeries: [
+              { label: 'T-12h', scope: 209, done: 160, rem: 49 },
+              { label: 'Now', scope: 209, done: 176, rem: 33 }
+            ],
+            groups: [
+              { id: 'M0', name: 'M0', done: 15, total: 17 },
+              { id: 'M1', name: 'M1', done: 20, total: 22 }
+            ],
+            cards: []
+          }
+        }
+      }
+      return { available: true, cp_available: true, loops: [] }
+    }
+  })
+  try {
+    store.openLoopDetail('craftmax', 'progress')
+    await store.fetchLoopView('craftmax')
+    const tree = render(m.LoopsPage({ store }))
+    const liveKpi = slot(tree, 'kpi-live-exec')[0]
+    assert.match(text(liveKpi), /3\/4 active/)
+    assert.match(text(slot(liveKpi, 'kpi-running-count')[0]), /3 running/)
+    assert.match(text(slot(liveKpi, 'kpi-ci-count')[0]), /2 PR\/CI · 1 MQ/)
+    const svg = slot(tree, 'loops-burn-svg')[0]
+    assert.equal(svg.props.style.height, 76)
+    const swimContainer = slot(tree, 'loops-swimlanes')[0]
+    const swimGrid = swimContainer.props.children[1]
+    assert.equal(swimGrid.props.style.display, 'grid')
+  } finally {
+    store.dispose()
+  }
+})

@@ -8240,21 +8240,21 @@ export function RoleRoiStrip({ roleRoi = null, compact = false }) {
   })
 }
 
-function LoopsBurnChart({ series = [], mode = 'burn' }) {
+function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
   const pts = Array.isArray(series) ? series : []
-  const W = 600
-  const H = 160
-  const padL = 32
-  const padR = 14
-  const padT = 14
-  const padB = 24
+  const W = 900
+  const H = Math.max(64, Number(height) || 76)
+  const padL = 12
+  const padR = 10
+  const padT = 8
+  const padB = 10
   const innerW = W - padL - padR
   const innerH = H - padT - padB
 
   if (!pts.length) {
     return jsx('div', {
       'data-slot': 'loops-burn-chart-empty',
-      style: { padding: 20, textAlign: 'center', fontSize: '0.78rem', color: C.muted, border: `1px dashed ${C.border}`, borderRadius: 8 },
+      style: { padding: 10, textAlign: 'center', fontSize: '0.74rem', color: C.muted, border: `1px dashed ${C.border}`, borderRadius: 6 },
       children: 'No burnup / velocity series yet for this loop.'
     })
   }
@@ -8266,7 +8266,8 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
       'data-slot': 'loops-burn-svg',
       'data-mode': 'velocity',
       viewBox: `0 0 ${W} ${H}`,
-      style: { width: '100%', height: 160, display: 'block' },
+      preserveAspectRatio: 'none',
+      style: { width: '100%', height: H, display: 'block' },
       children: [
         jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
         ...pts.map((p, i) => {
@@ -8299,13 +8300,14 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
     'data-slot': 'loops-burn-svg',
     'data-mode': 'burn',
     viewBox: `0 0 ${W} ${H}`,
-    style: { width: '100%', height: 160, display: 'block' },
+    preserveAspectRatio: 'none',
+    style: { width: '100%', height: H, display: 'block' },
     children: [
       jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
-      jsx('polyline', { fill: 'none', stroke: '#22c55e', strokeWidth: 2.2, points: settledLine }),
-      jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 2, strokeDasharray: '4 3', points: remainingLine }),
+      jsx('polyline', { fill: 'none', stroke: '#22c55e', strokeWidth: 2, vectorEffect: 'non-scaling-stroke', points: settledLine }),
+      jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 1.8, strokeDasharray: '4 3', vectorEffect: 'non-scaling-stroke', points: remainingLine }),
       ...pts.map((p, i) =>
-        jsx('circle', { cx: toX(i), cy: toY(ptDone(p)), r: 3, fill: '#22c55e' }, `s-${i}`)
+        jsx('circle', { cx: toX(i), cy: toY(ptDone(p)), r: 2.5, fill: '#22c55e' }, `s-${i}`)
       )
     ]
   })
@@ -8807,8 +8809,31 @@ export function LoopsPage({ store }) {
       return str(v)
     }
 
+    const pipeline = header.pipeline && typeof header.pipeline === 'object' ? header.pipeline : {}
+    const headerCounts = header.counts && typeof header.counts === 'object' ? header.counts : {}
+    const allCards = Array.isArray(telemetry.cards) ? telemetry.cards : []
     const settled = Number(metrics.done ?? metrics.settled ?? header.done ?? header.settled ?? 0) || 0
-    const running = Number(metrics.running ?? header.running ?? 0) || 0
+    const running = Number(
+      pipeline.running ??
+      header.concurrency?.running ??
+      header.concurrency?.active ??
+      headerCounts.running ??
+      metrics.running ??
+      header.running ??
+      0
+    ) || 0
+    const prCiCount = Number(
+      pipeline.pr_ci ??
+      metrics.pr_ci ??
+      metrics.in_ci ??
+      allCards.filter(c => ['ci', 'ci_waiting'].includes(cardSt(c)) || ['github_pr_checks', 'github_run'].includes(str(c.wait?.kind).toLowerCase())).length
+    ) || 0
+    const mqCount = Number(
+      pipeline.merge_queue ??
+      metrics.merge_queue ??
+      allCards.filter(c => cardSt(c) === 'merge_queue' || str(c.wait?.kind).toLowerCase() === 'merge_queue').length
+    ) || 0
+    const inCiCount = Number(pipeline.in_ci_mq ?? metrics.in_ci_mq ?? (prCiCount + mqCount)) || 0
     const maxConc = Number(header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? 4) || 4
     const total = Math.max(settled + running, Number(metrics.total ?? header.total ?? 0) || 0)
     const pct = total > 0 ? Math.round((settled / total) * 100) : 0
@@ -8823,7 +8848,6 @@ export function LoopsPage({ store }) {
     const spineServices = Array.isArray(telemetry.spineServices) ? telemetry.spineServices : []
     const workers = Array.isArray(telemetry.workers) ? telemetry.workers : []
     const groups = Array.isArray(telemetry.groups) ? telemetry.groups : []
-    const allCards = Array.isArray(telemetry.cards) ? telemetry.cards : []
     const inFlight = Array.isArray(view?.active) && view.active.length ? view.active : allCards.filter(c => ['running', 'in_progress', 'blocked', 'ci', 'merge_queue'].includes(cardSt(c)))
     const kaizen = telemetry.kaizen || {}
     const waterfall = Array.isArray(kaizen.waterfall) ? kaizen.waterfall : []
@@ -8884,19 +8908,19 @@ export function LoopsPage({ store }) {
       'data-slot': 'loops-page',
       'data-mode': 'detail',
       'data-lane': selectedLane,
-      style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 20px 28px', height: '100%', overflow: 'auto' },
+      style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 14px 16px', height: '100%', overflow: 'auto' },
       children: [
         // Top Switcher Bar
         jsxs('div', {
           'data-slot': 'loops-detail-topbar',
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
           children: [
-            jsx('button', { type: 'button', className: BTN, 'data-action': 'loops-back-portfolio', onClick: () => store.openLoopsPortfolio?.(), children: '← Portfolio' }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'loops-back-portfolio', style: { height: 22, padding: '0 7px', fontSize: '0.73rem' }, onClick: () => store.openLoopsPortfolio?.(), children: '← Portfolio' }),
             jsxs('select', {
               'data-slot': 'loops-lane-select',
               value: selectedLane,
               onChange: e => store.openLoopDetail?.(e.target.value, selectedTab),
-              style: { height: 26, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.8rem', fontWeight: 600 },
+              style: { height: 22, padding: '0 6px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.75rem', fontWeight: 600 },
               children: (() => {
                 const seenOpt = new Set()
                 const opts = []
@@ -8913,9 +8937,9 @@ export function LoopsPage({ store }) {
                 return opts.map(o => jsx('option', { value: o.lane, children: o.label }, o.lane))
               })()
             }),
-            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-manager-log', onClick: () => setShowManagerLog(v => !v), children: 'Manager Log' }),
-            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-new-idea', style: ACCENT, onClick: () => setShowIdeaModal(v => !v), children: '+ New Idea' }),
-            jsx('button', { type: 'button', className: BTN, 'data-action': 'refresh-loop-view', style: { marginLeft: 'auto' }, onClick: () => void store.fetchLoopView?.(selectedLane), children: loopViewLoading ? '…' : '↻' })
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-manager-log', style: { height: 22, padding: '0 7px', fontSize: '0.73rem' }, onClick: () => setShowManagerLog(v => !v), children: 'Manager Log' }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-new-idea', style: { ...ACCENT, height: 22, padding: '0 7px', fontSize: '0.73rem' }, onClick: () => setShowIdeaModal(v => !v), children: '+ New Idea' }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'refresh-loop-view', style: { marginLeft: 'auto', height: 22, padding: '0 7px', fontSize: '0.73rem' }, onClick: () => void store.fetchLoopView?.(selectedLane), children: loopViewLoading ? '…' : '↻' })
           ]
         }),
 
@@ -9021,19 +9045,36 @@ export function LoopsPage({ store }) {
         // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill
         jsxs('div', {
           'data-slot': 'loops-header-card',
-          style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 14, borderRadius: 10, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
+          style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 10px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
           children: [
             jsxs('div', {
-              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
               children: [
-                jsx('h2', { style: { margin: 0, fontSize: '1rem', fontWeight: 700 }, children: str(header.title || header.repo_name || selectedLane) }),
+                jsx('h2', { style: { margin: 0, fontSize: '0.88rem', fontWeight: 700 }, children: str(header.title || header.repo_name || selectedLane) }),
                 jsx('span', {
                   'data-slot': 'loops-r4-pill',
-                  style: { padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 12%, transparent)', color: '#22c55e', fontSize: '0.6875rem', fontWeight: 650 },
+                  style: { padding: '1px 6px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 12%, transparent)', color: '#22c55e', fontSize: '0.64rem', fontWeight: 650 },
                   children: str(header.r4_health || metrics.r4_health || 'R4 OK')
                 }),
+                spineServices.length > 0
+                  ? jsxs('div', {
+                      'data-slot': 'loops-spine-pills',
+                      style: { display: 'inline-flex', flexWrap: 'wrap', gap: 4 },
+                      children: spineServices.map((svc, idx) => {
+                        const isOk = svc.ok === true || ['ok', 'active', 'pass'].includes(str(svc.status).toLowerCase())
+                        const dotColor = isOk ? '#22c55e' : (svc.ok === false ? '#ef4444' : loopToneColor(svc.status))
+                        return jsxs('span', {
+                          style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.64rem' },
+                          children: [
+                            jsx('span', { style: { width: 5, height: 5, borderRadius: '50%', background: dotColor } }),
+                            jsx('span', { children: str(svc.name ?? svc.label ?? svc.id) })
+                          ]
+                        }, idx)
+                      })
+                    })
+                  : null,
                 jsxs('div', {
-                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
                   children: [
                     (() => {
                       const basePips = [1, 2, 4, 6, 8, 12, 16]
@@ -9047,9 +9088,9 @@ export function LoopsPage({ store }) {
                         'data-slot': 'loops-concurrency-pips',
                         role: 'group',
                         'aria-label': 'Max concurrency',
-                        style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: '0.72rem', color: C.muted },
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: '0.68rem', color: C.muted },
                         children: [
-                          jsx('span', { style: { marginRight: 3, fontWeight: 600 }, children: 'Max:' }),
+                          jsx('span', { style: { marginRight: 2, fontWeight: 600 }, children: 'Max:' }),
                           jsx('button', {
                             type: 'button',
                             className: BTN,
@@ -9057,7 +9098,7 @@ export function LoopsPage({ store }) {
                             title: 'Decrease max concurrency',
                             disabled: Boolean(actionBusy) || maxConc <= 1,
                             onClick: () => setConc(maxConc - 1),
-                            style: { height: 22, minWidth: 22, padding: '0 5px', fontSize: '0.75rem' },
+                            style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
                             children: '−'
                           }),
                           ...pips.map(n => {
@@ -9071,10 +9112,10 @@ export function LoopsPage({ store }) {
                               disabled: Boolean(actionBusy),
                               onClick: () => setConc(n),
                               style: {
-                                height: 22,
-                                minWidth: 24,
-                                padding: '0 6px',
-                                fontSize: '0.7rem',
+                                height: 20,
+                                minWidth: 21,
+                                padding: '0 5px',
+                                fontSize: '0.67rem',
                                 fontWeight: active ? 700 : 500,
                                 fontVariantNumeric: 'tabular-nums',
                                 ...(active ? ACCENT : {})
@@ -9089,7 +9130,7 @@ export function LoopsPage({ store }) {
                             title: 'Increase max concurrency',
                             disabled: Boolean(actionBusy) || maxConc >= 24,
                             onClick: () => setConc(maxConc + 1),
-                            style: { height: 22, minWidth: 22, padding: '0 5px', fontSize: '0.75rem' },
+                            style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
                             children: '+'
                           })
                         ]
@@ -9100,6 +9141,7 @@ export function LoopsPage({ store }) {
                       className: BTN,
                       'data-action': 'toggle-loop-pause',
                       disabled: Boolean(actionBusy),
+                      style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
                       onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused }),
                       children: paused ? '▶ Resume' : '⏸ Pause'
                     })
@@ -9107,30 +9149,13 @@ export function LoopsPage({ store }) {
                 })
               ]
             }),
-            spineServices.length > 0
-              ? jsxs('div', {
-                  'data-slot': 'loops-spine-pills',
-                  style: { display: 'flex', flexWrap: 'wrap', gap: 6 },
-                  children: spineServices.map((svc, idx) => {
-                    const isOk = svc.ok === true || ['ok', 'active', 'pass'].includes(str(svc.status).toLowerCase())
-                    const dotColor = isOk ? '#22c55e' : (svc.ok === false ? '#ef4444' : loopToneColor(svc.status))
-                    return jsxs('span', {
-                      style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 8px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
-                      children: [
-                        jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: dotColor } }),
-                        jsx('span', { children: str(svc.name ?? svc.label ?? svc.id) })
-                      ]
-                    }, idx)
-                  })
-                })
-              : null,
             workers.length > 0
               ? jsxs('div', {
                   'data-slot': 'loops-worker-fleet',
-                  style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.7rem', color: C.muted },
+                  style: { display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: '0.65rem', color: C.muted },
                   children: workers.map((w, idx) =>
                     jsx('span', {
-                      style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
+                      style: { padding: '1px 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
                       children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
                     }, idx)
                   )
@@ -9143,7 +9168,7 @@ export function LoopsPage({ store }) {
         jsx('div', {
           'data-slot': 'loops-subtabs',
           role: 'tablist',
-          style: { display: 'flex', gap: 6, borderBottom: `1px solid ${C.border}`, paddingBottom: 6 },
+          style: { display: 'flex', gap: 4, borderBottom: `1px solid ${C.border}`, paddingBottom: 4 },
           children: subtabs.map(t => {
             const active = selectedTab === t.id
             return jsx('button', {
@@ -9153,13 +9178,13 @@ export function LoopsPage({ store }) {
               'aria-selected': active ? 'true' : 'false',
               onClick: () => store.$selectedLoopTab.set(t.id),
               style: {
-                height: 26,
-                padding: '0 10px',
-                borderRadius: 6,
+                height: 22,
+                padding: '0 8px',
+                borderRadius: 5,
                 border: active ? `1px solid ${C.accent}` : `1px solid transparent`,
                 background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'transparent',
                 color: active ? 'var(--foreground)' : C.muted,
-                fontSize: '0.78rem',
+                fontSize: '0.73rem',
                 fontWeight: active ? 650 : 500,
                 cursor: 'pointer'
               },
@@ -9172,38 +9197,68 @@ export function LoopsPage({ store }) {
         selectedTab === 'progress'
           ? jsxs('div', {
               'data-slot': 'loops-tab-progress',
-              style: { display: 'flex', flexDirection: 'column', gap: 14 },
+              style: { display: 'flex', flexDirection: 'column', gap: 8 },
               children: [
-                // 4 KPI Cards
+                // 4 Compact KPI Cards
                 jsxs('div', {
                   'data-slot': 'loops-kpi-grid',
-                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 },
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 6 },
                   children: [
                     // KPI 1: Cards Settled (3-segment bar)
                     jsxs('div', {
                       'data-slot': 'kpi-cards-settled',
-                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      style: { padding: '6px 9px', borderRadius: 7, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 3 },
                       children: [
-                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Cards Settled' }),
-                        jsx('div', { style: { fontSize: '1.15rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${total} (${pct}%)` }),
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('span', { style: { fontSize: '0.64rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Cards Settled' }),
+                            jsx('span', { style: { fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${total} (${pct}%)` })
+                          ]
+                        }),
                         jsxs('div', {
                           'data-slot': 'settled-3seg-bar',
-                          style: { display: 'flex', height: 6, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' },
+                          style: { display: 'flex', height: 5, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', marginTop: 2 },
                           children: [
                             jsx('div', { style: { width: `${total ? (settled / total) * 100 : 0}%`, background: '#22c55e' } }),
-                            jsx('div', { style: { width: `${total ? (running / total) * 100 : 0}%`, background: '#3b82f6' } })
+                            jsx('div', { style: { width: `${total ? (running / total) * 100 : 0}%`, background: '#3b82f6' } }),
+                            inCiCount > 0 ? jsx('div', { style: { width: `${total ? (inCiCount / total) * 100 : 0}%`, background: '#a855f7' } }) : null
                           ]
                         })
                       ]
                     }),
-                    // KPI 2: Live Execution + CB tripped
+                    // KPI 2: Live Execution (Running + PR/CI + CB tripped)
                     jsxs('div', {
                       'data-slot': 'kpi-live-exec',
-                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      style: { padding: '6px 9px', borderRadius: 7, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 3 },
                       children: [
-                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
-                        jsx('div', { style: { fontSize: '1.15rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${running}/${maxConc} active` }),
-                        jsx('div', { style: { fontSize: '0.72rem', color: cbTripped > 0 ? '#f59e0b' : C.muted }, children: cbTripped > 0 ? `${cbTripped} CB tripped` : '0 CB tripped' })
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('span', { style: { fontSize: '0.64rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
+                            jsx('span', { style: { fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${running}/${maxConc} active` })
+                          ]
+                        }),
+                        jsxs('div', {
+                          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, fontSize: '0.68rem', fontVariantNumeric: 'tabular-nums' },
+                          children: [
+                            jsx('span', {
+                              'data-slot': 'kpi-running-count',
+                              style: { color: running > 0 ? '#3b82f6' : C.muted, fontWeight: 600 },
+                              children: `${running} running`
+                            }),
+                            jsx('span', { style: { color: C.muted }, children: '·' }),
+                            jsx('span', {
+                              'data-slot': 'kpi-ci-count',
+                              style: { color: inCiCount > 0 ? '#a855f7' : C.muted, fontWeight: 600 },
+                              children: mqCount > 0 && prCiCount > 0
+                                ? `${prCiCount} PR/CI · ${mqCount} MQ`
+                                : (mqCount > 0 ? `${inCiCount} in PR/CI (${mqCount} MQ)` : `${inCiCount} in PR/CI`)
+                            }),
+                            jsx('span', { style: { color: C.muted }, children: '·' }),
+                            jsx('span', { style: { color: cbTripped > 0 ? '#f59e0b' : C.muted }, children: cbTripped > 0 ? `${cbTripped} CB tripped` : '0 CB tripped' })
+                          ]
+                        })
                       ]
                     }),
                     // KPI 3: Clickable Next Fan-Out Gate
@@ -9217,18 +9272,18 @@ export function LoopsPage({ store }) {
                           store.$selectedLoopTab.set('dag')
                         }
                       },
-                      style: { textAlign: 'left', padding: 12, borderRadius: 10, border: `1px solid ${nextGate ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : C.border}`, background: 'transparent', color: 'inherit', cursor: nextGate ? 'pointer' : 'default', display: 'flex', flexDirection: 'column', gap: 6 },
+                      style: { textAlign: 'left', padding: '6px 9px', borderRadius: 7, border: `1px solid ${nextGate ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : C.border}`, background: 'transparent', color: 'inherit', cursor: nextGate ? 'pointer' : 'default', display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 },
                       children: [
                         jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.7rem', color: '#f59e0b', textTransform: 'uppercase', fontWeight: 650 },
+                          style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.64rem', color: '#f59e0b', textTransform: 'uppercase', fontWeight: 650 },
                           children: [
                             jsx('span', { children: 'Next Fan-Out Gate' }),
-                            nextGateHumanHold ? jsx('span', { style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', fontSize: '0.6rem' }, children: 'Human Hold' }) : null
+                            nextGateHumanHold ? jsx('span', { style: { padding: '0 4px', borderRadius: 999, border: '1px solid #f59e0b', fontSize: '0.58rem' }, children: 'Human Hold' }) : null
                           ]
                         }),
-                        jsx('div', { style: { fontSize: '0.85rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: nextGate ? str(nextGate.title || nextGateKey) : 'None' }),
+                        jsx('div', { style: { fontSize: '0.76rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: nextGate ? str(nextGate.title || nextGateKey) : 'None' }),
                         jsx('div', {
-                          style: { fontSize: '0.72rem', color: C.muted },
+                          style: { fontSize: '0.66rem', color: C.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                           children: nextGate
                             ? `Unblocks ${nextGateUnblocks} cards${nextGateGroups.length ? ` (${nextGateGroups.join(', ')})` : ''} → DAG`
                             : 'No gated fan-out'
@@ -9238,28 +9293,33 @@ export function LoopsPage({ store }) {
                     // KPI 4: Est. Code-Complete
                     jsxs('div', {
                       'data-slot': 'kpi-eta',
-                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      style: { padding: '6px 9px', borderRadius: 7, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 3 },
                       children: [
                         jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 },
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.64rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 },
                           children: [
                             jsx('span', { children: 'Est. Code-Complete' }),
                             jsx('button', {
                               type: 'button',
                               className: BTN,
                               'data-action': 'eta-mode-toggle',
-                              style: { height: 18, padding: '0 6px', fontSize: '0.625rem' },
+                              style: { height: 16, padding: '0 5px', fontSize: '0.6rem' },
                               onClick: () => setEtaMode(m => (m === 'burst' ? 'rolling' : 'burst')),
                               children: etaMode === 'burst' ? 'Burst' : '72h Rolling'
                             })
                           ]
                         }),
-                        jsx('div', { 'data-slot': 'kpi-eta-value', style: { fontSize: '1.05rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: etaDisplay }),
-                        jsxs('label', {
-                          style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.7rem', color: C.muted, cursor: 'pointer' },
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
                           children: [
-                            jsx('input', { type: 'checkbox', 'data-action': 'eta-soak-toggle', checked: addSoak, onChange: e => setAddSoak(e.target.checked) }),
-                            jsx('span', { children: `Add ${soakDays}d soak` })
+                            jsx('div', { 'data-slot': 'kpi-eta-value', style: { fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: etaDisplay }),
+                            jsxs('label', {
+                              style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.66rem', color: C.muted, cursor: 'pointer' },
+                              children: [
+                                jsx('input', { type: 'checkbox', 'data-action': 'eta-soak-toggle', checked: addSoak, onChange: e => setAddSoak(e.target.checked) }),
+                                jsx('span', { children: `Add ${soakDays}d soak` })
+                              ]
+                            })
                           ]
                         })
                       ]
@@ -9267,21 +9327,21 @@ export function LoopsPage({ store }) {
                   ]
                 }),
 
-                // Top Transitive Root Blockers (from repoptimizer 6b7b4f9)
+                // Top Transitive Root Blockers (compact)
                 rootBlockers.length > 0
                   ? jsxs('div', {
                       'data-slot': 'loops-root-blockers',
-                      style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, borderRadius: 10, border: `1px solid ${C.border}` },
+                      style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 10px', borderRadius: 7, border: `1px solid ${C.border}` },
                       children: [
                         jsxs('div', {
                           style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
                           children: [
-                            jsx('strong', { style: { fontSize: '0.82rem' }, children: 'Top Transitive Root Blockers' }),
-                            jsx('span', { style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${rootBlockers.length} leaf blocker${rootBlockers.length === 1 ? '' : 's'}` })
+                            jsx('strong', { style: { fontSize: '0.74rem' }, children: 'Top Transitive Root Blockers' }),
+                            jsx('span', { style: { fontSize: '0.66rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${rootBlockers.length} leaf blocker${rootBlockers.length === 1 ? '' : 's'}` })
                           ]
                         }),
                         jsx('div', {
-                          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 8 },
+                          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 4 },
                           children: rootBlockers.map((b, idx) => {
                             const bKey = str(b.nodeKey ?? b.cardId ?? b.id ?? b.key ?? b.card_id)
                             const bTitle = str(b.title || bKey || `Blocker ${idx + 1}`)
@@ -9313,29 +9373,29 @@ export function LoopsPage({ store }) {
                               style: {
                                 display: 'flex',
                                 alignItems: 'center',
-                                gap: 8,
-                                padding: '7px 10px',
-                                borderRadius: 8,
+                                gap: 5,
+                                padding: '3px 7px',
+                                borderRadius: 6,
                                 border: `1px solid ${bHold ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
                                 background: 'transparent',
                                 color: 'inherit',
                                 cursor: bKey ? 'pointer' : 'default',
                                 textAlign: 'left',
-                                fontSize: '0.76rem',
+                                fontSize: '0.71rem',
                                 minWidth: 0
                               },
                               children: [
                                 jsx('span', {
                                   'data-slot': 'root-blocker-unblocks',
-                                  style: { padding: '1px 6px', borderRadius: 6, border: `1px solid ${C.border}`, fontWeight: 700, fontSize: '0.68rem', color: bUnblocks >= 3 ? '#f59e0b' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 },
+                                  style: { padding: '0 4px', borderRadius: 4, border: `1px solid ${C.border}`, fontWeight: 700, fontSize: '0.63rem', color: bUnblocks >= 3 ? '#f59e0b' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 },
                                   children: `Unblocks ${bUnblocks}`
                                 }),
                                 jsx('span', {
                                   'data-slot': 'root-blocker-badge',
-                                  style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${badgeColor}`, color: badgeColor, fontSize: '0.65rem', fontWeight: 650, flexShrink: 0 },
+                                  style: { padding: '0 5px', borderRadius: 999, border: `1px solid ${badgeColor}`, color: badgeColor, fontSize: '0.61rem', fontWeight: 650, flexShrink: 0 },
                                   children: badgeLabel
                                 }),
-                                bPr ? jsx('span', { style: { fontSize: '0.68rem', color: C.accent, flexShrink: 0 }, children: `#${bPr}` }) : null,
+                                bPr ? jsx('span', { style: { fontSize: '0.64rem', color: C.accent, flexShrink: 0 }, children: `#${bPr}` }) : null,
                                 jsx('span', { style: { fontWeight: 600, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: bTitle })
                               ]
                             }, bKey || idx)
@@ -9345,81 +9405,93 @@ export function LoopsPage({ store }) {
                     })
                   : null,
 
-                // Dual-Mode SVG Chart
+                // Dual-Mode SVG Chart (long & compact)
                 jsxs('div', {
                   'data-slot': 'loops-burn-chart',
-                  style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
+                  style: { padding: '6px 10px', borderRadius: 7, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 4 },
                   children: [
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
                       children: [
-                        jsx('strong', { style: { fontSize: '0.82rem' }, children: chartMode === 'burn' ? 'Burnup + Burndown' : '12h Velocity Bars' }),
+                        jsx('strong', { style: { fontSize: '0.74rem' }, children: chartMode === 'burn' ? 'Burnup + Burndown' : '12h Velocity Bars' }),
                         jsx('button', {
                           type: 'button',
                           className: BTN,
                           'data-action': 'chart-mode-toggle',
+                          style: { height: 20, padding: '0 6px', fontSize: '0.68rem' },
                           onClick: () => setChartMode(m => (m === 'burn' ? 'velocity' : 'burn')),
                           children: chartMode === 'burn' ? 'Switch to 12h Velocity' : 'Switch to Burnup + Burndown'
                         })
                       ]
                     }),
-                    jsx(LoopsBurnChart, { series: telemetry.burnSeries, mode: chartMode })
+                    jsx(LoopsBurnChart, { series: telemetry.burnSeries, mode: chartMode, height: 76 })
                   ]
                 }),
 
-                // Clickable Milestone / Subsystem Swimlanes
+                // Clickable Milestone / Subsystem Swimlanes (compact multi-column grid)
                 groups.length > 0
                   ? jsxs('div', {
                       'data-slot': 'loops-swimlanes',
-                      style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                      style: { display: 'flex', flexDirection: 'column', gap: 4 },
                       children: [
-                        jsx('strong', { style: { fontSize: '0.82rem' }, children: 'Milestone & Subsystem Swimlanes' }),
-                        ...groups.map((g, idx) => {
-                          const gid = str(g.id ?? g.name)
-                          const gCards = allCards.filter(c => cardMs(c) === gid || (g.name && cardMs(c) === str(g.name)))
-                          const gs = gCards.length
-                            ? gCards.filter(c => ['done', 'settled', 'completed'].includes(cardSt(c))).length
-                            : (Number(g.done ?? g.settled ?? 0) || 0)
-                          const gRun = gCards.length
-                            ? gCards.filter(c => ['running', 'in_progress'].includes(cardSt(c))).length
-                            : (Number(g.running ?? 0) || 0)
-                          const gt = gCards.length
-                            ? gCards.length
-                            : Math.max(gs, Number(g.total ?? 0) || 0)
-                          const gpct = gt > 0 ? Math.round((gs / gt) * 100) : 0
-                          return jsxs('button', {
-                            type: 'button',
-                            'data-slot': 'loops-swimlane-row',
-                            onClick: () => {
-                              store.$explorerGroupFilter.set(gid)
-                              store.$selectedLoopTab.set('explorer')
-                            },
-                            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.78rem' },
-                            children: [
-                              jsx('span', { style: { minWidth: 140, textAlign: 'left', fontWeight: 600 }, children: str(g.name || g.label || gid) }),
-                              jsx('div', {
-                                style: { flex: 1, height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
-                                children: [
-                                  jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } }, 'done'),
-                                  gRun > 0 && gt > 0 ? jsx('div', { style: { width: `${Math.round((gRun / gt) * 100)}%`, height: '100%', background: '#3b82f6' } }, 'run') : null
-                                ]
-                              }),
-                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, minWidth: 82, textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
-                            ]
-                          }, idx)
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.74rem' }, children: 'Milestone & Subsystem Swimlanes' }),
+                            jsx('span', { style: { fontSize: '0.66rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${groups.length}` })
+                          ]
+                        }),
+                        jsx('div', {
+                          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '4px 6px' },
+                          children: groups.map((g, idx) => {
+                            const gid = str(g.id ?? g.name)
+                            const gLabel = str(g.name || g.label || gid)
+                            const gCards = allCards.filter(c => cardMs(c) === gid || (g.name && cardMs(c) === str(g.name)))
+                            const gs = gCards.length
+                              ? gCards.filter(c => ['done', 'settled', 'completed'].includes(cardSt(c))).length
+                              : (Number(g.done ?? g.settled ?? 0) || 0)
+                            const gRun = gCards.length
+                              ? gCards.filter(c => ['running', 'in_progress'].includes(cardSt(c))).length
+                              : (Number(g.running ?? 0) || 0)
+                            const gt = gCards.length
+                              ? gCards.length
+                              : Math.max(gs, Number(g.total ?? 0) || 0)
+                            const gpct = gt > 0 ? Math.round((gs / gt) * 100) : 0
+                            return jsxs('button', {
+                              type: 'button',
+                              'data-slot': 'loops-swimlane-row',
+                              title: `${gLabel}: ${gs}/${gt} (${gpct}%)`,
+                              onClick: () => {
+                                store.$explorerGroupFilter.set(gid)
+                                store.$selectedLoopTab.set('explorer')
+                              },
+                              style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 7px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.71rem', minWidth: 0 },
+                              children: [
+                                jsx('span', { style: { width: 76, flexShrink: 0, textAlign: 'left', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: gLabel }),
+                                jsx('div', {
+                                  style: { flex: 1, minWidth: 36, height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                                  children: [
+                                    jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } }, 'done'),
+                                    gRun > 0 && gt > 0 ? jsx('div', { style: { width: `${Math.round((gRun / gt) * 100)}%`, height: '100%', background: '#3b82f6' } }, 'run') : null
+                                  ]
+                                }),
+                                jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.66rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
+                              ]
+                            }, idx)
+                          })
                         })
                       ]
                     })
                   : null,
 
-                // In Flight Right Now Feed
+                // In Flight Right Now Feed (compact)
                 jsxs('div', {
                   'data-slot': 'loops-inflight-feed',
-                  style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                  style: { display: 'flex', flexDirection: 'column', gap: 4 },
                   children: [
-                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `In Flight Right Now (${inFlight.length})` }),
+                    jsx('strong', { style: { fontSize: '0.74rem' }, children: `In Flight Right Now (${inFlight.length})` }),
                     !inFlight.length
-                      ? jsx('div', { style: { fontSize: '0.78rem', color: C.muted }, children: 'No cards actively running right now.' })
+                      ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No cards actively running right now.' })
                       : inFlight.map((c, idx) => {
                           const cid = str(c.id || c.card_id || idx)
                           const st = cardSt(c)
@@ -9431,28 +9503,29 @@ export function LoopsPage({ store }) {
                           const askMatch = attention.find(e => e.card_id && str(e.card_id) === cid)
                           return jsxs('div', {
                             'data-slot': 'inflight-card-row',
-                            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
+                            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '4px 8px', borderRadius: 6, border: `1px solid ${C.border}`, fontSize: '0.73rem' },
                             children: [
-                              jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(st) } }),
-                              jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0 }, children: str(c.title || cid) }),
-                              wk ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: wk }) : null,
+                              jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: loopToneColor(st), flexShrink: 0 } }),
+                              jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(c.title || cid) }),
+                              wk ? jsx('span', { style: { fontSize: '0.66rem', color: C.muted }, children: wk }) : null,
                               jsx('span', {
                                 'data-slot': 'run-heat-squares',
                                 title: `Runs ${runs}/${maxR}`,
                                 style: { display: 'inline-flex', gap: 2 },
                                 children: Array.from({ length: Math.min(maxR, 8) }, (_, i) =>
-                                  jsx('span', { style: { width: 7, height: 7, borderRadius: 2, background: i < runs ? (runs >= maxR - 1 ? '#f59e0b' : '#3b82f6') : 'color-mix(in srgb, var(--foreground) 12%, transparent)' } }, i)
+                                  jsx('span', { style: { width: 6, height: 6, borderRadius: 2, background: i < runs ? (runs >= maxR - 1 ? '#f59e0b' : '#3b82f6') : 'color-mix(in srgb, var(--foreground) 12%, transparent)' } }, i)
                                 )
                               }),
-                              prNum ? jsx('span', { style: { fontSize: '0.7rem', color: C.accent }, children: `#${prNum}` }) : null,
-                              waitNote ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: waitNote }) : null,
+                              prNum ? jsx('span', { style: { fontSize: '0.66rem', color: C.accent }, children: `#${prNum}` }) : null,
+                              waitNote ? jsx('span', { style: { fontSize: '0.66rem', color: C.muted }, children: waitNote }) : null,
                               askMatch
-                                ? jsx('button', { type: 'button', className: BTN, 'data-action': 'inflight-decide', style: ACCENT, onClick: () => store.openInAttention?.(askMatch.uid), children: 'Decide ↑' })
+                                ? jsx('button', { type: 'button', className: BTN, 'data-action': 'inflight-decide', style: { ...ACCENT, height: 20, padding: '0 6px', fontSize: '0.68rem' }, onClick: () => store.openInAttention?.(askMatch.uid), children: 'Decide ↑' })
                                 : null,
                               jsx('button', {
                                 type: 'button',
                                 className: BTN,
                                 'data-action': 'inflight-worker',
+                                style: { height: 20, padding: '0 6px', fontSize: '0.68rem' },
                                 onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.worker_session_id || '' }),
                                 children: 'Worker Session ↗'
                               })
