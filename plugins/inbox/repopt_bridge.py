@@ -32,7 +32,7 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
-_TTL_S = 45.0
+_TTL_S = 15.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
 
 _HELPER_LOCK = threading.Lock()
@@ -1649,17 +1649,29 @@ def _compute_lane_saturation(
     }
 
 
-def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, Any]:
+def list_loops_and_repos(
+    hermes_home: Path,
+    *,
+    window: str = "7d",
+    force_refresh: bool = False,
+) -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     home = Path(hermes_home).expanduser()
     repopt = _load_repoptimizer()
     win, win_hours = _normalize_window(window)
     cache_key = f"{home}|{win}"
     now = time.monotonic()
-    with _CACHE_LOCK:
-        hit = _LIST_CACHE.get(cache_key)
-        if hit is not None and (now - hit[0]) < _TTL_S:
-            return hit[1]
+    if force_refresh:
+        home_key = str(home)
+        with _CACHE_LOCK:
+            _LIST_CACHE.pop(cache_key, None)
+            for vk in [k for k in _VIEW_CACHE if k[0] == home_key]:
+                _VIEW_CACHE.pop(vk, None)
+    else:
+        with _CACHE_LOCK:
+            hit = _LIST_CACHE.get(cache_key)
+            if hit is not None and (now - hit[0]) < _TTL_S:
+                return hit[1]
 
     discovered = _discover_loops(home, repopt)
 
@@ -2009,10 +2021,16 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
     fleet_active_runs = 0
     fleet_ready_cards = 0
     fleet_total_cap = 0
-    for a_entry in aurora_lanes.values():
+    for name, a_entry in aurora_lanes.items():
         if bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused":
             continue
-        fleet_active_runs += int(a_entry.get("running") or 0)
+        lp_entry = loops_by_lane.get(name)
+        lane_running = (
+            int(lp_entry.get("running") or 0)
+            if lp_entry is not None
+            else int(a_entry.get("running") or 0)
+        )
+        fleet_active_runs += lane_running
         fleet_ready_cards += int(a_entry.get("ready") or 0)
         raw_cap = a_entry.get("max_concurrent_runs")
         if raw_cap is not None and not isinstance(raw_cap, bool):
@@ -2096,6 +2114,7 @@ def get_loop_view(
     _discovered: Optional[list[dict[str, Any]]] = None,
     _raw_lane: Optional[dict[str, Any]] = None,
     _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Build or return cached RepoLoopView v2 for a lane (supports `missing_lane` fallback)."""
     lane_name = str(lane or "").strip()
@@ -2107,10 +2126,11 @@ def get_loop_view(
     repopt = _load_repoptimizer()
     cache_key = (str(home), lane_name, camp)
     now = time.monotonic()
-    with _CACHE_LOCK:
-        hit = _VIEW_CACHE.get(cache_key)
-        if hit is not None and (now - hit[0]) < _TTL_S:
-            return hit[1]
+    if not force_refresh:
+        with _CACHE_LOCK:
+            hit = _VIEW_CACHE.get(cache_key)
+            if hit is not None and (now - hit[0]) < _TTL_S:
+                return hit[1]
 
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")

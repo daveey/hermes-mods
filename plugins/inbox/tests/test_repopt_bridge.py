@@ -2381,6 +2381,61 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertEqual(out["running"], 1)
         self.assertEqual(out["in_ci_mq"], 3)
 
+    def test_fleet_saturation_aligns_with_loop_pipeline_running_and_force_refresh_bypasses_cache(self):
+        code_root = Path(self.tmp.name) / "code"
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+
+        calls = {"lanes": 0, "view": 0}
+        pipeline_running = [2]
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                calls["lanes"] += 1
+                # Raw /v1/lanes running (5) includes vetter runs not in status=running cards
+                return {"lanes": [{"name": "alpha", "title": "Alpha", "paused": False, "running": 5, "ready": 1, "max_concurrent_runs": 10, "total": 20}]}
+            if path == "/v1/workers":
+                return {"workers": []}
+            return {}
+
+        def _fake_view(home, lane, campaign_id=None, *, _discovered=None, _raw_lane=None, _shared_responses=None):
+            calls["view"] += 1
+            return {
+                "version": 2,
+                "lane": lane,
+                "lane_status": "active",
+                "header": {"pipeline": {"running": pipeline_running[0]}},
+                "telemetry": {"metrics": {"total": 20, "done": 10, "running": 9}},
+            }
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_fake_get)
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+            mock.patch.object(self.bridge, "get_loop_view", side_effect=_fake_view),
+        ):
+            r1 = self.bridge.list_loops_and_repos(self.home)
+            self.assertEqual(r1["loops"][0]["running"], 2)
+            # fleet_saturation.active_runs matches enriched loop pipeline.running (2), not raw /v1/lanes (5)
+            self.assertEqual(r1["fleet_saturation"]["active_runs"], 2)
+            self.assertEqual(calls["lanes"], 1)
+
+            # Cached call does not re-fetch
+            r2 = self.bridge.list_loops_and_repos(self.home)
+            self.assertEqual(calls["lanes"], 1)
+            self.assertEqual(r2["fleet_saturation"]["active_runs"], 2)
+
+            # force_refresh=True bypasses cache and picks up fresh counts
+            pipeline_running[0] = 4
+            r3 = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            self.assertEqual(calls["lanes"], 2)
+            self.assertEqual(r3["loops"][0]["running"], 4)
+            self.assertEqual(r3["fleet_saturation"]["active_runs"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

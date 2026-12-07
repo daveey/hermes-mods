@@ -32,6 +32,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'inbox'
 // Safety net only: pushes (`plugin.inbox.changed`) drive refreshes.
 const POLL_MS = 5 * 60_000
+const LOOPS_POLL_MS = 20_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
@@ -1830,7 +1831,7 @@ export function createStore(ctx) {
   }
 
   let loopsFetchSeq = 0
-  const fetchLoops = async ({ silent = false, window = null } = {}) => {
+  const fetchLoops = async ({ silent = false, window = null, force = false } = {}) => {
     const seq = ++loopsFetchSeq
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
@@ -1838,7 +1839,10 @@ export function createStore(ctx) {
     $loopsError.set('')
     const routed = routedGateway()
     const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
-    const loopsPath = win === '7d' ? '/loops' : `/loops?window=${encodeURIComponent(win)}`
+    const qs = []
+    if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
+    if (force) qs.push('refresh=1')
+    const loopsPath = qs.length > 0 ? `/loops?${qs.join('&')}` : '/loops'
     let chosen = null
     let chosenGw = routed
     let primaryErr = null
@@ -10353,7 +10357,7 @@ export function LoopsPage({ store }) {
                 type: 'button',
                 className: BTN,
                 'data-action': 'refresh-loops',
-                onClick: () => void store.fetchLoops?.({ window: activeWin }),
+                onClick: () => void store.fetchLoops?.({ window: activeWin, force: true }),
                 children: loopsLoading ? 'Refreshing…' : '↻ Refresh'
               })
             ]
@@ -11414,7 +11418,8 @@ export default {
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
-    pollWhileVisible(ctx, () => { void store.refresh(); void store.fetchLoops({ silent: true }) }, POLL_MS, () => { void store.onShow(); void store.fetchLoops({ silent: true }) })
+    pollWhileVisible(ctx, () => { void store.refresh() }, POLL_MS, () => { void store.onShow() })
+    pollWhileVisible(ctx, () => { void store.fetchLoops({ silent: true }) }, LOOPS_POLL_MS, () => { void store.fetchLoops({ silent: true }) })
     // Focusing a message (from any door) marks it read.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
     if (unsub) ctx.onDispose?.(unsub)

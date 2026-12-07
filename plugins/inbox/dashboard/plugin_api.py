@@ -1163,13 +1163,21 @@ def _run_loop_op(fn):
 
 
 @router.get("/loops")
-async def list_loops(profile: Optional[str] = None, window: Optional[str] = None) -> Dict[str, Any]:
+async def list_loops(
+    profile: Optional[str] = None,
+    window: Optional[str] = None,
+    refresh: bool = False,
+) -> Dict[str, Any]:
     inbox = _inbox(profile)
     return await asyncio.to_thread(
         _run_loop_op,
         lambda: (
-            _repopt().list_loops_and_repos(inbox.home, window=window)
+            _repopt().list_loops_and_repos(inbox.home, window=window, force_refresh=True)
+            if (window is not None and refresh)
+            else _repopt().list_loops_and_repos(inbox.home, window=window)
             if window is not None
+            else _repopt().list_loops_and_repos(inbox.home, force_refresh=True)
+            if refresh
             else _repopt().list_loops_and_repos(inbox.home)
         ),
     )

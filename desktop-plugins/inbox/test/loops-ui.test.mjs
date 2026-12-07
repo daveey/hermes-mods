@@ -1688,3 +1688,20 @@ test('Lane detail renders compact layout with pipeline running and PR/CI counts'
     store.dispose()
   }
 })
+
+test('fetchLoops passes refresh=1 when force is true', async () => {
+  const seen = []
+  const store = m.createStore({
+    rest: async path => {
+      seen.push(path)
+      return { available: true, cp_available: true, window: '7d', loops: [] }
+    }
+  })
+  try {
+    await store.fetchLoops({ force: true })
+    await store.fetchLoops({ window: '1d', force: true })
+    assert.deepEqual(seen, ['/loops?refresh=1', '/loops?window=1d&refresh=1'])
+  } finally {
+    store.dispose()
+  }
+})

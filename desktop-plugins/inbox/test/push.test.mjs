@@ -106,10 +106,11 @@ test('register: subscribes to the push, polls every 5 min only while visible, re
     })
     await sleep(10)
     assert.deepEqual(subs, [m.CHANGED_EVENT, m.SESSION_PANEL_CHANGED_EVENT, '*'])
-    assert.deepEqual(intervals.map(i => i.ms), [5 * 60_000])
+    assert.deepEqual(intervals.map(i => i.ms), [5 * 60_000, 20_000])
     const base = reads
     doc.hidden = true
     intervals[0].fn()
+    intervals[1].fn()
     await sleep(10)
     assert.equal(reads, base, 'no poll while hidden')
     doc.show()
