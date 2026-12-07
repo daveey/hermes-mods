@@ -1092,6 +1092,8 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
 
     raw_lanes = raw.get("lanes")
     if raw_lanes is None:
+        raw_lanes = raw.get("repos")
+    if raw_lanes is None:
         raw_lanes = raw.get("results")
     lane_items: list[tuple[str, dict[str, Any]]] = []
     if isinstance(raw_lanes, dict):
