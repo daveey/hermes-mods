@@ -11428,8 +11428,22 @@ export default {
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
+    let loopsOffRouteTicks = 0
     pollWhileVisible(ctx, () => { void store.refresh() }, POLL_MS, () => { void store.onShow() })
-    pollWhileVisible(ctx, () => { void store.fetchLoops({ silent: true }) }, LOOPS_POLL_MS, () => { void store.fetchLoops({ silent: true }) })
+    pollWhileVisible(
+      ctx,
+      () => {
+        if (currentHashPath() === LOOPS_PATH) {
+          loopsOffRouteTicks = 0
+          void store.fetchLoops({ silent: true })
+          return
+        }
+        loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3
+        if (loopsOffRouteTicks === 0) void store.fetchLoops({ silent: true })
+      },
+      LOOPS_POLL_MS,
+      () => { void store.fetchLoops({ silent: true }) }
+    )
     // Focusing a message (from any door) marks it read.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
     if (unsub) ctx.onDispose?.(unsub)

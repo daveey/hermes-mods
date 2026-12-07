@@ -2114,7 +2114,6 @@ def get_loop_view(
     _discovered: Optional[list[dict[str, Any]]] = None,
     _raw_lane: Optional[dict[str, Any]] = None,
     _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
-    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Build or return cached RepoLoopView v2 for a lane (supports `missing_lane` fallback)."""
     lane_name = str(lane or "").strip()
@@ -2126,11 +2125,10 @@ def get_loop_view(
     repopt = _load_repoptimizer()
     cache_key = (str(home), lane_name, camp)
     now = time.monotonic()
-    if not force_refresh:
-        with _CACHE_LOCK:
-            hit = _VIEW_CACHE.get(cache_key)
-            if hit is not None and (now - hit[0]) < _TTL_S:
-                return hit[1]
+    with _CACHE_LOCK:
+        hit = _VIEW_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < _TTL_S:
+            return hit[1]
 
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
