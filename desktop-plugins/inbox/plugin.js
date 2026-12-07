@@ -1748,10 +1748,11 @@ export function createStore(ctx) {
     const loopsPath = win === '7d' ? '/loops' : `/loops?window=${encodeURIComponent(win)}`
     let chosen = null
     let chosenGw = routed
+    let primaryErr = null
     let lastErr = null
     for (const gw of gws) {
       try {
-        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
+        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 20_000 } : { timeoutMs: 20_000 }
         const res = await ctx.rest(loopsPath, opts)
         if (seq !== loopsFetchSeq) return $loopsData.get()
         if (res && typeof res === 'object') {
@@ -1769,6 +1770,7 @@ export function createStore(ctx) {
           }
         }
       } catch (e) {
+        if (gw === routed && !primaryErr) primaryErr = e
         lastErr = e
       }
     }
@@ -1795,8 +1797,11 @@ export function createStore(ctx) {
         system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
         fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
       })
-    } else if (lastErr) {
-      $loopsError.set(str(lastErr?.message || lastErr))
+    } else if (primaryErr || lastErr) {
+      const errToShow = (primaryErr && !/^\s*404\b/.test(str(primaryErr?.message || primaryErr)))
+        ? primaryErr
+        : (lastErr || primaryErr)
+      $loopsError.set(str(errToShow?.message || errToShow))
     }
     if (!silent) $loopsLoading.set(false)
     return $loopsData.get()

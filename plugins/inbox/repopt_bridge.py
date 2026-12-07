@@ -1647,10 +1647,13 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
     cp_available = False
     raw_aurora_lanes: dict[str, dict[str, Any]] = {}
     role_policy_presets: Optional[Any] = None
+    shared_cp_responses: dict[str, dict[str, Any]] = {}
     if cp_cfg is not None:
         base_url, token = cp_cfg
         try:
             resp = _aurora_cp().get(base_url, token, "/v1/lanes", timeout=6.0)
+            if isinstance(resp, dict):
+                shared_cp_responses["/v1/lanes"] = resp
             lanes_list = resp.get("lanes") if isinstance(resp, dict) else None
             if isinstance(resp, dict):
                 raw_presets = resp.get("role_policy_presets")
@@ -1714,20 +1717,42 @@ def list_loops_and_repos(hermes_home: Path, *, window: str = "7d") -> dict[str, 
     role_mix_by_lane: dict[str, dict[str, Any]] = {}
 
     if enrich_loops or fetch_extra_rmixes:
+        if enrich_loops and cp_cfg is not None:
+            try:
+                workers_resp = _aurora_cp().get(cp_cfg[0], cp_cfg[1], "/v1/workers", timeout=6.0)
+                if isinstance(workers_resp, dict):
+                    shared_cp_responses["/v1/workers"] = workers_resp
+            except Exception:
+                log.debug("repopt_bridge: shared GET /v1/workers failed", exc_info=True)
+
         def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], Optional[dict[str, Any]]]:
             lname = str(entry.get("lane") or "").strip()
             patch: dict[str, Any] = {}
             workers: list[dict[str, Any]] = []
             role_mix: Optional[dict[str, Any]] = None
+            view_attempted_7d_role_mix = False
             try:
-                view = get_loop_view(home, lname, _discovered=discovered, _raw_lane=raw_aurora_lanes.get(lname))
+                view = get_loop_view(
+                    home,
+                    lname,
+                    _discovered=discovered,
+                    _raw_lane=raw_aurora_lanes.get(lname),
+                    _shared_responses=shared_cp_responses or None,
+                )
                 patch, workers = _extract_portfolio_telemetry(view, entry)
                 tel = view.get("telemetry") if isinstance(view, dict) else None
-                if win == "7d" and isinstance(tel, dict) and isinstance(tel.get("roleMix"), dict):
-                    role_mix = tel["roleMix"]
+                if win == "7d" and isinstance(tel, dict):
+                    view_attempted_7d_role_mix = True
+                    if isinstance(tel.get("roleMix"), dict):
+                        role_mix = tel["roleMix"]
             except Exception:
                 log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
-            if role_mix is None and cp_cfg is not None and entry.get("status") != "missing_lane":
+            if (
+                role_mix is None
+                and not (win == "7d" and view_attempted_7d_role_mix)
+                and cp_cfg is not None
+                and entry.get("status") != "missing_lane"
+            ):
                 role_mix = _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
             if isinstance(role_mix, dict) and role_mix.get("by_role"):
                 patch["role_mix"] = role_mix
@@ -2002,6 +2027,7 @@ def get_loop_view(
     *,
     _discovered: Optional[list[dict[str, Any]]] = None,
     _raw_lane: Optional[dict[str, Any]] = None,
+    _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Build or return cached RepoLoopView v2 for a lane (supports `missing_lane` fallback)."""
     lane_name = str(lane or "").strip()
@@ -2041,7 +2067,10 @@ def get_loop_view(
         _orig_getter = getter
 
         def _capturing_getter(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-            res = _orig_getter(path, params=params)
+            if not params and _shared_responses and path in _shared_responses:
+                res = _shared_responses[path]
+            else:
+                res = _orig_getter(path, params=params)
             if path == "/v1/lanes" and isinstance(res, dict) and "lane" not in captured_lane:
                 for item in res.get("lanes") or ():
                     if isinstance(item, dict) and str(item.get("name") or "").strip() == lane_name:
