@@ -631,46 +631,32 @@ class Feed:
         qualified = getattr(r, 'card_ref', None)
         batch_fn = None if callable(qualified) else getattr(r, 'cards_batch', None)
         while queue and len(cards) < CHAIN_CARDS:
-            if callable(batch_fn) and len(queue) > 1:
-                budget = CHAIN_CARDS - len(cards)
-                wave = []
-                while queue and len(wave) < budget:
-                    item = queue.pop(0)
-                    cid = item[0]
-                    if cid in seen:
-                        continue
-                    seen.add(cid)
+            limit = CHAIN_CARDS - len(cards) if callable(batch_fn) else 1
+            wave = []
+            while queue and len(wave) < limit:
+                item = queue.pop(0)
+                if item[0] not in seen:
+                    seen.add(item[0])
                     wave.append(item)
-                if not wave:
-                    continue
+            if not wave:
+                continue
+            if callable(batch_fn) and len(wave) > 1:
                 fetched = timed('cards_s', batch_fn, [(cid, board) for cid, board, _, _ in wave])
-                for (cid, board, row, depth), rec in zip(wave, fetched):
-                    if rec is None:
-                        continue
-                    cards[cid] = rec
-                    status = ((rec.get('detail') or {}).get('task') or {}).get('status')
-                    if depth >= CHAIN_DEPTH or status in TERMINAL or status == 'running':
-                        continue
-                    for ref in chain_refs(row, rec.get('detail')):
-                        if ref not in seen:
-                            queue.append((ref, rec.get('board') or board, None, depth + 1))
-                continue
-            cid, board, row, depth = queue.pop(0)
-            if cid in seen:
-                continue
-            seen.add(cid)
-            rec = timed('cards_s', qualified, cid, board, row) if callable(qualified) else timed('cards_s', r.card, cid, board)
-            if rec is None:
-                continue
-            cards[cid] = rec
-            status = ((rec.get('detail') or {}).get('task') or {}).get('status')
-            if depth >= CHAIN_DEPTH or status in TERMINAL or status == 'running':
-                continue
-            for ref in chain_refs(row, rec.get('detail')):
-                if ref not in seen:
-                    parent = (next((p for p in (rec.get('detail') or {}).get('link_tasks', ())
-                                   if p.get('id') == ref), None) if callable(qualified) else None)
-                    queue.append((ref, rec.get('board') or board, parent, depth + 1))
+            else:
+                cid, board, row, _ = wave[0]
+                fetched = [timed('cards_s', qualified, cid, board, row) if callable(qualified) else timed('cards_s', r.card, cid, board)]
+            for (cid, board, row, depth), rec in zip(wave, fetched):
+                if rec is None:
+                    continue
+                cards[cid] = rec
+                status = ((rec.get('detail') or {}).get('task') or {}).get('status')
+                if depth >= CHAIN_DEPTH or status in TERMINAL or status == 'running':
+                    continue
+                for ref in chain_refs(row, rec.get('detail')):
+                    if ref not in seen:
+                        parent = (next((p for p in (rec.get('detail') or {}).get('link_tasks', ())
+                                       if p.get('id') == ref), None) if callable(qualified) else None)
+                        queue.append((ref, rec.get('board') or board, parent, depth + 1))
         read_inputs = getattr(r, 'panel_inputs', None)
         inputs, canonical_seq = _NO_PANEL_INPUTS, None
         if base is None and callable(read_inputs):
