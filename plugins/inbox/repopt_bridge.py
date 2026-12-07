@@ -22,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -1090,11 +1089,9 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
     top_stale = bool(age_s is not None and age_s > _WATCH_MAIN_STALE_S)
     top_error = str(raw["error"]).strip() if raw.get("error") else None
 
-    raw_lanes = raw.get("lanes")
+    raw_lanes = raw.get("repos")
     if raw_lanes is None:
-        raw_lanes = raw.get("repos")
-    if raw_lanes is None:
-        raw_lanes = raw.get("results")
+        raw_lanes = raw.get("lanes")
     lane_items: list[tuple[str, dict[str, Any]]] = []
     if isinstance(raw_lanes, dict):
         for lname, entry in raw_lanes.items():
@@ -1153,99 +1150,8 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
     }
 
 
-def _ro_connect(db_path: Path, timeout: float = 0.5) -> sqlite3.Connection:
-    """Open SQLite read-only, falling back to mode=rw + PRAGMA query_only=ON for WAL dbs without sidecars."""
-    conn = None
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-        return conn
-    except sqlite3.OperationalError:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        conn = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True, timeout=timeout)
-        conn.execute("PRAGMA query_only = ON")
-        return conn
-
-
-def _read_cron_run_records(cron_dir: Path) -> dict[str, list[dict[str, Any]]]:
-    """Best-effort read of recent cron run records from `runs.json` or `cron.db`, keyed by job_id/name."""
-    by_key: dict[str, list[dict[str, Any]]] = {}
-
-    def _add_record(key: str, rec: dict[str, Any]) -> None:
-        k = str(key or "").strip()
-        if k:
-            by_key.setdefault(k, []).append(rec)
-
-    runs_path = cron_dir / "runs.json"
-    if runs_path.is_file():
-        try:
-            raw = json.loads(runs_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("runs"), list):
-                raw_list = raw["runs"]
-            elif isinstance(raw, list):
-                raw_list = raw
-            elif isinstance(raw, dict):
-                raw_list = []
-                for k, v in raw.items():
-                    if isinstance(v, list):
-                        for item in v:
-                            if isinstance(item, dict):
-                                _add_record(k, item)
-            else:
-                raw_list = []
-            for item in raw_list:
-                if not isinstance(item, dict):
-                    continue
-                for fk in ("job_id", "id", "job_name", "name"):
-                    if item.get(fk):
-                        _add_record(str(item[fk]), item)
-        except Exception:
-            log.debug("repopt_bridge: failed reading %s", runs_path, exc_info=True)
-
-    db_path = cron_dir / "cron.db"
-    if db_path.is_file():
-        conn = None
-        try:
-            conn = _ro_connect(db_path, timeout=0.5)
-            conn.row_factory = sqlite3.Row
-            tables = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            for tbl in ("runs", "cron_runs", "job_runs"):
-                if tbl not in tables:
-                    continue
-                cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                id_col = "job_id" if "job_id" in cols else ("job_name" if "job_name" in cols else None)
-                if not id_col:
-                    continue
-                order_col = next((c for c in ("finished_at", "started_at", "ran_at", "created_at", "id") if c in cols), None)
-                order_sql = f" ORDER BY {order_col} DESC" if order_col else ""
-                rows = conn.execute(f"SELECT * FROM {tbl}{order_sql} LIMIT 200").fetchall()
-                for row in rows:
-                    rec = dict(row)
-                    _add_record(str(rec.get(id_col) or ""), rec)
-                break
-        except Exception:
-            log.debug("repopt_bridge: failed reading %s", db_path, exc_info=True)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-    return by_key
-
-
-def _is_cron_status_ok(status: Any, ok_flag: Any = None) -> bool:
-    if ok_flag is not None:
-        return bool(ok_flag)
-    s = str(status or "").strip().lower()
-    return s in ("ok", "success", "succeeded", "completed", "passed")
+def _is_cron_status_ok(status: Any) -> bool:
+    return str(status or "").strip().lower() in ("ok", "success", "succeeded", "completed", "passed")
 
 
 def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, dict[str, Any]]:
@@ -1266,7 +1172,6 @@ def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, 
     else:
         jobs_list = []
 
-    run_records_by_key = _read_cron_run_records(cron_dir)
     out: dict[str, dict[str, Any]] = {}
 
     for job in jobs_list:
@@ -1329,44 +1234,6 @@ def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, 
         except (TypeError, ValueError):
             consec_failures = 0
         consec_failures = max(0, consec_failures)
-
-        # Merge external run records (`runs.json` / `cron.db`) when available
-        recs = run_records_by_key.get(job_id) or run_records_by_key.get(job_name) or []
-        if recs:
-            def _rec_ts(r: dict[str, Any]) -> float:
-                for tk in ("finished_at", "ran_at", "started_at", "timestamp", "at", "created_at"):
-                    t = _parse_timestamp_epoch(r.get(tk))
-                    if t is not None:
-                        return t
-                return 0.0
-
-            sorted_recs = sorted(recs, key=_rec_ts, reverse=True)
-            newest = sorted_recs[0]
-            newest_ts = _rec_ts(newest)
-            job_last_ts = _parse_timestamp_epoch(last_run_at) or 0.0
-            if newest_ts > 0 and newest_ts >= job_last_ts:
-                for tk in ("finished_at", "ran_at", "started_at", "timestamp", "at", "created_at"):
-                    if newest.get(tk):
-                        last_run_at = str(newest[tk]).strip()
-                        break
-                rec_ok = _is_cron_status_ok(newest.get("status"), newest.get("ok"))
-                last_status = str(newest.get("status") or ("ok" if rec_ok else "error")).strip().lower()
-                if not rec_ok and newest.get("error"):
-                    last_error = str(newest["error"]).strip()
-                elif rec_ok:
-                    last_error = None
-            rec_fail_streak = 0
-            for r in sorted_recs:
-                if _is_cron_status_ok(r.get("status"), r.get("ok")):
-                    if last_success_at is None:
-                        for tk in ("finished_at", "ran_at", "started_at", "timestamp", "at", "created_at"):
-                            if r.get(tk):
-                                last_success_at = str(r[tk]).strip()
-                                break
-                    break
-                rec_fail_streak += 1
-            if rec_fail_streak > consec_failures:
-                consec_failures = rec_fail_streak
 
         if last_success_at is None and last_run_at and _is_cron_status_ok(last_status):
             last_success_at = last_run_at
