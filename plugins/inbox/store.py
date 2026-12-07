@@ -1282,18 +1282,38 @@ class Inbox:
         return dict(row) if row else None
 
     @classmethod
-    def _snapshot(cls, conn, key, db=None):
+    def _snapshot(cls, conn, key, db=None, *, outcome_read=False):
+        """Full CAS snapshot by default; only outcome reads may omit refused session enrichment.
+
+        The Inbox query stays outside the exception boundary: an Inbox-store failure is never
+        absence or a session-enrichment failure. Degraded reads have no usable CAS revision.
+        """
         row = conn.execute("SELECT * FROM inbox.items WHERE key=? ORDER BY updated_at DESC, "
                            "created_at DESC, rowid DESC LIMIT 1", (key,)).fetchone()
         if row is None:
             return None
         item = dict(row)
+        session_refused = False
         if _aurora(db):
-            raw = db.get_session(item["session_id"])
-            # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
-            session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
-            messages = [{k: m.get(k) for k in _AURORA_MESSAGE_KEYS}
-                        for m in (db.get_messages(item["session_id"]) if raw else [])]
+            try:
+                raw = db.get_session(item["session_id"])
+                # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
+                session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
+                messages = [{k: m.get(k) for k in _AURORA_MESSAGE_KEYS}
+                            for m in (db.get_messages(item["session_id"]) if raw else [])]
+            except Exception as exc:
+                if not outcome_read:
+                    raise
+                # Import lazily: public/core-free installs need no persistence package on success.
+                try:
+                    from persistence.core.errors import AuthorityRefusal
+                except ImportError:
+                    raise exc
+                if not isinstance(exc, AuthorityRefusal):
+                    raise
+                # Inbox owns its decisions. Do not retry with another owner or inspect projections.
+                session_refused = True
+                session, messages = None, []
         else:
             session = cls._session_row(conn, db, item["session_id"])
             messages = [dict(r) for r in conn.execute(
@@ -1304,14 +1324,14 @@ class Inbox:
         state, outcome = item["state"], item.get("outcome")
         if state == "queuing":
             state, outcome = "open", None
-        elif state in ("open", "accepted"):
+        elif state in ("open", "accepted") and not session_refused:
             if not session or session.get("archived"):
                 state, outcome = "archived", outcome or "archived"
             elif state == "open" and not session.get("hidden"):
                 state = "accepted"
         elif state == "archived":
             outcome = outcome or "archived"
-        return {"key": item["key"], "session_id": item["session_id"], "state": state,
+        result = {"key": item["key"], "session_id": item["session_id"], "state": state,
                 "outcome": outcome, "value": None if item["state"] == "queuing" else item.get("outcome_value"),
                 "fields": item_fields(item), "at": (item["updated_at"] if item["state"] == "queuing" else
                                                      item.get("resolved_at") or item["updated_at"]),
@@ -1322,6 +1342,10 @@ class Inbox:
                 "resolved_by": item.get("resolved_by"), "resolved_at": item.get("resolved_at"),
                 "message_count": len(messages),
                 "last_message_id": messages[-1]["id"] if messages else None}
+        if session_refused:
+            result.update(session_snapshot={"status": "unavailable", "reason": "authority_refusal"},
+                          revision=None, message_count=None, last_message_id=None)
+        return result
 
     def _conditional_post(self, *, title, body, accept_prompt, key, poster, cwd, named=None,
                           inherited_cwd, model, prompt_label, snap, fvals, legacy, now,
@@ -2404,12 +2428,15 @@ class Inbox:
 
     def outcome(self, key: str) -> Optional[dict[str, Any]]:
         """What happened to the newest card with *key*: {key, state, outcome, value, fields, at,
-        session_id, type}. state is open / accepted / resolved / archived, derived from the session
-        too (archived from the sidebar = archived). None when no card ever had that key."""
+        session_id, type}. Session enrichment normally reflects sidebar archive/unhide too.
+        An authority-refused session leaves the Inbox decision/lifecycle authoritative and adds
+        session_snapshot={status: unavailable, reason: authority_refusal}; revision and message
+        metadata are then unknown (None), never a mutation token. Inbox-store errors still raise.
+        None when no card ever had that key."""
         if not key or not self.exists():
             return None
         with self._atomic() as (conn, db):
-            return self._snapshot(conn, str(key), db)
+            return self._snapshot(conn, str(key), db, outcome_read=True)
 
     def _consume_pending_riff_turn(self, item: dict[str, Any], user_message: Optional[str] = None) -> bool:
         if not item.get("pending_riff"):

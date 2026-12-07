@@ -122,6 +122,104 @@ def test_outcome_of_pruned_session_is_archived(aurora):
     assert out["state"] == "archived" and out["message_count"] == 0
 
 
+@pytest.fixture
+def authority_refusal(monkeypatch):
+    try:
+        from persistence.core.errors import AuthorityRefusal
+    except ImportError:  # Public CI has no core; use the same typed boundary, not message matching.
+        import types
+        class FakeAuthorityRefusal(Exception):
+            pass
+        monkeypatch.setitem(sys.modules, "persistence.core.errors", types.SimpleNamespace(
+            AuthorityRefusal=FakeAuthorityRefusal))
+        return FakeAuthorityRefusal
+    return AuthorityRefusal
+
+
+@pytest.mark.parametrize("owner", [None, "foreign-install"])
+@pytest.mark.parametrize("state,outcome", [("accepted", "choose_1"), ("archived", "archived"),
+                                           ("open", None), ("resolved", "choose_3")])
+def test_outcome_authority_refusal_preserves_inbox_decision(
+        aurora, monkeypatch, authority_refusal, owner, state, outcome):
+    inbox, db, _ = aurora
+    sid = post(inbox)["session_id"]
+    side = inbox._side()
+    side.execute("UPDATE items SET state=?,outcome=?,outcome_value=?,outcome_task=?,"
+                 "resolved_by=?,resolved_at=? WHERE session_id=?",
+                 (state, outcome, "chosen value", "decision-task", "user", 999, sid))
+    side.commit()
+    before = dict(side.execute("SELECT * FROM items WHERE session_id=?", (sid,)).fetchone())
+    side.close()
+    # Model the physical-owner fence: neither NULL nor a foreign owner is readable.
+    db.sessions[sid].update(coordination_install_id=owner, secret="foreign session text")
+    reads = []
+    def fenced_read(session_id):
+        reads.append(session_id)
+        raise authority_refusal("owner_mismatch")
+    monkeypatch.setattr(db, "get_session", fenced_read)
+    monkeypatch.setattr(db, "get_messages", lambda *_: pytest.fail("must not hydrate messages"))
+    out = inbox.outcome("draft:example")
+    assert out["state"] == state and out["item_state"] == state and out["outcome"] == outcome
+    assert out["value"] == "chosen value" and out["task"] == "decision-task"
+    assert out["resolved_by"] == "user" and out["resolved_at"] == 999 and out["at"] == 999
+    assert out["session_snapshot"] == {"status": "unavailable", "reason": "authority_refusal"}
+    assert out["revision"] is None and out["message_count"] is None and out["last_message_id"] is None
+    assert "foreign session text" not in json.dumps(out) and reads == [sid]
+    side = inbox._side()
+    assert dict(side.execute("SELECT * FROM items WHERE session_id=?", (sid,)).fetchone()) == before
+    side.close()
+    # The degraded read must never be used by CAS/writer snapshots.
+    with inbox._atomic() as (conn, sessions):
+        with pytest.raises(authority_refusal):
+            inbox._snapshot(conn, "draft:example", sessions)
+
+
+def test_outcome_missing_key_does_not_read_session(aurora, monkeypatch):
+    inbox, db, _ = aurora
+    post(inbox)
+    monkeypatch.setattr(db, "get_session", lambda *_: pytest.fail("missing key needs no session"))
+    assert inbox.outcome("missing:key") is None
+
+
+@pytest.mark.parametrize("error_kind", ["authority", "operational"])
+def test_outcome_inbox_store_error_fails_closed(aurora, monkeypatch, authority_refusal, error_kind):
+    from contextlib import contextmanager
+    inbox, db, _ = aurora
+    post(inbox)
+    error_type = authority_refusal if error_kind == "authority" else sqlite3.OperationalError
+    class BrokenStore:
+        def execute(self, *_):
+            raise error_type("inbox_store_refused")
+    @contextmanager
+    def broken_atomic():
+        yield BrokenStore(), db
+    monkeypatch.setattr(inbox, "_atomic", broken_atomic)
+    with pytest.raises(error_type, match="inbox_store_refused"):
+        inbox.outcome("draft:example")
+
+
+def test_outcome_message_authority_refusal_omits_entire_snapshot(aurora, monkeypatch, authority_refusal):
+    inbox, db, _ = aurora
+    post(inbox)
+    def refused_messages(*_):
+        raise authority_refusal("owner_mismatch")
+    monkeypatch.setattr(db, "get_messages", refused_messages)
+    out = inbox.outcome("draft:example")
+    assert out["state"] == "open" and out["outcome"] is None
+    assert out["session_snapshot"] == {"status": "unavailable", "reason": "authority_refusal"}
+    assert out["revision"] is None and out["message_count"] is None
+
+
+def test_outcome_non_authority_session_error_fails_closed(aurora, monkeypatch):
+    inbox, db, _ = aurora
+    post(inbox)
+    def broken_read(*_):
+        raise RuntimeError("owner_mismatch")  # Text is not authority evidence.
+    monkeypatch.setattr(db, "get_session", broken_read)
+    with pytest.raises(RuntimeError, match="owner_mismatch"):
+        inbox.outcome("draft:example")
+
+
 def test_conditional_post_create_refresh_and_conflict(aurora):
     inbox, db, clock = aurora
     first = post(inbox, if_absent=True)
