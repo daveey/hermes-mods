@@ -1153,6 +1153,24 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
     }
 
 
+def _ro_connect(db_path: Path, timeout: float = 0.5) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to mode=rw + PRAGMA query_only=ON for WAL dbs without sidecars."""
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True, timeout=timeout)
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+
 def _read_cron_run_records(cron_dir: Path) -> dict[str, list[dict[str, Any]]]:
     """Best-effort read of recent cron run records from `runs.json` or `cron.db`, keyed by job_id/name."""
     by_key: dict[str, list[dict[str, Any]]] = {}
@@ -1192,7 +1210,7 @@ def _read_cron_run_records(cron_dir: Path) -> dict[str, list[dict[str, Any]]]:
     if db_path.is_file():
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            conn = _ro_connect(db_path, timeout=0.5)
             conn.row_factory = sqlite3.Row
             tables = {
                 str(r[0])
