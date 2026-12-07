@@ -2977,3 +2977,80 @@ test('refresh() preserves previously loaded asks when a subsequent /items poll t
     host.state.gateways = prevGws
   }
 })
+
+test('decideAsk suppresses stale background refresh() polls while POST /decide is in flight and rolls back on failure', async () => {
+  const prevActive = host.activeConnectionId
+  const prevGws = host.state.gateways
+  host.activeConnectionId = () => 'hub-gw'
+  host.state.gateways = { get: () => [{ id: 'hub-gw', kind: 'ssh' }] }
+
+  let serverHasAsk = true
+  let resolveDecide = null
+  let rejectDecide = null
+  const askObj = {
+    ask_id: 'ask-slow-decide',
+    card_id: 't_slow_decide',
+    session_id: 's_slow_decide',
+    title: 'Block B physical step',
+    choices: [{ id: 'selected-relaunched', label: 'B done', choice_action: 'release' }],
+    created_at: 100
+  }
+
+  const store = m.createStore({
+    refreshTimeoutMs: 500,
+    rest: (path) => {
+      if (path === '/items') {
+        return Promise.resolve({
+          items: [],
+          asks: serverHasAsk ? [askObj] : [],
+          asks_ok: true,
+          social_sessions: []
+        })
+      }
+      if (path.startsWith('/decide')) {
+        return new Promise((resolve, reject) => {
+          resolveDecide = resolve
+          rejectDecide = reject
+        })
+      }
+      return Promise.resolve({ ok: true })
+    }
+  })
+
+  try {
+    await store.refresh()
+    assert.equal(store.$attention.get().length, 1)
+    const entry = store.$attention.get()[0]
+
+    // 1. Click Choose -> ask disappears immediately, POST /decide stays in flight
+    const decidePromise = store.decideAsk(entry, entry.choices[0])
+    assert.equal(store.$attention.get().length, 0, 'ask is optimistically hidden immediately')
+
+    // 2. Concurrent background refresh() returns stale open ask before POST /decide commits
+    await store.refresh()
+    assert.equal(store.$attention.get().length, 0, 'in-flight refresh() must not resurrect optimistically dismissed ask')
+
+    // 3. Server commits and POST /decide resolves -> post-commit refresh() sees empty list and clears pending suppression
+    serverHasAsk = false
+    resolveDecide({ ok: true, result: { ok: true } })
+    assert.equal(await decidePromise, true)
+    // Wait for the post-decide refresh() (triggered in finally) to settle
+    await new Promise(r => setTimeout(r, 0))
+    assert.equal(store.$attention.get().length, 0)
+
+    // 4. Failure path: if POST /decide rejects, ask rolls back cleanly
+    serverHasAsk = true
+    await store.refresh()
+    assert.equal(store.$attention.get().length, 1)
+    const entry2 = store.$attention.get()[0]
+    const failPromise = store.decideAsk(entry2, entry2.choices[0])
+    assert.equal(store.$attention.get().length, 0)
+    rejectDecide(new Error('502 Bad Gateway'))
+    assert.equal(await failPromise, false)
+    assert.equal(store.$attention.get().length, 1, 'failed POST /decide restores ask')
+  } finally {
+    store.dispose()
+    host.activeConnectionId = prevActive
+    host.state.gateways = prevGws
+  }
+})
