@@ -2012,7 +2012,7 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertEqual(res["system_health"]["alerts"][0]["severity"], "error")
         self.assertIn("crash-looping", res["system_health"]["alerts"][0]["title"])
 
-    def test_cron_runs_json_and_list_loops_attaches_system_health_and_lane_health(self) -> None:
+    def test_cron_jobs_json_and_list_loops_attaches_system_health_and_lane_health(self) -> None:
         import json
 
         code_root = Path(self.tmp.name) / "code"
@@ -2029,17 +2029,13 @@ class LoopHeartbeatsTests(unittest.TestCase):
                         "name": "repo-manager-alpha",
                         "enabled": True,
                         "schedule": {"kind": "interval", "minutes": 60},
+                        "last_status": "error",
+                        "last_run_at": "2026-12-06T14:00:00Z",
+                        "last_error": "boom 2",
+                        "consecutive_failures": 2,
                     }
                 ]
             }),
-            encoding="utf-8",
-        )
-        (self.home / "cron" / "runs.json").write_text(
-            json.dumps([
-                {"job_id": "job-alpha", "status": "ok", "finished_at": "2026-12-06T12:00:00Z"},
-                {"job_id": "job-alpha", "status": "error", "finished_at": "2026-12-06T13:00:00Z", "error": "boom 1"},
-                {"job_id": "job-alpha", "status": "error", "finished_at": "2026-12-06T14:00:00Z", "error": "boom 2"},
-            ]),
             encoding="utf-8",
         )
         fake_cp = SimpleNamespace(
