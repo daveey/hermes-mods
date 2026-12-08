@@ -339,6 +339,16 @@ _ROLE_POLICY_FIELDS: tuple[str, ...] = (
     "role_policy_expires_at",
 )
 
+_GUARDIAN_FIELDS: tuple[str, ...] = (
+    "guardian_mode",
+    "guardian_mode_set_by",
+    "guardian_mode_set_at",
+    "guardian_state",
+    "guardian_updated_at",
+)
+GUARDIAN_MODES: frozenset[str] = frozenset({"off", "advise", "auto"})
+GUARDIAN_TRIGGER_KINDS: frozenset[str] = frozenset({"accelerate", "retro"})
+
 ROLE_ORDER: tuple[str, ...] = (
     "builder",
     "vetter",
@@ -389,6 +399,30 @@ def _extract_role_policy(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     return {k: ln.get(k) for k in _ROLE_POLICY_FIELDS}
 
 
+def _extract_guardian(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(ln, dict):
+        return {
+            "guardian_mode": "advise",
+            "guardian_mode_set_by": None,
+            "guardian_mode_set_at": None,
+            "guardian_state": {},
+            "guardian_updated_at": None,
+        }
+    raw_mode = ln.get("guardian_mode")
+    mode = str(raw_mode).strip().lower() if raw_mode is not None and str(raw_mode).strip() else "advise"
+    if mode not in GUARDIAN_MODES:
+        mode = "advise"
+    raw_state = ln.get("guardian_state")
+    state = dict(raw_state) if isinstance(raw_state, dict) else {}
+    return {
+        "guardian_mode": mode,
+        "guardian_mode_set_by": ln.get("guardian_mode_set_by"),
+        "guardian_mode_set_at": ln.get("guardian_mode_set_at"),
+        "guardian_state": state,
+        "guardian_updated_at": ln.get("guardian_updated_at"),
+    }
+
+
 def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(ln, dict):
         return {
@@ -413,6 +447,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
             "next_gate": None,
             "title": None,
             **_extract_role_policy(None),
+            **_extract_guardian(None),
         }
     counts = ln.get("counts") if isinstance(ln.get("counts"), dict) else {}
 
@@ -468,6 +503,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
         "next_gate": ln.get("next_gate"),
         "title": ln.get("title") or ln.get("display_name") or ln.get("name"),
         **_extract_role_policy(ln),
+        **_extract_guardian(ln),
     }
 
 
@@ -2057,6 +2093,7 @@ def _compute_loops_and_repos(
         raw_ln_dict = raw_ln if isinstance(raw_ln, dict) else {}
         policy_fields = _extract_role_policy(raw_ln)
         src_counts = loop_entry or aurora_entry or {}
+        guardian_fields = _extract_guardian(raw_ln)
         project_role_mixes.append({
             "lane": lname,
             "title": title,
@@ -2077,6 +2114,7 @@ def _compute_loops_and_repos(
             "max_concurrent_runs_reason": raw_ln_dict.get("max_concurrent_runs_reason"),
             "max_concurrent_runs_expires_at": raw_ln_dict.get("max_concurrent_runs_expires_at"),
             **policy_fields,
+            **guardian_fields,
             **rmix,
             "role_roi": rmix.get("role_roi") if isinstance(rmix.get("role_roi"), dict) else None,
         })
@@ -2522,6 +2560,14 @@ def _compute_loop_view(
             conc_obj["restore_cap"] = sat_obj.get("restore_cap")
             conc_obj["burst_active"] = sat_obj.get("burst_active")
 
+        raw_lane_obj = captured_lane.get("lane")
+        guardian_fields = _extract_guardian(raw_lane_obj)
+        view["guardian"] = dict(guardian_fields)
+        if isinstance(view.get("lane_summary"), dict):
+            view["lane_summary"].update(guardian_fields)
+        else:
+            view["lane_summary"] = _lane_summary(raw_lane_obj)
+
     with _CACHE_LOCK:
         _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
@@ -2645,6 +2691,167 @@ def update_lane_role_policy(hermes_home: Path, lane: str, payload: dict[str, Any
         f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}",
         body=body,
         timeout=8.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def update_lane_guardian(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and forward a lane guardian update to Aurora CP `PUT /v1/lanes/{lane}/guardian`."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    actor = str(payload.get("actor") or "david:inbox-ui").strip() or "david:inbox-ui"
+    body: dict[str, Any] = {"actor": actor}
+
+    if "guardian_mode" in payload and payload["guardian_mode"] is not None:
+        mode = str(payload["guardian_mode"]).strip().lower()
+        if mode not in GUARDIAN_MODES:
+            allowed = ", ".join(sorted(GUARDIAN_MODES))
+            raise ValueError(f"invalid guardian_mode '{mode}'; expected one of: {allowed}")
+        body["guardian_mode"] = mode
+
+    if "guardian_state" in payload and payload["guardian_state"] is not None:
+        if not isinstance(payload["guardian_state"], dict):
+            raise ValueError("guardian_state must be an object")
+        body["guardian_state"] = payload["guardian_state"]
+
+    for opt_key in ("reason", "note"):
+        if opt_key in payload and payload[opt_key] is not None:
+            body[opt_key] = str(payload[opt_key]).strip()
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "PUT",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian",
+        body=body,
+        timeout=8.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def trigger_lane_guardian(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Trigger an immediate guardian action (`accelerate` or `retro`) via `POST /v1/lanes/{lane}/guardian/trigger`."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    raw_kind = payload.get("kind")
+    kind = str(raw_kind or "").strip().lower()
+    if kind not in GUARDIAN_TRIGGER_KINDS:
+        allowed = ", ".join(sorted(GUARDIAN_TRIGGER_KINDS))
+        raise ValueError(f"invalid kind '{raw_kind}'; expected one of: {allowed}")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    actor = str(payload.get("actor") or "david:inbox-ui").strip() or "david:inbox-ui"
+    body: dict[str, Any] = {"kind": kind, "actor": actor}
+    for opt_key in ("reason", "note"):
+        if opt_key in payload and payload[opt_key] is not None:
+            body[opt_key] = str(payload[opt_key]).strip()
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "POST",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian/trigger",
+        body=body,
+        timeout=12.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def apply_lane_guardian_suggestion(
+    hermes_home: Path,
+    lane: str,
+    suggestion_id: str,
+    payload: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Apply a pending lane guardian suggestion via `POST /v1/lanes/{lane}/guardian/suggestions/{suggestion_id}/apply`."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    sid = str(suggestion_id or "").strip()
+    if not sid:
+        raise ValueError("suggestion_id is required")
+    if payload is not None and not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    body: dict[str, Any] = dict(payload or {})
+    body["actor"] = str(body.get("actor") or "david:inbox-ui").strip() or "david:inbox-ui"
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "POST",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian/suggestions/{urllib.parse.quote(sid, safe='')}/apply",
+        body=body,
+        timeout=12.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def dismiss_lane_guardian_suggestion(
+    hermes_home: Path,
+    lane: str,
+    suggestion_id: str,
+    payload: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Dismiss a pending lane guardian suggestion via `POST /v1/lanes/{lane}/guardian/suggestions/{suggestion_id}/dismiss`."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    sid = str(suggestion_id or "").strip()
+    if not sid:
+        raise ValueError("suggestion_id is required")
+    if payload is not None and not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    body: dict[str, Any] = dict(payload or {})
+    body["actor"] = str(body.get("actor") or "david:inbox-ui").strip() or "david:inbox-ui"
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "POST",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian/suggestions/{urllib.parse.quote(sid, safe='')}/dismiss",
+        body=body,
+        timeout=12.0,
     )
     if isinstance(res, dict):
         return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}

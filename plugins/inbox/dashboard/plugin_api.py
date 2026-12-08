@@ -1224,6 +1224,68 @@ async def loop_lane_role_policy(
     )
 
 
+@router.put("/loops/lanes/{lane}/guardian")
+async def loop_lane_guardian(
+    lane: str,
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().update_lane_guardian(inbox.home, lane, payload),
+    )
+
+
+@router.post("/loops/lanes/{lane}/guardian/trigger")
+async def loop_lane_guardian_trigger(
+    lane: str,
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().trigger_lane_guardian(inbox.home, lane, payload),
+    )
+
+
+@router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/apply")
+async def loop_lane_guardian_suggestion_apply(
+    lane: str,
+    suggestion_id: str,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if payload is not None and not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().apply_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
+    )
+
+
+@router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/dismiss")
+async def loop_lane_guardian_suggestion_dismiss(
+    lane: str,
+    suggestion_id: str,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if payload is not None and not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().dismiss_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
+    )
+
+
 @router.post("/loops/bootstrap/preview")
 async def loop_bootstrap_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     if not isinstance(payload, dict):
