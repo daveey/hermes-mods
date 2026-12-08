@@ -2673,11 +2673,120 @@ def _compute_loop_view(
             view["lane_summary"] = _lane_summary(raw_lane_obj)
 
     if isinstance(view, dict):
+        _enrich_pending_idea_approvals(view, matched_path)
         _lane_controls().enrich_view(view, captured_lane.get("lane") or {})
     with _CACHE_LOCK:
         if _CACHE_GEN == start_gen:
             _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
+
+
+def _parse_idea_markdown_details(raw_text: str) -> dict[str, Any]:
+    """Extract frontmatter scalar metadata, 1-line summary, and structured H2/H3 sections from an idea/spec doc."""
+    meta: dict[str, str] = {}
+    body = raw_text
+    m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", raw_text, flags=re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            km = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$", line)
+            if km:
+                val = km.group(2).strip().strip('"').strip("'")
+                if val and val.lower() not in ("null", "none", "~"):
+                    meta[km.group(1)] = val
+        body = raw_text[m.end():]
+
+    # Strip leading `# Title` line so expanded body does not repeat the card header
+    body_stripped = re.sub(r"\A\s*#\s+[^\r\n]+(?:\r?\n)+", "", body).strip()
+
+    sections: list[dict[str, str]] = []
+    preamble_lines: list[str] = []
+    cur_heading: str | None = None
+    cur_lines: list[str] = []
+    for line in body_stripped.splitlines():
+        hm = re.match(r"^(#{2,3})\s+(.+?)\s*$", line)
+        if hm:
+            if cur_heading is not None:
+                sec_body = "\n".join(cur_lines).strip()
+                if sec_body:
+                    sections.append({"heading": cur_heading, "body": sec_body[:2400]})
+            cur_heading = hm.group(2).strip()
+            cur_lines = []
+        else:
+            if cur_heading is None:
+                preamble_lines.append(line)
+            else:
+                cur_lines.append(line)
+    if cur_heading is not None:
+        sec_body = "\n".join(cur_lines).strip()
+        if sec_body:
+            sections.append({"heading": cur_heading, "body": sec_body[:2400]})
+
+    preamble = "\n".join(preamble_lines).strip()
+    if preamble and sections:
+        sections.insert(0, {"heading": "Context", "body": preamble[:1200]})
+    elif preamble and not sections:
+        sections.append({"heading": "Details", "body": preamble[:3600]})
+
+    summary_src = preamble or (sections[0]["body"] if sections else "")
+    first_para = ""
+    for para in re.split(r"\n\s*\n", summary_src):
+        clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", para).strip()
+        clean = re.sub(r"\s+", " ", clean)
+        if clean:
+            first_para = clean[:220]
+            break
+
+    out: dict[str, Any] = {
+        "summary": first_para,
+        "body_markdown": body_stripped[:6000],
+        "sections": sections[:10],
+    }
+    for k in ("priority", "issue", "source", "created"):
+        if k in meta:
+            out[k] = meta[k]
+    return out
+
+
+def _enrich_pending_idea_approvals(view: dict[str, Any], repo_dir: Path | None) -> None:
+    """Attach markdown sections, summary, and frontmatter metadata to pending_idea_approvals items."""
+    if repo_dir is None or not repo_dir.is_dir():
+        return
+    items = view.get("pending_idea_approvals")
+    if not isinstance(items, list) or not items:
+        return
+    try:
+        resolved_root = repo_dir.resolve()
+    except OSError:
+        return
+    allowed_parents = {
+        (resolved_root / "docs" / "ideas").resolve(),
+        (resolved_root / "docs" / "specs" / "proposed").resolve(),
+    }
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("body_markdown") or item.get("sections"):
+            continue
+        rel = str(item.get("file") or item.get("path") or item.get("spec_file") or "").strip().replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel.split("/") or not rel.endswith(".md") or rel.rsplit("/", 1)[-1].lower() == "readme.md":
+            continue
+        cand = resolved_root / rel
+        if "/" not in rel:
+            for par in allowed_parents:
+                alt = par / rel
+                if not alt.is_symlink() and alt.is_file():
+                    cand = alt
+                    break
+        try:
+            if cand.is_symlink() or not cand.is_file() or cand.resolve().parent not in allowed_parents:
+                continue
+            raw_txt = cand.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        details = _parse_idea_markdown_details(raw_txt)
+        for k, v in details.items():
+            if v and not item.get(k):
+                item[k] = v
 
 
 def _lane_controls():

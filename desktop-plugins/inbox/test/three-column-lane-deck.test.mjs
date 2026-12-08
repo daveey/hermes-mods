@@ -220,7 +220,18 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
           lane: 'babybear',
           lane_summary: { live_tokens_per_min: 4850 },
           pending_idea_approvals: [
-            { spec_file: '0042-fast-pod-sync.md', title: 'Fast Pod Delta Sync', summary: 'Cuts cold pod sync latency by 65%.' }
+            {
+              spec_file: 'docs/ideas/0042-fast-pod-sync.md',
+              title: 'Fast Pod Delta Sync',
+              summary: 'Cuts cold pod sync latency by 65%.',
+              priority: 'high',
+              issue: '139',
+              source: 'scout',
+              sections: [
+                { heading: 'Problem / Motivation', body: 'Cold pod sync currently transfers unchanged chunks on reconnect.' },
+                { heading: 'Proposed Design', body: 'Use content-addressed rolling hashes over chunk manifests.' }
+              ]
+            }
           ],
           active: [
             { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', lease: { worker_id: 'worker-a1' }, working_session_id: 'card_sess_t_run_1' }
@@ -261,7 +272,8 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const activeRegs = [...registrations.values()]
     const deckReg = activeRegs.find(r => r.id === 'lane-deck' && r.area === 'panes')
     assert.ok(deckReg, 'registers inbox:lane-deck in panes area')
-    assert.deepEqual(deckReg.data.dock, { pane: 'workspace', pos: 'right', enforce: true })
+    assert.equal(deckReg.data.placement, 'main', 'uses placement: main so revealPane never un-collapses the right TERMINAL side rail')
+    assert.deepEqual(deckReg.data.dock, { pane: 'workspace', pos: 'right' }, 'omits enforce: true so enforceDockedPanes never decays workspace flex weight')
     assert.equal(deckReg.data.width, '480px')
     const drawerOnChat = activeRegs.find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
     assert.equal(drawerOnChat, undefined, 'suppresses 178px automated top drawer above human chat while Right-Column Lane Deck is open')
@@ -417,15 +429,28 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await sleep(5)
     assert.equal(fakeWin.location.hash, '#/local-repopt-babybear', 'Back to Human Chat restores the lane human chat in Middle Column')
 
-    // Waiting on You: pending idea approval (docs/ideas/... full relative path + optimistic hide) + Working On Now & Soon
-    const approveIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'approve-spec-idea')[0]
+    // Waiting on You: single Ideas to Approve header (no per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
+    assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 1, 'renders single compact Ideas to Approve section header')
+    assert.doesNotMatch(text(deckWithLogs), /IDEA APPROVAL/, 'removes wasteful per-card IDEA APPROVAL badge')
+    assert.equal(slot(deckWithLogs, 'lane-idea-details').length, 0, 'idea details start collapsed')
+    const toggleIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'toggle-idea-details')[0]
+    assert.ok(toggleIdeaBtn, 'renders clickable idea disclosure title button')
+    toggleIdeaBtn.props.onClick()
+    const deckWithExpandedIdea = render(m.LaneDeckRightPane({ store }))
+    const ideaDetails = slot(deckWithExpandedIdea, 'lane-idea-details')[0]
+    assert.ok(ideaDetails, 'clicking idea title expands lane-idea-details')
+    assert.match(text(ideaDetails), /Problem \/ Motivation/, 'renders structured markdown section headings')
+    assert.match(text(ideaDetails), /content-addressed rolling hashes/, 'renders full section body inside expanded idea card')
+    assert.match(text(ideaDetails), /#139/, 'renders issue metadata tag')
+
+    const approveIdeaBtn = all(deckWithExpandedIdea, n => n?.props?.['data-action'] === 'approve-spec-idea')[0]
     assert.ok(approveIdeaBtn, 'renders Approve Build button for pending idea/spec')
     const approvePromise = approveIdeaBtn.props.onClick()
     assert.ok(Object.keys(store.$decidedSpecFiles.get()).length > 0, 'optimistically marks decided idea immediately on click')
     await approvePromise
     assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && String(c.body?.spec_file || '').endsWith('.md')))
-    assert.equal(slot(deckWithLogs, 'lane-working-now-row').length, 1)
-    assert.equal(slot(deckWithLogs, 'lane-working-soon-row').length, 2)
+    assert.equal(slot(deckWithExpandedIdea, 'lane-working-now-row').length, 1)
+    assert.equal(slot(deckWithExpandedIdea, 'lane-working-soon-row').length, 2)
   } finally {
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
@@ -580,4 +605,74 @@ test('purgeCronTranscriptTailCache strips Cronjob Response bubbles from hermes.t
   assert.equal(map.has(`hermes.transcript-tail.v2:${cogletSuffix}`), false, 'removes tail entry entirely when all cached tail rows were cron spam')
   assert.deepEqual(JSON.parse(map.get('hermes.transcript-tail.v2-index')), [craftmaxSuffix])
   assert.equal(m.purgeCronTranscriptTailCache(fakeWin), false, 'idempotent no-op on subsequent launches')
+})
+
+test('healThreeColumnLayoutTree repairs crushed workspace weights, minimizes terminal rail, collapses right side, and blocks stale dying-page overwrites', () => {
+  const map = new Map()
+  const corruptedTree = {
+    type: 'split',
+    id: 'spl-root',
+    orientation: 'row',
+    weights: [1, 0.01, 0.003279, 0.87258],
+    children: [
+      { type: 'group', id: 'grp-sessions', panes: ['sessions'], active: 'sessions' },
+      { type: 'group', id: 'grp-main', panes: ['workspace'], active: 'workspace' },
+      { type: 'group', id: 'grp-deck', panes: ['inbox:lane-deck'], active: 'inbox:lane-deck' },
+      {
+        type: 'split',
+        id: 'spl-right',
+        orientation: 'column',
+        weights: [0.5, 0.5],
+        children: [
+          { type: 'group', id: 'grp-files', panes: ['files', 'review'], active: 'files', minimized: true },
+          { type: 'group', id: 'grp-terminal', panes: ['terminal'], active: 'terminal', minimized: false }
+        ]
+      }
+    ]
+  }
+  map.set('hermes.desktop.layoutTree.v2', JSON.stringify(corruptedTree))
+  map.set('hermes.desktop.paneShare.v1', JSON.stringify({ 'inbox:lane-deck': 0.0032, terminal: 0.4 }))
+  map.set('hermes.desktop.paneSharePartners.v1', JSON.stringify({ 'inbox:lane-deck': 'workspace', terminal: 'files' }))
+  map.set('hermes.desktop.collapsedTreeSides.v1', JSON.stringify([]))
+
+  let reloads = 0
+  const fakeStorage = {
+    get length() { return map.size },
+    key: i => [...map.keys()][i] ?? null,
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k)
+  }
+  const fakeWin = {
+    location: { hash: '#/local-craftmax', search: '', reload() { reloads++ } },
+    localStorage: fakeStorage
+  }
+
+  assert.equal(m.healThreeColumnLayoutTree(fakeWin), true)
+  assert.equal(reloads, 1, 'reloads once after repairing corrupted primary layoutTree.v2')
+
+  const healed = JSON.parse(map.get('hermes.desktop.layoutTree.v2'))
+  assert.deepEqual(healed.weights, [0.42, 1.4, 0.72, 0.5], 'restores balanced 3-column weights [sessions, workspace, lane-deck, right-rail]')
+  assert.equal(healed.children[3].children[1].minimized, true, 'minimizes grp-terminal so right terminal does not take over window')
+  assert.deepEqual(JSON.parse(map.get('hermes.desktop.collapsedTreeSides.v1')), ['right'], 're-collapses right chrome rail')
+  assert.equal(JSON.parse(map.get('hermes.desktop.paneShare.v1'))['inbox:lane-deck'], undefined, 'purges stale crushed share for inbox:lane-deck')
+  assert.equal(map.get('hermes.inbox.threeColLayoutHealed.v1'), '1')
+
+  // Simulate a late plugin registering on the dying page before reload completes and trying to write back the old crushed tree
+  fakeStorage.setItem('hermes.desktop.layoutTree.v2', JSON.stringify(corruptedTree))
+  const afterStaleWriteAttempt = JSON.parse(map.get('hermes.desktop.layoutTree.v2'))
+  assert.deepEqual(afterStaleWriteAttempt.weights, [0.42, 1.4, 0.72, 0.5], 'blocks dying-page overwrite of crushed workspace tree')
+
+  // Subsequent launch on a fresh window with healed storage is a clean no-op
+  let secondReloads = 0
+  const freshStorage = {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k)
+  }
+  assert.equal(
+    m.healThreeColumnLayoutTree({ location: { hash: '#/local-craftmax', search: '', reload() { secondReloads++ } }, localStorage: freshStorage }),
+    false
+  )
+  assert.equal(secondReloads, 0)
 })

@@ -1744,6 +1744,55 @@ class RepoptBridgeTests(unittest.TestCase):
             assert t_err is not None
             t_err.join(timeout=5.0)
 
+    def test_enrich_pending_idea_approvals_extracts_sections_summary_and_metadata(self) -> None:
+        repos = self._setup_sample_repos()
+        alpha = repos["alpha"]
+        ideas_dir = alpha / "docs" / "ideas"
+        ideas_dir.mkdir(parents=True, exist_ok=True)
+        (ideas_dir / "arc-rates.md").write_text(
+            "---\n"
+            "status: proposed\n"
+            "priority: high\n"
+            "issue: 139\n"
+            "source: scout\n"
+            "created: 2026-12-08\n"
+            "---\n\n"
+            "# Measure Arc program parse and one-repair rates\n\n"
+            "Evaluate parse pass rates across 120 realistic Minecraft building prompts.\n\n"
+            "## Problem / Motivation\n\n"
+            "Current prompt benchmarks do not distinguish syntax failures from world-state preconditions.\n\n"
+            "## Proposed Design\n\n"
+            "Add a deterministic replay harness under `evals/arc_rates.py`.\n",
+            encoding="utf-8",
+        )
+        outside = alpha / "CHANGELOG.md"
+        outside.write_text("# Should not be read\n", encoding="utf-8")
+
+        view: dict[str, Any] = {
+            "pending_idea_approvals": [
+                {"file": "docs/ideas/arc-rates.md", "title": "Measure Arc program parse and one-repair rates"},
+                {"file": "../CHANGELOG.md", "title": "Traversal attempt"},
+                {"file": "README.md", "title": "Index table ignored"},
+                {"file": "CHANGELOG.md", "title": "Outside allowed idea/spec parents"},
+            ]
+        }
+        self.bridge._enrich_pending_idea_approvals(view, alpha)
+
+        enriched = view["pending_idea_approvals"][0]
+        self.assertEqual(enriched["priority"], "high")
+        self.assertEqual(enriched["issue"], "139")
+        self.assertEqual(enriched["source"], "scout")
+        self.assertEqual(enriched["created"], "2026-12-08")
+        self.assertIn("Evaluate parse pass rates", enriched["summary"])
+        self.assertEqual(
+            [s["heading"] for s in enriched["sections"]],
+            ["Context", "Problem / Motivation", "Proposed Design"],
+        )
+        self.assertIn("evals/arc_rates.py", enriched["sections"][2]["body"])
+        self.assertNotIn("sections", view["pending_idea_approvals"][1])
+        self.assertNotIn("sections", view["pending_idea_approvals"][2])
+        self.assertNotIn("sections", view["pending_idea_approvals"][3])
+
 
 class FastApiLoopRoutesTests(unittest.TestCase):
     def test_loop_routes_and_discuss_mirror_wiring(self) -> None:
