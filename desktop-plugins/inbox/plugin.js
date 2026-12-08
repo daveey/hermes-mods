@@ -48,6 +48,7 @@ export const LANE_DECK_PANE_ID = 'inbox:lane-deck'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 export const SINGLE_LEFT_PANEL_KEY = 'hermes.inbox.singleLeftPanel.v1'
+export const THREE_COL_LAYOUT_HEALED_KEY = 'hermes.inbox.threeColLayoutHealed.v1'
 export const LANE_DECK_CHANGED_EVENT = 'hermes-lane-deck-change'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
@@ -311,6 +312,170 @@ export function purgeCronTranscriptTailCache(win = typeof window !== 'undefined'
       return true
     }
     return false
+  } catch {
+    return false
+  }
+}
+
+const treeContainsPane = (node, paneId) => {
+  if (!node || typeof node !== 'object') return false
+  if (node.type === 'group' && Array.isArray(node.panes)) return node.panes.includes(paneId)
+  if (Array.isArray(node.children)) return node.children.some(ch => treeContainsPane(ch, paneId))
+  return false
+}
+
+const findRootRowSplit = node => {
+  if (!node || typeof node !== 'object') return null
+  if (
+    node.type === 'split'
+    && node.orientation === 'row'
+    && Array.isArray(node.children)
+    && node.children.length >= 2
+    && node.children.some(ch => treeContainsPane(ch, 'workspace'))
+    && node.children.some(ch => !treeContainsPane(ch, 'workspace'))
+  ) {
+    return node
+  }
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      const found = findRootRowSplit(ch)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+const treeHasCrushedWorkspace = rawJson => {
+  if (!rawJson || typeof rawJson !== 'string') return false
+  try {
+    const parsed = JSON.parse(rawJson)
+    const row = findRootRowSplit(parsed)
+    if (!row || !Array.isArray(row.weights)) return false
+    const wsIdx = row.children.findIndex(ch => treeContainsPane(ch, 'workspace'))
+    return wsIdx >= 0 && Number(row.weights[wsIdx]) < 0.35
+  } catch {
+    return false
+  }
+}
+
+/** Repair corrupted 3-column layout trees where legacy `dock.enforce: true` + `placement: 'right'`
+ *  decayed `workspace` flex weight to ~0.01 and un-collapsed the right-side `TERMINAL` rail. */
+export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? window : null) {
+  if (!win || isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
+  let storage = null
+  try {
+    storage = win.localStorage || null
+  } catch {
+    storage = null
+  }
+  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return false
+  try {
+    const alreadyMigrated = storage.getItem(THREE_COL_LAYOUT_HEALED_KEY) === '1'
+    let healedPrimaryTree = false
+    let healedAny = false
+
+    const normalizeGroups = (node, collapseTerminal) => {
+      if (!node || typeof node !== 'object') return false
+      let mutated = false
+      if (node.type === 'group' && Array.isArray(node.panes)) {
+        if (collapseTerminal && node.panes.includes('terminal') && !node.panes.includes('workspace') && !node.minimized) {
+          node.minimized = true
+          mutated = true
+        }
+        if ((node.panes.includes('workspace') || node.panes.includes(LANE_DECK_PANE_ID)) && node.minimized) {
+          node.minimized = false
+          mutated = true
+        }
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) {
+          if (normalizeGroups(ch, collapseTerminal)) mutated = true
+        }
+      }
+      return mutated
+    }
+
+    for (const suffix of ['', '.simple']) {
+      const treeKey = `hermes.desktop.layoutTree.v2${suffix}`
+      const raw = storage.getItem(treeKey)
+      let wsCrushed = false
+      if (raw) {
+        let tree = null
+        try { tree = JSON.parse(raw) } catch { tree = null }
+        const row = findRootRowSplit(tree)
+        if (tree && row && Array.isArray(row.children)) {
+          const weights = Array.isArray(row.weights) ? row.weights : []
+          const wsIdx = row.children.findIndex(ch => treeContainsPane(ch, 'workspace'))
+          const deckIdx = row.children.findIndex(ch => treeContainsPane(ch, LANE_DECK_PANE_ID))
+          const wsWeight = wsIdx >= 0 ? Number(weights[wsIdx]) : 1
+          const deckWeight = deckIdx >= 0 ? Number(weights[deckIdx]) : 1
+          wsCrushed = wsIdx >= 0 && (!Number.isFinite(wsWeight) || wsWeight < 0.35)
+          const deckCrushed = deckIdx >= 0 && (!Number.isFinite(deckWeight) || deckWeight < 0.12)
+          if (!alreadyMigrated || wsCrushed || deckCrushed) {
+            row.weights = row.children.map(ch => {
+              if (treeContainsPane(ch, 'workspace')) return 1.4
+              if (treeContainsPane(ch, LANE_DECK_PANE_ID)) return 0.72
+              if (treeContainsPane(ch, SESSIONS_PANE_ID)) return 0.42
+              return 0.5
+            })
+            normalizeGroups(tree, !alreadyMigrated || wsCrushed)
+            storage.setItem(treeKey, JSON.stringify(tree))
+            healedAny = true
+            if (suffix === '') healedPrimaryTree = true
+          }
+        }
+      }
+
+      if (!alreadyMigrated || wsCrushed) {
+        for (const shareKey of [`hermes.desktop.paneShare.v1${suffix}`, `hermes.desktop.paneSharePartners.v1${suffix}`]) {
+          try {
+            const sRaw = storage.getItem(shareKey)
+            if (!sRaw) continue
+            const sObj = JSON.parse(sRaw)
+            if (sObj && typeof sObj === 'object' && LANE_DECK_PANE_ID in sObj) {
+              delete sObj[LANE_DECK_PANE_ID]
+              storage.setItem(shareKey, JSON.stringify(sObj))
+              healedAny = true
+            }
+          } catch {}
+        }
+        const collapsedKey = `hermes.desktop.collapsedTreeSides.v1${suffix}`
+        try {
+          let sides = []
+          const cRaw = storage.getItem(collapsedKey)
+          if (cRaw) {
+            const parsed = JSON.parse(cRaw)
+            if (Array.isArray(parsed)) sides = parsed.filter(s => typeof s === 'string' && s)
+          }
+          if (!sides.includes('right')) {
+            sides.push('right')
+            storage.setItem(collapsedKey, JSON.stringify(sides))
+            healedAny = true
+            if (suffix === '' && raw) healedPrimaryTree = true
+          }
+        } catch {}
+      }
+    }
+
+    if (!alreadyMigrated) {
+      storage.setItem(THREE_COL_LAYOUT_HEALED_KEY, '1')
+    }
+
+    if (healedPrimaryTree && typeof win.location?.reload === 'function') {
+      // Prevent late plugin registrations on the unloading page from re-persisting the stale in-memory crushed tree
+      try {
+        const origSetItem = storage.setItem.bind(storage)
+        storage.setItem = (k, v) => {
+          if (typeof k === 'string' && k.startsWith('hermes.desktop.layoutTree.v2') && treeHasCrushedWorkspace(v)) {
+            return
+          }
+          return origSetItem(k, v)
+        }
+      } catch {}
+      win.location.reload()
+      return true
+    }
+    return healedAny
   } catch {
     return false
   }
@@ -1468,6 +1633,7 @@ export function createStore(ctx) {
   const $loopViewError = atom('')
   const $loopActionBusy = atom('')
   const $decidedSpecFiles = atom({})
+  const $expandedIdeaDetails = atom({})
   const $setupPreview = atom(null)
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
@@ -2964,6 +3130,13 @@ export function createStore(ctx) {
     const nextVal = !cur[key]
     $expandedSidebarLanes.set({ ...cur, [key]: nextVal })
     if (nextVal) void fetchLaneSessions({ silent: true })
+  }
+
+  const toggleIdeaDetails = ideaKey => {
+    const key = str(ideaKey).trim()
+    if (!key) return
+    const cur = $expandedIdeaDetails.get() || {}
+    $expandedIdeaDetails.set({ ...cur, [key]: !cur[key] })
   }
 
   const openLaneHumanSession = async (sessionId, { fallbackExitRoute = true } = {}) => {
@@ -5093,6 +5266,8 @@ export function createStore(ctx) {
     submitLoopIdea,
     runLoopDoctor,
     submitSpecDecision,
+    $expandedIdeaDetails,
+    toggleIdeaDetails,
     saturateLoops,
     openLoopsPortfolio,
     openLoopDetail,
@@ -14345,6 +14520,7 @@ export function LaneDeckRightPane({ store }) {
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
+  const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
@@ -15417,58 +15593,214 @@ export function LaneDeckRightPane({ store }) {
                       ]
                     }, str(w.card_id))
                   ),
+                  rawPendingIdeas.length > 0
+                    ? jsxs('div', {
+                        'data-slot': 'lane-waiting-ideas-header',
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          padding: '2px 2px 0',
+                          fontSize: '0.61rem',
+                          fontWeight: 700,
+                          letterSpacing: '0.05em',
+                          textTransform: 'uppercase',
+                          color: C.muted
+                        },
+                        children: [
+                          jsx('span', { children: `Ideas to Approve (${rawPendingIdeas.length})` }),
+                          jsx('span', { style: { fontWeight: 500, textTransform: 'none', letterSpacing: 0 }, children: 'Click idea to read details' })
+                        ]
+                      })
+                    : null,
                   ...rawPendingIdeas.slice(0, 12).map((sp, idx) => {
                     const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
                     const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
+                    const ideaKey = `${laneKey}:${specFile || idx}`
+                    const isExpanded = Boolean(expandedIdeas[ideaKey])
+                    const sections = Array.isArray(sp.sections)
+                      ? sp.sections.filter(s => s && str(s.body).trim())
+                      : []
+                    const summaryText = str(sp.summary || '').trim()
+                    const bodyMarkdown = str(sp.body_markdown || sp.description || sp.body || '').trim()
+                    const issueTag = sp.issue ? `#${str(sp.issue).replace(/^#/, '')}` : ''
+                    const metaTags = [
+                      issueTag,
+                      sp.priority ? `priority: ${str(sp.priority)}` : '',
+                      sp.source ? `source: ${str(sp.source)}` : '',
+                      sp.created ? str(sp.created) : '',
+                      sp.estimate?.cost_usd != null ? `~$${Number(sp.estimate.cost_usd).toFixed(0)}` : '',
+                      sp.estimate?.slices != null ? `${sp.estimate.slices} slices` : ''
+                    ].filter(Boolean)
                     return jsxs('div', {
                       'data-slot': 'lane-waiting-idea-card',
+                      'data-expanded': isExpanded ? 'true' : 'false',
                       style: {
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: 5,
+                        gap: 6,
                         padding: '8px 9px',
                         borderRadius: 7,
-                        border: '1px solid color-mix(in srgb, #a855f7 40%, var(--border))',
+                        border: `1px solid ${isExpanded ? 'color-mix(in srgb, var(--accent) 45%, var(--border))' : C.border}`,
                         background: 'var(--background)'
                       },
                       children: [
-                        jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                        jsxs('button', {
+                          type: 'button',
+                          'data-action': 'toggle-idea-details',
+                          'aria-expanded': isExpanded ? 'true' : 'false',
+                          onClick: () => store.toggleIdeaDetails?.(ideaKey),
+                          style: {
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                            width: '100%',
+                            padding: 0,
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'var(--foreground)',
+                            textAlign: 'left',
+                            cursor: 'pointer'
+                          },
                           children: [
-                            jsx('strong', { style: { fontSize: '0.73rem' }, children: specTitle }),
-                            jsx('span', { style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, #a855f7 16%, transparent)', color: '#a855f7', fontSize: '0.58rem', fontWeight: 700 }, children: 'IDEA APPROVAL' })
+                            jsxs('span', {
+                              style: { display: 'flex', alignItems: 'flex-start', gap: 6, minWidth: 0, flex: 1 },
+                              children: [
+                                jsx('span', {
+                                  'aria-hidden': 'true',
+                                  style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.4, flexShrink: 0, width: 10 },
+                                  children: isExpanded ? '▾' : '▸'
+                                }),
+                                jsx('strong', {
+                                  style: { fontSize: '0.73rem', lineHeight: 1.35, fontWeight: 650 },
+                                  children: specTitle
+                                })
+                              ]
+                            }),
+                            issueTag
+                              ? jsx('span', {
+                                  style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums', flexShrink: 0, paddingTop: 1 },
+                                  children: issueTag
+                                })
+                              : null
                           ]
                         }),
-                        sp.summary
-                          ? jsx('div', { style: { fontSize: '0.68rem', color: C.muted }, children: str(sp.summary).slice(0, 150) })
+                        !isExpanded && summaryText
+                          ? jsx('div', {
+                              'data-slot': 'lane-idea-summary-teaser',
+                              onClick: () => store.toggleIdeaDetails?.(ideaKey),
+                              style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.38, paddingLeft: 16, cursor: 'pointer' },
+                              children: summaryText.length > 180 ? `${summaryText.slice(0, 180)}…` : summaryText
+                            })
+                          : null,
+                        isExpanded
+                          ? jsxs('div', {
+                              'data-slot': 'lane-idea-details',
+                              style: {
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 8,
+                                padding: '8px 9px',
+                                borderRadius: 6,
+                                border: `1px solid ${C.border}`,
+                                background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+                                maxHeight: 300,
+                                overflowY: 'auto'
+                              },
+                              children: [
+                                (metaTags.length > 0 || specFile)
+                                  ? jsxs('div', {
+                                      style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.61rem', color: C.muted },
+                                      children: [
+                                        ...metaTags.map(tag => jsx('span', {
+                                          style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                                          children: tag
+                                        }, tag)),
+                                        specFile
+                                          ? jsx('code', {
+                                              style: { fontSize: '0.6rem', color: C.muted, wordBreak: 'break-all' },
+                                              children: specFile
+                                            })
+                                          : null
+                                      ]
+                                    })
+                                  : null,
+                                sections.length > 0
+                                  ? sections.map((sec, sIdx) => jsxs('div', {
+                                      'data-slot': 'lane-idea-section',
+                                      style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                                      children: [
+                                        jsx('div', {
+                                          style: { fontSize: '0.64rem', fontWeight: 700, color: 'var(--foreground)', letterSpacing: '0.02em' },
+                                          children: str(sec.heading)
+                                        }),
+                                        jsx('div', {
+                                          style: {
+                                            fontSize: '0.69rem',
+                                            lineHeight: 1.45,
+                                            color: 'color-mix(in srgb, var(--foreground) 86%, transparent)',
+                                            whiteSpace: 'pre-wrap',
+                                            overflowWrap: 'anywhere'
+                                          },
+                                          children: str(sec.body)
+                                        })
+                                      ]
+                                    }, `${sec.heading}-${sIdx}`))
+                                  : jsx('div', {
+                                      style: {
+                                        fontSize: '0.69rem',
+                                        lineHeight: 1.45,
+                                        color: (bodyMarkdown || summaryText) ? 'color-mix(in srgb, var(--foreground) 86%, transparent)' : C.muted,
+                                        whiteSpace: 'pre-wrap',
+                                        overflowWrap: 'anywhere'
+                                      },
+                                      children: bodyMarkdown || summaryText || 'No additional markdown details available for this idea.'
+                                    })
+                              ]
+                            })
                           : null,
                         jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', gap: 5 },
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5, paddingLeft: 16 },
                           children: [
-                            jsx('button', {
-                              type: 'button',
-                              className: BTN,
-                              'data-action': 'approve-spec-idea',
-                              disabled: Boolean(actionBusy),
-                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }),
-                              style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' },
-                              children: 'Approve Build'
+                            jsxs('div', {
+                              style: { display: 'flex', alignItems: 'center', gap: 5 },
+                              children: [
+                                jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  'data-action': 'approve-spec-idea',
+                                  disabled: Boolean(actionBusy),
+                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }),
+                                  style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' },
+                                  children: 'Approve Build'
+                                }),
+                                jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  disabled: Boolean(actionBusy),
+                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }),
+                                  style: { height: 21, padding: '0 7px', fontSize: '0.65rem' },
+                                  children: 'Backlog'
+                                }),
+                                jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  disabled: Boolean(actionBusy),
+                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }),
+                                  style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' },
+                                  children: 'Reject'
+                                })
+                              ]
                             }),
                             jsx('button', {
                               type: 'button',
                               className: BTN,
-                              disabled: Boolean(actionBusy),
-                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }),
-                              style: { height: 21, padding: '0 7px', fontSize: '0.65rem' },
-                              children: 'Backlog'
-                            }),
-                            jsx('button', {
-                              type: 'button',
-                              className: BTN,
-                              disabled: Boolean(actionBusy),
-                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }),
-                              style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' },
-                              children: 'Reject'
+                              'data-action': 'toggle-idea-details-btn',
+                              onClick: () => store.toggleIdeaDetails?.(ideaKey),
+                              style: { height: 21, padding: '0 7px', fontSize: '0.63rem', color: C.muted },
+                              children: isExpanded ? 'Hide ▴' : 'Details ▾'
                             })
                           ]
                         })
@@ -15915,6 +16247,7 @@ export default {
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
     ensureSingleLeftSidebarPanel()
     purgeCronTranscriptTailCache()
+    healThreeColumnLayoutTree()
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
     ctx.onDispose?.(() => store.dispose())
@@ -16050,8 +16383,8 @@ export default {
           title: 'Lane Deck',
           tabTitle: () => 'Lane Deck',
           tabTitleText: () => 'Lane Deck',
-          placement: 'right',
-          dock: { pane: 'workspace', pos: 'right', enforce: true },
+          placement: 'main',
+          dock: { pane: 'workspace', pos: 'right' },
           width: '480px',
           minWidth: '360px',
           maxWidth: '720px',
