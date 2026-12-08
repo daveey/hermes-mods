@@ -450,13 +450,23 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
           const deckCrushed = deckIdx >= 0 && (!Number.isFinite(deckWeight) || deckWeight < 0.12)
           const sessCrushed = sessIdx >= 0 && (!Number.isFinite(sessWeight) || sessWeight < 0.2)
           if (!alreadyMigrated || wsCrushed || deckCrushed || sessCrushed || sessBroken) {
+            const hadTerminalBefore = treeContainsPane(tree, 'terminal')
+            normalizeGroups(tree, !alreadyMigrated || wsCrushed || sessBroken)
+            if (hadTerminalBefore && !treeContainsPane(tree, 'terminal')) {
+              row.children.push({
+                type: 'group',
+                id: 'grp-terminal',
+                panes: ['terminal'],
+                active: 'terminal',
+                minimized: true
+              })
+            }
             row.weights = row.children.map(ch => {
               if (treeContainsPane(ch, 'workspace')) return 1.36
               if (treeContainsPane(ch, LANE_DECK_PANE_ID)) return 0.70
               if (treeContainsPane(ch, SESSIONS_PANE_ID)) return 0.50
               return 0.5
             })
-            normalizeGroups(tree, !alreadyMigrated || wsCrushed || sessBroken)
             storage.setItem(treeKey, JSON.stringify(tree))
             healedAny = true
             if (suffix === '') healedPrimaryTree = true
@@ -465,6 +475,33 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
       }
 
       if (!alreadyMigrated || wsCrushed || sessBroken) {
+        const paneStatesKey = `hermes.desktop.paneStates.v1${suffix}`
+        try {
+          const pRaw = storage.getItem(paneStatesKey)
+          if (pRaw) {
+            const pObj = JSON.parse(pRaw)
+            if (pObj && typeof pObj === 'object' && !Array.isArray(pObj)) {
+              let pMutated = false
+              const deckSt = pObj[LANE_DECK_PANE_ID]
+              if (deckSt && typeof deckSt === 'object' && typeof deckSt.widthOverride === 'number') {
+                delete deckSt.widthOverride
+                pMutated = true
+              }
+              for (const leftId of [SESSIONS_PANE_ID, BOTS_PANE_ID, 'chat-sidebar']) {
+                const st = pObj[leftId]
+                if (st && typeof st === 'object' && typeof st.widthOverride === 'number' && st.widthOverride > 350) {
+                  st.widthOverride = 332
+                  pMutated = true
+                }
+              }
+              if (pMutated) {
+                storage.setItem(paneStatesKey, JSON.stringify(pObj))
+                healedAny = true
+                if (suffix === '' && raw) healedPrimaryTree = true
+              }
+            }
+          }
+        } catch {}
         for (const shareKey of [`hermes.desktop.paneShare.v1${suffix}`, `hermes.desktop.paneSharePartners.v1${suffix}`]) {
           try {
             const sRaw = storage.getItem(shareKey)

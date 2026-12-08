@@ -607,30 +607,26 @@ test('purgeCronTranscriptTailCache strips Cronjob Response bubbles from hermes.t
   assert.equal(m.purgeCronTranscriptTailCache(fakeWin), false, 'idempotent no-op on subsequent launches')
 })
 
-test('healThreeColumnLayoutTree repairs crushed workspace weights, un-minimizes & strips terminal from grp-sessions, minimizes right terminal rail, collapses right side, and blocks stale dying-page overwrites', () => {
+test('healThreeColumnLayoutTree repairs crushed workspace weights, un-minimizes & re-homes terminal from grp-sessions, resets bloated paneStates widthOverrides, collapses right side, and blocks stale dying-page overwrites', () => {
   const map = new Map()
+  // Live reproduction: terminal exists ONLY stacked inside grp-sessions (nowhere else in spl-root)
   const corruptedTree = {
     type: 'split',
     id: 'spl-root',
     orientation: 'row',
-    weights: [1, 0.01, 0.003279, 0.87258],
+    weights: [1, 0.01, 0.003279],
     children: [
       { type: 'group', id: 'grp-sessions', panes: ['sessions', 'hermes-bots:pane', 'terminal'], active: 'terminal', minimized: true },
       { type: 'group', id: 'grp-main', panes: ['workspace'], active: 'workspace' },
-      { type: 'group', id: 'grp-deck', panes: ['inbox:lane-deck'], active: 'inbox:lane-deck' },
-      {
-        type: 'split',
-        id: 'spl-right',
-        orientation: 'column',
-        weights: [0.5, 0.5],
-        children: [
-          { type: 'group', id: 'grp-files', panes: ['files', 'review'], active: 'files', minimized: true },
-          { type: 'group', id: 'grp-terminal', panes: ['terminal'], active: 'terminal', minimized: false }
-        ]
-      }
+      { type: 'group', id: 'grp-deck', panes: ['inbox:lane-deck'], active: 'inbox:lane-deck' }
     ]
   }
   map.set('hermes.desktop.layoutTree.v2', JSON.stringify(corruptedTree))
+  map.set('hermes.desktop.paneStates.v1', JSON.stringify({
+    sessions: { open: false, widthOverride: 428 },
+    'hermes-bots:pane': { open: false, widthOverride: 428 },
+    'inbox:lane-deck': { open: false, widthOverride: 720 }
+  }))
   map.set('hermes.desktop.paneShare.v1', JSON.stringify({ 'inbox:lane-deck': 0.0032, terminal: 0.4 }))
   map.set('hermes.desktop.paneSharePartners.v1', JSON.stringify({ 'inbox:lane-deck': 'workspace', terminal: 'files' }))
   map.set('hermes.desktop.collapsedTreeSides.v1', JSON.stringify(['left']))
@@ -656,7 +652,14 @@ test('healThreeColumnLayoutTree repairs crushed workspace weights, un-minimizes 
   assert.equal(healed.children[0].minimized, false, 'un-minimizes left grp-sessions column even when terminal was stacked inside it')
   assert.deepEqual(healed.children[0].panes, ['sessions', 'hermes-bots:pane'], 'strips terminal out of left grp-sessions')
   assert.equal(healed.children[0].active, 'sessions', 'restores sessions as active pane when terminal was active')
-  assert.equal(healed.children[3].children[1].minimized, true, 'minimizes standalone right grp-terminal so right terminal does not take over window')
+  assert.deepEqual(
+    healed.children[3],
+    { type: 'group', id: 'grp-terminal', panes: ['terminal'], active: 'terminal', minimized: true },
+    're-homes orphaned terminal to a minimized right-side grp-terminal so adoptContributedPanes never docks it over center workspace'
+  )
+  const healedPaneStates = JSON.parse(map.get('hermes.desktop.paneStates.v1'))
+  assert.equal(healedPaneStates['inbox:lane-deck'].widthOverride, undefined, 'clears bloated 720px widthOverride on inbox:lane-deck so it returns to 480px')
+  assert.equal(healedPaneStates.sessions.widthOverride, 332, 'clamps bloated 428px sessions widthOverride to 332px')
   assert.deepEqual(JSON.parse(map.get('hermes.desktop.collapsedTreeSides.v1')), ['right'], 'un-collapses left side and collapses right chrome rail')
   assert.equal(JSON.parse(map.get('hermes.desktop.paneShare.v1'))['inbox:lane-deck'], undefined, 'purges stale crushed share for inbox:lane-deck')
   assert.equal(map.get('hermes.inbox.threeColLayoutHealed.v2'), '1')
