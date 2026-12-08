@@ -26,7 +26,7 @@ def test_cp_only_projects_route_without_sqlite(tmp_path, monkeypatch, legacy):
             db.execute("INSERT INTO projects VALUES ('stale','pr','/wrong',0)")
     bridge = load('_inbox_routing_test_bridge', 'pg_bridge.py')
     calls = []
-    def post(self, path, payload):
+    def post(self, path, payload, **kwargs):
         calls.append((path, payload))
         sql = payload['statements'][0]['sql']
         if 'project_folders' in sql:

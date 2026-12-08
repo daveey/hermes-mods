@@ -81,7 +81,7 @@ def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
     import urllib.request
     from throughput_under_test import pg_bridge
 
-    monkeypatch.setattr(pg_bridge, '_TRANSIENT_RETRY_DELAYS', (0.0, 0.0, 0.0))
+    monkeypatch.setattr(pg_bridge._bridge, '_TRANSIENT_RETRY_DELAYS', (0.0, 0.0, 0.0))
 
     class _Resp:
         def __init__(self, body):
