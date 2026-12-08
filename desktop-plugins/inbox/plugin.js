@@ -3354,7 +3354,7 @@ export function createStore(ctx) {
             }
         const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-frequency`, loopsRestOpts({
           method: 'PUT',
-          timeoutMs: 12_000,
+          timeoutMs: 25_000,
           body: apiBody
         }))
         void Promise.allSettled([
@@ -3408,6 +3408,11 @@ export function createStore(ctx) {
     } catch (e) {
       $localRoleOverrides.set(prevOv)
       host.notifyError?.(e, `Could not update ${roleKey} frequency`)
+      // Reconcile with server state in case CP committed the update before the response timed out.
+      void Promise.allSettled([
+        fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+        fetchLoops({ silent: true })
+      ])
       return null
     } finally {
       $loopActionBusy.set('')

@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 ACTOR = "operator:desktop"
+WRITE_TIMEOUT_S = 20.0
 FREQUENCIES = {"off": None, "low": 120, "med": 60, "high": 30}
 DIALS = {"build", "accelerate", "retro_hygiene", "judge", "discover"}
 PRESETS = {"balanced", "blitz_build", "harden_simplify", "explore_ideate", "custom"}
@@ -33,7 +34,7 @@ def _connection(bridge, home, lane):
 
 
 def _write(bridge, cfg, path, body):
-    result = bridge._cp_request(*cfg, "PUT", path, body=body)
+    result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
     if not isinstance(result, dict) or not isinstance(result.get("lane"), dict):
         raise RuntimeError("CP did not acknowledge lane update")
     return result
@@ -153,7 +154,7 @@ def trigger_role(bridge, home, lane, payload):
         raise ValueError("role must be accelerate, scout, retro or probes")
     if role in {"accelerate", "retro"}:
         result = bridge._cp_request(*cfg, "POST", path + "/guardian/trigger",
-                                    body={"actor": ACTOR, "kind": role})
+                                    body={"actor": ACTOR, "kind": role}, timeout=WRITE_TIMEOUT_S)
         card_id = result.get("card_id")
         if not card_id:
             raise RuntimeError("CP did not acknowledge role trigger")
@@ -174,7 +175,7 @@ def trigger_role(bridge, home, lane, payload):
             "assignee": "default", "workspace_kind": "scratch", "required_capabilities": [],
             "max_runtime_seconds": 900, "max_runs": 1, "max_retries": 0,
             "idempotency_key": f"desktop-role:{lane}:{role}:{key}",
-            "metadata": {"role": role, "triggered_by": ACTOR, "quiet_exit": True}})
+            "metadata": {"role": role, "triggered_by": ACTOR, "quiet_exit": True}}, timeout=WRITE_TIMEOUT_S)
         card = result.get("card") or {}
         card_id = card.get("id")
         if not card_id:
