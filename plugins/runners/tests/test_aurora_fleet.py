@@ -142,3 +142,52 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
     assert mbp['hold_reason'] == 'manual drain'
     assert mbp['hold_owner'] == 'david'
     assert mbp['hold_at'] == real_cp['parse_ts']('2026-12-08T09:00:00+00:00') * 1000.0
+
+
+def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch, caplog):
+    api = _load_plugin_api()
+    real_cp = api._aurora_cp()
+    now_ms = real_cp['parse_ts']('2026-12-08T09:21:00+00:00') * 1000.0
+
+    assert fleet_mod.is_probe('diagnostic-noop-release-91deaed9c9') is True
+
+    fake_cp = dict(real_cp)
+    fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
+    fake_cp['get'] = lambda *_a, **_kw: {
+        'workers': [
+            {
+                'worker_id': 'diagnostic-noop-release-91deaed9c9',
+                'host_type': 'ec2-asg',
+                'max_slots': 1,
+                'status': 'offline',
+                'draining': False,
+                'last_seen_at': '2026-12-08T04:02:32+00:00',
+                'metadata': {},
+            },
+            {
+                'worker_id': 'worker-a1',
+                'host_type': 'ec2-asg',
+                'max_slots': 16,
+                'status': 'online',
+                'draining': False,
+                'last_seen_at': '2026-12-08T09:20:55+00:00',
+                'metadata': {},
+            },
+        ],
+    }
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError('cp timeout')
+
+    fake_cp['list_cards'] = _boom
+    monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
+    monkeypatch.setattr(api, '_local_cap', lambda: None)
+
+    with caplog.at_level('WARNING'):
+        section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+        visible = fleet_mod.visible_gateways(section, now_ms)
+
+    assert [m['name'] for m in visible['machines']] == ['worker-a1']
+    assert visible['hidden_probes'] == 1
+    assert 'running cards fetch failed' in caplog.text
+    assert 'ready cards fetch failed' in caplog.text

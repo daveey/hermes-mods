@@ -432,8 +432,8 @@ def _aurora_cp_gateway_section(fleet, now_ms):
                 'title': str(card.get('title') or ''),
                 'started_at': started_s * 1000.0 if started_s is not None else None,
             })
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
     waiting = None
     parked = []
     held = []
@@ -457,7 +457,8 @@ def _aurora_cp_gateway_section(fleet, now_ms):
                 held.append({**entry, 'hold_reason': str(c['block_kind'])})
             else:
                 waiting.append(entry)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning('runners fleet: aurora_cp ready cards fetch failed: %s', exc)
         waiting = None
     registry = {'me': me, 'machines': machines}
     return fleet.gateway_workers(registry, leases, now_ms, registry_age_s=0.0,
