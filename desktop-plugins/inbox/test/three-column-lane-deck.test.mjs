@@ -350,6 +350,31 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     scopeToggleBtn.props.onClick()
     assert.equal(store.$laneDeckWaitingScope.get(), 'lane')
 
+    // (d) Slice-3 readback parity: max_concurrent_runs=0 without paused=true still projects PAUSED + ▶ Resume; approval_overrides decouple Critic->Promoter & Vetter from Scout discover dial
+    const prevLoopsSnap = store.$loopsData.get()
+    store.$loopsData.set({
+      ...prevLoopsSnap,
+      loops: prevLoopsSnap.loops.map(l => (l.lane === 'babybear'
+        ? {
+            ...l,
+            paused: false,
+            max_concurrent_runs: 0,
+            max_concurrent_runs_reason: 'no-throttle pin-red: desktop paused',
+            effective_role_policy: { preset: 'explore_ideate', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' } },
+            approval_overrides: { critic_promoter: { limit_usd: 15 }, vetter: { limit_usd: 30 } }
+          }
+        : l))
+    })
+    const pausedReadbackTree = render(m.LaneDeckRightPane({ store }))
+    assert.equal(text(slot(pausedReadbackTree, 'lane-deck-status-badge')[0]), 'PAUSED', 'max_concurrent_runs=0 projects PAUSED even when lane.paused is false')
+    const resumeBtn = all(pausedReadbackTree, n => n?.props?.['data-action'] === 'throttle-mode-pause')[0]
+    assert.equal(text(resumeBtn), '▶ Resume', 'drawer button flips to ▶ Resume when max_concurrent_runs === 0')
+    const criticActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'critic_promoter' && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(criticActivePill?.props?.['data-option'], 'Auto <=$15', 'Critic->Promoter reads approval_overrides.limit_usd=15 independently of Scout discover=high')
+    const vetterActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'vetter' && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(vetterActivePill?.props?.['data-option'], 'Autonomous', 'Vetter reads approval_overrides.limit_usd=30 -> Autonomous')
+    store.$loopsData.set(prevLoopsSnap)
+
     const accelLogsBtn = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-logs-btn' && n.props['data-role'] === 'accelerate')[0]
     await accelLogsBtn.props.onClick()
     await sleep(10)

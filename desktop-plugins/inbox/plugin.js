@@ -2710,8 +2710,7 @@ export function createStore(ctx) {
     builder: 'build',
     judge: 'judge',
     retro_probes: 'retro_hygiene',
-    retro: 'retro_hygiene',
-    critic_promoter: 'discover'
+    retro: 'retro_hygiene'
   }
 
   const mapRoleOptionToLevel = (role, optionLabel) => {
@@ -13674,7 +13673,7 @@ export const CANONICAL_DECK_ROLES = [
     title: 'Critic → Promoter',
     short: 'Critic/Promoter',
     color: '#a855f7',
-    dialKey: 'discover',
+    dialKey: null,
     options: ['Ask All', 'Auto <=$5', 'Auto <=$15', 'Auto <=$30'],
     optionDisplay: { 'Ask All': 'Ask All', 'Auto <=$5': '≤$5', 'Auto <=$15': '≤$15', 'Auto <=$30': '≤$30' },
     levelToOption: { off: 'Ask All', low: 'Auto <=$5', med: 'Auto <=$15', high: 'Auto <=$30' }
@@ -14101,9 +14100,11 @@ export function LaneDeckRightPane({ store }) {
 
   // Resolve lane vitals, throttle/CI state, waiting items, roles, meta-ops, and active/upcoming tasks
   const throtOv = localThrottleOv[laneKey] || null
-  const effectivePaused = throtOv ? Boolean(throtOv.paused) : row.isPaused
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
   const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {}, row.saturation)
+  const effectivePaused = throtOv
+    ? (Boolean(throtOv.paused) || throtOv.cap === 0)
+    : (row.isPaused || effectiveCap === 0 || /\bdesktop paused\b/i.test(str(concAttr?.reason)))
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
   const mainCiState = str(wm?.main_state || row.saturation?.main_state || (concAttr.kind === 'throttle' ? 'red' : 'green')).toLowerCase()
   const isCiRed = mainCiState === 'red' || concAttr.kind === 'throttle'
@@ -15190,17 +15191,41 @@ export function LaneDeckRightPane({ store }) {
                       }),
 
                       // All 7 Canonical Loop Roles
-                      ...CANONICAL_DECK_ROLES.map(spec => {
-                        const tlRow = roleRowByKey[spec.role] || null
-                        const opts = Array.isArray(tlRow?.frequency_options) && tlRow.frequency_options.length > 0
-                          ? tlRow.frequency_options
-                          : spec.options
-                        const dialLevel = spec.dialKey ? str(policyState.dials?.[spec.dialKey] || 'med').toLowerCase() : str(tlRow?.level || 'med').toLowerCase()
-                        const ovVal = localRoleOv[`${laneKey}:${spec.role}`]
-                        const currentOpt = ovVal
-                          || (tlRow?.next_trigger_label && opts.includes(tlRow.next_trigger_label) ? tlRow.next_trigger_label : null)
-                          || spec.levelToOption[dialLevel]
-                          || opts[Math.min(2, opts.length - 1)]
+                      ...(() => {
+                        const approvalOverrides = (view?.approval_overrides && typeof view.approval_overrides === 'object' ? view.approval_overrides : null)
+                          || (loop?.approval_overrides && typeof loop.approval_overrides === 'object' ? loop.approval_overrides : null)
+                          || (view?.lane_summary?.approval_overrides && typeof view.lane_summary.approval_overrides === 'object' ? view.lane_summary.approval_overrides : {})
+                        const optionFromApprovalOverride = roleName => {
+                          const entry = approvalOverrides?.[roleName]
+                          if (!entry || typeof entry !== 'object' || entry.limit_usd === undefined || entry.limit_usd === null) return null
+                          const lim = entry.limit_usd
+                          if (roleName === 'critic_promoter') {
+                            if (lim === 'ask_all') return 'Ask All'
+                            if (Number(lim) >= 30) return 'Auto <=$30'
+                            if (Number(lim) >= 15) return 'Auto <=$15'
+                            return 'Auto <=$5'
+                          }
+                          if (roleName === 'vetter') {
+                            if (lim === 'ask_all') return 'Conservative'
+                            if (Number(lim) >= 30) return 'Autonomous'
+                            return 'Standard'
+                          }
+                          return null
+                        }
+                        return CANONICAL_DECK_ROLES.map(spec => {
+                          const tlRow = roleRowByKey[spec.role] || null
+                          const opts = Array.isArray(tlRow?.frequency_options) && tlRow.frequency_options.length > 0
+                            ? tlRow.frequency_options
+                            : spec.options
+                          const dialLevel = spec.dialKey ? str(policyState.dials?.[spec.dialKey] || 'med').toLowerCase() : str(tlRow?.level || 'med').toLowerCase()
+                          const ovVal = localRoleOv[`${laneKey}:${spec.role}`]
+                          const approvalOpt = optionFromApprovalOverride(spec.role)
+                          const currentOpt = ovVal
+                            || approvalOpt
+                            || (spec.dialKey ? spec.levelToOption[dialLevel] : null)
+                            || (tlRow?.next_trigger_label && opts.includes(tlRow.next_trigger_label) ? tlRow.next_trigger_label : null)
+                            || spec.levelToOption[dialLevel]
+                            || opts[Math.min(2, opts.length - 1)]
                         const activeCnt = Number(tlRow?.active_count || 0) || 0
                         const ticks = Array.isArray(tlRow?.ticks_12h) ? tlRow.ticks_12h : []
                         const logsActive = roleInspector && roleInspector.lane === laneKey && roleInspector.role === spec.role
@@ -15334,7 +15359,8 @@ export function LaneDeckRightPane({ store }) {
                             })
                           ]
                         }, spec.role)
-                      }),
+                        })
+                      })(),
 
                       // Inline Role Session Log Inspector (when open for this lane)
                       roleInspector && roleInspector.lane === laneKey
