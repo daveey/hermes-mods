@@ -1892,154 +1892,155 @@ class Inbox:
                         con.close()
                     except Exception:
                         pass
-        with _lock:
-            try:
-                db = self._reader()
-            except Exception:
-                return []
-            try:
-                if callable(getattr(db, "list_sessions_rich", None)):
-                    cand = db.list_sessions_rich(
-                        cwd_prefix=pr_dir,
-                        limit=80,
-                        order_by_last_active=True,
-                        include_archived=False,
-                        include_hidden=False,
-                        include_pinned=True,
-                    )
-                elif callable(getattr(db, "list_sessions", None)):
-                    cand = db.list_sessions(limit=80)
-                elif isinstance(getattr(db, "sessions", None), dict):
-                    cand = list(db.sessions.values())
-                else:
-                    sp = None if _aurora(db) else _state_db_path(db)
-                    cand = []
-                    if sp is not None and sp.is_file():
-                        scon = None
-                        try:
-                            scon = _ro_connect(sp, timeout=2)
-                            scon.row_factory = sqlite3.Row
-                            cand = [
-                                dict(r)
-                                for r in scon.execute(
-                                    "SELECT * FROM sessions WHERE COALESCE(archived, 0)=0 AND COALESCE(hidden, 0)=0"
-                                )
-                            ]
-                        except Exception:
-                            cand = []
-                        finally:
-                            if scon is not None:
-                                scon.close()
-
-                matched: list[tuple[float, dict[str, Any]]] = []
-                now_ts = time.time()
-                for s in cand or []:
-                    if not isinstance(s, dict):
-                        continue
-                    sid = str(s.get("id") or s.get("session_id") or "").strip()
-                    if not sid or sid in tracked_ids:
-                        continue
-                    if s.get("archived") or s.get("hidden"):
-                        continue
-                    source_kind = str(s.get("source") or "").strip().lower()
-                    if source_kind in _NON_INTERACTIVE_SOCIAL_SOURCES:
-                        continue
-                    if s.get("cron_job_id") or s.get("parent_session_id"):
-                        continue
-                    s_cwd = str(s.get("cwd") or "")
-                    if not rt.within(s_cwd, pr_dir):
-                        continue
-                    title = str(s.get("title") or "").strip()
-                    if _SOCIAL_AUTOMATION_TITLE_RE.search(title):
-                        continue
-                    if not rt.is_social(title=title):
-                        continue
-                    updated_at = float(
-                        s.get("updated_at")
-                        or s.get("last_active")
-                        or s.get("last_activity_at")
-                        or s.get("started_at")
-                        or 0.0
-                    )
-                    ats = s.get("active_turn_state")
-                    is_drafting = bool(ats is not None and str(ats).strip() not in ("", "idle"))
-                    if isinstance(s.get("unread"), bool):
-                        is_unread = s["unread"]
-                    elif s.get("last_read_at") is not None:
-                        is_unread = float(s.get("last_read_at") or 0.0) < updated_at
-                    else:
-                        is_unread = False
-                    msg_count = s.get("message_count")
-                    if msg_count is not None and int(msg_count or 0) == 0 and not is_unread and not is_drafting:
-                        continue
-                    if (
-                        updated_at > 1_000_000_000
-                        and (now_ts - updated_at) > _SOCIAL_MAX_IDLE_SECONDS
-                        and not is_unread
-                        and not is_drafting
-                    ):
-                        continue
-                    matched.append((updated_at, s))
-
-                if not matched:
-                    return []
-                matched.sort(key=lambda pair: pair[0], reverse=True)
-                top = matched[:15]
-                active_leases = self._active_turn_lease_ids(None, db, use_conn_sessions=False)
-                top_sids = [str(s.get("id") or s.get("session_id") or "").strip() for _, s in top]
-                previews_by_sid = self._batch_session_previews(
-                    None, db, top_sids, use_conn_sessions=False, for_card=False
+        try:
+            db = self._reader()
+        except Exception:
+            return []
+        try:
+            if callable(getattr(db, "list_sessions_rich", None)):
+                cand = db.list_sessions_rich(
+                    cwd_prefix=pr_dir,
+                    limit=80,
+                    order_by_last_active=True,
+                    include_archived=False,
+                    include_hidden=False,
+                    include_pinned=True,
                 )
-                out: list[dict[str, Any]] = []
-                for updated_at, s in top:
-                    sid = str(s.get("id") or s.get("session_id") or "").strip()
-                    title = str(s.get("title") or "").strip()
-                    ats = s.get("active_turn_state")
-                    drafting = bool(
-                        (ats is not None and str(ats).strip() not in ("", "idle"))
-                        or (sid in active_leases)
-                    )
-                    if isinstance(s.get("unread"), bool):
-                        unread = s["unread"]
-                    elif s.get("last_read_at") is not None:
-                        unread = float(s.get("last_read_at") or 0.0) < updated_at
-                    else:
-                        unread = False
-                    peek_msgs, latest_asst, _ = previews_by_sid.get(sid, ([], None, None))
-                    out.append({
-                        "session_id": sid,
-                        "source": "social_session",
-                        "title": title,
-                        "updated_at": updated_at,
-                        "unread": bool(unread),
-                        "drafting": drafting,
-                        "latest_assistant_text": latest_asst,
-                        "peek_messages": peek_msgs,
-                        "recommended": {
-                            "id": "open_or_riff",
-                            "label": "Review latest draft in session",
-                            "why": "Active social drafting session in your pr workspace.",
-                        },
-                    })
-                return out
-            except Exception:
+            elif callable(getattr(db, "list_sessions", None)):
+                cand = db.list_sessions(limit=80)
+            elif isinstance(getattr(db, "sessions", None), dict):
+                cand = list(db.sessions.values())
+            else:
+                sp = None if _aurora(db) else _state_db_path(db)
+                cand = []
+                if sp is not None and sp.is_file():
+                    scon = None
+                    try:
+                        scon = _ro_connect(sp, timeout=2)
+                        scon.row_factory = sqlite3.Row
+                        cand = [
+                            dict(r)
+                            for r in scon.execute(
+                                "SELECT * FROM sessions WHERE COALESCE(archived, 0)=0 AND COALESCE(hidden, 0)=0"
+                            )
+                        ]
+                    except Exception:
+                        cand = []
+                    finally:
+                        if scon is not None:
+                            scon.close()
+
+            matched: list[tuple[float, dict[str, Any]]] = []
+            now_ts = time.time()
+            for s in cand or []:
+                if not isinstance(s, dict):
+                    continue
+                sid = str(s.get("id") or s.get("session_id") or "").strip()
+                if not sid or sid in tracked_ids:
+                    continue
+                if s.get("archived") or s.get("hidden"):
+                    continue
+                source_kind = str(s.get("source") or "").strip().lower()
+                if source_kind in _NON_INTERACTIVE_SOCIAL_SOURCES:
+                    continue
+                if s.get("cron_job_id") or s.get("parent_session_id"):
+                    continue
+                s_cwd = str(s.get("cwd") or "")
+                if not rt.within(s_cwd, pr_dir):
+                    continue
+                title = str(s.get("title") or "").strip()
+                if _SOCIAL_AUTOMATION_TITLE_RE.search(title):
+                    continue
+                if not rt.is_social(title=title):
+                    continue
+                updated_at = float(
+                    s.get("updated_at")
+                    or s.get("last_active")
+                    or s.get("last_activity_at")
+                    or s.get("started_at")
+                    or 0.0
+                )
+                ats = s.get("active_turn_state")
+                is_drafting = bool(ats is not None and str(ats).strip() not in ("", "idle"))
+                if isinstance(s.get("unread"), bool):
+                    is_unread = s["unread"]
+                elif s.get("last_read_at") is not None:
+                    is_unread = float(s.get("last_read_at") or 0.0) < updated_at
+                else:
+                    is_unread = False
+                msg_count = s.get("message_count")
+                if msg_count is not None and int(msg_count or 0) == 0 and not is_unread and not is_drafting:
+                    continue
+                if (
+                    updated_at > 1_000_000_000
+                    and (now_ts - updated_at) > _SOCIAL_MAX_IDLE_SECONDS
+                    and not is_unread
+                    and not is_drafting
+                ):
+                    continue
+                matched.append((updated_at, s))
+
+            if not matched:
                 return []
-            finally:
-                self._close(db)
+            matched.sort(key=lambda pair: pair[0], reverse=True)
+            top = matched[:15]
+            active_leases = self._active_turn_lease_ids(None, db, use_conn_sessions=False)
+            top_sids = [str(s.get("id") or s.get("session_id") or "").strip() for _, s in top]
+            previews_by_sid = self._batch_session_previews(
+                None, db, top_sids, use_conn_sessions=False, for_card=False
+            )
+            out: list[dict[str, Any]] = []
+            for updated_at, s in top:
+                sid = str(s.get("id") or s.get("session_id") or "").strip()
+                title = str(s.get("title") or "").strip()
+                ats = s.get("active_turn_state")
+                drafting = bool(
+                    (ats is not None and str(ats).strip() not in ("", "idle"))
+                    or (sid in active_leases)
+                )
+                if isinstance(s.get("unread"), bool):
+                    unread = s["unread"]
+                elif s.get("last_read_at") is not None:
+                    unread = float(s.get("last_read_at") or 0.0) < updated_at
+                else:
+                    unread = False
+                peek_msgs, latest_asst, _ = previews_by_sid.get(sid, ([], None, None))
+                out.append({
+                    "session_id": sid,
+                    "source": "social_session",
+                    "title": title,
+                    "updated_at": updated_at,
+                    "unread": bool(unread),
+                    "drafting": drafting,
+                    "latest_assistant_text": latest_asst,
+                    "peek_messages": peek_msgs,
+                    "recommended": {
+                        "id": "open_or_riff",
+                        "label": "Review latest draft in session",
+                        "why": "Active social drafting session in your pr workspace.",
+                    },
+                })
+            return out
+        except Exception:
+            return []
+        finally:
+            self._close(db)
 
     def list(self) -> list[dict[str, Any]]:
         if not self.exists():
             return []
-        with _lock:
-            side = self._side()
+        side = self._side()
+        db = None
+        try:
+            if side.execute("SELECT 1 FROM items WHERE state='open' LIMIT 1").fetchone() is None:
+                return []
             db = self._reader()
-            try:
-                return self._open_items(side, db)
-            finally:
-                if side is not None:
-                    side.close()
-                if db is not None:
-                    self._close(db)
+            return self._open_items(side, db)
+        finally:
+            if side is not None:
+                side.close()
+            if db is not None:
+                self._close(db)
 
     def get(self, session_id: str) -> Optional[dict[str, Any]]:
         if not self.exists():

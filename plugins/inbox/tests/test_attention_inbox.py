@@ -850,3 +850,19 @@ def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, m
     assert seen_params[-1] == (f"/v1/sessions/{sid}/messages", {"limit": 20, "order": "latest", "visible_only": "true"})
 
 
+def test_inbox_list_skips_session_db_reader_when_no_open_items(tmp_path):
+    import store as store_mod
+    reader_calls = []
+
+    def _boom_reader():
+        reader_calls.append(1)
+        raise AssertionError("Inbox.list() must not open SessionDB when sidecar has 0 open items")
+
+    ib = store_mod.Inbox(tmp_path, read_factory=_boom_reader)
+    # Create an empty sidecar DB so self.exists() is True
+    side = ib._side()
+    side.close()
+    assert ib.list() == []
+    assert reader_calls == []
+
+
