@@ -123,7 +123,7 @@ export const INBOX_SELECTION_CSS = [
   '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *,[data-slot="lane-deck-pane"],[data-slot="lane-deck-pane"] *,[data-slot="role-log-page"],[data-slot="role-log-page"] *{-webkit-user-select:text;user-select:text}',
   '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *,[data-slot="lane-deck-pane"] button,[data-slot="lane-deck-pane"] button *,[data-slot="role-log-page"] button,[data-slot="role-log-page"] button *{-webkit-user-select:none;user-select:none}',
   '[data-sidebar-session-id="needs_you_inbox"],[data-sidebar-session-id$=":needs_you_inbox"],[data-sidebar-session-id^="project_inbox_"],[data-sidebar-session-id*=":project_inbox_"]{display:none!important}',
-  `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})),[data-sessions-project]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})){display:none!important}`,
+  `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})),[data-sessions-project]:has([data-sidebar-session-id]):not([data-sessions-mode]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})){display:none!important}`,
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
@@ -298,21 +298,23 @@ export function buildLaneLinkedSidebarCss(laneSessionsByLane) {
   const combinedNot = notClauses.join('')
   return `${hideRules.join(',')}{display:none!important}`
     + `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${combinedNot})),`
-    + `[data-sessions-project]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${combinedNot})),`
-    + `[data-sessions-project][data-hermes-lane-project="true"]:not(:has([data-sidebar-session-id]${combinedNot})){display:none!important}`
+    + `[data-sessions-project]:not([data-sessions-mode]):has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${combinedNot})),`
+    + `[data-sessions-project]:not([data-sessions-mode])[data-hermes-lane-project="true"]:not(:has([data-sidebar-session-id]${combinedNot})){display:none!important}`
 }
+
+const normLaneProjectKey = s => str(s).trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
 
 export function syncLaneLinkedSidebarStyle(laneSessionsByLane, laneNames = [], enabled = true) {
   if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    const known = new Set((Array.isArray(laneNames) ? laneNames : []).map(n => str(n).trim().toLowerCase()).filter(Boolean))
+    const known = new Set((Array.isArray(laneNames) ? laneNames : []).map(normLaneProjectKey).filter(Boolean))
     try {
-      for (const el of document.querySelectorAll('[data-sessions-project]')) {
+      for (const el of document.querySelectorAll('[data-sessions-project]:not([data-sessions-mode])')) {
         if (!enabled || !known.size) {
           if (el.dataset?.hermesLaneProject) delete el.dataset.hermesLaneProject
           continue
         }
         const btn = typeof el.querySelector === 'function' ? el.querySelector('[data-slot="row-button"]') : null
-        const label = str(btn?.textContent || '').trim().toLowerCase()
+        const label = normLaneProjectKey(btn?.textContent || '')
         if (label && known.has(label)) {
           if (el.dataset) el.dataset.hermesLaneProject = 'true'
           else el.setAttribute?.('data-hermes-lane-project', 'true')
@@ -15908,9 +15910,9 @@ export default {
       syncDrawerPane()
       const ld = store.$loopsData.get() || {}
       const laneNames = [
-        ...(Array.isArray(ld.loops) ? ld.loops.map(l => l?.lane) : []),
-        ...(Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes.map(p => p?.lane || p?.name) : []),
-        ...(Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop.map(x => x?.lane || x?.name) : [])
+        ...(Array.isArray(ld.loops) ? ld.loops.flatMap(l => [l?.lane, l?.title, l?.repo_name]) : []),
+        ...(Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes.flatMap(p => [p?.lane, p?.name, p?.title]) : []),
+        ...(Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop.flatMap(x => [x?.lane, x?.name, x?.title]) : [])
       ].filter(Boolean)
       syncLaneLinkedSidebarStyle(store.$laneSessionsByLane.get(), laneNames, true)
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {

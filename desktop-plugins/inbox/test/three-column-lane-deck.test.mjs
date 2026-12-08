@@ -279,6 +279,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-babybear"\]/, 'hides repopt: Babybear from separate sidebar session lists')
     assert.match(hideCss, /\[data-sidebar-session-id="local-bb-child"\]/, 'hides lane-linked repo chats from separate sidebar session lists')
     assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-craftmax"\]/, 'hides repopt: Craftmax from separate sidebar session lists')
+    assert.match(hideCss, /\[data-sessions-project\]:not\(\[data-sessions-mode\]\)/, 'excludes root [data-sessions-mode="project"] sidebar container so entering a project never blanks LANES')
     assert.doesNotMatch(hideCss, /direct-nonlane-chat/, 'keeps non-lane sessions visible in left sidebar')
 
     const cmRow = slot(sidebarTree, 'lane-table-row').find(r => r.props['data-lane'] === 'craftmax')
