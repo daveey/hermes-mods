@@ -8372,20 +8372,25 @@ export function summarizeLaneGuardian(laneObj) {
     : (Array.isArray(state.actions) ? state.actions : [])
   const recentActions = rawActions.filter(a => a && typeof a === 'object')
 
-  const activeAccelerateCardId = str(state.active_accelerate_card_id ?? state.activeAccelerateCardId ?? '').trim() || null
-  const activeRetroCardId = str(state.active_retro_card_id ?? state.activeRetroCardId ?? '').trim() || null
-
   const retroObj = (state.retro_meter && typeof state.retro_meter === 'object')
     ? state.retro_meter
     : ((state.retro && typeof state.retro === 'object') ? state.retro : {})
+
+  const activeAccelerateCardId = str(
+    state.active_accelerate_card_id ?? state.activeAccelerateCardId ?? retroObj.active_accelerate_card_id ?? ''
+  ).trim() || null
+  const activeRetroCardId = str(
+    state.active_retro_card_id ?? state.activeRetroCardId ?? retroObj.active_retro_card_id ?? ''
+  ).trim() || null
+
   const retroCommits = Number(
-    state.retro_commits ?? state.commits_since_retro ?? state.settled_since_retro ?? retroObj.commits ?? retroObj.settled ?? 0
+    state.retro_commits ?? state.commits_since_retro ?? state.settled_since_retro ?? retroObj.commits_since_retro ?? retroObj.commits ?? retroObj.settled ?? 0
   ) || 0
   const retroCommitThreshold = Number(
     state.retro_commit_threshold ?? state.commit_threshold ?? retroObj.commit_threshold ?? retroObj.settled_threshold ?? 15
   ) || 15
   const retroFriction = Number(
-    state.retro_friction ?? state.friction_events ?? state.friction_since_retro ?? retroObj.friction ?? 0
+    state.retro_friction ?? state.friction_events ?? state.friction_since_retro ?? retroObj.friction_runs_24h ?? retroObj.friction ?? 0
   ) || 0
   const retroFrictionThreshold = Number(
     state.retro_friction_threshold ?? state.friction_threshold ?? retroObj.friction_threshold ?? 4
@@ -8634,7 +8639,7 @@ export function LaneGuardianPanel({
               ...s.anomalies.map((a, idx) => {
                 const fanout = Number(a.fanout ?? a.downstream_count ?? 0) || 0
                 const blocker = str(a.root_blocker ?? a.card_id ?? a.blocker ?? '').trim()
-                const textLabel = str(a.summary || a.title || a.kind || 'Drag signal')
+                const textLabel = str(a.summary || a.title || a.message || a.kind || 'Drag signal')
                 return jsxs('div', {
                   'data-slot': 'guardian-anomaly-item',
                   style: {

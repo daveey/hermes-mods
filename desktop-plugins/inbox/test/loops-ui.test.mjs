@@ -2485,3 +2485,59 @@ test('Lane Guardian renders glanceable pills on loops & lanes_without_loop and w
     store.dispose()
   }
 })
+
+test('summarizeLaneGuardian and LaneGuardianPanel honor nested guardian_state.retro keys and anomaly.message', () => {
+  const accelNested = m.summarizeLaneGuardian({
+    guardian_mode: 'auto',
+    guardian_state: {
+      retro: {
+        commits_since_retro: 11,
+        friction_runs_24h: 3,
+        active_accelerate_card_id: 'card-acc-77'
+      }
+    }
+  })
+  assert.equal(accelNested.retroCommits, 11)
+  assert.equal(accelNested.retroFriction, 3)
+  assert.equal(accelNested.activeAccelerateCardId, 'card-acc-77')
+  assert.equal(accelNested.status, 'accelerating')
+  assert.equal(accelNested.label, 'Accelerating')
+
+  const retroNested = m.summarizeLaneGuardian({
+    guardian_mode: 'advise',
+    guardian_state: {
+      retro: {
+        commits_since_retro: 15,
+        friction_runs_24h: 4,
+        active_retro_card_id: 'card-ret-88'
+      },
+      anomalies: [
+        { id: 'an-msg', kind: 'starved', message: 'Merge queue stalled for 45m', fanout: 3 }
+      ]
+    }
+  })
+  assert.equal(retroNested.activeRetroCardId, 'card-ret-88')
+  assert.equal(retroNested.status, 'retro_running')
+  assert.equal(retroNested.label, 'Retro running')
+
+  const panelTree = render(m.LaneGuardianPanel({
+    lane: 'babybear',
+    guardian: {
+      guardian_mode: 'advise',
+      guardian_state: {
+        retro: {
+          commits_since_retro: 12,
+          friction_runs_24h: 3,
+          active_retro_card_id: 'card-ret-88'
+        },
+        anomalies: [
+          { id: 'an-msg', kind: 'starved', message: 'Merge queue stalled for 45m', fanout: 3 }
+        ]
+      }
+    }
+  }))
+  assert.match(text(panelTree), /Retro: 12 \/ 15 settled · 3 \/ 4 friction/)
+  assert.match(text(panelTree), /Merge queue stalled for 45m/)
+  const retroBtn = all(panelTree, n => n.props && n.props['data-testid'] === 'guardian-trigger-retro')[0]
+  assert.equal(retroBtn.props.disabled, true)
+})
