@@ -1271,6 +1271,7 @@ export function createStore(ctx) {
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
   const $expandedSidebarLanes = atom({})
   const $laneSessionsByLane = atom({})
+  const $laneSessionsHydrated = atom(false)
   const $nonLaneSessionIds = atom({})
   const $roleLogInspector = atom(null)
   const $localRoleOverrides = atom({})
@@ -2017,6 +2018,20 @@ export function createStore(ctx) {
           })
         }
       }
+      // Clear dial-backed local role overrides on preset/policy save so newly applied presets are never masked
+      const curOv = $localRoleOverrides.get() || {}
+      const nextOv = { ...curOv }
+      let ovChanged = false
+      for (const k of Object.keys(nextOv)) {
+        if (k.startsWith(`${laneKey}:`)) {
+          const rName = k.slice(laneKey.length + 1)
+          if (rName !== 'critic_promoter' && rName !== 'vetter') {
+            delete nextOv[k]
+            ovChanged = true
+          }
+        }
+      }
+      if (ovChanged) $localRoleOverrides.set(nextOv)
       const refreshes = [fetchLoops({ silent: true })]
       if ($selectedLoopLane.get() === laneKey) {
         refreshes.push(fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }))
@@ -2415,7 +2430,8 @@ export function createStore(ctx) {
     if (laneSessionsInflight) return laneSessionsInflight
     const run = (async () => {
       try {
-        const res = await callDesktopCoreApi('/api/sessions?source=desktop&limit=80', { timeoutMs: 8_000 })
+        const res = await callDesktopCoreApi('/api/sessions?automated=false&limit=120', { timeoutMs: 8_000 })
+        const hasSessionsArray = Array.isArray(res?.sessions) || Array.isArray(res)
         const list = Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res) ? res : [])
         if (!list.length && !silent) return $laneSessionsByLane.get()
         const specs = knownLaneSpecs()
@@ -2482,6 +2498,7 @@ export function createStore(ctx) {
           }
         }
         if (Object.keys(byLane).length > 0) $laneSessionsByLane.set(byLane)
+        if (hasSessionsArray && list.length > 0) $laneSessionsHydrated.set(true)
         $nonLaneSessionIds.set(nonLane)
         emitLaneDeckChanged()
         return byLane
@@ -2493,6 +2510,18 @@ export function createStore(ctx) {
     })()
     laneSessionsInflight = run
     return run
+  }
+
+  const focusedSessionMatchesLoopsGateway = (explicitConnectionId = '') => {
+    const loopsGw = str($loopsGateway.get() || routedGateway()).trim()
+    const conn = str(
+      explicitConnectionId
+      || host.state?.focusedSessionOwner?.get?.()?.connectionId
+      || host.state?.connectionId?.get?.()
+      || ''
+    ).trim()
+    if (!conn || !loopsGw) return true
+    return conn === loopsGw
   }
 
   const matchLaneForSessionId = sid => {
@@ -2521,6 +2550,13 @@ export function createStore(ctx) {
     const clean = str(sid).trim()
     if (!clean) return
     const plain = clean.includes(':') ? clean.split(':').pop() : clean
+    if (!focusedSessionMatchesLoopsGateway()) {
+      if ($laneDeckMode.get() !== 'portfolio') {
+        $laneDeckAutoHidden.set(true)
+        emitLaneDeckChanged()
+      }
+      return
+    }
     const matchedLane = matchLaneForSessionId(clean)
     if (matchedLane) {
       if ($laneDeckAutoHidden.get()) $laneDeckAutoHidden.set(false)
@@ -2532,12 +2568,8 @@ export function createStore(ctx) {
       return
     }
     const nonLane = $nonLaneSessionIds.get() || {}
-    if (nonLane[plain] || nonLane[clean]) {
-      const hasSessionAsk = ($attention.get() || []).some(e => {
-        const esid = str(e?.session_id || '').trim()
-        return esid === plain || esid === clean
-      })
-      if (!hasSessionAsk && $laneDeckMode.get() !== 'portfolio') {
+    if (nonLane[plain] || nonLane[clean] || $laneSessionsHydrated.get()) {
+      if ($laneDeckMode.get() !== 'portfolio') {
         $laneDeckAutoHidden.set(true)
         emitLaneDeckChanged()
       }
@@ -2714,17 +2746,25 @@ export function createStore(ctx) {
     $loopActionBusy.set(`role-freq:${ovKey}`)
     try {
       try {
+        const dialKeyForApi = ROLE_TO_DIAL_KEY[roleKey]
+        const ttlInt = ttlSeconds != null && Number(ttlSeconds) > 0 ? Math.round(Number(ttlSeconds)) : null
+        const apiBody = (roleKey === 'critic_promoter' || roleKey === 'vetter')
+          ? {
+              approval_overrides: {
+                [roleKey]: {
+                  limit_usd: limitUsd === 'ask_all' ? 'ask_all' : Number(limitUsd || 5),
+                  ...(ttlInt ? { ttl_seconds: ttlInt } : {})
+                }
+              }
+            }
+          : {
+              dials: { [dialKeyForApi || 'build']: level },
+              ...(ttlInt ? { ttl_seconds: ttlInt } : {})
+            }
         const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-frequency`, loopsRestOpts({
-          method: 'POST',
+          method: 'PUT',
           timeoutMs: 12_000,
-          body: {
-            role: roleKey,
-            option: opt,
-            frequency: opt,
-            level,
-            ...(limitUsd !== null ? { limit_usd: limitUsd } : {}),
-            ...(ttlSeconds ? { ttl_seconds: Number(ttlSeconds) } : {})
-          }
+          body: apiBody
         }))
         void Promise.allSettled([
           fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
@@ -2734,39 +2774,32 @@ export function createStore(ctx) {
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
-      // Fallback to live /loops/lanes/{lane}/role-policy (and governor pause/resume symmetry when builder changes)
+      // Fallback to live /loops/lanes/{lane}/role-policy (and governor pause/resume symmetry when builder changes, without clobbering max_concurrent_runs to 0)
       const ld = $loopsData.get() || {}
       const lp = (Array.isArray(ld.loops) ? ld.loops : []).find(l => str(l.lane) === laneKey) || {}
+      const curState = resolveRolePolicyState(lp.role_policy, lp.effective_role_policy, ld.role_policy_presets)
       if (roleKey === 'builder') {
         const curThrotMap = $localThrottleOverrides.get() || {}
         const curThrot = curThrotMap[laneKey] || null
         if (level === 'off') {
-          const prePauseCap = curThrot?.cap > 0
-            ? curThrot.cap
-            : (Number(lp.max_concurrent_runs) > 0 ? Number(lp.max_concurrent_runs) : null)
+          const pauseEntry = { token: ++throttleOvSeq, mode: 'pause', paused: true }
           $localThrottleOverrides.set({
             ...curThrotMap,
-            [laneKey]: { mode: 'pause', cap: 0, paused: true, ttlSeconds: null, prePauseCap }
+            [laneKey]: pauseEntry
           })
-          await updateLoopGovernor(laneKey, { paused: true, max_concurrent_runs: 0, reason: 'role_builder_paused' })
+          await updateLoopGovernor(laneKey, { paused: true, reason: 'role_builder_paused' })
         } else {
           const wasPaused = Boolean(curThrot?.paused)
-            || curThrot?.cap === 0
             || Boolean(lp.paused)
             || str(lp.status).toLowerCase() === 'paused'
-            || (lp.max_concurrent_runs != null && Number(lp.max_concurrent_runs) === 0)
+            || str(curState.dials?.build).toLowerCase() === 'off'
           if (wasPaused) {
-            const restoredCap = level === 'high'
-              ? Math.max(16, Number(curThrot?.prePauseCap) || 16)
-              : (curThrot?.prePauseCap != null ? curThrot.prePauseCap : null)
             const nextMap = { ...curThrotMap }
-            if (restoredCap == null) delete nextMap[laneKey]
-            else nextMap[laneKey] = { mode: level === 'high' ? 'burst' : 'pin', cap: restoredCap, paused: false, ttlSeconds: level === 'high' ? (Number(ttlSeconds) || 7200) : null }
+            delete nextMap[laneKey]
             $localThrottleOverrides.set(nextMap)
             await updateLoopGovernor(laneKey, {
               paused: false,
-              max_concurrent_runs: restoredCap,
-              ...(level === 'high' ? { ttl_seconds: Number(ttlSeconds) || 7200 } : {}),
+              ...(level === 'high' ? { max_concurrent_runs: Math.max(16, Number(lp.max_concurrent_runs) || 16), ttl_seconds: Number(ttlSeconds) || 7200 } : {}),
               reason: 'role_builder_resumed'
             })
           }
@@ -2774,7 +2807,6 @@ export function createStore(ctx) {
       }
       const dialKey = ROLE_TO_DIAL_KEY[roleKey]
       if (dialKey) {
-        const curState = resolveRolePolicyState(lp.role_policy, lp.effective_role_policy, ld.role_policy_presets)
         const nextDials = { ...curState.dials, [dialKey]: level }
         return await updateLaneRolePolicy(laneKey, {
           dials: nextDials,
@@ -2791,23 +2823,30 @@ export function createStore(ctx) {
     }
   }
 
+  let throttleOvSeq = 0
   const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const prevOv = $localThrottleOverrides.get() || {}
-    let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : null
+    let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : undefined
     let nextPaused = Boolean(paused)
     let nextTtl = ttlSeconds != null && Number(ttlSeconds) > 0 ? Number(ttlSeconds) : null
     let reason = 'operator_governor'
+    let actor = undefined
     if (mode === 'auto') {
-      nextCap = null
+      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : undefined
       nextPaused = false
       nextTtl = null
       reason = 'operator_auto_elastic'
+      actor = 'repopt:saturate-restore'
     } else if (mode === 'pause') {
-      nextCap = 0
+      nextCap = undefined
       nextPaused = true
       reason = 'operator_pause'
+    } else if (mode === 'resume') {
+      nextCap = undefined
+      nextPaused = false
+      reason = 'operator_resume'
     } else if (mode === 'burst') {
       nextCap = nextCap != null && nextCap > 0 ? nextCap : 20
       nextPaused = false
@@ -2819,35 +2858,78 @@ export function createStore(ctx) {
       nextTtl = nextTtl || 7200
       reason = 'operator_override_ci_guard'
     }
+    const myToken = ++throttleOvSeq
     $localThrottleOverrides.set({
       ...prevOv,
-      [laneKey]: { mode, cap: nextCap, paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
+      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
     })
     const payload = {
       mode,
-      max_concurrent_runs: nextCap,
+      ...(actor ? { actor } : {}),
+      ...(nextCap !== undefined ? { max_concurrent_runs: nextCap } : {}),
+      ...(mode === 'auto' ? { clear_max_concurrent_runs: true } : {}),
       paused: nextPaused,
       ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
       ...(targetSharePct != null ? { target_share_pct: Number(targetSharePct) } : {}),
       reason
     }
+    const clearInflightThrottleOverride = () => {
+      const cur = $localThrottleOverrides.get() || {}
+      if (cur[laneKey]?.token === myToken) {
+        const cleaned = { ...cur }
+        delete cleaned[laneKey]
+        $localThrottleOverrides.set(cleaned)
+      }
+    }
     $loopActionBusy.set(`throttle:${laneKey}`)
     try {
       try {
+        const apiMode = (mode === 'auto' || mode === 'resume' || mode === 'elastic')
+          ? 'elastic'
+          : mode === 'pause' || mode === 'paused'
+            ? 'paused'
+            : mode === 'burst'
+              ? 'burst'
+              : (mode === 'override_ci' || mode === 'override_ci_guard')
+                ? 'override_ci_guard'
+                : 'pinned'
+        const validTtls = new Set([7200, 21600, 86400])
+        const normTtl = apiMode === 'elastic'
+          ? null
+          : (nextTtl != null && validTtls.has(Math.round(Number(nextTtl)))
+              ? Math.round(Number(nextTtl))
+              : (apiMode === 'burst' ? 7200 : null))
+        const normCap = apiMode === 'elastic'
+          ? null
+          : apiMode === 'paused'
+            ? 0
+            : Math.max(0, Math.min(32, Math.round(Number(nextCap ?? 8))))
+        const shareInt = targetSharePct != null && Number.isFinite(Number(targetSharePct))
+          ? Math.max(5, Math.min(60, Math.round(Number(targetSharePct))))
+          : null
+        const apiPayload = {
+          mode: apiMode,
+          max_concurrent_runs: normCap,
+          ttl_seconds: normTtl,
+          ...(shareInt !== null ? { target_share_pct: shareInt } : {})
+        }
         const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
-          method: 'POST',
+          method: 'PUT',
           timeoutMs: 12_000,
-          body: payload
+          body: apiPayload
         }))
         await Promise.allSettled([
           fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
           fetchLoops({ silent: true, force: true })
         ])
+        clearInflightThrottleOverride()
         return res
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
-      return await updateLoopGovernor(laneKey, payload)
+      const res = await updateLoopGovernor(laneKey, payload)
+      clearInflightThrottleOverride()
+      return res
     } catch (e) {
       $localThrottleOverrides.set(prevOv)
       host.notifyError?.(e, 'Could not update lane throttle')
@@ -2857,26 +2939,47 @@ export function createStore(ctx) {
     }
   }
 
+  const toApiLogRole = roleKey => {
+    const r = str(roleKey).trim().toLowerCase()
+    if (r === 'retro_probes' || r === 'retro_hygiene') return 'retro'
+    if (r === 'critic_promoter') return 'promoter'
+    if (['accelerate', 'scout', 'retro', 'probes', 'critic', 'promoter', 'builder', 'judge', 'vetter', 'all'].includes(r)) return r
+    return 'all'
+  }
+
+  const normalizeLogEntries = entries => {
+    const arr = Array.isArray(entries) ? entries : []
+    return arr.filter(e => e && typeof e === 'object' && str(e.text).trim()).map((e, idx) => ({
+      id: `entry-${idx}`,
+      role: e.kind === 'tool' || e.kind === 'mutation' ? 'tool_call' : 'assistant',
+      timestamp: e.at || null,
+      text: str(e.text).length > 1600 ? `${str(e.text).slice(0, 1600)}…` : str(e.text)
+    }))
+  }
+
   const triggerLaneRole = async (lane, role) => {
     const laneKey = str(lane).trim()
     const roleKey = str(role).trim().toLowerCase()
     if (!laneKey || !roleKey) return null
     $loopActionBusy.set(`trigger-role:${laneKey}:${roleKey}`)
     try {
-      try {
-        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/trigger-role`, loopsRestOpts({
-          method: 'POST',
-          timeoutMs: 25_000,
-          body: { role: roleKey }
-        }))
-        await Promise.allSettled([
-          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true, force: true })
-        ])
-        host.notify?.({ kind: 'success', message: `Triggered ${roleKey} on ${laneKey}` })
-        return res
-      } catch (err) {
-        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
+      const apiTriggerRole = (roleKey === 'retro_probes' || roleKey === 'retro_hygiene') ? 'retro' : roleKey
+      if (['accelerate', 'scout', 'retro', 'probes'].includes(apiTriggerRole)) {
+        try {
+          const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/trigger-role`, loopsRestOpts({
+            method: 'POST',
+            timeoutMs: 25_000,
+            body: { role: apiTriggerRole, idempotency_key: uuid() }
+          }))
+          await Promise.allSettled([
+            fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+            fetchLoops({ silent: true, force: true })
+          ])
+          host.notify?.({ kind: 'success', message: `Triggered ${apiTriggerRole} on ${laneKey}` })
+          return res
+        } catch (err) {
+          if (!/404|405|not found/i.test(str(err?.message || err))) throw err
+        }
       }
       if (roleKey === 'accelerate') return await triggerLaneGuardian(laneKey, 'accelerate')
       if (roleKey === 'retro' || roleKey === 'retro_probes' || roleKey === 'retro_hygiene') return await triggerLaneGuardian(laneKey, 'retro')
@@ -2928,21 +3031,25 @@ export function createStore(ctx) {
     return out
   }
 
-  const fetchRunTranscript = async (laneKey, runObj) => {
+  const fetchRunTranscript = async (laneKey, runObj, roleKey = 'all') => {
     if (!runObj) return []
+    if (Array.isArray(runObj.entries) && runObj.entries.length > 0) {
+      return normalizeLogEntries(runObj.entries)
+    }
     if (Array.isArray(runObj.messages) && runObj.messages.length > 0) {
       return normalizeTranscriptMessages(runObj.messages)
     }
     const sid = str(runObj.session_id || runObj.working_session_id || '').trim()
-    const rid = str(runObj.run_id || runObj.id || '').trim()
-    try {
-      const qs = new URLSearchParams()
-      if (rid) qs.set('run_id', rid)
-      if (sid) qs.set('session_id', sid)
-      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?${qs.toString()}`, loopsRestOpts({ timeoutMs: 10_000 }))
-      if (Array.isArray(res?.messages) && res.messages.length > 0) return normalizeTranscriptMessages(res.messages)
-      if (Array.isArray(res?.transcript) && res.transcript.length > 0) return normalizeTranscriptMessages(res.transcript)
-    } catch {}
+    const apiLogRole = toApiLogRole(roleKey || runObj.role || 'all')
+    if (sid) {
+      try {
+        const qs = new URLSearchParams({ role: apiLogRole, session_id: sid, limit: '80' })
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?${qs.toString()}`, loopsRestOpts({ timeoutMs: 10_000 }))
+        if (Array.isArray(res?.entries) && res.entries.length > 0) return normalizeLogEntries(res.entries)
+        if (Array.isArray(res?.messages) && res.messages.length > 0) return normalizeTranscriptMessages(res.messages)
+        if (Array.isArray(res?.transcript) && res.transcript.length > 0) return normalizeTranscriptMessages(res.transcript)
+      } catch {}
+    }
     if (sid) {
       try {
         const res = await callDesktopCoreApi(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=40`, { timeoutMs: 10_000 })
@@ -2978,10 +3085,15 @@ export function createStore(ctx) {
     if (wide) host.navigate?.(ROLE_LOG_PATH)
     try {
       let runs = []
+      let initialEntriesBySession = {}
+      const apiLogRole = toApiLogRole(roleKey)
       try {
-        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?role=${encodeURIComponent(roleKey)}&limit=15`, loopsRestOpts({ timeoutMs: 10_000 }))
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?role=${encodeURIComponent(apiLogRole)}&limit=80`, loopsRestOpts({ timeoutMs: 10_000 }))
         if (Array.isArray(res?.runs)) runs = res.runs
         else if (Array.isArray(res?.items)) runs = res.items
+        if (res?.session_id && Array.isArray(res?.entries) && res.entries.length > 0) {
+          initialEntriesBySession[str(res.session_id)] = normalizeLogEntries(res.entries)
+        }
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) {
           log('role-logs endpoint fallback', str(err?.message || err))
@@ -3033,11 +3145,14 @@ export function createStore(ctx) {
           }
         } catch {}
       }
-      const chosenId = (runId && runs.some(r => str(r.id || r.run_id) === str(runId)))
+      const chosenId = (runId && runs.some(r => str(r.id || r.run_id || r.session_id) === str(runId)))
         ? str(runId)
-        : str(runs[0]?.id || runs[0]?.run_id || '')
-      const chosenRun = runs.find(r => str(r.id || r.run_id) === chosenId) || runs[0] || null
-      const transcript = chosenRun ? await fetchRunTranscript(laneKey, chosenRun) : []
+        : str(runs[0]?.id || runs[0]?.run_id || runs[0]?.session_id || '')
+      const chosenRun = runs.find(r => str(r.id || r.run_id || r.session_id) === chosenId) || runs[0] || null
+      const chosenSid = str(chosenRun?.session_id || '')
+      const transcript = (chosenSid && initialEntriesBySession[chosenSid])
+        ? initialEntriesBySession[chosenSid]
+        : (chosenRun ? await fetchRunTranscript(laneKey, chosenRun, roleKey) : [])
       const nextState = {
         lane: laneKey,
         role: roleKey,
@@ -3074,8 +3189,8 @@ export function createStore(ctx) {
       return
     }
     $roleLogInspector.set({ ...cur, selectedRunId: rid, loading: true })
-    const runObj = (cur.runs || []).find(r => str(r.id || r.run_id) === rid) || null
-    const transcript = await fetchRunTranscript(cur.lane, runObj)
+    const runObj = (cur.runs || []).find(r => str(r.id || r.run_id || r.session_id) === rid) || null
+    const transcript = await fetchRunTranscript(cur.lane, runObj, cur.role)
     const latest = $roleLogInspector.get()
     if (!latest || latest.lane !== cur.lane || latest.role !== cur.role) return
     $roleLogInspector.set({
@@ -13620,7 +13735,7 @@ function fmtRelShort(ts) {
 function RoleTranscriptView({ store, inspector, compact = true }) {
   if (!inspector) return null
   const runs = Array.isArray(inspector.runs) ? inspector.runs : []
-  const selId = str(inspector.selectedRunId || runs[0]?.id || runs[0]?.run_id || '')
+  const selId = str(inspector.selectedRunId || runs[0]?.id || runs[0]?.run_id || runs[0]?.session_id || '')
   const transcript = (selId && inspector.transcriptByRun?.[selId]) || []
   return jsxs('div', {
     'data-slot': 'lane-deck-role-logs',
@@ -13687,7 +13802,7 @@ function RoleTranscriptView({ store, inspector, compact = true }) {
             'data-slot': 'role-log-run-pills',
             style: { display: 'flex', alignItems: 'center', gap: 5, overflowX: 'auto', paddingBottom: 2 },
             children: runs.slice(0, 12).map((r, idx) => {
-              const rid = str(r.id || r.run_id || idx)
+              const rid = str(r.id || r.run_id || r.session_id || idx)
               const active = rid === selId
               const st = str(r.status || 'done').toLowerCase()
               const dotCol = st === 'running' ? '#3b82f6' : (st === 'failed' || st === 'error' ? '#ef4444' : '#22c55e')
@@ -13855,6 +13970,8 @@ export function LaneDeckRightPane({ store }) {
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
+    setSliderCap(null)
+    setQuickIdeaOpen(false)
     if (laneKey && !viewsByLane?.[laneKey]) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
@@ -14370,7 +14487,7 @@ export function LaneDeckRightPane({ store }) {
                     disabled: Boolean(actionBusy),
                     onClick: () => {
                       setSliderCap(null)
-                      void store.setLaneThrottle?.(laneKey, { mode: 'auto', targetSharePct: sharePct })
+                      void store.setLaneThrottle?.(laneKey, { mode: 'auto', restoreCap: concAttr.restoreCap, targetSharePct: sharePct })
                     },
                     style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(effectiveCap == null && !effectivePaused ? ACCENT : {}) },
                     children: 'Auto Elastic'
@@ -14402,9 +14519,12 @@ export function LaneDeckRightPane({ store }) {
                     className: BTN,
                     'data-action': 'throttle-mode-pause',
                     disabled: Boolean(actionBusy),
-                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'pause', maxConcurrentRuns: 0, paused: true }),
+                    onClick: () => void store.setLaneThrottle?.(
+                      laneKey,
+                      effectivePaused ? { mode: 'resume', paused: false } : { mode: 'pause', paused: true }
+                    ),
                     style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#f59e0b' },
-                    children: effectivePaused ? '▶ Resume' : '⏸ Pause (0)'
+                    children: effectivePaused ? '▶ Resume' : '⏸ Pause'
                   }),
                   isCiRed
                     ? jsx('button', {
@@ -14755,9 +14875,10 @@ export function LaneDeckRightPane({ store }) {
                         style: { display: 'flex', alignItems: 'center', gap: 6 },
                         children: [
                           jsx('strong', { style: { fontSize: '0.76rem', color: '#ef4444' }, children: `Waiting on You (${waitingTotal})` }),
-                          allLanesAskCount > laneAttentionAsks.length
+                          (waitingScope === 'all' || allLanesAskCount > laneAttentionAsks.length)
                             ? jsx('button', {
                                 type: 'button',
+                                'data-action': 'lane-waiting-scope-toggle',
                                 onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'),
                                 style: {
                                   padding: '1px 6px',
@@ -14822,7 +14943,21 @@ export function LaneDeckRightPane({ store }) {
                                 type: 'button',
                                 className: BTN,
                                 'data-action': 'lane-waiting-decide',
-                                onClick: () => void store.decideAsk?.(entry, ch),
+                                onClick: () => {
+                                  if (ch?.action === 'open_discuss' || ch?.action === 'open_nuance') {
+                                    store.openInAttention?.(entry.uid)
+                                    return
+                                  }
+                                  if (entry.kind === 'ask') {
+                                    void store.decideAsk?.(entry, ch)
+                                    return
+                                  }
+                                  if (typeof store.runAttentionAction === 'function') {
+                                    void store.runAttentionAction(entry, ch)
+                                    return
+                                  }
+                                  void store.accept?.(entry)
+                                },
                                 style: { height: 22, padding: '0 8px', fontSize: '0.66rem', ...(cIdx === 0 ? ACCENT : {}) },
                                 children: str(ch.label || ch.id || 'Approve').slice(0, 34)
                               }, str(ch.id || cIdx))
@@ -15444,11 +15579,16 @@ export default {
     }
 
     if (typeof window !== 'undefined') {
-      window.__hermesLaneDeckCoversSession = sessionId => {
+      window.__hermesLaneDeckCoversSession = (sessionId, connectionId = '') => {
         if (!isLaneDeckVisible()) return false
+        if (store.$laneDeckMode.get() !== 'detail') return false
         const sid = str(sessionId).trim()
         if (!sid) return false
-        return Boolean(store.matchLaneForSessionId(sid) || store.$selectedLoopLane.get())
+        const loopsGw = str(store.$loopsGateway.get() || routedGateway()).trim()
+        const conn = str(connectionId || host.state?.focusedSessionOwner?.get?.()?.connectionId || host.state?.connectionId?.get?.() || '').trim()
+        if (conn && loopsGw && conn !== loopsGw) return false
+        const matchedLane = store.matchLaneForSessionId(sid)
+        return Boolean(matchedLane && matchedLane === store.$selectedLoopLane.get())
       }
       ctx.onDispose?.(() => {
         delete window.__hermesLaneDeckCoversSession
@@ -15497,12 +15637,18 @@ export default {
       const count = (store.$attention.get() || []).length
       const collapsed = Boolean(store.$drawerCollapsed.get())
       const curPath = store.$currentRoutePath.get() || currentHashPath()
+      const focusedSid = str(host.state.focusedStoredSessionId?.get?.() || '').trim()
+      const focusedMatchesSelectedLane = !focusedSid
+        || store.$laneDeckWaitingScope.get() === 'all'
+        || store.matchLaneForSessionId(focusedSid) === store.$selectedLoopLane.get()
       const onChatWithLaneDeck = isLaneDeckVisible()
+        && store.$laneDeckMode.get() === 'detail'
+        && focusedMatchesSelectedLane
         && !store.$onAttentionRoute.get()
         && curPath !== ATTENTION_PATH
         && !store.$onLoopsRoute.get()
         && curPath !== LOOPS_PATH
-      // Suppress the 178px automated top drawer above pure human chat when the Right-Column Lane Deck is open
+      // Suppress the 178px automated top drawer above pure human chat when the Right-Column Lane Deck covers that lane chat
       const shouldShow = count > 0 && !onChatWithLaneDeck
       const nextHeight = collapsed ? '30px' : '178px'
       if (!shouldShow) {
@@ -15556,11 +15702,15 @@ export default {
       store.$attention.listen?.(syncAllPanes),
       store.$laneDeckOpen.listen?.(syncAllPanes),
       store.$laneDeckAutoHidden.listen?.(syncAllPanes),
+      store.$laneDeckMode.listen?.(syncAllPanes),
+      store.$laneDeckWaitingScope.listen?.(syncAllPanes),
+      store.$laneSessionsByLane.listen?.(syncAllPanes),
       store.$loopsData.listen?.(syncAllPanes),
       store.$selectedLoopLane.listen?.(syncAllPanes),
       store.$onLoopsRoute.listen?.(syncAllPanes),
       store.$onAttentionRoute.listen?.(syncAllPanes),
-      store.$currentRoutePath.listen?.(syncAllPanes)
+      store.$currentRoutePath.listen?.(syncAllPanes),
+      host.state.focusedStoredSessionId?.listen?.(syncAllPanes)
     ]
     ctx.onDispose?.(() => {
       for (const off of paneListeners) off?.()

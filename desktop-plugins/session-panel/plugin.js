@@ -2496,7 +2496,7 @@ export function Panel() {
   }, [scope, retry])
   const model = decisionPresentation(cachedModel(route), route)
   if (!route.session) return null
-  if (typeof window !== 'undefined' && typeof window.__hermesLaneDeckCoversSession === 'function' && window.__hermesLaneDeckCoversSession(route.session)) {
+  if (typeof window !== 'undefined' && typeof window.__hermesLaneDeckCoversSession === 'function' && window.__hermesLaneDeckCoversSession(route.session, route.connectionId)) {
     return null
   }
   if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',

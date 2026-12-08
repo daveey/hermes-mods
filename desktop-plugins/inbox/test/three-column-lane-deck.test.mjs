@@ -74,11 +74,11 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     dispatchEvent() {},
     hermesDesktop: {
       api: async ({ path }) => {
-        if (path.startsWith('/api/sessions?source=desktop')) {
+        if (path.startsWith('/api/sessions?automated=false') || path.startsWith('/api/sessions?source=desktop')) {
           return {
             sessions: [
               { id: 'local-repopt-babybear', title: 'repopt: Babybear', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 200 },
-              { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 150 },
+              { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'gui', automated: false, archived: false, last_active: 150 },
               { id: 'project_inbox_babybear', title: 'Baby Bear background tasks', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 300 },
               { id: 'local-cron-bb', title: 'repo-manager-babybear · Dec 08', cwd: '/home/ubuntu/code/babybear', source: 'cron', automated: true, archived: false, last_active: 250 },
               { id: 'local-repopt-craftmax', title: 'repopt: Craftmax', cwd: '/home/ubuntu/code/craftmax', source: 'desktop', automated: false, archived: false, last_active: 190 },
@@ -319,17 +319,36 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
       'clicking 30m pill maps to accelerate=high and persists via role-policy'
     )
 
-    // Vet regression guard: Builder Paused -> Steady pauses then unpauses/restores governor ceiling
+    // Vet & P1 review guards:
+    // (a) __hermesLaneDeckCoversSession returns false for non-lane, cross-gateway, and portfolio sessions
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('direct-nonlane-chat'), false, 'never blanks Session Panel on non-lane session')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear', 'other-mac-gateway'), false, 'never blanks Session Panel on cross-gateway session')
+    store.$laneDeckMode.set('portfolio')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), false, 'never blanks Session Panel in portfolio mode')
+    store.$laneDeckMode.set('detail')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true)
+
+    // (b) Builder Paused -> Steady pauses without clobbering max_concurrent_runs=0, then unpauses cleanly; preset clears local dial overrides
     await store.setLaneRoleFrequency('babybear', 'builder', 'Paused')
     assert.ok(
-      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === true && c.body?.max_concurrent_runs === 0),
-      'Builder Paused sets governor paused=true and cap=0'
+      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === true && c.body?.max_concurrent_runs === undefined),
+      'Builder Paused sets governor paused=true without clobbering max_concurrent_runs to 0'
     )
     await store.setLaneRoleFrequency('babybear', 'builder', 'Steady')
     assert.ok(
       restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === false && c.body?.reason === 'role_builder_resumed'),
-      'Builder Steady after Paused unpauses governor and restores pre-pause ceiling'
+      'Builder Steady after Paused unpauses governor cleanly'
     )
+    await store.updateLaneRolePolicy('babybear', { preset: 'balanced' })
+    assert.equal(store.$localRoleOverrides.get()?.['babybear:accelerate'], undefined, 'applying preset clears stale dial-backed local role overrides')
+
+    // (c) Waiting on You scope toggle in "all" mode keeps "This Lane" button mounted so user is never trapped
+    store.$laneDeckWaitingScope.set('all')
+    const allScopeTree = render(m.LaneDeckRightPane({ store }))
+    const scopeToggleBtn = all(allScopeTree, n => n?.props?.['data-action'] === 'lane-waiting-scope-toggle')[0]
+    assert.ok(scopeToggleBtn && /This Lane/.test(text(scopeToggleBtn)), 'keeps This Lane button mounted while waitingScope === all')
+    scopeToggleBtn.props.onClick()
+    assert.equal(store.$laneDeckWaitingScope.get(), 'lane')
 
     const accelLogsBtn = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-logs-btn' && n.props['data-role'] === 'accelerate')[0]
     await accelLogsBtn.props.onClick()
