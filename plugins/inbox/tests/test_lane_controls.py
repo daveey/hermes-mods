@@ -164,6 +164,29 @@ def test_routes_use_real_bridge(env):
         assert client.get("/lanes/a/role-logs?role=accelerate&limit=0").status_code == 400
 
 
+def test_routes_map_cp_timeout_and_url_errors_cleanly(env):
+    import urllib.error
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    bridge, home = env
+    api = load("_lane_controls_api_timeout_test", HERE / "dashboard" / "plugin_api.py")
+    app = fastapi.FastAPI()
+    app.include_router(api.router)
+    with patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)), patch.object(api, "_repopt", return_value=bridge):
+        client = TestClient(app)
+        bridge._cp_request.side_effect = TimeoutError("timed out")
+        resp = client.put("/lanes/a/role-frequency", json={"approval_overrides": {"critic_promoter": {"limit_usd": 30}}})
+        assert resp.status_code == 504
+        assert "timed out" in resp.json()["detail"].lower()
+        assert bridge._cp_request.call_args.kwargs["timeout"] == 20.0
+
+        bridge._cp_request.side_effect = urllib.error.URLError(TimeoutError("socket timed out"))
+        assert client.put("/lanes/a/role-frequency", json={"approval_overrides": {"critic_promoter": {"limit_usd": 30}}}).status_code == 504
+
+        bridge._cp_request.side_effect = urllib.error.URLError("connection refused")
+        assert client.put("/lanes/a/role-frequency", json={"approval_overrides": {"critic_promoter": {"limit_usd": 30}}}).status_code == 502
+
+
 def test_frequency_real_cron_profile_isolation(env):
     jobs = pytest.importorskip("cron.jobs")
     bridge, root = env

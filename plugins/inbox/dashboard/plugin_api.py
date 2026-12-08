@@ -1292,6 +1292,12 @@ def _run_loop_op(fn):
     except urllib.error.HTTPError as exc:
         code = exc.code if 400 <= exc.code < 500 else 502
         raise HTTPException(status_code=code, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=f"Control plane request timed out: {exc}") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise HTTPException(status_code=504, detail=f"Control plane request timed out: {exc.reason}") from exc
+        raise HTTPException(status_code=502, detail=f"Control plane unreachable: {exc.reason}") from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
