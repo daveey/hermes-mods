@@ -6577,9 +6577,9 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       max_concurrent_runs_expires_at: pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
     }, saturation)
     const isStarved = Boolean(saturation?.starved)
-    const isBurstActive = concAttr.kind === 'burst' || Boolean(saturation?.burst_active)
+    const isBurstActive = concAttr.kind === 'burst'
     const floorVal = !missingLane && saturation && saturation.min_active_runs != null
-      ? (Number(saturation.min_active_runs) || 2)
+      ? parseMaxCap(saturation.min_active_runs)
       : null
     const tier = lp && saturation?.tier ? str(saturation.tier).trim() : null
     const researchCap = lp && saturation && saturation.research_cap != null
@@ -8074,8 +8074,11 @@ export function describeConcurrencyAttribution(item, saturation = null) {
   const restoreCap = parseNonNeg(saturation?.restore_cap) ?? parseConcurrencyRestoreCap(reason)
   const humanPin = isHumanConcurrencyPin({ max_concurrent_runs: cap, max_concurrent_runs_set_by: setBy })
   const lowerActor = setBy.toLowerCase()
-  const burstByActor = lowerActor === 'repopt:saturate' && (restoreCap === null || cap === null || cap > restoreCap)
-  const burstActive = !humanPin && (Boolean(saturation?.burst_active) || burstByActor)
+  const isRedMainThrottle = /red_main_cap/i.test(reason) || (lowerActor === 'repopt:watch-main' && !/restore|green/i.test(reason))
+  const isRestored = lowerActor === 'repopt:saturate-restore' || (lowerActor === 'repopt:watch-main' && /restore|green/i.test(reason))
+  const burstByActor = lowerActor === 'repopt:saturate' || /saturation_burst/i.test(reason)
+  const burstFromSat = Boolean(saturation?.burst_active) && !setBy && !isRedMainThrottle && !isRestored
+  const burstActive = !humanPin && !isRedMainThrottle && !isRestored && (burstByActor || burstFromSat) && (restoreCap === null || cap === null || cap > restoreCap)
 
   if (humanPin) {
     return {
@@ -8093,6 +8096,49 @@ export function describeConcurrencyAttribution(item, saturation = null) {
         reason ? `Reason: ${reason}` : '',
         expiresAt ? `Expires: ${expiresAt}` : 'No TTL (persists until cleared)',
         'repopt:saturate elastic burst & watch-main auto-throttle defer to human ceilings'
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  if (isRedMainThrottle) {
+    return {
+      kind: 'throttle',
+      cap,
+      setBy: setBy || 'repopt:watch-main',
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: false,
+      color: '#ef4444',
+      badgeLabel: restoreCap !== null
+        ? `CI Guard${cap !== null ? ` ${cap}` : ''} [restore_cap=${restoreCap}]`
+        : `CI Guard${cap !== null ? ` ${cap}` : ''}`,
+      tooltip: [
+        'Red-main CI throttle by repopt:watch-main',
+        cap !== null ? `cap=${cap}` : '',
+        restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
+        reason ? `reason=${reason}` : ''
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  if (isRestored) {
+    return {
+      kind: 'restored',
+      cap,
+      setBy,
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: false,
+      color: C.muted,
+      badgeLabel: cap !== null ? `Restored cap ${cap}` : 'Restored cap',
+      tooltip: [
+        lowerActor === 'repopt:watch-main'
+          ? 'Restored after green main by repopt:watch-main'
+          : 'Restored from elastic burst by repopt:saturate-restore',
+        cap !== null ? `cap=${cap}` : '',
+        reason ? `reason=${reason}` : ''
       ].filter(Boolean).join(' · ')
     }
   }
@@ -8115,47 +8161,6 @@ export function describeConcurrencyAttribution(item, saturation = null) {
         cap !== null ? `cap=${cap}` : '',
         restoreCap !== null ? `[restore_cap=${restoreCap}] (steps down to ${restoreCap} at ≥85% fleet utilization)` : '',
         saturation?.tier ? `tier=${str(saturation.tier)}` : '',
-        reason ? `reason=${reason}` : ''
-      ].filter(Boolean).join(' · ')
-    }
-  }
-
-  if (lowerActor === 'repopt:watch-main' || /red_main_cap/i.test(reason)) {
-    return {
-      kind: 'throttle',
-      cap,
-      setBy: setBy || 'repopt:watch-main',
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: false,
-      color: '#ef4444',
-      badgeLabel: restoreCap !== null
-        ? `CI Guard${cap !== null ? ` ${cap}` : ''} [restore_cap=${restoreCap}]`
-        : `CI Guard${cap !== null ? ` ${cap}` : ''}`,
-      tooltip: [
-        'Red-main CI throttle by repopt:watch-main',
-        cap !== null ? `cap=${cap}` : '',
-        restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
-        reason ? `reason=${reason}` : ''
-      ].filter(Boolean).join(' · ')
-    }
-  }
-
-  if (lowerActor === 'repopt:saturate-restore') {
-    return {
-      kind: 'restored',
-      cap,
-      setBy,
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: false,
-      color: C.muted,
-      badgeLabel: cap !== null ? `Restored cap ${cap}` : 'Restored cap',
-      tooltip: [
-        'Restored from elastic burst by repopt:saturate-restore',
-        cap !== null ? `cap=${cap}` : '',
         reason ? `reason=${reason}` : ''
       ].filter(Boolean).join(' · ')
     }
@@ -9659,14 +9664,19 @@ export function LoopsPage({ store }) {
             max_concurrent_runs_reason: header.concurrency?.reason ?? detailLoop?.max_concurrent_runs_reason ?? detailProjMix?.max_concurrent_runs_reason ?? detailAurora?.max_concurrent_runs_reason ?? detailSat?.set_reason ?? null,
             max_concurrent_runs_expires_at: header.concurrency?.expires_at ?? header.concurrency?.pinned_until ?? detailLoop?.max_concurrent_runs_expires_at ?? detailProjMix?.max_concurrent_runs_expires_at ?? detailAurora?.max_concurrent_runs_expires_at ?? null
           }, detailSat)
-          const detailTierMeta = saturationTierMeta(detailSat?.tier)
+          const detailHasLoop = typeof detailSat?.has_loop === 'boolean'
+            ? detailSat.has_loop
+            : (detailLoop ? true : (typeof detailAurora?.has_loop === 'boolean' ? detailAurora.has_loop : (typeof detailProjMix?.has_loop === 'boolean' ? detailProjMix.has_loop : true)))
+          const detailMissingLane = str(view?.lane_status) === 'missing_lane' || str(detailLoop?.status || detailLoop?.lane_status) === 'missing_lane'
+          const parseNonNegNum = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
+          const detailTierMeta = detailHasLoop ? saturationTierMeta(detailSat?.tier) : null
           const detailReady = Number(detailSat?.ready ?? header.pipeline?.next_up ?? detailLoop?.ready ?? detailAurora?.ready ?? 0) || 0
-          const detailFloor = detailSat?.min_active_runs != null ? (Number(detailSat.min_active_runs) || 2) : null
+          const detailFloor = detailSat?.min_active_runs != null ? parseNonNegNum(detailSat.min_active_runs) : null
           const detailStarved = Boolean(detailSat?.starved)
-          const detailResearchCap = detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
+          const detailResearchCap = detailHasLoop && detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
           const detailWmState = str(detailSat?.main_state ?? header.main?.state ?? detailLoop?.health?.watch_main?.main_state ?? '').trim().toLowerCase()
-          const detailRedMain = Boolean(detailSat?.red_main_research_active) || detailWmState === 'red' || str(detailSat?.tier) === 'fix_main' || detailAttr.kind === 'throttle'
-          const hasDetailBacklog = Boolean(detailSat && (detailSat.ideas_count != null || detailSat.proposed_count != null || detailSat.active_specs_count != null))
+          const detailRedMain = detailHasLoop && (Boolean(detailSat?.red_main_research_active) || detailWmState === 'red' || str(detailSat?.tier) === 'fix_main' || detailAttr.kind === 'throttle')
+          const hasDetailBacklog = Boolean(detailHasLoop && detailSat && (detailSat.ideas_count != null || detailSat.proposed_count != null || detailSat.active_specs_count != null))
           const detailRefillBusy = actionBusy === `saturate:${selectedLane}`
 
           return jsxs('div', {
@@ -9829,7 +9839,7 @@ export function LoopsPage({ store }) {
                             children: 'STARVED'
                           })
                         : null,
-                      detailStarved
+                      detailHasLoop && !detailMissingLane && detailStarved
                         ? jsx('button', {
                             type: 'button',
                             className: BTN,
@@ -9841,6 +9851,21 @@ export function LoopsPage({ store }) {
                             onClick: () => void store.saturateLoops?.({ lane: selectedLane }),
                             style: { height: 19, padding: '0 7px', fontSize: '0.63rem', fontWeight: 650, ...ACCENT },
                             children: detailRefillBusy ? 'Refilling…' : 'Refill'
+                          })
+                        : null,
+                      !detailHasLoop && maxConc > 0
+                        ? jsx('span', {
+                            'data-slot': 'detail-utilization-pill',
+                            title: `Aurora lane utilization: ${running} running / ${maxConc} max concurrent (${Math.round((running / maxConc) * 100)}%)`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid ${C.border}`,
+                              color: running > 0 ? '#22c55e' : C.muted,
+                              fontWeight: 650,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: `${running}/${maxConc} (${Math.round((running / maxConc) * 100)}%)`
                           })
                         : null,
                       detailTierMeta
@@ -11431,10 +11456,10 @@ export function LoopsPage({ store }) {
                 const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
                 const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
                 const isStarved = Boolean(saturation?.starved)
-                const isBurstActive = concAttr?.kind === 'burst' || Boolean(saturation?.burst_active)
+                const isBurstActive = concAttr?.kind === 'burst'
                 const tierMeta = hasLoop ? saturationTierMeta(saturation?.tier) : null
                 const floorVal = !missingLane && saturation && saturation.min_active_runs != null
-                  ? (Number(saturation.min_active_runs) || 2)
+                  ? parseMaxCap(saturation.min_active_runs)
                   : null
                 const researchCapVal = hasLoop && saturation && saturation.research_cap != null
                   ? (Number(saturation.research_cap) || 0)

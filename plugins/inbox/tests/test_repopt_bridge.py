@@ -2806,12 +2806,35 @@ class LoopHeartbeatsTests(unittest.TestCase):
             self.assertIsNone(o_sat["ideas_count"])
 
         # get_loop_view enriches view.saturation and view.header.concurrency attribution
+        self.assertTrue(beta_view["saturation"]["has_loop"])
         self.assertEqual(beta_view["saturation"]["tier"], "burst_build")
         self.assertEqual(beta_view["saturation"]["restore_cap"], 4)
         self.assertTrue(beta_view["saturation"]["burst_active"])
         self.assertEqual(beta_view["header"]["concurrency"]["restore_cap"], 4)
         self.assertTrue(beta_view["header"]["concurrency"]["burst_active"])
         self.assertIn("[restore_cap=4]", beta_view["header"]["concurrency"]["reason"])
+
+        # Stale wm_sat.burst_active=True in status file must not override live human pin, watch-main red throttle, or saturate-restore
+        for live_actor, live_reason, live_cap in (
+            ("david", "manual override", 5),
+            ("repopt:watch-main", "red_main_cap=1 [restore_cap=6]", 1),
+            ("repopt:saturate-restore", "step down [restore_cap=4]", 4),
+        ):
+            stale_sat = self.bridge._compute_lane_saturation(
+                running=1,
+                ready=0,
+                cap=live_cap,
+                paused=False,
+                missing_lane=False,
+                set_by=live_actor,
+                set_reason=live_reason,
+                wm_entry={"main_state": "green", "saturation": {"burst_active": True}},
+                manifest_conc=None,
+                repo_dir=None,
+                has_loop=False,
+            )
+            self.assertFalse(stale_sat["has_loop"])
+            self.assertFalse(stale_sat["burst_active"], f"stale burst_active leaked for actor={live_actor}")
 
     def test_run_loops_saturate_executes_validates_paths_and_invalidates_cache(self) -> None:
         code_root = Path(self.tmp.name) / "code"

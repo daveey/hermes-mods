@@ -2176,6 +2176,87 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     resolveSaturate({ clearStarved: true })
     await detailRefillP
     assert.ok(viewFetchCount > prevViews, 'refilling selected detail lane also refreshes fetchLoopView')
+
+    // 4. Regression guards:
+    // (a) Stale saturation.burst_active=true in status file never overrides live CI Guard throttle, saturate-restore, or human pin
+    const staleThrottleAttr = m.describeConcurrencyAttribution(
+      {
+        max_concurrent_runs: 1,
+        max_concurrent_runs_set_by: 'repopt:watch-main',
+        max_concurrent_runs_reason: 'red_main_cap=1 [restore_cap=6]'
+      },
+      { cap: 1, burst_active: true, restore_cap: 6, tier: 'fix_main' }
+    )
+    assert.equal(staleThrottleAttr.kind, 'throttle')
+    assert.equal(staleThrottleAttr.burstActive, false)
+    assert.equal(staleThrottleAttr.badgeLabel, 'CI Guard 1 [restore_cap=6]')
+
+    const staleRestoreAttr = m.describeConcurrencyAttribution(
+      {
+        max_concurrent_runs: 4,
+        max_concurrent_runs_set_by: 'repopt:saturate-restore',
+        max_concurrent_runs_reason: 'step down [restore_cap=4]'
+      },
+      { cap: 4, burst_active: true, restore_cap: 4 }
+    )
+    assert.equal(staleRestoreAttr.kind, 'restored')
+    assert.equal(staleRestoreAttr.burstActive, false)
+    assert.equal(staleRestoreAttr.badgeLabel, 'Restored cap 4')
+
+    const staleHumanAttr = m.describeConcurrencyAttribution(
+      {
+        max_concurrent_runs: 5,
+        max_concurrent_runs_set_by: 'david',
+        max_concurrent_runs_reason: 'manual ceiling'
+      },
+      { cap: 5, burst_active: true, restore_cap: 4 }
+    )
+    assert.equal(staleHumanAttr.kind, 'human')
+    assert.equal(staleHumanAttr.burstActive, false)
+
+    // (b) Aurora-only starved detail view renders floor + utilization + burst attribution, but omits .repopt-only Refill CTA, tier, and R:<cap>
+    store.$loopViewByLane.set({
+      ...store.$loopViewByLane.get(),
+      'ops-aurora': {
+        ...SAMPLE_VIEW,
+        lane_status: 'active',
+        header: {
+          ...SAMPLE_VIEW.header,
+          title: 'Ops Aurora',
+          repo_name: 'ops-aurora',
+          concurrency: {
+            running: 1,
+            max: 4,
+            set_by: 'repopt:saturate',
+            reason: 'saturation_burst: util=0.30 [restore_cap=2]',
+            restore_cap: 2,
+            burst_active: true
+          }
+        },
+        saturation: {
+          has_loop: false,
+          running: 1,
+          ready: 0,
+          cap: 4,
+          utilization_pct: 25.0,
+          min_active_runs: 2,
+          research_cap: 2,
+          starved: true,
+          tier: 'ideate',
+          burst_active: true,
+          restore_cap: 2
+        }
+      }
+    })
+    store.$selectedLoopLane.set('ops-aurora')
+    store.$loopsMode.set('detail')
+    const auroraDetailTree = render(m.LoopsPage({ store }))
+    const auroraSatStrip = slot(auroraDetailTree, 'loops-detail-saturation')[0]
+    assert.equal(slot(auroraSatStrip, 'detail-refill-btn').length, 0, 'Aurora-only detail must not render clickable Refill CTA')
+    assert.equal(slot(auroraSatStrip, 'detail-tier-pill').length, 0, 'Aurora-only detail omits .repopt tier pill')
+    assert.equal(slot(auroraSatStrip, 'detail-research-cap-pill').length, 0, 'Aurora-only detail omits .repopt R:<cap> pill')
+    assert.equal(text(slot(auroraSatStrip, 'detail-utilization-pill')[0]), '1/4 (25%)')
+    assert.equal(text(slot(auroraSatStrip, 'detail-floor-pill')[0]), 'floor 2')
   } finally {
     store.dispose()
   }

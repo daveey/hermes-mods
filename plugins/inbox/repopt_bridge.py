@@ -1707,7 +1707,13 @@ def _compute_lane_saturation(
     burst_by_actor = set_by_str == "repopt:saturate" and (
         restore_cap is None or (cap is not None and cap > restore_cap)
     )
-    burst_active = bool(wm_sat.get("burst_active")) or burst_by_actor
+    wm_burst_fallback = (
+        bool(wm_sat.get("burst_active"))
+        and not set_by_str
+        and "red_main_cap" not in reason_str.lower()
+        and (restore_cap is None or cap is None or cap > restore_cap)
+    )
+    burst_active = burst_by_actor or wm_burst_fallback
 
     ideas_count = _opt_nonneg_int(wm_sat.get("ideas_count"))
     proposed_count = _opt_nonneg_int(wm_sat.get("proposed_count"))
@@ -1728,6 +1734,7 @@ def _compute_lane_saturation(
     red_main_research_active = bool(has_loop and (main_state == "red" or tier == "fix_main") and research_cap > 0)
 
     return {
+        "has_loop": bool(has_loop),
         "running": running,
         "ready": ready,
         "cap": cap,
