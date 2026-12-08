@@ -26,25 +26,30 @@ FRESH_S = 86400
 _STORE = Path(__file__).resolve().parent / "store.py"
 
 
-def _store():
-    spec = importlib.util.spec_from_file_location("_inbox_store_audit", _STORE)
-    mod = importlib.util.module_from_spec(spec)
+def _load_locked_module(name: str, path: Path):
     import threading as _hermes_threading
-    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    with sys.__dict__.setdefault("_hermes_mods_load_lock", _hermes_threading.RLock()):
         mod._hermes_loading = True
-        _prev_mod = sys.modules.get(spec.name)
+        prev = sys.modules.get(spec.name)
         sys.modules[spec.name] = mod
         try:
             spec.loader.exec_module(mod)
         except BaseException:
-            if _prev_mod is None:
+            if prev is None:
                 sys.modules.pop(spec.name, None)
             else:
-                sys.modules[spec.name] = _prev_mod
+                sys.modules[spec.name] = prev
             raise
         finally:
-            mod.__dict__.pop('_hermes_loading', None)
+            mod.__dict__.pop("_hermes_loading", None)
     return mod
+
+
+def _store():
+    return _load_locked_module("_inbox_store_audit", _STORE)
 
 
 def _sender(item, st) -> str:
@@ -66,24 +71,7 @@ def strict_audit(items, now, st):
     cards into scope. Missing decision timestamps remain visible, never guessed fresh.
     The cross-gateway snapshot supplies no remote registry extras or full body text.
     """
-    spec = importlib.util.spec_from_file_location("_inbox_ask_audit", _STORE.with_name("ask_contract.py"))
-    assert spec is not None and spec.loader is not None
-    ac = importlib.util.module_from_spec(spec)
-    import threading as _hermes_threading
-    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-        ac._hermes_loading = True
-        _prev_mod = sys.modules.get(spec.name)
-        sys.modules[spec.name] = ac
-        try:
-            spec.loader.exec_module(ac)
-        except BaseException:
-            if _prev_mod is None:
-                sys.modules.pop(spec.name, None)
-            else:
-                sys.modules[spec.name] = _prev_mod
-            raise
-        finally:
-            ac.__dict__.pop('_hermes_loading', None)
+    ac = _load_locked_module("_inbox_ask_audit", _STORE.with_name("ask_contract.py"))
     registry = json.loads(_STORE.with_name("posters.yaml").read_text())
     counts = dict(archived_untouched=0, test_cards=0, status_cards=0, unregistered_posters=0, junk_items=0)
     findings, unknown = [], 0
@@ -188,24 +176,7 @@ def _fence_evidence():
     for root in (Path(__file__).resolve().parents[1], Path(__file__).parents[1]):
         helper = root / "placement_evidence.py"
         if helper.is_file():
-            spec = importlib.util.spec_from_file_location("_inbox_junk_placement_evidence", helper)
-            mod = importlib.util.module_from_spec(spec)
-            import threading as _hermes_threading
-            with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-                mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-            return mod.fence_evidence
+            return _load_locked_module("_inbox_junk_placement_evidence", helper).fence_evidence
     return lambda text: text
 
 

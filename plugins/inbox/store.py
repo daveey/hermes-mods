@@ -534,56 +534,39 @@ def _new_session_id() -> str:
         return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
 
-def routing_module():
-    """routing.py loaded by path, like card_types.py."""
-    key = f"_hermes_inbox_routing_{int(_ROUTING.stat().st_mtime_ns)}"
+def _load_mtime_module(path: Path, prefix: str):
+    key = f"{prefix}_{int(path.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
             mod = sys.modules.get(key)
             if mod is None or getattr(mod, "_hermes_loading", False):
-                spec = importlib.util.spec_from_file_location(key, _ROUTING)
+                spec = importlib.util.spec_from_file_location(key, path)
                 mod = importlib.util.module_from_spec(spec)
                 mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
+                prev = sys.modules.get(spec.name)
                 sys.modules[spec.name] = mod
                 try:
                     spec.loader.exec_module(mod)
                 except BaseException:
-                    if _prev_mod is None:
+                    if prev is None:
                         sys.modules.pop(spec.name, None)
                     else:
-                        sys.modules[spec.name] = _prev_mod
+                        sys.modules[spec.name] = prev
                     raise
                 finally:
-                    mod.__dict__.pop('_hermes_loading', None)
+                    mod.__dict__.pop("_hermes_loading", None)
     return mod
+
+
+def routing_module():
+    """routing.py loaded by path, like card_types.py."""
+    return _load_mtime_module(_ROUTING, "_hermes_inbox_routing")
 
 
 def types_module():
     """card_types.py loaded by path (this module itself is loaded without a package)."""
-    key = f"_hermes_inbox_card_types_{int(_TYPES.stat().st_mtime_ns)}"
-    mod = sys.modules.get(key)
-    if mod is None or getattr(mod, "_hermes_loading", False):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod = sys.modules.get(key)
-            if mod is None or getattr(mod, "_hermes_loading", False):
-                spec = importlib.util.spec_from_file_location(key, _TYPES)
-                mod = importlib.util.module_from_spec(spec)
-                mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-    return mod
+    return _load_mtime_module(_TYPES, "_hermes_inbox_card_types")
 
 
 def _home() -> Path:
@@ -619,29 +602,7 @@ def profile_home(root: Path, profile: Optional[str]) -> Path:
 
 
 def policy_module():
-    path = Path(__file__).with_name("ask_contract.py")
-    key = f"_hermes_inbox_policy_{path.stat().st_mtime_ns}"
-    mod = sys.modules.get(key)
-    if mod is None or getattr(mod, "_hermes_loading", False):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod = sys.modules.get(key)
-            if mod is None or getattr(mod, "_hermes_loading", False):
-                spec = importlib.util.spec_from_file_location(key, path)
-                mod = importlib.util.module_from_spec(spec)
-                mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-    return mod
+    return _load_mtime_module(Path(__file__).with_name("ask_contract.py"), "_hermes_inbox_policy")
 
 
 # Aurora-primary rows are dicts from the control plane; the revision token hashes only these stored
@@ -861,28 +822,7 @@ class Inbox:
     # ── plumbing ────────────────────────────────────────────────────────────
     @staticmethod
     def _pg_bridge():
-        import threading as _threading
-        path = Path(__file__).with_name("pg_bridge.py")
-        name = f"_hermes_inbox_pg_bridge_{path.stat().st_mtime_ns}"
-        mod = sys.modules.get(name)
-        if mod is not None and not getattr(mod, "_hermes_loading", False):
-            return mod
-        lock = sys.__dict__.setdefault("_hermes_mods_load_lock", _threading.RLock())
-        with lock:
-            mod = sys.modules.get(name)
-            if mod is not None and not getattr(mod, "_hermes_loading", False):
-                return mod
-            spec = importlib.util.spec_from_file_location(name, path)
-            module = importlib.util.module_from_spec(spec)
-            module._hermes_loading = True
-            sys.modules[spec.name] = module
-            try:
-                spec.loader.exec_module(module)
-                module._hermes_loading = False
-            except BaseException:
-                sys.modules.pop(spec.name, None)
-                raise
-            return module
+        return _load_mtime_module(Path(__file__).with_name("pg_bridge.py"), "_hermes_inbox_pg_bridge")
 
     def _side(self) -> sqlite3.Connection:
         remote = self._pg_bridge().open_connection(self.home)
