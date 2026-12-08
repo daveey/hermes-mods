@@ -124,3 +124,40 @@ def test_no_primary_retains_sqlite(live):
         assert isinstance(con, sqlite3.Connection)
     finally:
         con.close()
+
+
+def test_concurrent_pg_bridge_and_routing_loads_never_expose_partial_modules(live, monkeypatch):
+    """Concurrent ThreadPoolExecutor callers (_gather_items_payload) must wait for _load() exec_module."""
+    import concurrent.futures
+    import sys
+
+    routing_spec = importlib.util.spec_from_file_location('_inbox_routing_test', HERE / 'routing.py')
+    routing = importlib.util.module_from_spec(routing_spec)
+    routing_spec.loader.exec_module(routing)
+
+    bridge_path = HERE / 'pg_bridge.py'
+    mtime = bridge_path.stat().st_mtime_ns
+    keys = (
+        f"_inbox_cp_dbapi_{(HERE / 'dbapi.py').stat().st_mtime_ns}",
+        f"_inbox_cp_guard_{(HERE.parent / 'aurora_cp.py').stat().st_mtime_ns}",
+        f"_hermes_inbox_pg_bridge_{mtime}",
+        f"_inbox_routing_bridge_{mtime}",
+    )
+    for key in keys:
+        sys.modules.pop(key, None)
+
+    def worker(i):
+        if i % 2 == 0:
+            m = store.Inbox._pg_bridge()
+            assert hasattr(m, 'Connection') and hasattr(m._base, 'CPPostgresConnection')
+            return 'bridge'
+        assert routing.project_path(live) is None
+        rb = sys.modules[f"_inbox_routing_bridge_{mtime}"]
+        assert hasattr(rb, 'project_connection') and not getattr(rb, '_hermes_loading', False)
+        return 'routing'
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, i) for i in range(16)]
+        results = [f.result() for f in futures]
+    assert results.count('bridge') == 8 and results.count('routing') == 8
+

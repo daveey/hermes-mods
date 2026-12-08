@@ -22,13 +22,27 @@ def test_sqlite_allowed():
 
 
 def _load(path, name):
+    import threading
     name = f"{name}_{path.stat().st_mtime_ns}"
-    if name not in sys.modules:
+    mod = sys.modules.get(name)
+    if mod is not None and not getattr(mod, '_hermes_loading', False):
+        return mod
+    lock = sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock())
+    with lock:
+        mod = sys.modules.get(name)
+        if mod is not None and not getattr(mod, '_hermes_loading', False):
+            return mod
         spec = importlib.util.spec_from_file_location(name, path)
         module = importlib.util.module_from_spec(spec)
+        module._hermes_loading = True
         sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-    return sys.modules[name]
+        try:
+            spec.loader.exec_module(module)
+            module._hermes_loading = False
+        except BaseException:
+            sys.modules.pop(spec.name, None)
+            raise
+        return module
 
 
 _base = _load(Path(__file__).with_name('dbapi.py'), '_inbox_cp_dbapi')

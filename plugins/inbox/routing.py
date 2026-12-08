@@ -75,15 +75,28 @@ def _ro(path: Path) -> sqlite3.Connection:
 
 def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
     """Primary folder of project *slug* in *home*'s own projects.db (None when absent/archived)."""
+    import threading
     home = Path(home)
     path = Path(__file__).with_name('pg_bridge.py')
     name = f'_inbox_routing_bridge_{path.stat().st_mtime_ns}'
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    remote = sys.modules[name].project_connection(home)
+    bridge = sys.modules.get(name)
+    if bridge is None or getattr(bridge, '_hermes_loading', False):
+        lock = sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock())
+        with lock:
+            bridge = sys.modules.get(name)
+            if bridge is None or getattr(bridge, '_hermes_loading', False):
+                spec = importlib.util.spec_from_file_location(name, path)
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                sys.modules[name] = module
+                try:
+                    spec.loader.exec_module(module)
+                    module._hermes_loading = False
+                except BaseException:
+                    sys.modules.pop(name, None)
+                    raise
+                bridge = module
+    remote = bridge.project_connection(home)
     if remote is not None:
         try:
             row = remote.execute('SELECT id, primary_path FROM projects WHERE slug=? AND archived=0', (slug,)).fetchone()
