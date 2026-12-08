@@ -134,7 +134,7 @@ STOPPED_TTL_MS = 24 * 3600 * 1000
 def is_probe(name, entry=None):
     entry = entry or {}
     name = str(name or '').lower()
-    return (entry.get('host_type') == 'probe' or name.startswith(('probe-', 'canary-'))
+    return (entry.get('host_type') == 'probe' or name.startswith(('probe-', 'canary-', 'diagnostic-'))
             or '-probe' in name or any(str(label).lower().startswith(('probe:', 'canary:'))
                                          for label in entry.get('labels') or ()))
 
