@@ -2731,7 +2731,10 @@ def _parse_idea_markdown_details(raw_text: str) -> dict[str, Any]:
     first_para = ""
     for para in re.split(r"\n\s*\n", summary_src):
         clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", para).strip()
-        clean = re.sub(r"\s+", " ", clean)
+        clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean)
+        clean = re.sub(r"`([^`]+)`", r"\1", clean)
+        clean = re.sub(r"(?:^|\n)\s*-\s+", " · ", clean).lstrip(" ·")
+        clean = re.sub(r"\s+", " ", clean).strip()
         if clean:
             first_para = clean[:220]
             break

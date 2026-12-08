@@ -48,7 +48,7 @@ export const LANE_DECK_PANE_ID = 'inbox:lane-deck'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 export const SINGLE_LEFT_PANEL_KEY = 'hermes.inbox.singleLeftPanel.v1'
-export const THREE_COL_LAYOUT_HEALED_KEY = 'hermes.inbox.threeColLayoutHealed.v1'
+export const THREE_COL_LAYOUT_HEALED_KEY = 'hermes.inbox.threeColLayoutHealed.v2'
 export const LANE_DECK_CHANGED_EVENT = 'hermes-lane-deck-change'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
@@ -345,10 +345,26 @@ const findRootRowSplit = node => {
   return null
 }
 
-const treeHasCrushedWorkspace = rawJson => {
+const findGroupWithPane = (node, paneId) => {
+  if (!node || typeof node !== 'object') return null
+  if (node.type === 'group' && Array.isArray(node.panes) && node.panes.includes(paneId)) return node
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      const found = findGroupWithPane(ch, paneId)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+const treeHasBrokenThreeColLayout = rawJson => {
   if (!rawJson || typeof rawJson !== 'string') return false
   try {
     const parsed = JSON.parse(rawJson)
+    const sessGrp = findGroupWithPane(parsed, SESSIONS_PANE_ID)
+    if (sessGrp && (sessGrp.minimized || (Array.isArray(sessGrp.panes) && sessGrp.panes.includes('terminal')))) {
+      return true
+    }
     const row = findRootRowSplit(parsed)
     if (!row || !Array.isArray(row.weights)) return false
     const wsIdx = row.children.findIndex(ch => treeContainsPane(ch, 'workspace'))
@@ -359,7 +375,8 @@ const treeHasCrushedWorkspace = rawJson => {
 }
 
 /** Repair corrupted 3-column layout trees where legacy `dock.enforce: true` + `placement: 'right'`
- *  decayed `workspace` flex weight to ~0.01 and un-collapsed the right-side `TERMINAL` rail. */
+ *  decayed `workspace` flex weight to ~0.01, un-collapsed the right-side `TERMINAL` rail, or stacked
+ *  `terminal` inside `grp-sessions` and minimized the left `SESSIONS` column. */
 export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? window : null) {
   if (!win || isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
   let storage = null
@@ -378,11 +395,26 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
       if (!node || typeof node !== 'object') return false
       let mutated = false
       if (node.type === 'group' && Array.isArray(node.panes)) {
-        if (collapseTerminal && node.panes.includes('terminal') && !node.panes.includes('workspace') && !node.minimized) {
+        if (node.panes.includes(SESSIONS_PANE_ID) && node.panes.includes('terminal')) {
+          node.panes = node.panes.filter(p => p !== 'terminal')
+          if (node.active === 'terminal') node.active = SESSIONS_PANE_ID
+          mutated = true
+        }
+        if (
+          collapseTerminal
+          && node.panes.includes('terminal')
+          && !node.panes.includes('workspace')
+          && !node.panes.includes(SESSIONS_PANE_ID)
+          && !node.panes.includes(LANE_DECK_PANE_ID)
+          && !node.minimized
+        ) {
           node.minimized = true
           mutated = true
         }
-        if ((node.panes.includes('workspace') || node.panes.includes(LANE_DECK_PANE_ID)) && node.minimized) {
+        if (
+          (node.panes.includes('workspace') || node.panes.includes(LANE_DECK_PANE_ID) || node.panes.includes(SESSIONS_PANE_ID))
+          && node.minimized
+        ) {
           node.minimized = false
           mutated = true
         }
@@ -399,26 +431,42 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
       const treeKey = `hermes.desktop.layoutTree.v2${suffix}`
       const raw = storage.getItem(treeKey)
       let wsCrushed = false
+      let sessBroken = false
       if (raw) {
         let tree = null
         try { tree = JSON.parse(raw) } catch { tree = null }
         const row = findRootRowSplit(tree)
+        const sessGrp = findGroupWithPane(tree, SESSIONS_PANE_ID)
+        sessBroken = Boolean(sessGrp && (sessGrp.minimized || (Array.isArray(sessGrp.panes) && sessGrp.panes.includes('terminal'))))
         if (tree && row && Array.isArray(row.children)) {
           const weights = Array.isArray(row.weights) ? row.weights : []
           const wsIdx = row.children.findIndex(ch => treeContainsPane(ch, 'workspace'))
           const deckIdx = row.children.findIndex(ch => treeContainsPane(ch, LANE_DECK_PANE_ID))
+          const sessIdx = row.children.findIndex(ch => treeContainsPane(ch, SESSIONS_PANE_ID))
           const wsWeight = wsIdx >= 0 ? Number(weights[wsIdx]) : 1
           const deckWeight = deckIdx >= 0 ? Number(weights[deckIdx]) : 1
+          const sessWeight = sessIdx >= 0 ? Number(weights[sessIdx]) : 1
           wsCrushed = wsIdx >= 0 && (!Number.isFinite(wsWeight) || wsWeight < 0.35)
           const deckCrushed = deckIdx >= 0 && (!Number.isFinite(deckWeight) || deckWeight < 0.12)
-          if (!alreadyMigrated || wsCrushed || deckCrushed) {
+          const sessCrushed = sessIdx >= 0 && (!Number.isFinite(sessWeight) || sessWeight < 0.2)
+          if (!alreadyMigrated || wsCrushed || deckCrushed || sessCrushed || sessBroken) {
+            const hadTerminalBefore = treeContainsPane(tree, 'terminal')
+            normalizeGroups(tree, !alreadyMigrated || wsCrushed || sessBroken)
+            if (hadTerminalBefore && !treeContainsPane(tree, 'terminal')) {
+              row.children.push({
+                type: 'group',
+                id: 'grp-terminal',
+                panes: ['terminal'],
+                active: 'terminal',
+                minimized: true
+              })
+            }
             row.weights = row.children.map(ch => {
-              if (treeContainsPane(ch, 'workspace')) return 1.4
-              if (treeContainsPane(ch, LANE_DECK_PANE_ID)) return 0.72
-              if (treeContainsPane(ch, SESSIONS_PANE_ID)) return 0.42
+              if (treeContainsPane(ch, 'workspace')) return 1.36
+              if (treeContainsPane(ch, LANE_DECK_PANE_ID)) return 0.70
+              if (treeContainsPane(ch, SESSIONS_PANE_ID)) return 0.50
               return 0.5
             })
-            normalizeGroups(tree, !alreadyMigrated || wsCrushed)
             storage.setItem(treeKey, JSON.stringify(tree))
             healedAny = true
             if (suffix === '') healedPrimaryTree = true
@@ -426,7 +474,34 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
         }
       }
 
-      if (!alreadyMigrated || wsCrushed) {
+      if (!alreadyMigrated || wsCrushed || sessBroken) {
+        const paneStatesKey = `hermes.desktop.paneStates.v1${suffix}`
+        try {
+          const pRaw = storage.getItem(paneStatesKey)
+          if (pRaw) {
+            const pObj = JSON.parse(pRaw)
+            if (pObj && typeof pObj === 'object' && !Array.isArray(pObj)) {
+              let pMutated = false
+              const deckSt = pObj[LANE_DECK_PANE_ID]
+              if (deckSt && typeof deckSt === 'object' && typeof deckSt.widthOverride === 'number') {
+                delete deckSt.widthOverride
+                pMutated = true
+              }
+              for (const leftId of [SESSIONS_PANE_ID, BOTS_PANE_ID, 'chat-sidebar']) {
+                const st = pObj[leftId]
+                if (st && typeof st === 'object' && typeof st.widthOverride === 'number' && st.widthOverride > 350) {
+                  st.widthOverride = 332
+                  pMutated = true
+                }
+              }
+              if (pMutated) {
+                storage.setItem(paneStatesKey, JSON.stringify(pObj))
+                healedAny = true
+                if (suffix === '' && raw) healedPrimaryTree = true
+              }
+            }
+          }
+        } catch {}
         for (const shareKey of [`hermes.desktop.paneShare.v1${suffix}`, `hermes.desktop.paneSharePartners.v1${suffix}`]) {
           try {
             const sRaw = storage.getItem(shareKey)
@@ -447,8 +522,11 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
             const parsed = JSON.parse(cRaw)
             if (Array.isArray(parsed)) sides = parsed.filter(s => typeof s === 'string' && s)
           }
-          if (!sides.includes('right')) {
-            sides.push('right')
+          const hadLeft = sides.includes('left')
+          const hadRight = sides.includes('right')
+          if (hadLeft || !hadRight) {
+            sides = sides.filter(s => s !== 'left')
+            if (!sides.includes('right')) sides.push('right')
             storage.setItem(collapsedKey, JSON.stringify(sides))
             healedAny = true
             if (suffix === '' && raw) healedPrimaryTree = true
@@ -462,11 +540,11 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
     }
 
     if (healedPrimaryTree && typeof win.location?.reload === 'function') {
-      // Prevent late plugin registrations on the unloading page from re-persisting the stale in-memory crushed tree
+      // Prevent late plugin registrations on the unloading page from re-persisting the stale in-memory broken tree
       try {
         const origSetItem = storage.setItem.bind(storage)
         storage.setItem = (k, v) => {
-          if (typeof k === 'string' && k.startsWith('hermes.desktop.layoutTree.v2') && treeHasCrushedWorkspace(v)) {
+          if (typeof k === 'string' && k.startsWith('hermes.desktop.layoutTree.v2') && treeHasBrokenThreeColLayout(v)) {
             return
           }
           return origSetItem(k, v)

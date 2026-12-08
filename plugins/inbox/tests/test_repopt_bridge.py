@@ -1758,7 +1758,8 @@ class RepoptBridgeTests(unittest.TestCase):
             "created: 2026-12-08\n"
             "---\n\n"
             "# Measure Arc program parse and one-repair rates\n\n"
-            "Evaluate parse pass rates across 120 realistic Minecraft building prompts.\n\n"
+            "- **Subsystem:** `client_adapter`, minds\n"
+            "- **Goal:** Evaluate parse pass rates across 120 realistic Minecraft building prompts.\n\n"
             "## Problem / Motivation\n\n"
             "Current prompt benchmarks do not distinguish syntax failures from world-state preconditions.\n\n"
             "## Proposed Design\n\n"
@@ -1783,7 +1784,11 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(enriched["issue"], "139")
         self.assertEqual(enriched["source"], "scout")
         self.assertEqual(enriched["created"], "2026-12-08")
-        self.assertIn("Evaluate parse pass rates", enriched["summary"])
+        self.assertEqual(
+            enriched["summary"],
+            "Subsystem: client_adapter, minds · Goal: Evaluate parse pass rates across 120 realistic Minecraft building prompts.",
+        )
+        self.assertIn("**Subsystem:** `client_adapter`", enriched["body_markdown"])
         self.assertEqual(
             [s["heading"] for s in enriched["sections"]],
             ["Context", "Problem / Motivation", "Proposed Design"],
