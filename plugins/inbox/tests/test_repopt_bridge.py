@@ -3024,3 +3024,30 @@ class LoopHeartbeatsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path):
+    import json, time
+    import repopt_bridge
+
+    cron_dir = tmp_path / "cron"
+    cron_dir.mkdir(parents=True)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [{
+        "id": "job1",
+        "name": "repo-manager-craftmax",
+        "enabled": True,
+        "schedule": {"minutes": 120},
+        "last_status": "ran, but the result was not delivered (AuthorityRefusal)",
+        "last_run_at": now_iso,
+        "consecutive_failures": 0,
+        "last_failure": {"detail": "GatewayUnavailableError: Gateway starting: deadline"},
+    }]}), encoding="utf-8")
+
+    hb = repopt_bridge._collect_loop_heartbeats(tmp_path, lanes=["craftmax"])
+    alerts = hb["system_health"]["alerts"]
+    assert len(alerts) == 1
+    assert alerts[0]["severity"] == "warn"
+    assert alerts[0]["title"] == "repo-manager-craftmax delivery warning"
+    assert "GatewayUnavailableError" not in alerts[0]["detail"]
+    assert "ran, but" in alerts[0]["detail"]

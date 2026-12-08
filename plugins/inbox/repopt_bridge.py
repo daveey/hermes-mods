@@ -1232,6 +1232,15 @@ def _is_cron_status_ok(status: Any) -> bool:
     return str(status or "").strip().lower() in ("ok", "success", "succeeded", "completed", "passed")
 
 
+def _is_cron_delivery_warning(status: Any) -> bool:
+    low = str(status or "").strip().lower()
+    return (
+        low == "delivery_failed"
+        or low.startswith("ran, but")
+        or low.startswith("finished; delivery")
+    )
+
+
 def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, dict[str, Any]]:
     cron_dir = hermes_home / "cron"
     jobs_path = cron_dir / "jobs.json"
@@ -1313,11 +1322,14 @@ def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, 
             consec_failures = 0
         consec_failures = max(0, consec_failures)
 
-        if last_success_at is None and last_run_at and _is_cron_status_ok(last_status):
+        delivery_warn = _is_cron_delivery_warning(last_status)
+        if last_success_at is None and last_run_at and (_is_cron_status_ok(last_status) or delivery_warn):
             last_success_at = last_run_at
 
-        if last_status is not None and not _is_cron_status_ok(last_status) and consec_failures == 0:
+        if last_status is not None and not _is_cron_status_ok(last_status) and not delivery_warn and consec_failures == 0:
             consec_failures = 1
+        if delivery_warn and consec_failures == 0:
+            last_error = str(last_status_raw).strip() if last_status_raw else "delivery_failed"
 
         last_run_ts = _parse_timestamp_epoch(last_run_at)
         last_success_ts = _parse_timestamp_epoch(last_success_at)
@@ -1349,6 +1361,7 @@ def _collect_cron_manager_health(hermes_home: Path, now_ts: float) -> dict[str, 
             "last_error": last_error,
             "consecutive_failures": consec_failures,
             "stale": stale,
+            "delivery_warning": delivery_warn,
         }
 
     return out
@@ -1534,6 +1547,15 @@ def _collect_loop_heartbeats(
                     "lane": lname,
                     "title": f"repo-manager-{lname} stale",
                     "detail": f"last success {age_str} ago (interval {mgr.get('interval_minutes')}m)",
+                })
+            elif mgr is not None and mgr.get("enabled") and mgr.get("delivery_warning"):
+                alerts.append({
+                    "id": f"manager:{lname}",
+                    "severity": "warn",
+                    "source": "manager",
+                    "lane": lname,
+                    "title": f"repo-manager-{lname} delivery warning",
+                    "detail": mgr.get("last_error") or "delivery not confirmed",
                 })
 
             if wm_err and wm is not None:
