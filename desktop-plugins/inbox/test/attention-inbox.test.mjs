@@ -3143,7 +3143,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(m.ensureSingleLeftSidebarPanel(fakeWin), false, 'idempotent once migrated so ⌘K Bots toggle stays respected')
     assert.equal(reloads, 1)
 
-    // 2. fmtLaneTokensPerMin (unitless tabular tok/m cells) & fmtLaneTokensPerSec
+    // 2. fmtLaneTokensPerMin (unitless tabular tok/m cells) & retired legacy exports absent
     assert.equal(m.fmtLaneTokensPerMin(1_240_000), '1.2M')
     assert.equal(m.fmtLaneTokensPerMin(127_400), '127k')
     assert.equal(m.fmtLaneTokensPerMin(65_784), '65.8k')
@@ -3151,7 +3151,9 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(m.fmtLaneTokensPerMin(660.2), '660')
     assert.equal(m.fmtLaneTokensPerMin(0.4), '<1')
     assert.equal(m.fmtLaneTokensPerMin(0), '—')
-    assert.equal(m.fmtLaneTokensPerSec(1096.4), '1.1k tok/s')
+    for (const dead of ['fmtLaneTokensPerSec', 'RowActions', 'rowActions', 'rowMeta', 'sessionPath']) {
+      assert.equal(dead in m, false, `${dead} must stay pruned`)
+    }
 
     // 3. LanesSidebarSection + fetchLoops primary error / fallback guard
     let failAll = false

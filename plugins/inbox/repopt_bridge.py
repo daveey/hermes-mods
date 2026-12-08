@@ -1829,7 +1829,7 @@ def _compute_loops_and_repos(
                     if isinstance(tel.get("roleMix"), dict):
                         role_mix = tel["roleMix"]
             except Exception:
-                log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
+                log.warning("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
             if (
                 role_mix is None
                 and not (win == "7d" and view_attempted_7d_role_mix)
@@ -1920,16 +1920,6 @@ def _compute_loops_and_repos(
         if name in role_mix_by_lane:
             aurora_entry["role_mix"] = role_mix_by_lane[name]
         aurora_lanes[name] = aurora_entry
-
-    lanes_without_loop = [
-        {
-            "lane": name,
-            "name": name,
-            **aurora_lanes[name],
-        }
-        for name in sorted(aurora_lanes)
-        if name not in configured_lanes
-    ]
 
     project_role_mixes: list[dict[str, Any]] = []
     for lname, rmix in role_mix_by_lane.items():
@@ -2049,6 +2039,8 @@ def _compute_loops_and_repos(
             )
             a_entry["saturation"] = sat
             saturation_by_lane[name] = sat
+
+    lanes_without_loop = [aurora_lanes[name] for name in sorted(aurora_lanes) if name not in configured_lanes]
 
     for pm in project_role_mixes:
         lname = str(pm.get("lane") or "").strip()

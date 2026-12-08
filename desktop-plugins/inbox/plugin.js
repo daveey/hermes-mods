@@ -408,12 +408,6 @@ export function itemPath(item, action) {
   return `/items/${encodeURIComponent(item.session_id)}/${action}${p}`
 }
 
-/** Core session path, scoped to the item's profile. */
-export function sessionPath(item) {
-  const p = item.profile && item.profile !== 'default' ? `?profile=${encodeURIComponent(item.profile)}` : ''
-  return `/api/sessions/${encodeURIComponent(item.session_id)}${p}`
-}
-
 /** A v4 UUID (crypto.randomUUID exists only in secure contexts). */
 export function uuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
@@ -482,13 +476,6 @@ export function barActions(item) {
   const acts = Array.isArray(item && item.actions) ? item.actions.filter(a => a && a.id && a.id !== 'archive') : []
   const primary = acts.filter(a => a.style === 'primary')
   return [...primary, ...acts.filter(a => a.style !== 'primary'), ARCHIVE]
-}
-
-/** Row-hover buttons besides Archive: `row: true` actions that need no input. */
-export function rowActions(item) {
-  return Array.isArray(item && item.actions)
-    ? item.actions.filter(a => a && a.row && (a.kind === 'resolve' || a.kind === 'task') && !a.input && a.id !== 'archive')
-    : []
 }
 
 /** Digit 1–9 of a bare ⌥/Alt+digit chord (by physical key), else 0. */
@@ -1134,11 +1121,6 @@ export function categoryCounts(attention) {
   return counts
 }
 
-/** Sidebar row meta. */
-export function rowMeta(item, nowMs = Date.now()) {
-  return [ago(item && item.updated_at, nowMs), posterShort(item && item.poster)].filter(Boolean).join(' · ')
-}
-
 // ── store ───────────────────────────────────────────────────────────────────
 
 const routedGateway = () => {
@@ -1295,7 +1277,6 @@ export function createStore(ctx) {
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
 
-  const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
   const $selected = atom({})
 
@@ -2799,11 +2780,6 @@ export function createStore(ctx) {
     return true
   }
 
-  const setOpen = v => {
-    $open.set(v)
-    ctx.storage?.set?.('open', v)
-  }
-
   const setOnAttentionRoute = active => {
     const next = Boolean(active)
     if ($onAttentionRoute.get() !== next) $onAttentionRoute.set(next)
@@ -3548,7 +3524,6 @@ export function createStore(ctx) {
     $setupPreview,
     $setupPreviewLoading,
     $setupPreviewError,
-    $open,
     $busy,
     $selected,
     refresh,
@@ -3610,7 +3585,6 @@ export function createStore(ctx) {
     runAttentionAction,
     setCategory,
     setOnAttentionRoute,
-    setOpen,
     select,
     $cardVettingCache,
     $cardVettingExpanded,
@@ -3621,57 +3595,10 @@ export function createStore(ctx) {
   return store
 }
 
-// ── UI (Sidebar Section) ────────────────────────────────────────────────────
-
-function ArchiveButton({ onClick }) {
-  return jsx('button', {
-    type: 'button',
-    'aria-label': 'Archive',
-    title: 'Archive',
-    className: 'grid size-5 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-    onClick: e => {
-      e.stopPropagation()
-      onClick()
-    },
-    children: jsx('span', { className: 'codicon codicon-archive', style: { fontSize: '0.75rem' }, 'aria-hidden': true })
-  })
-}
-
-function RowActionButton({ action, onClick }) {
-  return jsx('button', {
-    type: 'button',
-    'aria-label': action.label,
-    title: action.label,
-    'data-inbox-action': action.id,
-    className: 'grid size-5 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-    onClick: e => {
-      e.stopPropagation()
-      onClick()
-    },
-    children: jsx('span', { className: `codicon codicon-${action.icon || 'check'}`, style: { fontSize: '0.75rem' }, 'aria-hidden': true })
-  })
-}
-
-export function RowActions({ store, item }) {
-  const extra = rowActions(item)
-  const archive = jsx(ArchiveButton, { onClick: () => void store.act(item, ARCHIVE) })
-  const junk = jsx(RowActionButton, { action: JUNK, onClick: () => void store.act(item, JUNK) }, 'junk')
-  if (!extra.length) return jsxs('span', { className: 'flex items-center gap-0.5', children: [junk, archive] })
-  return jsxs('span', {
-    className: 'flex items-center gap-0.5',
-    children: [
-      ...extra.map(a => jsx(RowActionButton, { action: a, onClick: () => void store.act(item, a) }, a.id)),
-      junk,
-      archive
-    ]
-  })
-}
-
 const BTN =
   'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-(--border) px-2 text-[0.75rem] transition-colors hover:bg-(--chrome-action-hover) disabled:opacity-50'
 
 const ACCENT = { background: 'var(--accent)', color: 'var(--accent-foreground, white)', borderColor: 'var(--accent)' }
-const DANGER = { color: 'var(--destructive, #e5484d)', borderColor: 'var(--destructive, #e5484d)' }
 const WRAP_BTN_STYLE = {
   height: 'auto',
   minHeight: 24,
@@ -6513,15 +6440,6 @@ export function AttentionLoopProvenance({ store, entry }) {
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
 export const LANES_GRID_COLS = 'minmax(0, 1fr) 26px 26px 28px 38px'
-
-export function fmtLaneTokensPerSec(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n) || n <= 0) return ''
-  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k tok/s`
-  if (n >= 10) return `${Math.round(n)} tok/s`
-  if (n >= 1) return `${n.toFixed(1).replace(/\.0$/, '')} tok/s`
-  return '<1 tok/s'
-}
 
 /** Compact unitless tok/m cell value (column header carries the `tok/m` unit). */
 export function fmtLaneTokensPerMin(v) {
