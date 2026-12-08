@@ -3355,3 +3355,177 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     host.navigate = prevNavigate
   }
 })
+
+test('sendDiscussMessage and submitPrompt retry transient gateway disconnects with stable submission_id and support Stop during reconnect', async () => {
+  // 1. Transient error classification
+  assert.equal(m.isTransientGatewayError(new Error('Hermes gateway connection closed')), true)
+  assert.equal(m.isTransientGatewayError(new Error('Hermes gateway connection closed before protocol readiness')), true)
+  assert.equal(m.isTransientGatewayError(new Error('Gateway not connected')), true)
+  assert.equal(m.isTransientGatewayError(Object.assign(new Error('Service Unavailable'), { status: 503 })), true)
+  assert.equal(m.isTransientGatewayError(new Error('HTTP 502 Bad Gateway')), true)
+  assert.equal(m.isTransientGatewayError(new Error('ECONNRESET')), true)
+  assert.equal(m.isTransientGatewayError(new Error('permission_denied')), false)
+  assert.equal(m.isTransientGatewayError(Object.assign(new Error('Bad Request'), { status: 400 })), false)
+  assert.equal(m.isTransientGatewayError(new Error('Active gateway or profile changed before discussion prompt submission')), false)
+
+  const prevRequest = host.request
+  const prevNotifyError = host.notifyError
+  const prevGatewayAtom = host.state.gateway
+  const prevComposer = host.composer
+
+  let gatewayListeners = new Set()
+  let gatewayState = 'reconnecting'
+  const gatewayAtom = {
+    get: () => gatewayState,
+    set: next => {
+      gatewayState = next
+      for (const fn of [...gatewayListeners]) fn(next)
+    },
+    listen: fn => {
+      gatewayListeners.add(fn)
+      return () => gatewayListeners.delete(fn)
+    }
+  }
+
+  const notifiedErrors = []
+  const rpcCalls = []
+  let restAttempts = 0
+  let resumeAttempts = 0
+  let submitAttempts = 0
+  let mode = 'recover'
+
+  host.state.gateway = gatewayAtom
+  host.composer = null
+  host.notifyError = (err, title) => notifiedErrors.push({ err: String(err?.message || err), title })
+  host.request = async (method, params) => {
+    rpcCalls.push({ method, params })
+    if (method === 'session.resume') {
+      resumeAttempts++
+      if (mode === 'recover' && resumeAttempts === 1) {
+        throw new Error('Hermes gateway connection closed')
+      }
+      if (mode === 'cancel') {
+        throw new Error('Hermes gateway connection closed')
+      }
+      if (mode === 'fatal') {
+        throw new Error('permission_denied')
+      }
+      return { session_id: `rt-${params.session_id}` }
+    }
+    if (method === 'prompt.submit') {
+      submitAttempts++
+      if (mode === 'recover' && submitAttempts === 1) {
+        throw new Error('Hermes gateway connection closed')
+      }
+      if (mode === 'proposal-recover' && submitAttempts === 1) {
+        throw new Error('Hermes gateway connection closed')
+      }
+      return { ok: true }
+    }
+    return { ok: true }
+  }
+
+  const rest = async (path, opts = {}) => {
+    if (path === '/discuss' && opts.method === 'POST') {
+      restAttempts++
+      if (restAttempts === 1) {
+        throw Object.assign(new Error('HTTP 503 Service Unavailable'), { status: 503 })
+      }
+      return { session_id: 'disc-retry-1', messages: [], assistant_count: 0 }
+    }
+    if (path.startsWith('/discuss?')) {
+      return { found: true, session_id: 'disc-retry-1', running: false, messages: [] }
+    }
+    if (path === '/items/sess-prop-1/act') {
+      return { session_id: 'sess-prop-1', state: 'open', kind: 'prompt', keep_in_inbox: true, prompt: 'Ship it' }
+    }
+    return { items: [], asks: [] }
+  }
+
+  const store = m.createStore({
+    rest,
+    gatewayRetryBudgetMs: 1500,
+    gatewayRetryDelaysMs: [40, 40, 40]
+  })
+
+  try {
+    const entry = {
+      kind: 'ask',
+      uid: 'ask:t_retry_1',
+      id: 'ask-retry-1',
+      card_id: 't_retry_1',
+      category: 'decisions',
+      title: 'Retry test card',
+      gateway: 'local',
+      profile: 'default',
+      raw: { ask_id: 'ask-retry-1', card_id: 't_retry_1' }
+    }
+
+    // 2. Recover across POST /discuss 503, session.resume closed, and prompt.submit closed
+    gatewayState = 'reconnecting'
+    const sendPromise = store.sendDiscussMessage(entry, 'Retry across hub restart')
+    await sleep(20)
+    const sk = m.discussScopeKey(entry)
+    assert.equal(store.$discussThreads.get()[sk]?.reconnecting, true, 'marks thread reconnecting while retrying')
+    const tree = render(m.AttentionDiscussSection({ store, entry }))
+    assert.match(text(slot(tree, 'attention-discuss-status')[0]), /Reconnecting to gateway/)
+
+    // Transition gateway to open -> wakes retry loop immediately
+    gatewayAtom.set('open')
+    const ok = await sendPromise
+    assert.equal(ok, true, 'succeeds once gateway reconnects')
+    assert.equal(notifiedErrors.length, 0, 'no error toast on transient reconnect recovery')
+    assert.equal(restAttempts, 2, 'retried POST /discuss after 503')
+    assert.equal(store.$discussThreads.get()[sk]?.reconnecting, false, 'clears reconnecting flag after submit')
+
+    const submitCalls = rpcCalls.filter(c => c.method === 'prompt.submit')
+    assert.equal(submitCalls.length, 2, 'retried prompt.submit once after gateway close')
+    assert.ok(submitCalls[0].params.submission_id, 'passes submission_id on prompt.submit')
+    assert.equal(
+      submitCalls[0].params.submission_id,
+      submitCalls[1].params.submission_id,
+      'reuses exact same submission_id across reconnect retries for idempotency'
+    )
+
+    // 3. Stop during reconnect cancels cleanly and restores draft without firing prompt.submit
+    mode = 'cancel'
+    gatewayState = 'reconnecting'
+    rpcCalls.length = 0
+    const entry2 = { ...entry, uid: 'ask:t_retry_2', id: 'ask-retry-2', card_id: 't_retry_2', raw: { ask_id: 'ask-retry-2', card_id: 't_retry_2' } }
+    store.$discussionsByGw.set({ local: { 'card:t_retry_2': 'disc-retry-2' } })
+    const cancelPromise = store.sendDiscussMessage(entry2, 'Cancel me while reconnecting')
+    await sleep(15)
+    await store.stopDiscussTurn(entry2)
+    const cancelledOk = await cancelPromise
+    assert.equal(cancelledOk, false)
+    assert.equal(store.$discussDrafts.get()[entry2.uid], 'Cancel me while reconnecting', 'restores draft when cancelled during reconnect')
+    assert.equal(rpcCalls.filter(c => c.method === 'prompt.submit').length, 0, 'never fires prompt.submit after Stop during reconnect')
+
+    // 4. Non-transient error fails immediately without retry
+    mode = 'fatal'
+    rpcCalls.length = 0
+    notifiedErrors.length = 0
+    const fatalOk = await store.sendDiscussMessage(entry2, 'Should fail immediately')
+    assert.equal(fatalOk, false)
+    assert.equal(rpcCalls.filter(c => c.method === 'session.resume').length, 1, 'does not retry non-transient error')
+    assert.equal(notifiedErrors.length, 1)
+    assert.equal(notifiedErrors[0].title, 'Could not send discussion message')
+
+    // 5. submitPrompt (proposal/revision path) also retries transient gateway close with stable submission_id
+    mode = 'proposal-recover'
+    submitAttempts = 0
+    rpcCalls.length = 0
+    gatewayState = 'open'
+    await store.act({ session_id: 'sess-prop-1', gateway: 'local', profile: 'default' }, { id: 'run', kind: 'prompt' })
+    const propSubmits = rpcCalls.filter(c => c.method === 'prompt.submit')
+    assert.equal(propSubmits.length, 2, 'submitPrompt retries transient disconnect')
+    assert.ok(propSubmits[0].params.submission_id)
+    assert.equal(propSubmits[0].params.submission_id, propSubmits[1].params.submission_id)
+  } finally {
+    store.dispose()
+    host.request = prevRequest
+    host.notifyError = prevNotifyError
+    host.state.gateway = prevGatewayAtom
+    host.composer = prevComposer
+  }
+})
