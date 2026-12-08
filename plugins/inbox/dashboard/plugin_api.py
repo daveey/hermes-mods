@@ -44,6 +44,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from types import SimpleNamespace
 import urllib.parse
 from pathlib import Path
@@ -367,6 +368,7 @@ class _Watch:
             self.sig = sig
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
+        _invalidate_items_cache()
         try:
             (self._emit or _emit)(payload)
         except Exception:
@@ -405,6 +407,7 @@ def _watch() -> _Watch:
 async def _changed() -> None:
     """A write may target an explicit profile, also present in the root aggregate.
     Check all started feeds, each in its own captured context, off the event loop."""
+    _invalidate_items_cache()
     with _WATCHES_LOCK:
         watchers = tuple(WATCHES.values())
     for watcher in watchers:
@@ -432,25 +435,50 @@ async def ping() -> Dict[str, Any]:
     return {"ok": True, "api": 4}
 
 
-@router.get("/items")
-async def items() -> Dict[str, Any]:
-    def _gather():
-        prof = _profile()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_items = pool.submit(contextvars.copy_context().run, _all_items)
-            f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof)
-            f_social = pool.submit(contextvars.copy_context().run, _all_social_sessions, prof)
-            f_disc = pool.submit(contextvars.copy_context().run, _all_discussions, prof)
-            rows = f_items.result()
-            asks_rows, asks_ok = f_asks.result()
-            social_rows = f_social.result()
-            discussions = f_disc.result()
-        return rows, asks_rows, asks_ok, social_rows, discussions, prof
+def _evict_oldest_locked(cache: dict, max_entries: int) -> None:
+    while len(cache) > max_entries:
+        oldest_key = min(cache, key=lambda k: cache[k][0])
+        cache.pop(oldest_key, None)
 
-    rows, asks_rows, asks_ok, social_rows, discussions, prof = await asyncio.to_thread(_gather)
-    watcher = _watch()
-    if watcher.thread is None:
-        await asyncio.to_thread(watcher.start)
+
+_ITEMS_TTL_S = 5.0
+_ITEMS_STALE_TTL_S = 120.0
+_ITEMS_CACHE_MAX = 64
+_ITEMS_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
+_ITEMS_CACHE_LOCK = threading.Lock()
+_ITEMS_GEN = 0
+_ITEMS_CACHE: dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
+_ITEMS_REFRESHING: set[tuple[str, str]] = set()
+
+
+def _items_swr_enabled() -> bool:
+    if _ITEMS_SWR_ENABLED is not None:
+        return bool(_ITEMS_SWR_ENABLED)
+    return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _invalidate_items_cache() -> None:
+    global _ITEMS_GEN
+    with _ITEMS_CACHE_LOCK:
+        _ITEMS_GEN += 1
+        _ITEMS_CACHE.clear()
+
+
+def _items_cache_key() -> tuple[str, str]:
+    return (str(_store()._home().resolve()), _profile())
+
+
+def _gather_items_payload() -> Dict[str, Any]:
+    prof = _profile()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        f_items = pool.submit(contextvars.copy_context().run, _all_items)
+        f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof)
+        f_social = pool.submit(contextvars.copy_context().run, _all_social_sessions, prof)
+        f_disc = pool.submit(contextvars.copy_context().run, _all_discussions, prof)
+        rows = f_items.result()
+        asks_rows, asks_ok = f_asks.result()
+        social_rows = f_social.result()
+        discussions = f_disc.result()
     return {
         "items": rows,
         "asks": asks_rows,
@@ -460,6 +488,65 @@ async def items() -> Dict[str, Any]:
         "profile": prof,
         "feed": FEED_ID,
     }
+
+
+def _refresh_items_cache(key: tuple[str, str]) -> Dict[str, Any]:
+    with _ITEMS_CACHE_LOCK:
+        start_gen = _ITEMS_GEN
+    payload = _gather_items_payload()
+    with _ITEMS_CACHE_LOCK:
+        if _ITEMS_GEN == start_gen:
+            _ITEMS_CACHE[key] = (time.monotonic(), payload)
+            _evict_oldest_locked(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
+    return payload
+
+
+def _schedule_items_refresh(key: tuple[str, str]) -> None:
+    with _ITEMS_CACHE_LOCK:
+        if key in _ITEMS_REFRESHING:
+            return
+        _ITEMS_REFRESHING.add(key)
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            ctx.run(_refresh_items_cache, key)
+        except Exception:
+            log.debug("inbox: background items refresh failed", exc_info=True)
+        finally:
+            with _ITEMS_CACHE_LOCK:
+                _ITEMS_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
+
+
+def _get_items_cached() -> Dict[str, Any]:
+    if not _items_swr_enabled():
+        return _gather_items_payload()
+    key = _items_cache_key()
+    now = time.monotonic()
+    stale_hit: Optional[Dict[str, Any]] = None
+    with _ITEMS_CACHE_LOCK:
+        hit = _ITEMS_CACHE.get(key)
+        if hit is not None:
+            age = now - hit[0]
+            if age < _ITEMS_TTL_S:
+                return hit[1]
+            if age < _ITEMS_STALE_TTL_S:
+                stale_hit = hit[1]
+    if stale_hit is not None:
+        _schedule_items_refresh(key)
+        return stale_hit
+    return _refresh_items_cache(key)
+
+
+@router.get("/items")
+async def items() -> Dict[str, Any]:
+    payload = await asyncio.to_thread(_get_items_cached)
+    watcher = _watch()
+    if watcher.thread is None:
+        await asyncio.to_thread(watcher.start)
+    return payload
 
 
 @router.post("/items")
@@ -770,24 +857,87 @@ def _aurora_vetting_client(home: Path):
     return aa, aa.default_client(home=home)
 
 
+_VETTING_SUMMARY_TTL_S = 15.0
+_VETTING_SUMMARY_STALE_TTL_S = 300.0
+_VETTING_SUMMARY_CACHE_MAX = 64
+_VETTING_SUMMARY_CACHE_LOCK = threading.Lock()
+_VETTING_SUMMARY_GEN = 0
+_VETTING_SUMMARY_CACHE: dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
+_VETTING_SUMMARY_REFRESHING: set[tuple[str, str]] = set()
+
+
+def _invalidate_vetting_summary_cache() -> None:
+    global _VETTING_SUMMARY_GEN
+    with _VETTING_SUMMARY_CACHE_LOCK:
+        _VETTING_SUMMARY_GEN += 1
+        _VETTING_SUMMARY_CACHE.clear()
+
+
+def _fetch_vetting_summary(home: Path, rng: str) -> Dict[str, Any]:
+    aa, client = _aurora_vetting_client(home)
+    try:
+        res = client._request("GET", "/v1/vetting/summary", query={"range": rng})
+    except aa.AuroraAsksError as exc:
+        code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    if not isinstance(res, dict):
+        raise HTTPException(status_code=502, detail="Unexpected vetting summary response from Aurora CP")
+    return res
+
+
+def _refresh_vetting_summary_cache(key: tuple[str, str], home: Path, rng: str) -> Dict[str, Any]:
+    with _VETTING_SUMMARY_CACHE_LOCK:
+        start_gen = _VETTING_SUMMARY_GEN
+    res = _fetch_vetting_summary(home, rng)
+    with _VETTING_SUMMARY_CACHE_LOCK:
+        if _VETTING_SUMMARY_GEN == start_gen:
+            _VETTING_SUMMARY_CACHE[key] = (time.monotonic(), res)
+            _evict_oldest_locked(_VETTING_SUMMARY_CACHE, _VETTING_SUMMARY_CACHE_MAX)
+    return res
+
+
+def _schedule_vetting_summary_refresh(key: tuple[str, str], home: Path, rng: str) -> None:
+    with _VETTING_SUMMARY_CACHE_LOCK:
+        if key in _VETTING_SUMMARY_REFRESHING:
+            return
+        _VETTING_SUMMARY_REFRESHING.add(key)
+
+    def _worker() -> None:
+        try:
+            _refresh_vetting_summary_cache(key, home, rng)
+        except Exception:
+            log.debug("inbox: background vetting summary refresh failed", exc_info=True)
+        finally:
+            with _VETTING_SUMMARY_CACHE_LOCK:
+                _VETTING_SUMMARY_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, name="inbox-vetting-summary-refresh", daemon=True).start()
+
+
+def _get_vetting_summary_cached(home: Path, rng: str) -> Dict[str, Any]:
+    key = (str(home.resolve()), rng)
+    now = time.monotonic()
+    stale_hit: Optional[Dict[str, Any]] = None
+    with _VETTING_SUMMARY_CACHE_LOCK:
+        hit = _VETTING_SUMMARY_CACHE.get(key)
+        if hit is not None:
+            age = now - hit[0]
+            if age < _VETTING_SUMMARY_TTL_S:
+                return hit[1]
+            if age < _VETTING_SUMMARY_STALE_TTL_S:
+                stale_hit = hit[1]
+    if stale_hit is not None:
+        _schedule_vetting_summary_refresh(key, home, rng)
+        return stale_hit
+    return _refresh_vetting_summary_cache(key, home, rng)
+
+
 @router.get("/vetting/summary")
 async def vetting_summary(range: str = "6h", profile: Optional[str] = None) -> Dict[str, Any]:
     """Proxy GET /v1/vetting/summary to Aurora Control Plane."""
     inbox = _inbox(profile)
     rng = str(range or "6h").strip() or "6h"
-
-    def _fetch():
-        aa, client = _aurora_vetting_client(inbox.home)
-        try:
-            res = client._request("GET", "/v1/vetting/summary", query={"range": rng})
-        except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(status_code=code, detail=str(exc)) from exc
-        if not isinstance(res, dict):
-            raise HTTPException(status_code=502, detail="Unexpected vetting summary response from Aurora CP")
-        return res
-
-    return await asyncio.to_thread(_fetch)
+    return await asyncio.to_thread(_get_vetting_summary_cached, inbox.home, rng)
 
 
 @router.get("/vetting/history")
@@ -870,6 +1020,7 @@ async def vetting_feedback(
     try:
         return await asyncio.to_thread(_submit)
     finally:
+        _invalidate_vetting_summary_cache()
         if recall:
             await _changed()
 

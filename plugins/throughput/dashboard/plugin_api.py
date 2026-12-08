@@ -58,10 +58,23 @@ async def lifespan(app):
 
 router = APIRouter(lifespan=lifespan)
 CACHE_S = 15
+_SERIES_STALE_TTL_S = 300.0
+_VALUE_TTL_S = 30.0
+_VALUE_STALE_TTL_S = 300.0
+_CACHE_MAX = 64
 _lock = threading.Lock()
+_CACHE_GEN = 0
 _range_locks: Dict[str, threading.Lock] = {}
 _cache: Dict[str, tuple] = {}
+_SERIES_REFRESHING: set[str] = set()
+_VALUE_REFRESHING: set[str] = set()
 _state: Dict[str, Any] = {}
+
+
+def _evict_oldest_locked(cache: dict, max_entries: int) -> None:
+    while len(cache) > max_entries:
+        oldest_key = min(cache, key=lambda k: cache[k][0])
+        cache.pop(oldest_key, None)
 
 
 def pkg():
@@ -400,22 +413,77 @@ def value_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
     return out
 
 
-def cached_value(range_key: str, now: float | None = None) -> Dict[str, Any]:
+def _refresh_value_cache(key: str, range_key: str) -> Dict[str, Any]:
+    with _lock:
+        rlock = _range_locks.setdefault(key, threading.Lock())
+        start_gen = _CACHE_GEN
+    with rlock:
+        with _lock:
+            start_gen = _CACHE_GEN
+        payload = value_build(range_key)
+        with _lock:
+            if _CACHE_GEN == start_gen:
+                _cache[key] = (time.monotonic(), payload)
+                _evict_oldest_locked(_cache, _CACHE_MAX)
+        return payload
+
+
+def _schedule_value_refresh(key: str, range_key: str) -> None:
+    with _lock:
+        if key in _VALUE_REFRESHING:
+            return
+        _VALUE_REFRESHING.add(key)
+
+    def _worker() -> None:
+        try:
+            _refresh_value_cache(key, range_key)
+        except Exception:
+            log.debug("throughput: background value refresh failed for %s", key, exc_info=True)
+        finally:
+            with _lock:
+                _VALUE_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, name="throughput-value-refresh", daemon=True).start()
+
+
+def cached_value(range_key: str, now: float | None = None, *, swr: bool = False) -> Dict[str, Any]:
     key = f"value|{range_key}"
+    ttl = _VALUE_TTL_S if swr else CACHE_S
+    now_m = time.monotonic() if now is None else now
+    if swr:
+        stale_hit: Dict[str, Any] | None = None
+        with _lock:
+            hit = _cache.get(key)
+            if hit is not None:
+                age = now_m - hit[0]
+                if age < ttl:
+                    return hit[1]
+                if age < _VALUE_STALE_TTL_S:
+                    stale_hit = hit[1]
+        if stale_hit is not None:
+            _schedule_value_refresh(key, range_key)
+            return stale_hit
     with _lock:
         rlock = _range_locks.setdefault(key, threading.Lock())
     with rlock:
         now_m = time.monotonic() if now is None else now
-        hit = _cache.get(key)
-        if hit and now_m - hit[0] < CACHE_S:
-            return hit[1]
+        with _lock:
+            hit = _cache.get(key)
+            if hit and now_m - hit[0] < ttl:
+                return hit[1]
+            start_gen = _CACHE_GEN
         payload = value_build(range_key)
-        _cache[key] = (time.monotonic(), payload)
+        with _lock:
+            if _CACHE_GEN == start_gen:
+                _cache[key] = (time.monotonic(), payload)
+                _evict_oldest_locked(_cache, _CACHE_MAX)
         return payload
 
 
 def _invalidate_value_cache() -> None:
+    global _CACHE_GEN
     with _lock:
+        _CACHE_GEN += 1
         for k in list(_cache):
             if k.startswith("value|") or k in ("1h", "6h", "24h", "7d") or k.endswith("|model"):
                 _cache.pop(k, None)
@@ -445,18 +513,73 @@ def apply_value_override(body: Dict[str, Any]) -> Dict[str, Any]:
     return res
 
 
-def cached(range_key: str, by: str = "gateway", now: float | None = None) -> Dict[str, Any]:
+def _refresh_series_cache(key: str, range_key: str, by: str) -> Dict[str, Any]:
+    with _lock:
+        rlock = _range_locks.setdefault(key, threading.Lock())
+    with rlock:
+        with _lock:
+            start_gen = _CACHE_GEN
+        payload = build(range_key) if by == "gateway" else build(range_key, by)
+        with _lock:
+            if _CACHE_GEN == start_gen:
+                _cache[key] = (time.monotonic(), payload)
+                _evict_oldest_locked(_cache, _CACHE_MAX)
+        return payload
+
+
+def _schedule_series_refresh(key: str, range_key: str, by: str) -> None:
+    with _lock:
+        if key in _SERIES_REFRESHING:
+            return
+        _SERIES_REFRESHING.add(key)
+
+    def _worker() -> None:
+        try:
+            _refresh_series_cache(key, range_key, by)
+        except Exception:
+            log.debug("throughput: background series refresh failed for %s", key, exc_info=True)
+        finally:
+            with _lock:
+                _SERIES_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, name="throughput-series-refresh", daemon=True).start()
+
+
+def cached(range_key: str, by: str = "gateway", now: float | None = None, *, swr: bool = False) -> Dict[str, Any]:
     key = range_key if by == "gateway" else f"{range_key}|{by}"  # the default keeps its plain range key
+    now_m = time.monotonic() if now is None else now
+    if swr:
+        stale_hit: Dict[str, Any] | None = None
+        with _lock:
+            hit = _cache.get(key)
+            if hit is not None:
+                age = now_m - hit[0]
+                if age < CACHE_S:
+                    return hit[1]
+                if age < _SERIES_STALE_TTL_S:
+                    stale_hit = hit[1]
+        if stale_hit is not None:
+            _schedule_series_refresh(key, range_key, by)
+            return stale_hit
     with _lock:
         rlock = _range_locks.setdefault(key, threading.Lock())
     with rlock:  # single flight: concurrent requests for one (range, by) wait for the same build
-        now = time.monotonic() if now is None else now
-        hit = _cache.get(key)
-        if hit and now - hit[0] < CACHE_S:
-            return hit[1]
+        now_m = time.monotonic() if now is None else now
+        with _lock:
+            hit = _cache.get(key)
+            if hit and now_m - hit[0] < CACHE_S:
+                return hit[1]
+            start_gen = _CACHE_GEN
         payload = build(range_key) if by == "gateway" else build(range_key, by)
-        _cache[key] = (time.monotonic(), payload)
+        with _lock:
+            if _CACHE_GEN == start_gen:
+                _cache[key] = (time.monotonic(), payload)
+                _evict_oldest_locked(_cache, _CACHE_MAX)
         return payload
+
+
+_ORIG_CACHED = cached
+_ORIG_CACHED_VALUE = cached_value
 
 
 @router.get("/ping")
@@ -471,7 +594,7 @@ async def get_series(range: str = Query("6h"), by: str = Query("gateway")) -> Di
     if by not in BYS:
         raise HTTPException(status_code=400, detail="by must be gateway or model")
     note_interest([(range, by)])
-    return await asyncio.to_thread(cached, range, by)
+    return await asyncio.to_thread(lambda: cached(range, by, swr=True))
 
 
 @router.get("/v1/value")
@@ -479,7 +602,7 @@ async def get_value(range: str = Query("6h")) -> Dict[str, Any]:  # noqa: A002
     if range not in ("1h", "6h", "24h", "7d"):
         raise HTTPException(status_code=400, detail="range must be 1h, 6h, 24h or 7d")
     note_interest([(range, "gateway")])
-    return await asyncio.to_thread(cached_value, range)
+    return await asyncio.to_thread(lambda: cached_value(range, swr=True))
 
 
 def sweeper_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
@@ -659,10 +782,37 @@ def set_throttle(percent: Any) -> Dict[str, Any]:
 
 _THROTTLE_TTL_S = 15.0
 _THROTTLE_STALE_TTL_S = 300.0
+_THROTTLE_CACHE_MAX = 64
 _THROTTLE_CACHE_LOCK = threading.Lock()
 _THROTTLE_GEN = 0
 _THROTTLE_CACHE: dict[tuple[str, str], tuple[float, Dict[str, Any], bool, tuple[int, int]]] = {}
 _THROTTLE_REFRESHING: set[tuple[str, str]] = set()
+
+
+def _touch_advisory_interest() -> None:
+    try:
+        root = _state.get("root")
+        if root is None:
+            return
+        import importlib
+        advisory = importlib.import_module(pkg().__name__ + ".advisory")
+        with advisory._lock:
+            if advisory._stopped:
+                return
+            owner = advisory._owners.setdefault(str(root), advisory.Owner(str(root)))
+        with owner.lock:
+            if not owner.cancel.is_set():
+                owner.last_read = time.monotonic()
+                owner.wake.set()
+                if owner.prepare is not None and (owner.scheduler is None or not owner.scheduler.is_alive()):
+                    owner.scheduler = threading.Thread(
+                        target=owner.schedule,
+                        daemon=True,
+                        name="throughput-advisory-schedule",
+                    )
+                    owner.scheduler.start()
+    except Exception:
+        pass
 
 
 def _throttle_cache_key() -> tuple[str, str]:
@@ -688,7 +838,7 @@ def _has_reference_cache() -> bool:
         return False
 
 
-def _refresh_throttle_cache(*, bump_gen: bool = False) -> Dict[str, Any]:
+def _refresh_throttle_cache(*, bump_gen: bool = False, interest: bool | None = None) -> Dict[str, Any]:
     global _THROTTLE_GEN
     key = _throttle_cache_key()
     with _THROTTLE_CACHE_LOCK:
@@ -696,15 +846,16 @@ def _refresh_throttle_cache(*, bump_gen: bool = False) -> Dict[str, Any]:
             _THROTTLE_GEN += 1
         start_gen = _THROTTLE_GEN
     hub_sig = _hub_db_sig(key[1])
-    payload = throttle_payload()
+    payload = throttle_payload() if interest is None else throttle_payload(interest=interest)
     ref_present = _has_reference_cache()
     with _THROTTLE_CACHE_LOCK:
         if _THROTTLE_GEN == start_gen:
             _THROTTLE_CACHE[key] = (time.monotonic(), payload, ref_present, hub_sig)
+            _evict_oldest_locked(_THROTTLE_CACHE, _THROTTLE_CACHE_MAX)
     return payload
 
 
-def _schedule_throttle_refresh(key: tuple[str, str]) -> None:
+def _schedule_throttle_refresh(key: tuple[str, str], *, interest: bool | None = None) -> None:
     with _THROTTLE_CACHE_LOCK:
         if key in _THROTTLE_REFRESHING:
             return
@@ -712,7 +863,7 @@ def _schedule_throttle_refresh(key: tuple[str, str]) -> None:
 
     def _worker() -> None:
         try:
-            _refresh_throttle_cache()
+            _refresh_throttle_cache(interest=interest)
         except Exception:
             log.debug("throughput: background throttle refresh failed", exc_info=True)
         finally:
@@ -722,7 +873,7 @@ def _schedule_throttle_refresh(key: tuple[str, str]) -> None:
     threading.Thread(target=_worker, name="throughput-throttle-refresh", daemon=True).start()
 
 
-def _get_throttle_cached() -> Dict[str, Any]:
+def _get_throttle_cached(*, interest: bool | None = None) -> Dict[str, Any]:
     key = _throttle_cache_key()
     now = time.monotonic()
     ref_now = _has_reference_cache()
@@ -733,13 +884,17 @@ def _get_throttle_cached() -> Dict[str, Any]:
         if hit is not None and not (hit[2] and not ref_now) and hit[3] == hub_sig:
             age = now - hit[0]
             if age < _THROTTLE_TTL_S:
+                if interest is not False:
+                    _touch_advisory_interest()
                 return hit[1]
             if age < _THROTTLE_STALE_TTL_S:
                 stale_hit = hit[1]
     if stale_hit is not None:
-        _schedule_throttle_refresh(key)
+        if interest is not False:
+            _touch_advisory_interest()
+        _schedule_throttle_refresh(key, interest=interest)
         return stale_hit
-    return _refresh_throttle_cache()
+    return _refresh_throttle_cache(interest=interest)
 
 
 @router.get("/v1/throttle")
@@ -990,9 +1145,9 @@ class Pusher:
         to push to; elsewhere (tests, a CLI importing the router) no thread starts."""
         return "tui_gateway.server" in sys.modules
 
-    def snapshot(self, build_throttle=None) -> Dict[str, Any]:
+    def snapshot(self, build_throttle=None, build_series=None, build_value=None) -> Dict[str, Any]:
         """The push body (also the catch-up answer). The push's reads record no interest (they must not keep
-        themselves alive); the watch passes its own ``build_throttle``."""
+        themselves alive); the watch passes its own ``build_throttle`` and SWR series/value builders."""
         with self.lock:
             keys = sorted(k for k, at in self.keys.items() if self.clock() - at < INTEREST_S)
         try:
@@ -1000,17 +1155,19 @@ class Pusher:
         except Exception:
             _log.debug("throughput push: throttle unavailable", exc_info=True)
             throttle = None
+        series_fn = build_series or self.build_series
+        value_fn = build_value if build_value is not None else self.build_value
         series = {}
         value_views = {}
         for k in keys:
             r, by = k.split("|", 1)
             try:
-                series[k] = self.build_series(r, by)
+                series[k] = series_fn(r, by)
             except Exception:
                 _log.debug("throughput push: series %s unavailable", k, exc_info=True)
-            if self.build_value is not None and by == "gateway" and r not in value_views:
+            if value_fn is not None and by == "gateway" and r not in value_views:
                 try:
-                    value_views[r] = self.build_value(r)
+                    value_views[r] = value_fn(r)
                 except Exception:
                     _log.debug("throughput push: value %s unavailable", r, exc_info=True)
         now = self.wall()
@@ -1130,5 +1287,12 @@ async def watch(body: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     # ``advisory: true`` (a client that shows slot limits) keeps the per-minute slots advisory alive, like a GET
     # /v1/throttle; a client that only charts series does not.
     advisory = bool((body or {}).get("advisory"))
-    snap = await asyncio.to_thread(p.snapshot, lambda: throttle_payload(interest=advisory))
+    series_fn = (lambda r, by="gateway": cached(r, by, swr=True)) if cached is _ORIG_CACHED else cached
+    value_fn = (lambda r: cached_value(r, swr=True)) if cached_value is _ORIG_CACHED_VALUE else cached_value
+    snap = await asyncio.to_thread(
+        p.snapshot,
+        lambda: _get_throttle_cached(interest=advisory),
+        series_fn,
+        value_fn,
+    )
     return json_safe({**snap, "seq": None, "interest_s": INTEREST_S})
