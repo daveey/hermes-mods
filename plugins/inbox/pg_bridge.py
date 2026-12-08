@@ -15,7 +15,6 @@ import subprocess
 import sys
 
 TRUTHY = {'1', 'true', 'yes', 'on'}
-FALSY = {'0', 'false', 'no', 'off'}
 
 
 def test_sqlite_allowed():
@@ -70,11 +69,10 @@ def config(home):
     def value(*keys):
         return next((s[k].strip() for s in sources for k in keys if s.get(k, '').strip()), '')
 
-    explicit = value('HERMES_AURORA_INBOX').lower()
-    if explicit in FALSY or (explicit not in TRUTHY and value('HERMES_AURORA_PRIMARY').lower() not in TRUTHY):
+    if value('HERMES_AURORA_PRIMARY').lower() not in TRUTHY:
         if test_sqlite_allowed():
             return None
-        raise sqlite3.OperationalError('Aurora primary or HERMES_AURORA_INBOX=1 is required for the live Inbox store')
+        raise sqlite3.OperationalError('Aurora primary is required for the live Inbox store')
     url = (value(*_guard.URL_KEYS) or _guard.DEFAULT_CP_URL).rstrip('/')
     token = value(*_guard.TOKEN_KEYS)
     return url, token

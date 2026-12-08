@@ -108,7 +108,6 @@ def isolated_stores(tmp_path, monkeypatch, joined_inbox_watchers):
     # tests must stay on their temp board, and nothing here may reach the live control plane.
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_INBOX", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_WORKER_TASK", raising=False)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     # A Kanban worker's shell carries the core write fence (value = the real Hermes root). pytest's

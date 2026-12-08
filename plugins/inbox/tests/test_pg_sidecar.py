@@ -126,52 +126,38 @@ def test_no_primary_retains_sqlite(live):
         con.close()
 
 
-@pytest.mark.parametrize('source', ['env', '.env', 'aurora-cp.env'])
-def test_store_specific_inbox_flag_routes_without_primary(live, monkeypatch, source):
-    """Non-hub Macs (HERMES_AURORA_PRIMARY=0/unset) activate PG Inbox via HERMES_AURORA_INBOX=1."""
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    if source == 'env':
-        monkeypatch.setenv('HERMES_AURORA_INBOX', '1')
-    else:
-        (live / source).write_text('HERMES_AURORA_PRIMARY=0\nHERMES_AURORA_INBOX=1\n')
-    inbox = store.Inbox(home=live)
-    con = inbox._side()
-    try:
-        assert not isinstance(con, sqlite3.Connection)
-        assert inbox.exists()
-        assert not inbox.path.exists()
-    finally:
-        con.close()
-
-
-def test_explicit_falsy_inbox_flag_overrides_primary_in_tests_and_fails_closed_live(live, monkeypatch):
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    monkeypatch.setenv('HERMES_AURORA_INBOX', '0')
-    con = store.Inbox(home=live)._side()
-    try:
-        assert isinstance(con, sqlite3.Connection)
-    finally:
-        con.close()
-    bridge = store.Inbox._pg_bridge()
-    monkeypatch.setattr(bridge, 'test_sqlite_allowed', lambda: False)
-    with pytest.raises(sqlite3.OperationalError, match='HERMES_AURORA_INBOX=1'):
-        bridge.config(live)
-
-
-def test_concurrent_pg_bridge_load_never_exposes_partial_dbapi_module(tmp_path):
+def test_concurrent_pg_bridge_and_routing_loads_never_expose_partial_modules(live, monkeypatch):
     """Concurrent ThreadPoolExecutor callers (_gather_items_payload) must wait for _load() exec_module."""
     import concurrent.futures
     import sys
 
+    routing_spec = importlib.util.spec_from_file_location('_inbox_routing_test', HERE / 'routing.py')
+    routing = importlib.util.module_from_spec(routing_spec)
+    routing_spec.loader.exec_module(routing)
+
     bridge_path = HERE / 'pg_bridge.py'
-    dbapi_key = f"_inbox_cp_dbapi_{(HERE / 'dbapi.py').stat().st_mtime_ns}"
-    guard_key = f"_inbox_cp_guard_{(HERE.parent / 'aurora_cp.py').stat().st_mtime_ns}"
-    bridge_key = f"_hermes_inbox_pg_bridge_{bridge_path.stat().st_mtime_ns}"
-    for key in (dbapi_key, guard_key, bridge_key):
+    mtime = bridge_path.stat().st_mtime_ns
+    keys = (
+        f"_inbox_cp_dbapi_{(HERE / 'dbapi.py').stat().st_mtime_ns}",
+        f"_inbox_cp_guard_{(HERE.parent / 'aurora_cp.py').stat().st_mtime_ns}",
+        f"_hermes_inbox_pg_bridge_{mtime}",
+        f"_inbox_routing_bridge_{mtime}",
+    )
+    for key in keys:
         sys.modules.pop(key, None)
 
+    def worker(i):
+        if i % 2 == 0:
+            m = store.Inbox._pg_bridge()
+            assert hasattr(m, 'Connection') and hasattr(m._base, 'CPPostgresConnection')
+            return 'bridge'
+        assert routing.project_path(live) is None
+        rb = sys.modules[f"_inbox_routing_bridge_{mtime}"]
+        assert hasattr(rb, 'project_connection') and not getattr(rb, '_hermes_loading', False)
+        return 'routing'
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(store.Inbox._pg_bridge) for _ in range(16)]
-        mods = [f.result() for f in futures]
-    assert all(hasattr(m, 'Connection') and hasattr(m._base, 'CPPostgresConnection') for m in mods)
+        futures = [pool.submit(worker, i) for i in range(16)]
+        results = [f.result() for f in futures]
+    assert results.count('bridge') == 8 and results.count('routing') == 8
 
