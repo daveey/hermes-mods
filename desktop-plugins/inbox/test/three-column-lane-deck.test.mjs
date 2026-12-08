@@ -1,0 +1,412 @@
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+import { test } from 'node:test'
+
+register('data:text/javascript,' + encodeURIComponent(`
+export async function resolve(spec, ctx, next) {
+  if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
+    'export const host = globalThis.__host = { state: {} };' +
+    'export const atom = v => { let x = v; const ls = new Set(); return { get: () => x, set: n => { x = n; for (const fn of [...ls]) fn(n) }, listen: fn => { ls.add(fn); return () => ls.delete(fn) } } };' +
+    'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
+    'export const ROUTES_AREA = "routes"; export const PANES_AREA = "panes";' +
+    'export const PALETTE_AREA = "palette"; export const KEYBINDS_AREA = "keybinds";' +
+    'export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
+    'export const useValue = a => (a && typeof a.get === "function" ? a.get() : a);'), shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=fn=>{globalThis.__onUseEffect?.(fn)};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  return next(spec, ctx)
+}`))
+
+const m = await import('../plugin.js')
+const sp = await import('../../session-panel/plugin.js')
+const { atom, host } = await import('@hermes/plugin-sdk')
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+function render(node) {
+  if (node == null || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(render)
+  if (typeof node.type === 'function') return render(node.type(node.props || {}))
+  const c = node.props?.children
+  const rc = Array.isArray(c) ? c.map(render) : render(c)
+  return { ...node, props: { ...node.props, children: rc } }
+}
+
+function all(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const x of node) all(x, pred, out)
+    return out
+  }
+  if (pred(node)) out.push(node)
+  const c = node.props?.children
+  if (Array.isArray(c)) for (const x of c) all(x, pred, out)
+  else all(c, pred, out)
+  return out
+}
+
+const slot = (node, name) => all(node, n => n?.props?.['data-slot'] === name)
+const text = node => {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(text).join('')
+  return text(node.props?.children)
+}
+
+test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Governor, Meta-Ops, 7 Roles Frequencies & Session Logs', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevFocus = host.state.focusedStoredSessionId
+  const prevOpenSession = host.openSession
+  const prevNav = host.navigate
+
+  const focusAtom = atom('local-repopt-babybear')
+  host.state.focusedStoredSessionId = focusAtom
+  const openedSessions = []
+  const navCalls = []
+  const restCalls = []
+  const registrations = new Map()
+  const disposers = []
+
+  const fakeWin = {
+    location: { hash: '#/local-repopt-babybear', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: {
+      api: async ({ path }) => {
+        if (path.startsWith('/api/sessions?automated=false') || path.startsWith('/api/sessions?source=desktop')) {
+          return {
+            sessions: [
+              { id: 'local-repopt-babybear', title: 'repopt: Babybear', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 200 },
+              { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'gui', automated: false, archived: false, last_active: 150 },
+              { id: 'project_inbox_babybear', title: 'Baby Bear background tasks', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 300 },
+              { id: 'local-cron-bb', title: 'repo-manager-babybear · Dec 08', cwd: '/home/ubuntu/code/babybear', source: 'cron', automated: true, archived: false, last_active: 250 },
+              { id: 'local-repopt-craftmax', title: 'repopt: Craftmax', cwd: '/home/ubuntu/code/craftmax', source: 'desktop', automated: false, archived: false, last_active: 190 },
+              { id: 'direct-nonlane-chat', title: 'Personal Tax Notes', cwd: null, source: 'desktop', automated: false, archived: false, last_active: 180 }
+            ]
+          }
+        }
+        if (path.startsWith('/api/sessions/run-sess-accel-1/messages')) {
+          return {
+            messages: [
+              { id: 'm1', role: 'assistant', timestamp: 1796712000, content: 'Boosted 3 critical-path gates and cut 2 redundant dependency edges.' }
+            ]
+          }
+        }
+        return {}
+      }
+    }
+  }
+  globalThis.window = fakeWin
+  globalThis.document = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    head: { appendChild() {}, querySelector() { return null } },
+    createElement() { return { setAttribute() {}, remove() {} } },
+    addEventListener() {},
+    removeEventListener() {}
+  }
+
+  host.openSession = async sid => {
+    openedSessions.push(sid)
+    focusAtom.set(sid)
+    fakeWin.location.hash = `#/${sid}`
+  }
+  host.navigate = path => {
+    navCalls.push(path)
+    fakeWin.location.hash = `#${path}`
+  }
+
+  let nextId = 1
+  const ctx = {
+    storage: { get: (_k, d) => d, set() {} },
+    setInterval() {},
+    onDispose: fn => disposers.push(fn),
+    register: spec => {
+      const key = `${spec.area}:${spec.id}:${nextId++}`
+      registrations.set(key, spec)
+      return () => registrations.delete(key)
+    },
+    rest: async (path, opts = {}) => {
+      restCalls.push({ path, method: opts.method || 'GET', body: opts.body || null })
+      if (path === '/items') {
+        return {
+          feed: 'hub-feed',
+          asks_ok: true,
+          items: [],
+          asks: [
+            {
+              id: 'ask_bb_1',
+              card_id: 't_bb_pod',
+              lane: 'babybear',
+              title: 'Qualify iOS embedded pod cutover',
+              question: 'Connect iPhone via USB and unlock Baby Bear.',
+              choices: [{ id: 'phone_ready', label: 'Phone connected' }],
+              recommended_choice_id: 'phone_ready'
+            }
+          ]
+        }
+      }
+      if (path.startsWith('/loops?window=') || path === '/loops') {
+        return {
+          available: true,
+          cp_available: true,
+          loops: [
+            {
+              lane: 'babybear',
+              title: 'babybear',
+              repo_path: '/home/ubuntu/code/babybear',
+              running: 6,
+              ready: 3,
+              max_concurrent_runs: 4,
+              max_concurrent_runs_set_by: 'repopt:watch-main',
+              max_concurrent_runs_reason: 'red_main_cap [restore_cap=12]',
+              concurrency_capped: true,
+              in_ci_mq: 2,
+              settled: 458,
+              total: 635,
+              tokens_per_min: 4300,
+              rolling_eta_days: 5.4,
+              effective_role_policy: { preset: 'balanced', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' } },
+              guardian_mode: 'advise',
+              guardian_state: {
+                status: 'accelerating',
+                active_accelerate_card_id: 't_accel_1',
+                anomalies: [{ kind: 'root_blocker', card_id: 't_gate_1' }],
+                suggestions: [{ id: 's1', kind: 'root_blocker', title: 'Boost t_gate_1' }],
+                retro: { commits_since_retro: 18, commit_threshold: 15, friction_runs_24h: 1, friction_threshold: 4 },
+                active_meta_ops: [
+                  { role: 'accelerate', status: 'running', numerical_summary: { gates_boosted: 3, edges_cut: 2, ci_pr_drag: '2 MQ', eta_impact: '-1.2d' } },
+                  { role: 'retro_probes', status: 'done', numerical_summary: { net_loc_delta: -340, files_audited: 9, notes_tokens_after: 2950, notes_token_budget: 4000, traps_graduated: 2 } }
+                ]
+              }
+            },
+            {
+              lane: 'craftmax',
+              title: 'craftmax',
+              repo_path: '/home/ubuntu/code/craftmax',
+              running: 8,
+              ready: 2,
+              max_concurrent_runs: 12,
+              tokens_per_min: 1900,
+              settled: 189,
+              total: 221
+            }
+          ]
+        }
+      }
+      if (path.startsWith('/loops/view')) {
+        return {
+          lane: 'babybear',
+          lane_summary: { live_tokens_per_min: 4850 },
+          pending_idea_approvals: [
+            { spec_file: '0042-fast-pod-sync.md', title: 'Fast Pod Delta Sync', summary: 'Cuts cold pod sync latency by 65%.' }
+          ],
+          active: [
+            { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', lease: { worker_id: 'worker-a1' }, working_session_id: 'card_sess_t_run_1' }
+          ],
+          working_soon: [
+            { card_id: 't_soon_1', title: 'BB native CI skip-baseline qualification', state: 'UNBLOCKING_SOON', downstream_fanout: 4 },
+            { card_id: 't_soon_2', title: 'Shepherd merge lanes graph', state: 'READY', downstream_fanout: 1 }
+          ],
+          role_timeline: [
+            { role: 'accelerate', level: 'med', frequency_options: ['Off', '2h', '1h', '30m'], active_count: 1, ticks_12h: [{ at: 1796712000, run_id: 'run-accel-1', session_id: 'run-sess-accel-1', status: 'running' }], last_run_at: 1796712000, next_trigger_label: '1h' },
+            { role: 'scout', level: 'low', frequency_options: ['Off', '6h·10%', '2h·20%', '30m·30%'], active_count: 0, ticks_12h: [], next_trigger_label: '6h·10%' },
+            { role: 'critic_promoter', level: 'low', frequency_options: ['Ask All', 'Auto <=$5', 'Auto <=$15', 'Auto <=$30'], active_count: 0, ticks_12h: [], next_trigger_label: 'Auto <=$5' },
+            { role: 'builder', level: 'med', frequency_options: ['Paused', 'Floor', 'Steady', 'Burst'], active_count: 6, ticks_12h: [{ at: 1796712500, run_id: 'run-build-1', status: 'running' }], last_run_at: 1796712500, next_trigger_label: 'Steady' },
+            { role: 'judge', level: 'med', frequency_options: ['Off', 'Specs', 'Risk-Tier', 'Every PR'], active_count: 0, ticks_12h: [], next_trigger_label: 'Risk-Tier' },
+            { role: 'retro_probes', level: 'med', frequency_options: ['Off', '40c·4h', '25c·2h', '15c·1h'], active_count: 0, ticks_12h: [], next_trigger_label: '25c·2h' },
+            { role: 'vetter', level: 'med', frequency_options: ['Conservative', 'Standard', 'Autonomous'], active_count: 0, ticks_12h: [], next_trigger_label: 'Standard' }
+          ],
+          telemetry: { burnSeries: [{ ts: '2026-12-07', remaining: 180, completed: 455 }] }
+        }
+      }
+      // Simulate 404 on Slice-3 endpoints to verify fallback to live /loops/* endpoints works seamlessly
+      if (path.startsWith('/lanes/')) {
+        throw new Error('404 Not Found')
+      }
+      return { ok: true }
+    }
+  }
+
+  try {
+    m.default.register(ctx)
+    const store = fakeWin.__inbox.store
+    await store.refresh()
+    await store.fetchLoops()
+    await store.fetchLoopView('babybear')
+    await sleep(15)
+
+    // 1. Right-column Lane Deck is registered in PANES_AREA docked right of workspace, while 178px top needs-you-drawer is suppressed over chat!
+    const activeRegs = [...registrations.values()]
+    const deckReg = activeRegs.find(r => r.id === 'lane-deck' && r.area === 'panes')
+    assert.ok(deckReg, 'registers inbox:lane-deck in panes area')
+    assert.deepEqual(deckReg.data.dock, { pane: 'workspace', pos: 'right', enforce: true })
+    assert.equal(deckReg.data.width, '480px')
+    const drawerOnChat = activeRegs.find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
+    assert.equal(drawerOnChat, undefined, 'suppresses 178px automated top drawer above human chat while Right-Column Lane Deck is open')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true, 'marks lane chat covered so session-panel top bar stays quiet')
+    assert.equal(render(sp.Panel()), null, 'Session Panel returns null on lane chat when Right-Column Lane Deck covers it')
+
+    // 2. Left sidebar Lanes: expandable human threads (hiding project_inbox_* & cron) and clicking craftmax opens repopt: Craftmax in Middle Chat + scopes Right Deck
+    const sidebarTree = render(m.LanesSidebarSection({ store }))
+    const bbRow = slot(sidebarTree, 'lane-table-row').find(r => r.props['data-lane'] === 'babybear')
+    const toggleCaret = slot(bbRow, 'lane-thread-toggle')[0]
+    assert.ok(toggleCaret, 'shows thread expander caret when lane has multiple human repo chats')
+    toggleCaret.props.onClick({ stopPropagation() {} })
+    const expandedSidebar = render(m.LanesSidebarSection({ store }))
+    const childThreads = slot(expandedSidebar, 'lane-child-thread')
+    assert.deepEqual(
+      childThreads.map(t => t.props['data-session-id']),
+      ['local-repopt-babybear', 'local-bb-child'],
+      'lists only human repo chats under expanded lane, excluding project_inbox_* and repo-manager-* cron sessions'
+    )
+
+    const cmRow = slot(expandedSidebar, 'lane-table-row').find(r => r.props['data-lane'] === 'craftmax')
+    cmRow.props.onClick()
+    await sleep(10)
+    assert.equal(store.$selectedLoopLane.get(), 'craftmax')
+    assert.ok(openedSessions.includes('local-repopt-craftmax'), 'clicking craftmax lane opens repopt: Craftmax human chat in Middle Column')
+    assert.notEqual(fakeWin.location.hash, '#/loops', 'never navigates Middle Column to #/loops on lane click')
+
+    // 3. Focusing a non-lane direct chat with 0 asks auto-collapses the Right Column; focusing repopt: Babybear re-opens & scopes to babybear
+    focusAtom.set('direct-nonlane-chat')
+    assert.equal(store.$laneDeckAutoHidden.get(), true, 'auto-hides Right Column on non-lane direct session with 0 asks')
+    assert.equal([...registrations.values()].some(r => r.id === 'lane-deck'), false)
+
+    focusAtom.set('local-repopt-babybear')
+    assert.equal(store.$laneDeckAutoHidden.get(), false, 'auto-restores Right Column when returning to a lane session')
+    assert.equal(store.$selectedLoopLane.get(), 'babybear')
+
+    // 4. Right Column LaneDeckRightPane renders Sticky Vitals HUD, Interactive Throttle Governor, Meta-Ops numerical cards, Waiting on You, 7 Roles frequencies & logs, and Work Queues
+    const deckTree = render(m.LaneDeckRightPane({ store }))
+    assert.equal(text(slot(deckTree, 'lane-deck-title')[0]), 'babybear')
+    assert.equal(text(slot(deckTree, 'lane-deck-status-badge')[0]), 'CI RED')
+    assert.match(text(slot(deckTree, 'lane-kpi-running')[0]), /6\/4/)
+    assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /2/)
+    assert.match(text(slot(deckTree, 'lane-kpi-burn')[0]), /4\.9k|4\.8k/)
+    assert.match(text(slot(deckTree, 'lane-kpi-ci')[0]), /MAIN RED/)
+
+    // Meta-Operations numerical summaries (Accelerate Graph & Retro)
+    const accelMetrics = text(slot(deckTree, 'meta-op-accelerate-metrics')[0])
+    assert.match(accelMetrics, /Gates Boosted3/)
+    assert.match(accelMetrics, /Drag Signals2/)
+    assert.match(accelMetrics, /-1\.2d/)
+    const retroMetrics = text(slot(deckTree, 'meta-op-retro-metrics')[0])
+    assert.match(retroMetrics, /-340/)
+    assert.match(retroMetrics, /2950\/4000/)
+
+    // Open Throttle & Concurrency Governor drawer and click Override CI Guard (verifies fallback to PUT /loops/babybear/governor)
+    slot(deckTree, 'lane-deck-throttle-btn')[0].props.onClick()
+    const deckWithThrottle = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(deckWithThrottle, 'lane-deck-throttle-drawer').length, 1)
+    const overrideCiBtn = all(deckWithThrottle, n => n?.props?.['data-action'] === 'throttle-override-ci')[0]
+    assert.ok(overrideCiBtn, 'renders Override CI Guard -> Restore 12 button when main CI guard is active')
+    await overrideCiBtn.props.onClick()
+    assert.ok(
+      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.max_concurrent_runs === 12),
+      'falls back cleanly to PUT /loops/babybear/governor with restored ceiling 12'
+    )
+
+    // 7 Canonical Roles + clickable concrete frequency pills + Session Log Inspector + Open Wide in Middle
+    const roleRows = slot(deckWithThrottle, 'lane-role-row')
+    assert.equal(roleRows.length, 7, 'renders all 7 loop roles')
+    const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === '30m')[0]
+    assert.ok(accelFreq30m, 'renders concrete 30m pill for accelerate role')
+    await accelFreq30m.props.onClick()
+    assert.ok(
+      restCalls.some(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT' && c.body?.dials?.accelerate === 'high'),
+      'clicking 30m pill maps to accelerate=high and persists via role-policy'
+    )
+
+    // Vet & P1 review guards:
+    // (a) __hermesLaneDeckCoversSession returns false for non-lane, cross-gateway, and portfolio sessions
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('direct-nonlane-chat'), false, 'never blanks Session Panel on non-lane session')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear', 'other-mac-gateway'), false, 'never blanks Session Panel on cross-gateway session')
+    store.$laneDeckMode.set('portfolio')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), false, 'never blanks Session Panel in portfolio mode')
+    store.$laneDeckMode.set('detail')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true)
+
+    // (b) Builder Paused -> Steady pauses without clobbering max_concurrent_runs=0, then unpauses cleanly; preset clears local dial overrides
+    await store.setLaneRoleFrequency('babybear', 'builder', 'Paused')
+    assert.ok(
+      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === true && c.body?.max_concurrent_runs === undefined),
+      'Builder Paused sets governor paused=true without clobbering max_concurrent_runs to 0'
+    )
+    await store.setLaneRoleFrequency('babybear', 'builder', 'Steady')
+    assert.ok(
+      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === false && c.body?.reason === 'role_builder_resumed'),
+      'Builder Steady after Paused unpauses governor cleanly'
+    )
+    await store.updateLaneRolePolicy('babybear', { preset: 'balanced' })
+    assert.equal(store.$localRoleOverrides.get()?.['babybear:accelerate'], undefined, 'applying preset clears stale dial-backed local role overrides')
+
+    // (c) Waiting on You scope toggle in "all" mode keeps "This Lane" button mounted so user is never trapped
+    store.$laneDeckWaitingScope.set('all')
+    const allScopeTree = render(m.LaneDeckRightPane({ store }))
+    const scopeToggleBtn = all(allScopeTree, n => n?.props?.['data-action'] === 'lane-waiting-scope-toggle')[0]
+    assert.ok(scopeToggleBtn && /This Lane/.test(text(scopeToggleBtn)), 'keeps This Lane button mounted while waitingScope === all')
+    scopeToggleBtn.props.onClick()
+    assert.equal(store.$laneDeckWaitingScope.get(), 'lane')
+
+    // (d) Slice-3 readback parity: max_concurrent_runs=0 without paused=true still projects PAUSED + ▶ Resume; approval_overrides decouple Critic->Promoter & Vetter from Scout discover dial
+    const prevLoopsSnap = store.$loopsData.get()
+    store.$loopsData.set({
+      ...prevLoopsSnap,
+      loops: prevLoopsSnap.loops.map(l => (l.lane === 'babybear'
+        ? {
+            ...l,
+            paused: false,
+            max_concurrent_runs: 0,
+            max_concurrent_runs_reason: 'no-throttle pin-red: desktop paused',
+            effective_role_policy: { preset: 'explore_ideate', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' } },
+            approval_overrides: { critic_promoter: { limit_usd: 15 }, vetter: { limit_usd: 30 } }
+          }
+        : l))
+    })
+    const pausedReadbackTree = render(m.LaneDeckRightPane({ store }))
+    assert.equal(text(slot(pausedReadbackTree, 'lane-deck-status-badge')[0]), 'PAUSED', 'max_concurrent_runs=0 projects PAUSED even when lane.paused is false')
+    const resumeBtn = all(pausedReadbackTree, n => n?.props?.['data-action'] === 'throttle-mode-pause')[0]
+    assert.equal(text(resumeBtn), '▶ Resume', 'drawer button flips to ▶ Resume when max_concurrent_runs === 0')
+    const criticActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'critic_promoter' && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(criticActivePill?.props?.['data-option'], 'Auto <=$15', 'Critic->Promoter reads approval_overrides.limit_usd=15 independently of Scout discover=high')
+    const vetterActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'vetter' && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(vetterActivePill?.props?.['data-option'], 'Autonomous', 'Vetter reads approval_overrides.limit_usd=30 -> Autonomous')
+    store.$loopsData.set(prevLoopsSnap)
+
+    const accelLogsBtn = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-logs-btn' && n.props['data-role'] === 'accelerate')[0]
+    await accelLogsBtn.props.onClick()
+    await sleep(10)
+    const deckWithLogs = render(m.LaneDeckRightPane({ store }))
+    const logInspector = slot(deckWithLogs, 'lane-deck-role-logs')[0]
+    assert.ok(logInspector, 'opens inline Role Session Log Inspector')
+    assert.match(text(logInspector), /Boosted 3 critical-path gates/, 'renders hydrated session transcript inside Role Session Log Inspector')
+
+    // Open Wide in Middle -> navigates to /role-log with READ-ONLY ROLE LOG banner and <- Back to Human Chat
+    const wideBtn = all(logInspector, n => n?.props?.['data-action'] === 'open-role-log-wide')[0]
+    wideBtn.props.onClick()
+    assert.equal(fakeWin.location.hash, '#/role-log')
+    const wideTree = render(m.RoleLogWidePage({ store }))
+    assert.match(text(wideTree), /READ-ONLY ROLE LOG/)
+    const backBtn = all(wideTree, n => n?.props?.['data-action'] === 'back-to-human-chat')[0]
+    backBtn.props.onClick()
+    await sleep(5)
+    assert.equal(fakeWin.location.hash, '#/local-repopt-babybear', 'Back to Human Chat restores the lane human chat in Middle Column')
+
+    // Waiting on You: pending idea approval + Working On Now & Soon
+    const approveIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'approve-spec-idea')[0]
+    assert.ok(approveIdeaBtn, 'renders Approve Build button for pending idea/spec')
+    await approveIdeaBtn.props.onClick()
+    assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve'))
+    assert.equal(slot(deckWithLogs, 'lane-working-now-row').length, 1)
+    assert.equal(slot(deckWithLogs, 'lane-working-soon-row').length, 2)
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    host.state.focusedStoredSessionId = prevFocus
+    host.openSession = prevOpenSession
+    host.navigate = prevNav
+  }
+})
