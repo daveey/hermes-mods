@@ -6652,6 +6652,8 @@ export function fmtLaneTokensPerMin(v) {
   return '<1'
 }
 
+const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
+
 export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
   const ld = loopsData && typeof loopsData === 'object' ? loopsData : {}
   const loops = Array.isArray(ld.loops) ? ld.loops : []
@@ -6661,7 +6663,6 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     ? ld.aurora_lanes
     : {}
 
-  const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
   const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
   const projMixByLane = new Map(projectRoleMixes.map(p => [str(p.lane), p]))
   const extraByLane = new Map()
@@ -6818,8 +6819,6 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       running,
       ready,
       maxSlots,
-      maxCap: maxSlots,
-      hasMaxCap: maxSlots !== null,
       blocked,
       cbTripped,
       saturation,
@@ -8183,81 +8182,36 @@ export function parseConcurrencyRestoreCap(reason) {
   return Number.isFinite(n) && n >= 0 ? n : null
 }
 
-const _SATURATION_TIERS = {
-  fix_main: {
-    tier: 'fix_main',
-    label: 'fix_main',
-    color: '#ef4444',
-    description: 'Tier 1 (fix_main): Red main CI — repair card + read-only research_cap slots active'
-  },
-  burst_build: {
-    tier: 'burst_build',
-    label: 'burst_build',
-    color: '#06b6d4',
-    description: 'Tier 2a (burst_build): Elastic burst capacity active while fleet is under-utilized'
-  },
-  decompose: {
-    tier: 'decompose',
-    label: 'decompose',
-    color: '#3b82f6',
-    description: 'Tier 2b (decompose): Decomposing active specs to replenish ready buffer'
-  },
-  promote: {
-    tier: 'promote',
-    label: 'promote',
-    color: '#a855f7',
-    description: 'Tier 3 (promote): Critic/promoter triage of ideas & proposed specs'
-  },
-  ideate_research: {
-    tier: 'ideate_research',
-    label: 'ideate_research',
-    color: '#10b981',
-    description: 'Tier 4 (ideate_research): Rotating-lens scout research & ideation'
-  },
-  ideate: {
-    tier: 'ideate',
-    label: 'ideate',
-    color: '#10b981',
-    description: 'Starved lane ideation & research refill'
-  },
-  build: {
-    tier: 'build',
-    label: 'build',
-    color: C.muted,
-    description: 'Steady-state builder execution'
-  },
-  idle: {
-    tier: 'idle',
-    label: 'idle',
-    color: C.muted,
-    description: 'Idle / within activity floor'
-  },
-  paused: {
-    tier: 'paused',
-    label: 'paused',
-    color: '#f59e0b',
-    description: 'Lane paused'
-  }
+const _SATURATION_TIER_SPECS = {
+  fix_main: ['#ef4444', 'Tier 1 (fix_main): Red main CI — repair card + read-only research_cap slots active'],
+  burst_build: ['#06b6d4', 'Tier 2a (burst_build): Elastic burst capacity active while fleet is under-utilized'],
+  decompose: ['#3b82f6', 'Tier 2b (decompose): Decomposing active specs to replenish ready buffer'],
+  promote: ['#a855f7', 'Tier 3 (promote): Critic/promoter triage of ideas & proposed specs'],
+  ideate_research: ['#10b981', 'Tier 4 (ideate_research): Rotating-lens scout research & ideation'],
+  ideate: ['#10b981', 'Starved lane ideation & research refill'],
+  build: [C.muted, 'Steady-state builder execution'],
+  idle: [C.muted, 'Idle / within activity floor'],
+  paused: ['#f59e0b', 'Lane paused']
 }
 
 export function saturationTierMeta(tier) {
   const key = str(tier).trim()
   if (!key) return null
-  return _SATURATION_TIERS[key] || {
+  const spec = _SATURATION_TIER_SPECS[key]
+  return {
     tier: key,
     label: key,
-    color: C.muted,
-    description: `Saturation tier: ${key}`
+    color: spec ? spec[0] : C.muted,
+    description: spec ? spec[1] : `Saturation tier: ${key}`
   }
 }
 
 export function describeConcurrencyAttribution(item, saturation = null) {
-  const parseNonNeg = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
-  const cap = parseNonNeg(item?.max_concurrent_runs ?? saturation?.cap)
+  const cap = parseMaxCap(item?.max_concurrent_runs ?? saturation?.cap)
   const setBy = str(item?.max_concurrent_runs_set_by ?? saturation?.set_by ?? '').trim()
   const reason = str(item?.max_concurrent_runs_reason ?? saturation?.set_reason ?? '').trim()
   const expiresAt = str(item?.max_concurrent_runs_expires_at ?? '').trim()
-  const restoreCap = parseNonNeg(saturation?.restore_cap) ?? parseConcurrencyRestoreCap(reason)
+  const restoreCap = parseMaxCap(saturation?.restore_cap) ?? parseConcurrencyRestoreCap(reason)
   const humanPin = isHumanConcurrencyPin({ max_concurrent_runs: cap, max_concurrent_runs_set_by: setBy })
   const lowerActor = setBy.toLowerCase()
   const isRedMainThrottle = /red_main_cap/i.test(reason) || (lowerActor === 'repopt:watch-main' && !/restore|green/i.test(reason))
@@ -8265,112 +8219,182 @@ export function describeConcurrencyAttribution(item, saturation = null) {
   const burstByActor = lowerActor === 'repopt:saturate' || /saturation_burst/i.test(reason)
   const burstFromSat = Boolean(saturation?.burst_active) && !setBy && !isRedMainThrottle && !isRestored
   const burstActive = !humanPin && !isRedMainThrottle && !isRestored && (burstByActor || burstFromSat) && (restoreCap === null || cap === null || cap > restoreCap)
+  const mk = (kind, color, badgeLabel, tipLines, actorOverride = setBy, isBurst = false, emptyTip = '') => ({
+    kind, cap, setBy: actorOverride, reason, expiresAt, restoreCap, burstActive: isBurst, color, badgeLabel,
+    tooltip: tipLines.length ? tipLines.filter(Boolean).join(' · ') : emptyTip
+  })
 
   if (humanPin) {
-    return {
-      kind: 'human',
-      cap,
-      setBy,
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: false,
-      color: '#f59e0b',
-      badgeLabel: `Human ceiling: ${cap} (${setBy})`,
-      tooltip: [
-        `Human ceiling: max_concurrent_runs=${cap} pinned by ${setBy}`,
-        reason ? `Reason: ${reason}` : '',
-        expiresAt ? `Expires: ${expiresAt}` : 'No TTL (persists until cleared)',
-        'repopt:saturate elastic burst & watch-main auto-throttle defer to human ceilings'
-      ].filter(Boolean).join(' · ')
-    }
+    return mk('human', '#f59e0b', `Human ceiling: ${cap} (${setBy})`, [
+      `Human ceiling: max_concurrent_runs=${cap} pinned by ${setBy}`,
+      reason ? `Reason: ${reason}` : '',
+      expiresAt ? `Expires: ${expiresAt}` : 'No TTL (persists until cleared)',
+      'repopt:saturate elastic burst & watch-main auto-throttle defer to human ceilings'
+    ])
   }
-
   if (isRedMainThrottle) {
-    return {
-      kind: 'throttle',
-      cap,
-      setBy: setBy || 'repopt:watch-main',
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: false,
-      color: '#ef4444',
-      badgeLabel: restoreCap !== null
-        ? `CI Guard${cap !== null ? ` ${cap}` : ''} [restore_cap=${restoreCap}]`
-        : `CI Guard${cap !== null ? ` ${cap}` : ''}`,
-      tooltip: [
-        'Red-main CI throttle by repopt:watch-main',
-        cap !== null ? `cap=${cap}` : '',
-        restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
-        reason ? `reason=${reason}` : ''
-      ].filter(Boolean).join(' · ')
-    }
+    return mk('throttle', '#ef4444', `CI Guard${cap !== null ? ` ${cap}` : ''}${restoreCap !== null ? ` [restore_cap=${restoreCap}]` : ''}`, [
+      'Red-main CI throttle by repopt:watch-main',
+      cap !== null ? `cap=${cap}` : '',
+      restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
+      reason ? `reason=${reason}` : ''
+    ], setBy || 'repopt:watch-main')
   }
-
   if (isRestored) {
-    return {
-      kind: 'restored',
-      cap,
-      setBy,
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: false,
-      color: C.muted,
-      badgeLabel: cap !== null ? `Restored cap ${cap}` : 'Restored cap',
-      tooltip: [
-        lowerActor === 'repopt:watch-main'
-          ? 'Restored after green main by repopt:watch-main'
-          : 'Restored from elastic burst by repopt:saturate-restore',
-        cap !== null ? `cap=${cap}` : '',
-        reason ? `reason=${reason}` : ''
-      ].filter(Boolean).join(' · ')
-    }
+    return mk('restored', C.muted, cap !== null ? `Restored cap ${cap}` : 'Restored cap', [
+      lowerActor === 'repopt:watch-main'
+        ? 'Restored after green main by repopt:watch-main'
+        : 'Restored from elastic burst by repopt:saturate-restore',
+      cap !== null ? `cap=${cap}` : '',
+      reason ? `reason=${reason}` : ''
+    ])
   }
-
   if (burstActive) {
-    return {
-      kind: 'burst',
-      cap,
-      setBy: setBy || 'repopt:saturate',
-      reason,
-      expiresAt,
-      restoreCap,
-      burstActive: true,
-      color: '#06b6d4',
-      badgeLabel: restoreCap !== null && cap !== null
-        ? `BURST ${restoreCap}→${cap} [restore_cap=${restoreCap}]`
-        : 'BURST · repopt:saturate',
-      tooltip: [
-        'Elastic burst by repopt:saturate',
-        cap !== null ? `cap=${cap}` : '',
-        restoreCap !== null ? `[restore_cap=${restoreCap}] (steps down to ${restoreCap} at ≥85% fleet utilization)` : '',
-        saturation?.tier ? `tier=${str(saturation.tier)}` : '',
-        reason ? `reason=${reason}` : ''
-      ].filter(Boolean).join(' · ')
-    }
+    return mk('burst', '#06b6d4', restoreCap !== null && cap !== null ? `BURST ${restoreCap}→${cap} [restore_cap=${restoreCap}]` : 'BURST · repopt:saturate', [
+      'Elastic burst by repopt:saturate',
+      cap !== null ? `cap=${cap}` : '',
+      restoreCap !== null ? `[restore_cap=${restoreCap}] (steps down to ${restoreCap} at ≥85% fleet utilization)` : '',
+      saturation?.tier ? `tier=${str(saturation.tier)}` : '',
+      reason ? `reason=${reason}` : ''
+    ], setBy || 'repopt:saturate', true)
   }
+  return mk('default', C.muted, '', cap !== null ? [
+    `Max concurrency ceiling: ${cap}`,
+    setBy ? `set by ${setBy}` : '',
+    restoreCap !== null ? `[restore_cap=${restoreCap}]` : '',
+    reason || ''
+  ] : [], setBy, false, 'Uncapped concurrency')
+}
 
-  return {
-    kind: 'default',
-    cap,
-    setBy,
-    reason,
-    expiresAt,
-    restoreCap,
-    burstActive: false,
-    color: C.muted,
-    badgeLabel: '',
-    tooltip: cap !== null
-      ? [
-          `Max concurrency ceiling: ${cap}`,
-          setBy ? `set by ${setBy}` : '',
-          restoreCap !== null ? `[restore_cap=${restoreCap}]` : '',
-          reason || ''
-        ].filter(Boolean).join(' · ')
-      : 'Uncapped concurrency'
-  }
+function renderSaturationPills({
+  isDetail = false,
+  lane = '',
+  hasLoop = true,
+  missingLane = false,
+  isPaused = false,
+  running = 0,
+  ready = 0,
+  hasMaxCap = false,
+  maxCap = 0,
+  utilPct = null,
+  showUtilPill = false,
+  isStarved = false,
+  isBurstActive = false,
+  concAttr = null,
+  tierMeta = null,
+  floorVal = null,
+  researchCapVal = null,
+  isRedMain = false,
+  hasBacklog = false,
+  saturation = null,
+  refillBusy = false,
+  actionBusy = '',
+  onRefill = null
+}) {
+  const pfx = isDetail ? 'detail' : 'loop'
+  const laneAttr = isDetail ? {} : { 'data-lane': lane }
+  const pillBase = isDetail
+    ? { padding: '1px 7px', borderRadius: 999, fontVariantNumeric: 'tabular-nums' }
+    : { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 7px', borderRadius: 999, fontSize: '0.63rem', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
+  const bIdeas = Number(saturation?.ideas_count ?? 0) || 0
+  const bProp = Number(saturation?.proposed_count ?? 0) || 0
+  const bAct = Number(saturation?.active_specs_count ?? 0) || 0
+
+  return [
+    isStarved
+      ? jsx('span', {
+          'data-slot': `${pfx}-starved-pill`,
+          ...laneAttr,
+          title: `Starved: ${isDetail ? running : (Number(saturation?.running ?? running) || 0)}+${isDetail ? ready : (Number(saturation?.ready ?? ready) || 0)} < floor ${floorVal ?? 2}`,
+          style: { ...pillBase, border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)', background: 'color-mix(in srgb, #f59e0b 12%, transparent)', color: '#f59e0b', fontWeight: 700 },
+          children: 'STARVED'
+        }, 'starved')
+      : null,
+    isStarved && hasLoop && !missingLane
+      ? jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-slot': `${pfx}-refill-btn`,
+          'data-action': 'refill-lane',
+          'data-lane': lane,
+          title: isDetail ? `Run repopt saturate for ${lane}` : `Refill starved lane ${lane} via repopt saturate`,
+          disabled: Boolean(actionBusy),
+          onClick: e => {
+            e?.stopPropagation?.()
+            void onRefill?.()
+          },
+          style: { height: 19, padding: '0 7px', ...(isDetail ? { fontSize: '0.63rem', fontWeight: 650 } : { borderRadius: 999, fontSize: '0.62rem', fontWeight: 700, whiteSpace: 'nowrap' }), ...ACCENT },
+          children: refillBusy ? 'Refilling…' : 'Refill'
+        }, 'refill')
+      : null,
+    !isDetail && isBurstActive
+      ? jsx('span', {
+          'data-slot': 'loop-burst-pill',
+          'data-lane': lane,
+          'data-restore-cap': concAttr?.restoreCap != null ? String(concAttr.restoreCap) : undefined,
+          title: concAttr?.tooltip || '',
+          style: { ...pillBase, border: '1px solid color-mix(in srgb, #06b6d4 55%, transparent)', background: 'color-mix(in srgb, #06b6d4 12%, transparent)', color: '#06b6d4', fontWeight: 700 },
+          children: concAttr?.restoreCap != null && hasMaxCap ? `BURST ${concAttr.restoreCap}→${maxCap}` : 'BURST'
+        }, 'burst')
+      : null,
+    showUtilPill
+      ? jsx('span', {
+          'data-slot': `${pfx}-utilization-pill`,
+          ...laneAttr,
+          title: `Aurora lane utilization: ${running} / ${maxCap} active (${utilPct ?? 0}%)`,
+          style: { ...pillBase, border: `1px solid ${C.border}`, color: running > 0 ? '#22c55e' : C.muted, fontWeight: 650 },
+          children: `${running}/${maxCap} (${utilPct ?? 0}%)`
+        }, 'util')
+      : null,
+    tierMeta
+      ? jsx('span', {
+          'data-slot': `${pfx}-tier-pill`,
+          ...laneAttr,
+          'data-tier': tierMeta.tier,
+          title: tierMeta.description,
+          style: { ...pillBase, border: `1px solid color-mix(in srgb, ${tierMeta.color} 45%, ${C.border})`, background: `color-mix(in srgb, ${tierMeta.color} 10%, transparent)`, color: tierMeta.color, fontWeight: 650 },
+          children: isDetail ? `tier: ${tierMeta.label}` : tierMeta.label
+        }, 'tier')
+      : null,
+    floorVal !== null
+      ? jsx('span', {
+          'data-slot': `${pfx}-floor-pill`,
+          ...laneAttr,
+          'data-floor-met': isStarved ? 'false' : 'true',
+          title: `Activity floor: ${running} running + ${ready} ready ${isStarved ? '<' : '≥'} floor ${floorVal}`,
+          style: { ...pillBase, border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`, color: isStarved ? '#f59e0b' : (isDetail || isPaused ? C.muted : '#22c55e'), fontWeight: isStarved ? 700 : 600 },
+          children: `floor ${floorVal}`
+        }, 'floor')
+      : null,
+    researchCapVal !== null
+      ? jsx('span', {
+          'data-slot': `${pfx}-research-cap-pill`,
+          ...laneAttr,
+          'data-red-main': isRedMain ? 'true' : 'false',
+          title: isRedMain
+            ? `Read-only research slots kept active while main is red (up to ${researchCapVal} non-merging promote/scout cards)`
+            : `Read-only research slot cap: ${researchCapVal}`,
+          style: {
+            ...pillBase,
+            border: isRedMain && researchCapVal > 0 ? '1px solid color-mix(in srgb, #14b8a6 60%, transparent)' : `1px solid ${C.border}`,
+            background: isRedMain && researchCapVal > 0 ? 'color-mix(in srgb, #14b8a6 14%, transparent)' : 'transparent',
+            color: isRedMain && researchCapVal > 0 ? '#14b8a6' : C.muted,
+            fontWeight: isRedMain && researchCapVal > 0 ? 700 : 600
+          },
+          children: isDetail && isRedMain && researchCapVal > 0 ? `R:${researchCapVal} · red-main active` : `R:${researchCapVal}`
+        }, 'rcap')
+      : null,
+    hasBacklog
+      ? jsx('span', {
+          'data-slot': `${pfx}-backlog-pill`,
+          ...laneAttr,
+          ...(isDetail ? {} : { 'data-ideas': String(bIdeas), 'data-proposed': String(bProp), 'data-active-specs': String(bAct) }),
+          title: `Backlog depth (ideas / proposed / active): ${bIdeas} ideas / ${bProp} proposed specs / ${bAct} active specs`,
+          style: { ...pillBase, border: `1px solid ${C.border}`, color: C.muted, fontWeight: 600 },
+          children: `backlog ${bIdeas} / ${bProp} / ${bAct}`
+        }, 'backlog')
+      : null
+  ]
 }
 
 const GUARDIAN_MODE_LABELS = { auto: 'Auto', advise: 'Advise', off: 'Off' }
@@ -10279,10 +10303,9 @@ export function LoopsPage({ store }) {
             ? detailSat.has_loop
             : (detailLoop ? true : (typeof detailAurora?.has_loop === 'boolean' ? detailAurora.has_loop : (typeof detailProjMix?.has_loop === 'boolean' ? detailProjMix.has_loop : true)))
           const detailMissingLane = str(view?.lane_status) === 'missing_lane' || str(detailLoop?.status || detailLoop?.lane_status) === 'missing_lane'
-          const parseNonNegNum = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
           const detailTierMeta = detailHasLoop ? saturationTierMeta(detailSat?.tier) : null
           const detailReady = Number(detailSat?.ready ?? header.pipeline?.next_up ?? detailLoop?.ready ?? detailAurora?.ready ?? 0) || 0
-          const detailFloor = detailSat?.min_active_runs != null ? parseNonNegNum(detailSat.min_active_runs) : null
+          const detailFloor = detailSat?.min_active_runs != null ? parseMaxCap(detailSat.min_active_runs) : null
           const detailStarved = Boolean(detailSat?.starved)
           const detailResearchCap = detailHasLoop && detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
           const detailWmState = str(detailSat?.main_state ?? header.main?.state ?? detailLoop?.health?.watch_main?.main_state ?? '').trim().toLowerCase()
@@ -10433,126 +10456,27 @@ export function LoopsPage({ store }) {
                 ? jsxs('div', {
                     'data-slot': 'loops-detail-saturation',
                     style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.64rem' },
-                    children: [
-                      detailStarved
-                        ? jsx('span', {
-                            'data-slot': 'detail-starved-pill',
-                            title: `Starved: ${running}+${detailReady} < floor ${detailFloor ?? 2}`,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
-                              background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
-                              color: '#f59e0b',
-                              fontWeight: 700,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: 'STARVED'
-                          })
-                        : null,
-                      detailHasLoop && !detailMissingLane && detailStarved
-                        ? jsx('button', {
-                            type: 'button',
-                            className: BTN,
-                            'data-slot': 'detail-refill-btn',
-                            'data-action': 'refill-lane',
-                            'data-lane': selectedLane,
-                            title: `Run repopt saturate for ${selectedLane}`,
-                            disabled: Boolean(actionBusy),
-                            onClick: () => void store.saturateLoops?.({ lane: selectedLane }),
-                            style: { height: 19, padding: '0 7px', fontSize: '0.63rem', fontWeight: 650, ...ACCENT },
-                            children: detailRefillBusy ? 'Refilling…' : 'Refill'
-                          })
-                        : null,
-                      !detailHasLoop && maxConc > 0
-                        ? jsx('span', {
-                            'data-slot': 'detail-utilization-pill',
-                            title: `Aurora lane utilization: ${running} running / ${maxConc} max concurrent (${Math.round((running / maxConc) * 100)}%)`,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: `1px solid ${C.border}`,
-                              color: running > 0 ? '#22c55e' : C.muted,
-                              fontWeight: 650,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: `${running}/${maxConc} (${Math.round((running / maxConc) * 100)}%)`
-                          })
-                        : null,
-                      detailTierMeta
-                        ? jsx('span', {
-                            'data-slot': 'detail-tier-pill',
-                            'data-tier': detailTierMeta.tier,
-                            title: detailTierMeta.description,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: `1px solid color-mix(in srgb, ${detailTierMeta.color} 45%, ${C.border})`,
-                              background: `color-mix(in srgb, ${detailTierMeta.color} 10%, transparent)`,
-                              color: detailTierMeta.color,
-                              fontWeight: 650,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: `tier: ${detailTierMeta.label}`
-                          })
-                        : null,
-                      detailFloor !== null
-                        ? jsx('span', {
-                            'data-slot': 'detail-floor-pill',
-                            'data-floor-met': detailStarved ? 'false' : 'true',
-                            title: `Minimum activity floor: ${running} running + ${detailReady} ready ${detailStarved ? '<' : '≥'} floor ${detailFloor}`,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: `1px solid ${detailStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`,
-                              color: detailStarved ? '#f59e0b' : C.muted,
-                              fontWeight: detailStarved ? 700 : 600,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: `floor ${detailFloor}`
-                          })
-                        : null,
-                      detailResearchCap !== null
-                        ? jsx('span', {
-                            'data-slot': 'detail-research-cap-pill',
-                            'data-red-main': detailRedMain ? 'true' : 'false',
-                            title: detailRedMain
-                              ? `Read-only research slots kept active while main is red (up to ${detailResearchCap} non-merging promote/scout cards)`
-                              : `Read-only research slot cap: ${detailResearchCap}`,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: detailRedMain && detailResearchCap > 0
-                                ? '1px solid color-mix(in srgb, #14b8a6 60%, transparent)'
-                                : `1px solid ${C.border}`,
-                              background: detailRedMain && detailResearchCap > 0
-                                ? 'color-mix(in srgb, #14b8a6 14%, transparent)'
-                                : 'transparent',
-                              color: detailRedMain && detailResearchCap > 0 ? '#14b8a6' : C.muted,
-                              fontWeight: detailRedMain && detailResearchCap > 0 ? 700 : 600,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: detailRedMain && detailResearchCap > 0
-                              ? `R:${detailResearchCap} · red-main active`
-                              : `R:${detailResearchCap}`
-                          })
-                        : null,
-                      hasDetailBacklog
-                        ? jsx('span', {
-                            'data-slot': 'detail-backlog-pill',
-                            title: `Backlog depth (ideas / proposed / active): ${Number(detailSat.ideas_count ?? 0) || 0} ideas / ${Number(detailSat.proposed_count ?? 0) || 0} proposed specs / ${Number(detailSat.active_specs_count ?? 0) || 0} active specs`,
-                            style: {
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              border: `1px solid ${C.border}`,
-                              color: C.muted,
-                              fontWeight: 600,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
-                            children: `backlog ${Number(detailSat.ideas_count ?? 0) || 0} / ${Number(detailSat.proposed_count ?? 0) || 0} / ${Number(detailSat.active_specs_count ?? 0) || 0}`
-                          })
-                        : null
-                    ]
+                    children: renderSaturationPills({
+                      isDetail: true,
+                      lane: selectedLane,
+                      hasLoop: detailHasLoop,
+                      missingLane: detailMissingLane,
+                      running,
+                      ready: detailReady,
+                      maxCap: maxConc,
+                      utilPct: maxConc > 0 ? Math.round((running / maxConc) * 100) : null,
+                      showUtilPill: !detailHasLoop && maxConc > 0,
+                      isStarved: detailStarved,
+                      tierMeta: detailTierMeta,
+                      floorVal: detailFloor,
+                      researchCapVal: detailResearchCap,
+                      isRedMain: detailRedMain,
+                      hasBacklog: hasDetailBacklog,
+                      saturation: detailSat,
+                      refillBusy: detailRefillBusy,
+                      actionBusy,
+                      onRefill: () => store.saturateLoops?.({ lane: selectedLane })
+                    })
                   })
                 : null,
               workers.length > 0
@@ -11484,7 +11408,6 @@ export function LoopsPage({ store }) {
     seenExtraAurora.add(ln)
     extraAuroraLanes.push(l)
   }
-  const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
   const totalRunning = loops.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
     + extraAuroraLanes.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
   const totalMaxSlots = loops.reduce((s, l) => s + (parseMaxCap(l.max_concurrent_runs) ?? 0), 0)
@@ -12442,209 +12365,31 @@ export function LoopsPage({ store }) {
                                   })
                                 })()
                               : null,
-                            isStarved
-                              ? jsx('span', {
-                                  'data-slot': 'loop-starved-pill',
-                                  'data-lane': lane,
-                                  title: `Starved: ${Number(saturation?.running ?? running) || 0}+${Number(saturation?.ready ?? ready) || 0} < floor ${Number(saturation?.min_active_runs ?? 2) || 2}`,
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
-                                    background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
-                                    color: '#f59e0b',
-                                    fontSize: '0.63rem',
-                                    fontWeight: 700,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: 'STARVED'
-                                })
-                              : null,
-                            isStarved && hasLoop
-                              ? jsx('button', {
-                                  type: 'button',
-                                  className: BTN,
-                                  'data-slot': 'loop-refill-btn',
-                                  'data-action': 'refill-lane',
-                                  'data-lane': lane,
-                                  title: `Refill starved lane ${lane} via repopt saturate`,
-                                  disabled: Boolean(actionBusy),
-                                  onClick: e => {
-                                    e?.stopPropagation?.()
-                                    void store.saturateLoops?.({ lane })
-                                  },
-                                  style: {
-                                    height: 19,
-                                    padding: '0 7px',
-                                    borderRadius: 999,
-                                    fontSize: '0.62rem',
-                                    fontWeight: 700,
-                                    whiteSpace: 'nowrap',
-                                    ...ACCENT
-                                  },
-                                  children: isRefillBusy ? 'Refilling…' : 'Refill'
-                                })
-                              : null,
-                            isBurstActive
-                              ? jsx('span', {
-                                  'data-slot': 'loop-burst-pill',
-                                  'data-lane': lane,
-                                  'data-restore-cap': concAttr?.restoreCap !== null && concAttr?.restoreCap !== undefined ? String(concAttr.restoreCap) : undefined,
-                                  title: concAttr?.kind === 'burst'
-                                    ? concAttr.tooltip
-                                    : [
-                                        'Burst capacity active (repopt:saturate)',
-                                        saturation?.cap != null ? `cap=${saturation.cap}` : '',
-                                        saturation?.restore_cap != null ? `[restore_cap=${saturation.restore_cap}]` : '',
-                                        saturation?.tier ? `tier=${str(saturation.tier)}` : ''
-                                      ].filter(Boolean).join(' · '),
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: '1px solid color-mix(in srgb, #06b6d4 55%, transparent)',
-                                    background: 'color-mix(in srgb, #06b6d4 12%, transparent)',
-                                    color: '#06b6d4',
-                                    fontSize: '0.63rem',
-                                    fontWeight: 700,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: concAttr?.restoreCap !== null && concAttr?.restoreCap !== undefined && hasMaxCap
-                                    ? `BURST ${concAttr.restoreCap}→${maxR}`
-                                    : 'BURST'
-                                })
-                              : null,
-                            showAuroraUtilPill
-                              ? jsx('span', {
-                                  'data-slot': 'loop-utilization-pill',
-                                  'data-lane': lane,
-                                  title: `Aurora lane utilization: ${running} / ${maxR} active (${utilPct ?? 0}%)`,
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: `1px solid ${C.border}`,
-                                    color: running > 0 ? '#22c55e' : C.muted,
-                                    fontSize: '0.63rem',
-                                    fontWeight: 650,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: `${running}/${maxR} (${utilPct ?? 0}%)`
-                                })
-                              : null,
-                            tierMeta
-                              ? jsx('span', {
-                                  'data-slot': 'loop-tier-pill',
-                                  'data-lane': lane,
-                                  'data-tier': tierMeta.tier,
-                                  title: tierMeta.description,
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: `1px solid color-mix(in srgb, ${tierMeta.color} 45%, ${C.border})`,
-                                    background: `color-mix(in srgb, ${tierMeta.color} 10%, transparent)`,
-                                    color: tierMeta.color,
-                                    fontSize: '0.63rem',
-                                    fontWeight: 650,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: tierMeta.label
-                                })
-                              : null,
-                            floorVal !== null
-                              ? jsx('span', {
-                                  'data-slot': 'loop-floor-pill',
-                                  'data-lane': lane,
-                                  'data-floor-met': isStarved ? 'false' : 'true',
-                                  title: `Activity floor: ${running} running + ${ready} ready ${isStarved ? '<' : '≥'} floor ${floorVal}`,
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`,
-                                    color: isStarved ? '#f59e0b' : (isPaused ? C.muted : '#22c55e'),
-                                    fontSize: '0.63rem',
-                                    fontWeight: isStarved ? 700 : 600,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: `floor ${floorVal}`
-                                })
-                              : null,
-                            researchCapVal !== null
-                              ? jsx('span', {
-                                  'data-slot': 'loop-research-cap-pill',
-                                  'data-lane': lane,
-                                  'data-red-main': isRedMainResearch ? 'true' : 'false',
-                                  title: isRedMainResearch
-                                    ? `Read-only research slots kept active while main is red (up to ${researchCapVal} non-merging promote/scout cards)`
-                                    : `Read-only research slot cap: ${researchCapVal}`,
-                                  style: {
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    padding: '1px 7px',
-                                    borderRadius: 999,
-                                    border: isRedMainResearch && researchCapVal > 0
-                                      ? '1px solid color-mix(in srgb, #14b8a6 60%, transparent)'
-                                      : `1px solid ${C.border}`,
-                                    background: isRedMainResearch && researchCapVal > 0
-                                      ? 'color-mix(in srgb, #14b8a6 14%, transparent)'
-                                      : 'transparent',
-                                    color: isRedMainResearch && researchCapVal > 0 ? '#14b8a6' : C.muted,
-                                    fontSize: '0.63rem',
-                                    fontWeight: isRedMainResearch && researchCapVal > 0 ? 700 : 600,
-                                    fontVariantNumeric: 'tabular-nums',
-                                    whiteSpace: 'nowrap'
-                                  },
-                                  children: `R:${researchCapVal}`
-                                })
-                              : null,
-                            hasBacklogCounts
-                              ? (() => {
-                                  const bIdeas = Number(saturation.ideas_count ?? 0) || 0
-                                  const bProp = Number(saturation.proposed_count ?? 0) || 0
-                                  const bAct = Number(saturation.active_specs_count ?? 0) || 0
-                                  return jsx('span', {
-                                    'data-slot': 'loop-backlog-pill',
-                                    'data-lane': lane,
-                                    'data-ideas': String(bIdeas),
-                                    'data-proposed': String(bProp),
-                                    'data-active-specs': String(bAct),
-                                    title: `Backlog depth (ideas / proposed / active): ${bIdeas} ideas / ${bProp} proposed specs / ${bAct} active specs`,
-                                    style: {
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: 4,
-                                      padding: '1px 7px',
-                                      borderRadius: 999,
-                                      border: `1px solid ${C.border}`,
-                                      color: C.muted,
-                                      fontSize: '0.63rem',
-                                      fontWeight: 600,
-                                      fontVariantNumeric: 'tabular-nums',
-                                      whiteSpace: 'nowrap'
-                                    },
-                                    children: `backlog ${bIdeas} / ${bProp} / ${bAct}`
-                                  })
-                                })()
-                              : null
+                            ...renderSaturationPills({
+                              isDetail: false,
+                              lane,
+                              hasLoop,
+                              missingLane,
+                              isPaused,
+                              running,
+                              ready,
+                              hasMaxCap,
+                              maxCap: maxR,
+                              utilPct,
+                              showUtilPill: showAuroraUtilPill,
+                              isStarved,
+                              isBurstActive,
+                              concAttr,
+                              tierMeta,
+                              floorVal,
+                              researchCapVal,
+                              isRedMain: isRedMainResearch,
+                              hasBacklog: hasBacklogCounts,
+                              saturation,
+                              refillBusy: isRefillBusy,
+                              actionBusy,
+                              onRefill: () => store.saturateLoops?.({ lane })
+                            })
                           ]
                         })
                       : null,

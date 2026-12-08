@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -32,7 +33,9 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
-_TTL_S = 15.0
+_TTL_S = 35.0
+_PORTFOLIO_ENRICH_MAX_WORKERS = 4
+_CP_VIEW_GET_TIMEOUT_S = 15.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
 
 _HELPER_LOCK = threading.Lock()
@@ -295,7 +298,7 @@ def _cp_getter(base_url: str, token: str):
     cp = _aurora_cp()
 
     def _get(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        return cp.get(base_url, token, path, params=params, timeout=10.0)
+        return cp.get(base_url, token, path, params=params, timeout=_CP_VIEW_GET_TIMEOUT_S)
 
     return _get
 
@@ -1605,20 +1608,27 @@ def _count_md_backlog_dir(directory: Path) -> int:
         return 0
 
 
+_EMPTY_BACKLOG: dict[str, Optional[int]] = {
+    "ideas_count": None,
+    "proposed_count": None,
+    "active_specs_count": None,
+}
+
+
 def _count_local_repo_backlog(repo_dir: Optional[Path]) -> dict[str, Optional[int]]:
     if repo_dir is None:
-        return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
+        return dict(_EMPTY_BACKLOG)
     try:
         docs_dir = repo_dir / "docs"
         if not docs_dir.is_dir():
-            return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
+            return dict(_EMPTY_BACKLOG)
         return {
             "ideas_count": _count_md_backlog_dir(docs_dir / "ideas"),
             "proposed_count": _count_md_backlog_dir(docs_dir / "specs" / "proposed"),
             "active_specs_count": _count_md_backlog_dir(docs_dir / "specs" / "active"),
         }
     except OSError:
-        return {"ideas_count": None, "proposed_count": None, "active_specs_count": None}
+        return dict(_EMPTY_BACKLOG)
 
 
 def _parse_manifest_concurrency_yaml(path: Path) -> dict[str, int]:
@@ -1984,7 +1994,7 @@ def _compute_loops_and_repos(
             return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
 
         total_tasks = (len(loops) if enrich_loops else 0) + (len(extra_rm_lanes) if fetch_extra_rmixes else 0)
-        with ThreadPoolExecutor(max_workers=min(4, max(1, total_tasks))) as pool:
+        with ThreadPoolExecutor(max_workers=min(_PORTFOLIO_ENRICH_MAX_WORKERS, max(1, total_tasks))) as pool:
             enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
             rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
             enriched_results = [f.result() for f in enrich_futs]
@@ -2229,14 +2239,8 @@ def _compute_loops_and_repos(
         )
         fleet_active_runs += lane_running
         fleet_ready_cards += int(a_entry.get("ready") or 0)
-        raw_cap = a_entry.get("max_concurrent_runs")
-        if raw_cap is not None and not isinstance(raw_cap, bool):
-            try:
-                cap_int = int(raw_cap)
-                if cap_int > 0:
-                    fleet_total_cap += cap_int
-            except (TypeError, ValueError):
-                pass
+        if (cap_int := _opt_nonneg_int(a_entry.get("max_concurrent_runs"))):
+            fleet_total_cap += cap_int
 
     starved_lanes: list[str] = []
     throttled_lanes: list[str] = []
@@ -2261,7 +2265,7 @@ def _compute_loops_and_repos(
             sat = saturation_by_lane.get(lname) or {}
             s_run = int(sat.get("running") or 0)
             s_ready = int(sat.get("ready") or 0)
-            s_floor = int(sat.get("min_active_runs") or 2)
+            s_floor = int(sat["min_active_runs"]) if sat.get("min_active_runs") is not None else 2
             system_health["alerts"].append({
                 "id": f"saturation:{lname}",
                 "severity": "warn",
@@ -2927,8 +2931,6 @@ def _merge_saturation_into_watch_status(hermes_home: Path, repos_map: dict[str, 
         if not changed:
             return
         updated_payload = {**existing, container_key: container}
-        import tempfile
-
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(

@@ -3016,6 +3016,11 @@ class LoopHeartbeatsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 self.bridge.run_loops_saturate(self.home, {"lane": "alpha"}, runner=_timeout_runner)
 
+        # 5. Single-worker uvicorn stampede & poll-TTL regression guard
+        self.assertGreaterEqual(self.bridge._TTL_S, 30.0)
+        self.assertLessEqual(self.bridge._PORTFOLIO_ENRICH_MAX_WORKERS, 4)
+        self.assertGreaterEqual(self.bridge._CP_VIEW_GET_TIMEOUT_S, 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()
