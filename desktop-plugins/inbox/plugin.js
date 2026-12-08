@@ -3934,49 +3934,80 @@ export function createStore(ctx) {
     }
   }
 
-  const submitPrompt = async (item, prompt) => {
-    if (!prompt || !item || !item.session_id) return
-    const sent = host.composer?.submit?.(item.session_id, prompt)
-    if (sent) return
+  const submitSessionPrompt = async ({
+    target,
+    sessionId,
+    promptText,
+    changeErrorMessage = 'Active gateway or profile changed before prompt submission',
+    isCancelled = null,
+    onRetry = null,
+    onRuntimeId = null,
+    onBeforeSubmit = null,
+    onSubmitted = null
+  }) => {
     const routed = routedGateway()
-    const route = routeFor(item, routed, host.state.gateways?.get?.() ?? [])
-    const profile = item.profile || 'default'
+    const route = routeFor(target, routed, host.state.gateways?.get?.() ?? [])
+    const profile = target?.profile || 'default'
     const primaryProfile = host.state.profile?.get?.() || 'default'
     const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
     const submissionId = createSubmissionId()
 
+    const runResumeAndSubmit = async (rpc, rpcProfile, check = null) => {
+      check?.()
+      const attached = await rpc('session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
+      if (isCancelled?.()) return null
+      check?.()
+      const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+      onRuntimeId?.(runtimeSid)
+      if (isCancelled?.()) return null
+      onBeforeSubmit?.(runtimeSid)
+      await rpc('prompt.submit', { session_id: runtimeSid, text: promptText, profile: rpcProfile, submission_id: submissionId }, 30000)
+      onSubmitted?.(runtimeSid)
+      return runtimeSid
+    }
+
     if (matchesPrimary && typeof host.request === 'function') {
       const checkPrimary = () => {
         if (routedGateway() !== routed || (host.state.profile?.get?.() || 'default') !== primaryProfile) {
-          throw new Error('Active gateway or profile changed before prompt submission')
+          throw new Error(changeErrorMessage)
         }
       }
-      await withGatewayRetry(async () => {
-        checkPrimary()
-        const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
-        checkPrimary()
-        const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
-        await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile, submission_id: submissionId }, 30000)
-      }, { usePrimaryState: true })
-      return
+      const res = await withGatewayRetry(
+        () => runResumeAndSubmit((m, p, t) => host.request(m, p, t), profile, checkPrimary),
+        { isCancelled, usePrimaryState: true, onRetry }
+      )
+      return { handled: true, cancelled: res.cancelled, runtimeSid: res.cancelled ? null : res.value }
     }
     if (route && typeof host.requestProfile === 'function') {
       const rpcProfile = route.targetProfile || route.profile || profile
-      await withGatewayRetry(async () => {
+      const res = await withGatewayRetry(async () => {
         const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
         let submitted = false
         try {
-          const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
-          const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
-          await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile: rpcProfile, submission_id: submissionId }, 30000)
+          if (isCancelled?.()) return null
+          const runtimeSid = await runResumeAndSubmit((m, p, t) => host.requestProfile(route, m, p, t), rpcProfile)
+          if (!runtimeSid) return null
           submitted = true
-          holdRetainUntilSettled(route, item.session_id, rpcProfile, release)
+          holdRetainUntilSettled(route, sessionId, rpcProfile, release)
+          return runtimeSid
         } finally {
           if (!submitted && typeof release === 'function') release()
         }
-      }, { usePrimaryState: false })
-      return
+      }, { isCancelled, usePrimaryState: false, onRetry })
+      return { handled: true, cancelled: res.cancelled, runtimeSid: res.cancelled ? null : res.value }
     }
+    return { handled: false, cancelled: Boolean(isCancelled?.()), runtimeSid: null }
+  }
+
+  const submitPrompt = async (item, prompt) => {
+    if (!prompt || !item || !item.session_id) return
+    if (host.composer?.submit?.(item.session_id, prompt)) return
+    const res = await submitSessionPrompt({
+      target: item,
+      sessionId: item.session_id,
+      promptText: prompt
+    })
+    if (res.handled) return
     await host.composer?.setDraft?.(item.session_id, prompt)
     host.notify?.({ kind: 'info', message: 'Proposal placed in the composer — press Enter to run it.' })
   }
@@ -4776,66 +4807,30 @@ export function createStore(ctx) {
   }
 
   const submitDiscussPrompt = async (entry, scopeKey, sessionId, promptText, expectedSeq) => {
-    const routed = routedGateway()
-    const route = routeFor(entry, routed, host.state.gateways?.get?.() ?? [])
-    const profile = entry.profile || 'default'
-    const primaryProfile = host.state.profile?.get?.() || 'default'
-    const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
-    const submissionId = createSubmissionId()
     const isCancelled = () => !isDiscussSeqCurrent(scopeKey, expectedSeq)
-    const onRetry = () => {
-      if (isCancelled()) return
-      discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'preparing', cancelled: false })
-      patchDiscussThread(scopeKey, { reconnecting: true })
-    }
-
-    if (matchesPrimary && typeof host.request === 'function') {
-      const checkPrimary = () => {
-        if (routedGateway() !== routed || (host.state.profile?.get?.() || 'default') !== primaryProfile) {
-          throw new Error('Active gateway or profile changed before discussion prompt submission')
-        }
-      }
-      const res = await withGatewayRetry(async () => {
-        checkPrimary()
-        const attached = await host.request('session.resume', { session_id: sessionId, profile, lazy: true, omit_messages: true }, 30000)
-        if (isCancelled()) return null
-        checkPrimary()
-        const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+    const res = await submitSessionPrompt({
+      target: entry,
+      sessionId,
+      promptText,
+      changeErrorMessage: 'Active gateway or profile changed before discussion prompt submission',
+      isCancelled,
+      onRetry: () => {
+        if (isCancelled()) return
+        discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'preparing', cancelled: false })
+        patchDiscussThread(scopeKey, { reconnecting: true })
+      },
+      onRuntimeId: runtimeSid => {
         sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
         patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
-        if (isCancelled()) return null
+      },
+      onBeforeSubmit: () => {
         discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
-        await host.request('prompt.submit', { session_id: runtimeSid, text: promptText, profile, submission_id: submissionId }, 30000)
+      },
+      onSubmitted: () => {
         patchDiscussThread(scopeKey, { reconnecting: false })
-        return runtimeSid
-      }, { isCancelled, usePrimaryState: true, onRetry })
-      return res.cancelled ? null : res.value
-    }
-    if (route && typeof host.requestProfile === 'function') {
-      const rpcProfile = route.targetProfile || route.profile || profile
-      const res = await withGatewayRetry(async () => {
-        const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
-        let submitted = false
-        try {
-          if (isCancelled()) return null
-          const attached = await host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
-          if (isCancelled()) return null
-          const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
-          sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
-          patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
-          if (isCancelled()) return null
-          discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
-          await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: promptText, profile: rpcProfile, submission_id: submissionId }, 30000)
-          submitted = true
-          patchDiscussThread(scopeKey, { reconnecting: false })
-          holdRetainUntilSettled(route, sessionId, rpcProfile, release)
-          return runtimeSid
-        } finally {
-          if (!submitted && typeof release === 'function') release()
-        }
-      }, { isCancelled, usePrimaryState: false, onRetry })
-      return res.cancelled ? null : res.value
-    }
+      }
+    })
+    if (res.handled) return res.cancelled ? null : res.runtimeSid
     if (isCancelled()) return null
     const sent = host.composer?.submit?.(sessionId, promptText)
     if (sent) {
