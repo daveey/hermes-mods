@@ -7,9 +7,27 @@ import http.client
 import json
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Iterable, Optional
+
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (0.2, 0.5, 1.0)
+_TRANSIENT_TRANSPORT_TYPES = (
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    BrokenPipeError,
+    TimeoutError,
+)
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, _TRANSIENT_TRANSPORT_TYPES):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, _TRANSIENT_TRANSPORT_TYPES)
+    return False
 
 class PGRow:
     """sqlite3.Row-compatible sequence/mapping row."""
@@ -125,30 +143,41 @@ class CPPostgresConnection:
     def in_transaction(self) -> bool:
         return self._tx_id is not None
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post(self, path: str, payload: dict[str, Any], *, retry_transient: bool = False) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body_text = exc.read().decode("utf-8", errors="replace")
+        delays = _TRANSIENT_RETRY_DELAYS if retry_transient else ()
+        attempt = 0
+        while True:
+            req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method="POST")
             try:
-                err = json.loads(body_text)
-            except Exception:
-                err = {"detail": body_text}
-            ecls = err.get("error_class")
-            detail = err.get("detail") or body_text
-            if detail == "transaction_not_found":
-                self._tx_id = None
-            if ecls == "IntegrityError" or exc.code == 409:
-                raise sqlite3.IntegrityError(detail) from None
-            raise sqlite3.OperationalError(detail) from None
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-            raise sqlite3.OperationalError(str(exc)) from None
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < len(delays):
+                    time.sleep(delays[attempt])
+                    attempt += 1
+                    continue
+                body_text = exc.read().decode("utf-8", errors="replace")
+                try:
+                    err = json.loads(body_text)
+                except Exception:
+                    err = {"detail": body_text}
+                ecls = err.get("error_class")
+                detail = err.get("detail") or body_text
+                if detail == "transaction_not_found":
+                    self._tx_id = None
+                if ecls == "IntegrityError" or exc.code == 409:
+                    raise sqlite3.IntegrityError(detail) from None
+                raise sqlite3.OperationalError(detail) from None
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                if _is_transient_transport_error(exc) and attempt < len(delays):
+                    time.sleep(delays[attempt])
+                    attempt += 1
+                    continue
+                raise sqlite3.OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:
         return self.row_factory is sqlite3.Row
@@ -157,7 +186,11 @@ class CPPostgresConnection:
         if self._tx_id is not None:
             return
         ro = self.read_only if read_only is None else read_only
-        res = self._post(f"/v1/stores/pg-schema/{self.schema}/tx/begin", {"read_only": ro})
+        res = self._post(
+            f"/v1/stores/pg-schema/{self.schema}/tx/begin",
+            {"read_only": ro},
+            retry_transient=True,
+        )
         self._tx_id = res["tx_id"]
 
     def _track_touched(self, sql: str, params: list[Any]) -> None:
@@ -203,6 +236,7 @@ class CPPostgresConnection:
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params": params}]},
+            retry_transient=self.read_only,
         )
         first = (res.get("results") or [{}])[0]
         return PGCursor(first.get("columns", []), first.get("rows", []), first.get("rowcount", -1), self._use_row_factory())

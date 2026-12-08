@@ -97,12 +97,12 @@ def connection_type():
         A per-schema transaction advisory lock provides the same guarantee
         across CP clients (SELECT FOR UPDATE alone cannot lock a missing row).
         """
-        def _post(self, path, payload):
+        def _post(self, path, payload, **kwargs):
             guard = _load('aurora_cp.py')
             refusal = guard.live_cp_refusal_message(self.base_url)
             if refusal:
                 raise sqlite3.OperationalError(refusal)
-            return super()._post(path, payload)
+            return super()._post(path, payload, **kwargs)
 
         def begin(self, *, read_only=None):
             if self.in_transaction:
