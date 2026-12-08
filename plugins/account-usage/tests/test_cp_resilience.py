@@ -221,7 +221,7 @@ def test_consume_or_invalidate_invalidates_mismatched_route_atomically(tmp_path)
     assert store.read(key)['revision'] == 2
 
 
-def test_continuation_chains_retries_transient_cp_blip(tmp_path):
+def test_continuation_chains_retries_transient_cp_blip(tmp_path, monkeypatch):
     from types import ModuleType
     sel = _load_selection('cp_resilience_chains')
     calls = {'n': 0}
@@ -232,14 +232,21 @@ def test_continuation_chains_retries_transient_cp_blip(tmp_path):
             raise ConnectionResetError('Connection reset by peer')
         return {'id': sid, 'parent_session_id': None, 'model_config': {}}
 
-    fake_cp = Mock()
-    fake_cp.is_aurora_primary_enabled.return_value = True
-    fake_cp.profile_name_for_state_path.return_value = 'default'
-    fake_cp.get_session.side_effect = fake_get_session
-    fake_pkg = ModuleType('hermes_cli')
-    fake_pkg.aurora_sessions = fake_cp
+    fake_cp = ModuleType('hermes_cli.aurora_sessions')
+    fake_cp.is_aurora_primary_enabled = Mock(return_value=True)
+    fake_cp.profile_name_for_state_path = Mock(return_value='default')
+    fake_cp.get_session = Mock(side_effect=fake_get_session)
+    fake_cp.list_child_sessions = Mock(return_value=[])
 
-    with patch.object(sel, '_TRANSIENT_RETRY_DELAYS', (0, 0)), \
-            patch.dict(sys.modules, {'hermes_cli': fake_pkg, 'hermes_cli.aurora_sessions': fake_cp}):
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', fake_cp)
+    try:
+        import hermes_cli
+        monkeypatch.setattr(hermes_cli, 'aurora_sessions', fake_cp, raising=False)
+    except ImportError:
+        fake_pkg = ModuleType('hermes_cli')
+        fake_pkg.aurora_sessions = fake_cp
+        monkeypatch.setitem(sys.modules, 'hermes_cli', fake_pkg)
+
+    with patch.object(sel, '_TRANSIENT_RETRY_DELAYS', (0, 0)):
         assert sel._continuation_chains(tmp_path, ['sess-1']) == {'sess-1': ['sess-1']}
     assert calls['n'] == 2
