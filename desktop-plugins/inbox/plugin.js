@@ -2425,12 +2425,42 @@ export function createStore(ctx) {
     return [...out.values()]
   }
 
+  const matchLaneSpec = ({ repoptTarget = '', cwd = '', specs = null } = {}) => {
+    const cleanCwd = str(cwd || '').trim().replace(/\/+$/, '')
+    const list = Array.isArray(specs) ? specs : knownLaneSpecs()
+    for (const sp of list) {
+      const lnLow = sp.lane.toLowerCase()
+      const lnNorm = lnLow.replace(/[^a-z0-9_-]/g, '')
+      if (repoptTarget && (repoptTarget === lnLow || repoptTarget === lnNorm)) return sp.lane
+      if (sp.repoPath && cleanCwd && (cleanCwd === sp.repoPath || cleanCwd.startsWith(`${sp.repoPath}/`))) return sp.lane
+      if (cleanCwd && (cleanCwd.endsWith(`/code/${sp.lane}`) || cleanCwd.endsWith(`/${sp.lane}`))) return sp.lane
+    }
+    return ''
+  }
+
   let laneSessionsInflight = null
   const fetchLaneSessions = async ({ silent = true } = {}) => {
     if (laneSessionsInflight) return laneSessionsInflight
     const run = (async () => {
       try {
-        const res = await callDesktopCoreApi('/api/sessions?automated=false&limit=120', { timeoutMs: 8_000 })
+        // Use source-filtered /api/profiles/sessions (limit <= 100) so high-frequency
+        // cron/oneshot runs never starve interactive desktop/gui lane chats (`repopt: <Repo>`).
+        // Fall back to /api/sessions?limit=100 if an older gateway lacks /api/profiles/sessions.
+        let res = null
+        try {
+          res = await callDesktopCoreApi(
+            '/api/profiles/sessions?limit=100&offset=0&min_messages=0&archived=exclude&order=recent&profile=all&sources=desktop,gui',
+            { timeoutMs: 8_000 }
+          )
+        } catch {
+          res = null
+        }
+        if (!Array.isArray(res?.sessions) && !Array.isArray(res)) {
+          res = await callDesktopCoreApi(
+            '/api/sessions?limit=100&offset=0&archived=exclude&order=recent',
+            { timeoutMs: 8_000 }
+          )
+        }
         const hasSessionsArray = Array.isArray(res?.sessions) || Array.isArray(res)
         const list = Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res) ? res : [])
         if (!list.length && !silent) return $laneSessionsByLane.get()
@@ -2447,23 +2477,7 @@ export function createStore(ctx) {
           const cwd = str(s.cwd || '').trim().replace(/\/+$/, '')
           const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
           const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
-          let matchedLane = ''
-          for (const sp of specs) {
-            const lnLow = sp.lane.toLowerCase()
-            const lnNorm = lnLow.replace(/[^a-z0-9_-]/g, '')
-            if (repoptTarget && (repoptTarget === lnLow || repoptTarget === lnNorm)) {
-              matchedLane = sp.lane
-              break
-            }
-            if (sp.repoPath && cwd && (cwd === sp.repoPath || cwd.startsWith(`${sp.repoPath}/`))) {
-              matchedLane = sp.lane
-              break
-            }
-            if (cwd && (cwd.endsWith(`/code/${sp.lane}`) || cwd.endsWith(`/${sp.lane}`))) {
-              matchedLane = sp.lane
-              break
-            }
-          }
+          const matchedLane = matchLaneSpec({ repoptTarget, cwd, specs })
           if (!matchedLane) {
             nonLane[sid] = true
             continue
@@ -2541,6 +2555,17 @@ export function createStore(ctx) {
       ]
       if (candidates.some(c => str(c?.owning_session_id) === plain || str(c?.working_session_id) === plain)) {
         return lane
+      }
+    }
+    const nonLane = $nonLaneSessionIds.get() || {}
+    if (nonLane[plain] || nonLane[clean]) return ''
+    const focusedSid = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
+    const focusedPlain = focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
+    if (focusedPlain && (focusedPlain === plain || focusedSid === clean)) {
+      const focusedCwd = str(host.state?.cwd?.get?.() || '').trim()
+      if (focusedCwd) {
+        const cwdLane = matchLaneSpec({ cwd: focusedCwd })
+        if (cwdLane) return cwdLane
       }
     }
     return ''

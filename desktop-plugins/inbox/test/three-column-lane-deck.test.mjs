@@ -74,16 +74,35 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     dispatchEvent() {},
     hermesDesktop: {
       api: async ({ path }) => {
-        if (path.startsWith('/api/sessions?automated=false') || path.startsWith('/api/sessions?source=desktop')) {
+        const url = new URL(`http://localhost${path}`)
+        const limitParam = url.searchParams.get('limit')
+        if (limitParam !== null && Number(limitParam) > 100) {
+          throw new Error('422: Input should be less than or equal to 100')
+        }
+        if (url.pathname === '/api/profiles/sessions') {
+          assert.equal(url.searchParams.get('sources'), 'desktop,gui', 'filters interactive human sessions server-side so cron bursts cannot starve repopt chats')
           return {
             sessions: [
               { id: 'local-repopt-babybear', title: 'repopt: Babybear', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 200 },
               { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'gui', automated: false, archived: false, last_active: 150 },
               { id: 'project_inbox_babybear', title: 'Baby Bear background tasks', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 300 },
-              { id: 'local-cron-bb', title: 'repo-manager-babybear · Dec 08', cwd: '/home/ubuntu/code/babybear', source: 'cron', automated: true, archived: false, last_active: 250 },
               { id: 'local-repopt-craftmax', title: 'repopt: Craftmax', cwd: '/home/ubuntu/code/craftmax', source: 'desktop', automated: false, archived: false, last_active: 190 },
               { id: 'direct-nonlane-chat', title: 'Personal Tax Notes', cwd: null, source: 'desktop', automated: false, archived: false, last_active: 180 }
             ]
+          }
+        }
+        if (url.pathname === '/api/sessions') {
+          // Simulate live hub behavior where /api/sessions returns 100 newest cron rows first
+          return {
+            sessions: Array.from({ length: 100 }, (_, i) => ({
+              id: `local-cron-bb-${i}`,
+              title: `repo-manager-babybear · run ${i}`,
+              cwd: '/home/ubuntu/code/babybear',
+              source: 'cron',
+              automated: true,
+              archived: false,
+              last_active: 500 - i
+            }))
           }
         }
         if (path.startsWith('/api/sessions/run-sess-accel-1/messages')) {
@@ -408,5 +427,86 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     host.state.focusedStoredSessionId = prevFocus
     host.openSession = prevOpenSession
     host.navigate = prevNav
+  }
+})
+
+test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100 on legacy gateways without /api/profiles/sessions and matches focused cwd', async () => {
+  const prevWin = globalThis.window
+  const prevFocus = host.state.focusedStoredSessionId
+  const prevCwd = host.state.cwd
+  const focusAtom = atom('local-brand-new-chat')
+  const cwdAtom = atom('/home/ubuntu/code/babybear')
+  host.state.focusedStoredSessionId = focusAtom
+  host.state.cwd = cwdAtom
+
+  const calledPaths = []
+  const disposers = []
+  const fakeWin = {
+    location: { hash: '#/local-brand-new-chat', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: {
+      api: async ({ path }) => {
+        calledPaths.push(path)
+        const url = new URL(`http://localhost${path}`)
+        const limitParam = url.searchParams.get('limit')
+        assert.ok(limitParam === null || Number(limitParam) <= 100, `limit must be <= 100: ${path}`)
+        if (url.pathname === '/api/profiles/sessions') {
+          throw new Error('404: Not Found')
+        }
+        if (url.pathname === '/api/sessions') {
+          return {
+            sessions: [
+              { id: 'local-repopt-hermes', title: 'repopt: Hermes', cwd: '/home/ubuntu/code/hermes', source: 'desktop', automated: false, archived: false, last_active: 200 }
+            ]
+          }
+        }
+        return {}
+      }
+    }
+  }
+  globalThis.window = fakeWin
+  const prevDoc = globalThis.document
+  globalThis.document = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    head: { appendChild() {}, querySelector() { return null } },
+    createElement() { return { setAttribute() {}, remove() {} } },
+    addEventListener() {},
+    removeEventListener() {}
+  }
+
+  try {
+    m.default.register({
+      storage: { get: (_k, d) => d, set() {} },
+      setInterval() {},
+      onDispose: fn => disposers.push(fn),
+      register: () => () => {},
+      rest: async path => {
+        if (path === '/items') return { feed: 'f', asks_ok: true, items: [], asks: [] }
+        if (path === '/loops') return { loops: [{ lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' }, { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }] }
+        return {}
+      }
+    })
+    const store = fakeWin.__inbox.store
+    store.$loopsData.set({
+      loops: [
+        { lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' },
+        { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }
+      ]
+    })
+    // Before fetchLaneSessions includes a brand-new focused chat, host.state.cwd resolves its lane
+    assert.equal(store.matchLaneForSessionId('local-brand-new-chat'), 'babybear')
+    const byLane = await store.fetchLaneSessions({ silent: false })
+    assert.equal(byLane.hermes.primarySessionId, 'local-repopt-hermes')
+    assert.ok(calledPaths.some(p => p.startsWith('/api/profiles/sessions?')))
+    assert.ok(calledPaths.some(p => p.startsWith('/api/sessions?limit=100')))
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    host.state.focusedStoredSessionId = prevFocus
+    host.state.cwd = prevCwd
   }
 })
