@@ -46,6 +46,7 @@ _REPOPT_LOCK = threading.Lock()
 _REPOPT_STAMP: Optional[tuple[str, int]] = None
 
 _CACHE_LOCK = threading.Lock()
+_CACHE_GEN = 0
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
 _LIST_REFRESHING: set[str] = set()
@@ -322,8 +323,9 @@ def _cp_request(
 
 def invalidate_cache(lane: Optional[str] = None) -> None:
     """Clear TTL cache entries (all entries if `lane` is None, else list + matching lane views)."""
-    global _GATEWAY_HEALTH_CACHE
+    global _GATEWAY_HEALTH_CACHE, _CACHE_GEN
     with _CACHE_LOCK:
+        _CACHE_GEN += 1
         _LIST_CACHE.clear()
         _UNCONF_SCAN_CACHE.clear()
         if lane is None:
@@ -1867,6 +1869,7 @@ def list_loops_and_repos(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
+    global _CACHE_GEN
     home = Path(hermes_home).expanduser()
     repopt = _load_repoptimizer()
     win, win_hours = _normalize_window(window)
@@ -1875,6 +1878,7 @@ def list_loops_and_repos(
     if force_refresh:
         home_key = str(home)
         with _CACHE_LOCK:
+            _CACHE_GEN += 1
             _LIST_CACHE.pop(cache_key, None)
             for vk in [k for k in _VIEW_CACHE if k[0] == home_key]:
                 _VIEW_CACHE.pop(vk, None)
@@ -1909,6 +1913,8 @@ def _compute_loops_and_repos(
     win_hours: int,
     cache_key: str,
 ) -> dict[str, Any]:
+    with _CACHE_LOCK:
+        start_gen = _CACHE_GEN
     discovered = _discover_loops(home, repopt)
 
     cp_cfg = _cp_config(home)
@@ -2355,7 +2361,8 @@ def _compute_loops_and_repos(
         "fleet_saturation": fleet_saturation,
     }
     with _CACHE_LOCK:
-        _LIST_CACHE[cache_key] = (time.monotonic(), result)
+        if _CACHE_GEN == start_gen:
+            _LIST_CACHE[cache_key] = (time.monotonic(), result)
     return result
 
 
@@ -2402,6 +2409,9 @@ def get_loop_view(
     home = Path(hermes_home).expanduser()
     repopt = _load_repoptimizer()
     cache_key = (str(home), lane_name, camp)
+    # Only serve stale-while-revalidate for direct view reads; portfolio enrichment
+    # passes _discovered/_raw_lane/_shared_responses and computes fresh inside its bounded pool.
+    allow_stale = _discovered is None and _raw_lane is None and _shared_responses is None
     now = time.monotonic()
     stale_hit: Optional[dict[str, Any]] = None
     with _CACHE_LOCK:
@@ -2410,7 +2420,7 @@ def get_loop_view(
             age = now - hit[0]
             if age < _TTL_S:
                 return hit[1]
-            if age < _STALE_TTL_S:
+            if allow_stale and age < _STALE_TTL_S:
                 stale_hit = hit[1]
 
     if repopt is None:
@@ -2451,6 +2461,8 @@ def _compute_loop_view(
     _raw_lane: Optional[dict[str, Any]] = None,
     _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
+    with _CACHE_LOCK:
+        start_gen = _CACHE_GEN
     discovered = _discovered if _discovered is not None else _discover_loops(home, repopt)
     matched_loop = next((lp for lp in discovered if lp.get("lane") == lane_name), None)
     matched_path: Optional[Path] = None
@@ -2661,7 +2673,8 @@ def _compute_loop_view(
             view["lane_summary"] = _lane_summary(raw_lane_obj)
 
     with _CACHE_LOCK:
-        _VIEW_CACHE[cache_key] = (time.monotonic(), view)
+        if _CACHE_GEN == start_gen:
+            _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
 
 

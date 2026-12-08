@@ -609,9 +609,15 @@ def test_get_throttle_swr_serves_stale_and_refreshes_in_background(api, tmp_path
 
     # Age entry past _THROTTLE_TTL_S (but within _THROTTLE_STALE_TTL_S): serves stale immediately + refreshes async
     key = api._throttle_cache_key()
-    ts, payload, ref_present = api._THROTTLE_CACHE[key]
-    api._THROTTLE_CACHE[key] = (ts - (api._THROTTLE_TTL_S + 5.0), payload, ref_present)
+    ts, payload, ref_present, hub_sig = api._THROTTLE_CACHE[key]
+    api._THROTTLE_CACHE[key] = (ts - (api._THROTTLE_TTL_S + 5.0), payload, ref_present, hub_sig)
     assert c.get("/p/v1/throttle").json()["seq"] == 1
     assert refreshed.wait(timeout=3.0)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        with api._THROTTLE_CACHE_LOCK:
+            if key not in api._THROTTLE_REFRESHING and api._THROTTLE_CACHE[key][1]["seq"] == 2:
+                break
+        time.sleep(0.01)
     assert c.get("/p/v1/throttle").json()["seq"] == 2
     api._THROTTLE_CACHE.clear()
