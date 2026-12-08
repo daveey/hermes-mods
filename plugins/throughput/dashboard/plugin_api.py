@@ -804,6 +804,13 @@ def _touch_advisory_interest() -> None:
             if not owner.cancel.is_set():
                 owner.last_read = time.monotonic()
                 owner.wake.set()
+                if owner.prepare is not None and (owner.scheduler is None or not owner.scheduler.is_alive()):
+                    owner.scheduler = threading.Thread(
+                        target=owner.schedule,
+                        daemon=True,
+                        name="throughput-advisory-schedule",
+                    )
+                    owner.scheduler.start()
     except Exception:
         pass
 
@@ -877,13 +884,13 @@ def _get_throttle_cached(*, interest: bool | None = None) -> Dict[str, Any]:
         if hit is not None and not (hit[2] and not ref_now) and hit[3] == hub_sig:
             age = now - hit[0]
             if age < _THROTTLE_TTL_S:
-                if interest is True:
+                if interest is not False:
                     _touch_advisory_interest()
                 return hit[1]
             if age < _THROTTLE_STALE_TTL_S:
                 stale_hit = hit[1]
     if stale_hit is not None:
-        if interest is True:
+        if interest is not False:
             _touch_advisory_interest()
         _schedule_throttle_refresh(key, interest=interest)
         return stale_hit
@@ -1138,9 +1145,9 @@ class Pusher:
         to push to; elsewhere (tests, a CLI importing the router) no thread starts."""
         return "tui_gateway.server" in sys.modules
 
-    def snapshot(self, build_throttle=None) -> Dict[str, Any]:
+    def snapshot(self, build_throttle=None, build_series=None, build_value=None) -> Dict[str, Any]:
         """The push body (also the catch-up answer). The push's reads record no interest (they must not keep
-        themselves alive); the watch passes its own ``build_throttle``."""
+        themselves alive); the watch passes its own ``build_throttle`` and SWR series/value builders."""
         with self.lock:
             keys = sorted(k for k, at in self.keys.items() if self.clock() - at < INTEREST_S)
         try:
@@ -1148,17 +1155,19 @@ class Pusher:
         except Exception:
             _log.debug("throughput push: throttle unavailable", exc_info=True)
             throttle = None
+        series_fn = build_series or self.build_series
+        value_fn = build_value if build_value is not None else self.build_value
         series = {}
         value_views = {}
         for k in keys:
             r, by = k.split("|", 1)
             try:
-                series[k] = self.build_series(r, by)
+                series[k] = series_fn(r, by)
             except Exception:
                 _log.debug("throughput push: series %s unavailable", k, exc_info=True)
-            if self.build_value is not None and by == "gateway" and r not in value_views:
+            if value_fn is not None and by == "gateway" and r not in value_views:
                 try:
-                    value_views[r] = self.build_value(r)
+                    value_views[r] = value_fn(r)
                 except Exception:
                     _log.debug("throughput push: value %s unavailable", r, exc_info=True)
         now = self.wall()
@@ -1244,9 +1253,7 @@ def pusher() -> Pusher:
             import importlib
             _services()
             advisory = importlib.import_module(pkg().__name__ + ".advisory")
-            series_fn = (lambda r, by="gateway": cached(r, by, swr=True)) if cached is _ORIG_CACHED else cached
-            value_fn = (lambda r: cached_value(r, swr=True)) if cached_value is _ORIG_CACHED_VALUE else cached_value
-            p = Pusher(_emit, lambda: throttle_payload(interest=False), series_fn, build_value=value_fn)
+            p = Pusher(_emit, lambda: throttle_payload(interest=False), cached, build_value=cached_value)
             p.off = advisory.subscribe(p.on_flight)
             _pusher["p"] = p
         return p
@@ -1280,5 +1287,12 @@ async def watch(body: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     # ``advisory: true`` (a client that shows slot limits) keeps the per-minute slots advisory alive, like a GET
     # /v1/throttle; a client that only charts series does not.
     advisory = bool((body or {}).get("advisory"))
-    snap = await asyncio.to_thread(p.snapshot, lambda: _get_throttle_cached(interest=advisory))
+    series_fn = (lambda r, by="gateway": cached(r, by, swr=True)) if cached is _ORIG_CACHED else cached
+    value_fn = (lambda r: cached_value(r, swr=True)) if cached_value is _ORIG_CACHED_VALUE else cached_value
+    snap = await asyncio.to_thread(
+        p.snapshot,
+        lambda: _get_throttle_cached(interest=advisory),
+        series_fn,
+        value_fn,
+    )
     return json_safe({**snap, "seq": None, "interest_s": INTEREST_S})
