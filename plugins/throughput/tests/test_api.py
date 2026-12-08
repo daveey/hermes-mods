@@ -571,3 +571,47 @@ def test_put_cap_per_min_sets_a_persons_absolute_cap(api, tmp_path, monkeypatch)
     for bad in ({"cap_per_min": -5}, {"cap_per_min": "lots"}, {"cap_per_min": True}, {"cap_per_min": 1e13}):
         assert c.put("/p/v1/throttle", json=bad).status_code == 400, bad
     assert c.get("/p/v1/throttle").json()["cap_per_s"] is None  # a refused write changes nothing
+
+
+def test_get_throttle_swr_serves_stale_and_refreshes_in_background(api, tmp_path, monkeypatch):
+    import threading
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_registry", lambda: {"me": "hub", "machines": {"hub": {}}})
+    monkeypatch.setattr(api, "_known_machines", lambda: None)
+    api._services()
+    api._THROTTLE_CACHE.clear()
+
+    calls = 0
+    refreshed = threading.Event()
+
+    def _fake_payload():
+        nonlocal calls
+        calls += 1
+        out = {"percent": calls * 10, "seq": calls}
+        if calls >= 2:
+            refreshed.set()
+        return out
+
+    monkeypatch.setattr(api, "throttle_payload", _fake_payload)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/p")
+    c = TestClient(app)
+
+    # Cold miss populates cache
+    assert c.get("/p/v1/throttle").json()["seq"] == 1
+    assert calls == 1
+    # Fresh hit serves cached without calling throttle_payload
+    assert c.get("/p/v1/throttle").json()["seq"] == 1
+    assert calls == 1
+
+    # Age entry past _THROTTLE_TTL_S (but within _THROTTLE_STALE_TTL_S): serves stale immediately + refreshes async
+    key = api._throttle_cache_key()
+    ts, payload, ref_present = api._THROTTLE_CACHE[key]
+    api._THROTTLE_CACHE[key] = (ts - (api._THROTTLE_TTL_S + 5.0), payload, ref_present)
+    assert c.get("/p/v1/throttle").json()["seq"] == 1
+    assert refreshed.wait(timeout=3.0)
+    assert c.get("/p/v1/throttle").json()["seq"] == 2
+    api._THROTTLE_CACHE.clear()

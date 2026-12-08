@@ -34,6 +34,7 @@ import urllib.parse
 log = logging.getLogger("inbox.repopt_bridge")
 
 _TTL_S = 35.0
+_STALE_TTL_S = 600.0
 _PORTFOLIO_ENRICH_MAX_WORKERS = 4
 _CP_VIEW_GET_TIMEOUT_S = 15.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
@@ -47,6 +48,8 @@ _REPOPT_STAMP: Optional[tuple[str, int]] = None
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+_LIST_REFRESHING: set[str] = set()
+_VIEW_REFRESHING: set[tuple[str, str, Optional[str]]] = set()
 _ROLE_MIX_STALE_TTL_S = 300.0
 _ROLE_MIX_LAST_GOOD: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 _INFLIGHT_GUARD = threading.Lock()
@@ -1838,6 +1841,25 @@ def _ask_lane(ask: dict[str, Any]) -> str:
     return str(ask.get("lane") or ctx_obj.get("lane") or card_obj.get("lane") or inbox_ln).strip()
 
 
+def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str) -> None:
+    with _CACHE_LOCK:
+        if cache_key in _LIST_REFRESHING:
+            return
+        _LIST_REFRESHING.add(cache_key)
+
+    def _worker() -> None:
+        try:
+            with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
+                _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
+        except Exception:
+            log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
+        finally:
+            with _CACHE_LOCK:
+                _LIST_REFRESHING.discard(cache_key)
+
+    threading.Thread(target=_worker, name=f"repopt-list-{win}", daemon=True).start()
+
+
 def list_loops_and_repos(
     hermes_home: Path,
     *,
@@ -1857,10 +1879,18 @@ def list_loops_and_repos(
             for vk in [k for k in _VIEW_CACHE if k[0] == home_key]:
                 _VIEW_CACHE.pop(vk, None)
     else:
+        stale_hit: Optional[dict[str, Any]] = None
         with _CACHE_LOCK:
             hit = _LIST_CACHE.get(cache_key)
-            if hit is not None and (now - hit[0]) < _TTL_S:
-                return hit[1]
+            if hit is not None:
+                age = now - hit[0]
+                if age < _TTL_S:
+                    return hit[1]
+                if age < _STALE_TTL_S:
+                    stale_hit = hit[1]
+        if stale_hit is not None:
+            _schedule_list_refresh(home, repopt, win, win_hours, cache_key)
+            return stale_hit
 
     with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
         if not force_refresh:
@@ -2329,6 +2359,31 @@ def _compute_loops_and_repos(
     return result
 
 
+def _schedule_view_refresh(
+    home: Path,
+    repopt: Any,
+    lane_name: str,
+    camp: Optional[str],
+    cache_key: tuple[str, str, Optional[str]],
+) -> None:
+    with _CACHE_LOCK:
+        if cache_key in _VIEW_REFRESHING:
+            return
+        _VIEW_REFRESHING.add(cache_key)
+
+    def _worker() -> None:
+        try:
+            with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
+                _compute_loop_view(home, repopt, lane_name, camp, cache_key)
+        except Exception:
+            log.debug("repopt_bridge: background view refresh failed for %s", lane_name, exc_info=True)
+        finally:
+            with _CACHE_LOCK:
+                _VIEW_REFRESHING.discard(cache_key)
+
+    threading.Thread(target=_worker, name=f"repopt-view-{lane_name}", daemon=True).start()
+
+
 def get_loop_view(
     hermes_home: Path,
     lane: str,
@@ -2348,13 +2403,24 @@ def get_loop_view(
     repopt = _load_repoptimizer()
     cache_key = (str(home), lane_name, camp)
     now = time.monotonic()
+    stale_hit: Optional[dict[str, Any]] = None
     with _CACHE_LOCK:
         hit = _VIEW_CACHE.get(cache_key)
-        if hit is not None and (now - hit[0]) < _TTL_S:
-            return hit[1]
+        if hit is not None:
+            age = now - hit[0]
+            if age < _TTL_S:
+                return hit[1]
+            if age < _STALE_TTL_S:
+                stale_hit = hit[1]
 
     if repopt is None:
+        if stale_hit is not None:
+            return stale_hit
         raise RuntimeError("repoptimizer is not available")
+
+    if stale_hit is not None:
+        _schedule_view_refresh(home, repopt, lane_name, camp, cache_key)
+        return stale_hit
 
     with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
         now = time.monotonic()

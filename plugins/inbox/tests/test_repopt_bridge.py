@@ -3051,3 +3051,34 @@ def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path
     assert alerts[0]["title"] == "repo-manager-craftmax delivery warning"
     assert "GatewayUnavailableError" not in alerts[0]["detail"]
     assert "ran, but" in alerts[0]["detail"]
+
+
+def test_get_loop_view_serves_stale_while_revalidating_in_background(tmp_path) -> None:
+    import repopt_bridge as bridge
+    bridge.invalidate_cache()
+    home = tmp_path / "hermes"
+    home.mkdir()
+    cache_key = (str(home), "hermes", None)
+    stale_payload = {"lane": "hermes", "version": 1}
+    fresh_payload = {"lane": "hermes", "version": 2}
+    refreshed = threading.Event()
+
+    def _fake_compute(*_args, **_kwargs):
+        with bridge._CACHE_LOCK:
+            bridge._VIEW_CACHE[cache_key] = (time.monotonic(), fresh_payload)
+        refreshed.set()
+        return fresh_payload
+
+    with bridge._CACHE_LOCK:
+        bridge._VIEW_CACHE[cache_key] = (time.monotonic() - (bridge._TTL_S + 5.0), stale_payload)
+
+    with (
+        mock.patch.object(bridge, "_load_repoptimizer", return_value=SimpleNamespace()),
+        mock.patch.object(bridge, "_compute_loop_view", side_effect=_fake_compute),
+    ):
+        first = bridge.get_loop_view(home, "hermes")
+        assert first == stale_payload
+        assert refreshed.wait(timeout=3.0)
+        second = bridge.get_loop_view(home, "hermes")
+        assert second == fresh_payload
+    bridge.invalidate_cache()

@@ -638,7 +638,7 @@ def set_cap(cap_per_min: Any) -> Dict[str, Any]:
     stamp = max(now, level["set_at"] + 0.002)  # 2 ms: stamps round to 1 ms
     throttle.write_cap(root, None if cap_per_min is None else cap_per_min / 60.0, stamp, level)
     throttle.note_seen(root, hub_db, stamp)
-    return throttle_payload()
+    return _refresh_throttle_cache()
 
 
 def set_throttle(percent: Any) -> Dict[str, Any]:
@@ -654,13 +654,88 @@ def set_throttle(percent: Any) -> Dict[str, Any]:
     # On a budget level only percent and set_at change: the pool caps (reserve holds) stay in force fleet-wide.
     throttle.set_level(root, level, percent, stamp, throttle.reference_rate(sampler.series_path(root), now))
     throttle.note_seen(root, hub_db, stamp)
-    return throttle_payload()
+    return _refresh_throttle_cache()
+
+
+_THROTTLE_TTL_S = 15.0
+_THROTTLE_STALE_TTL_S = 300.0
+_THROTTLE_CACHE_LOCK = threading.Lock()
+_THROTTLE_CACHE: dict[tuple[str, str, int, int], tuple[float, Dict[str, Any], bool]] = {}
+_THROTTLE_REFRESHING: set[tuple[str, str, int, int]] = set()
+
+
+def _throttle_cache_key() -> tuple[str, str, int, int]:
+    hub_dir = os.environ.get("HERMES_HUB_STATE") or ""
+    hub_mtime = 0
+    hub_size = 0
+    if hub_dir:
+        try:
+            st = (Path(hub_dir) / "hub.db").stat()
+            hub_mtime, hub_size = st.st_mtime_ns, st.st_size
+        except OSError:
+            pass
+    return (str(_state.get("root") or ""), hub_dir, hub_mtime, hub_size)
+
+
+def _has_reference_cache() -> bool:
+    try:
+        import importlib
+        mod = importlib.import_module(pkg().__name__ + ".throttle")
+        return bool(getattr(mod, "_reference_cache", None))
+    except Exception:
+        return False
+
+
+def _refresh_throttle_cache() -> Dict[str, Any]:
+    payload = throttle_payload()
+    key = _throttle_cache_key()
+    ref_present = _has_reference_cache()
+    with _THROTTLE_CACHE_LOCK:
+        _THROTTLE_CACHE[key] = (time.monotonic(), payload, ref_present)
+    return payload
+
+
+def _schedule_throttle_refresh(key: tuple[str, str, int, int]) -> None:
+    with _THROTTLE_CACHE_LOCK:
+        if key in _THROTTLE_REFRESHING:
+            return
+        _THROTTLE_REFRESHING.add(key)
+
+    def _worker() -> None:
+        try:
+            _refresh_throttle_cache()
+        except Exception:
+            log.debug("throughput: background throttle refresh failed", exc_info=True)
+        finally:
+            with _THROTTLE_CACHE_LOCK:
+                _THROTTLE_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, name="throughput-throttle-refresh", daemon=True).start()
+
+
+def _get_throttle_cached() -> Dict[str, Any]:
+    key = _throttle_cache_key()
+    now = time.monotonic()
+    ref_now = _has_reference_cache()
+    stale_hit: Dict[str, Any] | None = None
+    with _THROTTLE_CACHE_LOCK:
+        hit = _THROTTLE_CACHE.get(key)
+        if hit is not None and not (hit[2] and not ref_now):
+            age = now - hit[0]
+            if age < _THROTTLE_TTL_S:
+                return hit[1]
+            if age < _THROTTLE_STALE_TTL_S:
+                stale_hit = hit[1]
+    if stale_hit is not None:
+        _schedule_throttle_refresh(key)
+        return stale_hit
+    return _refresh_throttle_cache()
 
 
 @router.get("/v1/throttle")
 async def get_throttle() -> Dict[str, Any]:
     note_interest()
-    return await asyncio.to_thread(throttle_payload)
+    return await asyncio.to_thread(_get_throttle_cached)
 
 
 @router.put("/v1/throttle")
@@ -700,7 +775,7 @@ def set_burst(factor: Any, hours: Any) -> Dict[str, Any]:
     stamp = _stamp_after(level, now)
     throttle.set_burst(root, level, factor, hours * 3600.0, stamp)  # BurstRefused on a manual or expired level
     throttle.note_seen(root, hub_db, stamp)
-    return throttle_payload()
+    return _refresh_throttle_cache()
 
 
 def clear_burst() -> Dict[str, Any]:
@@ -712,7 +787,7 @@ def clear_burst() -> Dict[str, Any]:
     stamp = _stamp_after(level, now)
     if throttle.clear_burst(root, level, stamp):
         throttle.note_seen(root, hub_db, stamp)
-    return throttle_payload()
+    return _refresh_throttle_cache()
 
 
 def set_pacing(on: Any) -> Dict[str, Any]:
@@ -729,7 +804,7 @@ def set_pacing(on: Any) -> Dict[str, Any]:
     stamp = throttle.set_pacing(root, level, on, now, throttle.reference_rate(sampler.series_path(root), now))
     if stamp is not None:
         throttle.note_seen(root, hub_db, stamp)
-    return throttle_payload()
+    return _refresh_throttle_cache()
 
 
 @router.put("/v1/throttle/pacing")
