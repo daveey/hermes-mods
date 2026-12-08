@@ -44,6 +44,8 @@ _REPOPT_STAMP: Optional[tuple[str, int]] = None
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+_ROLE_MIX_STALE_TTL_S = 300.0
+_ROLE_MIX_LAST_GOOD: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 _INFLIGHT_GUARD = threading.Lock()
 _LIST_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
 _VIEW_INFLIGHT_LOCKS: dict[tuple[str, str, Optional[str]], threading.Lock] = {}
@@ -293,7 +295,7 @@ def _cp_getter(base_url: str, token: str):
     cp = _aurora_cp()
 
     def _get(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        return cp.get(base_url, token, path, params=params, timeout=8.0)
+        return cp.get(base_url, token, path, params=params, timeout=10.0)
 
     return _get
 
@@ -320,10 +322,13 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
         _UNCONF_SCAN_CACHE.clear()
         if lane is None:
             _VIEW_CACHE.clear()
+            _ROLE_MIX_LAST_GOOD.clear()
             _GATEWAY_HEALTH_CACHE = None
         else:
             for k in [k for k in _VIEW_CACHE if k[1] == lane]:
                 _VIEW_CACHE.pop(k, None)
+            for rk in [k for k in _ROLE_MIX_LAST_GOOD if k[2] == lane]:
+                _ROLE_MIX_LAST_GOOD.pop(rk, None)
 
 
 _ROLE_POLICY_FIELDS: tuple[str, ...] = (
@@ -850,7 +855,7 @@ def _fetch_lane_role_mix(base_url: str, token: str, lane: str, *, window: str = 
             token,
             f"/v1/lanes/{urllib.parse.quote(lane, safe='')}/role-telemetry",
             params=params,
-            timeout=6.0,
+            timeout=12.0,
         )
         res = _normalize_role_mix(raw)
         if isinstance(res, dict):
@@ -1943,7 +1948,7 @@ def _compute_loops_and_repos(
             return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
 
         total_tasks = (len(loops) if enrich_loops else 0) + (len(extra_rm_lanes) if fetch_extra_rmixes else 0)
-        with ThreadPoolExecutor(max_workers=min(8, max(1, total_tasks))) as pool:
+        with ThreadPoolExecutor(max_workers=min(4, max(1, total_tasks))) as pool:
             enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
             rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
             enriched_results = [f.result() for f in enrich_futs]
@@ -1964,6 +1969,23 @@ def _compute_loops_and_repos(
         for lname, rmix in rmix_results:
             if isinstance(rmix, dict) and rmix.get("by_role"):
                 role_mix_by_lane[lname] = rmix
+
+        if cp_available:
+            mono_now = time.monotonic()
+            home_str = str(home)
+            candidate_lanes = (
+                {str(lp.get("lane") or "").strip() for lp in loops if lp.get("status") != "missing_lane"}
+                | set(extra_rm_lanes)
+            )
+            candidate_lanes.discard("")
+            with _CACHE_LOCK:
+                for lname, rmix in role_mix_by_lane.items():
+                    _ROLE_MIX_LAST_GOOD[(home_str, win, lname)] = (mono_now, rmix)
+                for lname in candidate_lanes:
+                    if lname not in role_mix_by_lane:
+                        prev = _ROLE_MIX_LAST_GOOD.get((home_str, win, lname))
+                        if prev is not None and (mono_now - prev[0]) < _ROLE_MIX_STALE_TTL_S:
+                            role_mix_by_lane[lname] = prev[1]
 
     tokens_per_sec_by_lane: dict[str, float] = {}
     tokens_per_min_by_lane: dict[str, float] = {}

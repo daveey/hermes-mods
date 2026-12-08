@@ -2632,6 +2632,37 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertIn("health", unlinked_aurora["default"], "lanes_without_loop carries health from aurora_lanes")
         self.assertIn("saturation", unlinked_aurora["default"], "lanes_without_loop carries saturation from aurora_lanes")
 
+        # Transient role-telemetry timeout preserves last-good role_mix & tokens_per_min when CP is available
+        fail_default_rt = [False]
+
+        def _cp_get_with_default_rt(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes/default/role-telemetry":
+                if fail_default_rt[0]:
+                    raise TimeoutError("simulated transient role-telemetry timeout")
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 5, "completed_runs": 5, "input_tokens": 300000, "output_tokens": 80000, "active_work_seconds": 600, "cost_usd": 1.2}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 5, "tokens": 3024000}]},
+                }
+            return _cp_get(base, tok, path, params=params, timeout=timeout)
+
+        flaky_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get_with_default_rt)
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=flaky_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            ok_res = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            def_ok = next(ln for ln in ok_res["lanes_without_loop"] if ln["lane"] == "default")
+            self.assertEqual(def_ok["tokens_per_min"], 300.0)
+            fail_default_rt[0] = True
+            degraded_res = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            def_deg = next(ln for ln in degraded_res["lanes_without_loop"] if ln["lane"] == "default")
+            self.assertEqual(def_deg["tokens_per_min"], 300.0, "retains last-good role_mix across transient role-telemetry timeout")
+            self.assertIn("default", {p["lane"] for p in degraded_res["project_role_mixes"]})
+
     def test_rich_saturation_telemetry_backlog_restore_cap_and_aurora_only_parity(self) -> None:
         code_root = Path(self.tmp.name) / "code"
         code_root.mkdir(parents=True, exist_ok=True)
