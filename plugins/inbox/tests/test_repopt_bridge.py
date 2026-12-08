@@ -1403,6 +1403,24 @@ class RepoptBridgeTests(unittest.TestCase):
             self.assertIn("## Evidence & Outcome", txt)
             self.assertIn("Benchmarks show zero p95 win.", txt)
 
+            prop_defer = alpha / "docs" / "specs" / "proposed" / "batched-writes.md"
+            prop_defer.write_text(
+                "---\nstatus: proposed\npriority: high\nissue: 42\n---\n\n# Batched Writes Spec\n\n## Architecture\n\nPreserve full spec body and batching invariants.\n",
+                encoding="utf-8",
+            )
+            def_spec = self.bridge.decide_proposed_spec(
+                self.hermes_home,
+                {"lane": "alpha", "spec_file": "batched-writes.md", "decision": "defer", "reason": "After M4 lands."},
+            )
+            self.assertTrue(def_spec["ok"])
+            self.assertFalse(prop_defer.exists())
+            def_spec_txt = (alpha / def_spec["idea_path"]).read_text(encoding="utf-8")
+            self.assertIn("status: idea", def_spec_txt)
+            self.assertIn("priority: high", def_spec_txt)
+            self.assertIn("issue: 42", def_spec_txt)
+            self.assertIn("Preserve full spec body and batching invariants.", def_spec_txt)
+            self.assertIn("After M4 lands.", def_spec_txt)
+
             # Pending ideas in docs/ideas/<slug>.md (status: proposed) support approve, defer/backlog, and reject
             ideas_dir = alpha / "docs" / "ideas"
             ideas_dir.mkdir(parents=True, exist_ok=True)

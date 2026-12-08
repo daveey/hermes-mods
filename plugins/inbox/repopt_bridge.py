@@ -3734,18 +3734,41 @@ def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str
 
     today_str = date.today().isoformat()
     doc_path = ideas_dir_out / f"{eff_slug}.md"
-    section_heading = "Deferred Spec" if decision == "defer" else "Rejected Spec"
-    doc_content = f"""---
+    prio_match = re.search(r"^priority:\s*(\S+)", raw_spec, re.M)
+    spec_priority = prio_match.group(1).strip() if prio_match else "medium"
+    issue_match = re.search(r"^issue:\s*(\S+)", raw_spec, re.M)
+    spec_issue = issue_match.group(1).strip() if issue_match else None
+    if decision == "defer":
+        fm_updates: dict[str, Any] = {
+            "status": "idea",
+            "deferred_from": f"docs/specs/proposed/{spec_file}",
+        }
+        if not prio_match:
+            fm_updates["priority"] = "medium"
+        if not re.search(r"^created:\s*\S+", raw_spec, re.M):
+            fm_updates["created"] = today_str
+        doc_content = _update_markdown_frontmatter(
+            raw_spec,
+            fm_updates,
+            drop_keys=("requires_human_choice", "approved_by"),
+        )
+        explicit_reason = str(payload.get("reason") or "").strip()
+        if explicit_reason and "## Deferral Note" not in doc_content:
+            if not doc_content.endswith("\n"):
+                doc_content += "\n"
+            doc_content += f"\n## Deferral Note\n\n{explicit_reason}\n"
+    else:
+        doc_content = f"""---
 status: {target_idea_status}
-priority: medium
-issue: null
+priority: {spec_priority}
+issue: {spec_issue or 'null'}
 source: spec-review
 created: {today_str}
 ---
 
 # {title}
 
-## {section_heading}
+## Rejected Spec
 
 Originally proposed as `docs/specs/proposed/{spec_file}`.
 
@@ -3759,7 +3782,8 @@ Originally proposed as `docs/specs/proposed/{spec_file}`.
         slug=eff_slug,
         title=title,
         status=target_idea_status,
-        priority="medium",
+        priority=spec_priority,
+        issue=spec_issue,
         source="spec-review",
     )
 
