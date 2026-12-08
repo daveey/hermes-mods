@@ -1290,6 +1290,42 @@ function hookAtom(a, afterSet) {
   return a
 }
 
+const GATEWAY_RETRY_BUDGET_MS = 35_000
+const GATEWAY_RETRY_DELAYS_MS = [500, 1000, 1500, 2000, 2500]
+
+export function isTransientGatewayError(err) {
+  if (!err) return false
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status)
+  if (status === 502 || status === 503 || status === 504) return true
+  const msg = str(err?.message ?? err).toLowerCase()
+  if (!msg) return false
+  return (
+    msg.includes('gateway connection closed') ||
+    msg.includes('gateway not connected') ||
+    msg.includes('connection closed before protocol readiness') ||
+    msg.includes('connection closed') ||
+    msg.includes('socket closed') ||
+    msg.includes('websocket closed') ||
+    msg.includes('econnrefused') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network error') ||
+    /\bhttp\s*50[234]\b/.test(msg)
+  )
+}
+
+function createSubmissionId() {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID()
+    }
+  } catch {}
+  return `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 // ── Per-card vetting metadata helper ────────────────────────────────────────
 
 function finiteNum(v) {
@@ -3663,6 +3699,68 @@ export function createStore(ctx) {
     retainHolders.set(key, { timer, release: finish })
   }
 
+  const retryBudgetMs =
+    Number.isFinite(Number(ctx?.gatewayRetryBudgetMs)) && Number(ctx.gatewayRetryBudgetMs) >= 0
+      ? Number(ctx.gatewayRetryBudgetMs)
+      : GATEWAY_RETRY_BUDGET_MS
+  const retryDelaysMs =
+    Array.isArray(ctx?.gatewayRetryDelaysMs) && ctx.gatewayRetryDelaysMs.length > 0
+      ? ctx.gatewayRetryDelaysMs
+      : GATEWAY_RETRY_DELAYS_MS
+
+  const waitForGatewayReconnect = (delayMs, { isCancelled = null, usePrimaryState = true } = {}) => {
+    if (isCancelled?.()) return Promise.resolve(false)
+    const ms = Math.max(0, Number(delayMs) || 0)
+    return new Promise(resolve => {
+      let settled = false
+      let timer = null
+      let unsub = null
+      const finish = ok => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        if (typeof unsub === 'function') {
+          try { unsub() } catch {}
+        }
+        resolve(ok)
+      }
+      if (
+        usePrimaryState &&
+        host.state?.gateway?.get?.() !== 'open' &&
+        typeof host.state?.gateway?.listen === 'function'
+      ) {
+        try {
+          unsub = host.state.gateway.listen(state => {
+            if (state === 'open') finish(!isCancelled?.())
+          })
+        } catch {}
+      }
+      timer = setTimeout(() => finish(!isCancelled?.()), ms)
+      timer?.unref?.()
+    })
+  }
+
+  const withGatewayRetry = async (fn, { isCancelled = null, usePrimaryState = true, onRetry = null } = {}) => {
+    const deadline = Date.now() + retryBudgetMs
+    let attempt = 0
+    while (true) {
+      if (isCancelled?.()) return { cancelled: true, value: undefined }
+      try {
+        const value = await fn(attempt)
+        return { cancelled: false, value }
+      } catch (err) {
+        if (isCancelled?.()) return { cancelled: true, value: undefined }
+        const remaining = deadline - Date.now()
+        if (!isTransientGatewayError(err) || remaining <= 0) throw err
+        const baseDelay = retryDelaysMs[Math.min(attempt, retryDelaysMs.length - 1)]
+        const waitMs = Math.max(0, Math.min(baseDelay, remaining))
+        attempt += 1
+        onRetry?.(err, attempt)
+        await waitForGatewayReconnect(waitMs, { isCancelled, usePrimaryState })
+      }
+    }
+  }
+
   const submitPrompt = async (item, prompt) => {
     if (!prompt || !item || !item.session_id) return
     const sent = host.composer?.submit?.(item.session_id, prompt)
@@ -3672,6 +3770,7 @@ export function createStore(ctx) {
     const profile = item.profile || 'default'
     const primaryProfile = host.state.profile?.get?.() || 'default'
     const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+    const submissionId = createSubmissionId()
 
     if (matchesPrimary && typeof host.request === 'function') {
       const checkPrimary = () => {
@@ -3679,26 +3778,30 @@ export function createStore(ctx) {
           throw new Error('Active gateway or profile changed before prompt submission')
         }
       }
-      checkPrimary()
-      const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
-      checkPrimary()
-      const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
-      await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
+      await withGatewayRetry(async () => {
+        checkPrimary()
+        const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
+        checkPrimary()
+        const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
+        await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile, submission_id: submissionId }, 30000)
+      }, { usePrimaryState: true })
       return
     }
     if (route && typeof host.requestProfile === 'function') {
       const rpcProfile = route.targetProfile || route.profile || profile
-      const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
-      let submitted = false
-      try {
-        const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
-        const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
-        await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile: rpcProfile }, 30000)
-        submitted = true
-        holdRetainUntilSettled(route, item.session_id, rpcProfile, release)
-      } finally {
-        if (!submitted && typeof release === 'function') release()
-      }
+      await withGatewayRetry(async () => {
+        const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
+        let submitted = false
+        try {
+          const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
+          const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
+          await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile: rpcProfile, submission_id: submissionId }, 30000)
+          submitted = true
+          holdRetainUntilSettled(route, item.session_id, rpcProfile, release)
+        } finally {
+          if (!submitted && typeof release === 'function') release()
+        }
+      }, { usePrimaryState: false })
       return
     }
     await host.composer?.setDraft?.(item.session_id, prompt)
@@ -4505,6 +4608,13 @@ export function createStore(ctx) {
     const profile = entry.profile || 'default'
     const primaryProfile = host.state.profile?.get?.() || 'default'
     const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+    const submissionId = createSubmissionId()
+    const isCancelled = () => !isDiscussSeqCurrent(scopeKey, expectedSeq)
+    const onRetry = () => {
+      if (isCancelled()) return
+      discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'preparing', cancelled: false })
+      patchDiscussThread(scopeKey, { reconnecting: true })
+    }
 
     if (matchesPrimary && typeof host.request === 'function') {
       const checkPrimary = () => {
@@ -4512,43 +4622,52 @@ export function createStore(ctx) {
           throw new Error('Active gateway or profile changed before discussion prompt submission')
         }
       }
-      checkPrimary()
-      const attached = await host.request('session.resume', { session_id: sessionId, profile, lazy: true, omit_messages: true }, 30000)
-      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
-      checkPrimary()
-      const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
-      sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
-      patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
-      if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
-      discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
-      await host.request('prompt.submit', { session_id: runtimeSid, text: promptText, profile }, 30000)
-      return runtimeSid
-    }
-    if (route && typeof host.requestProfile === 'function') {
-      const rpcProfile = route.targetProfile || route.profile || profile
-      const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
-      let submitted = false
-      try {
-        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
-        const attached = await host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
-        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+      const res = await withGatewayRetry(async () => {
+        checkPrimary()
+        const attached = await host.request('session.resume', { session_id: sessionId, profile, lazy: true, omit_messages: true }, 30000)
+        if (isCancelled()) return null
+        checkPrimary()
         const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
         sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
         patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
-        if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+        if (isCancelled()) return null
         discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
-        await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: promptText, profile: rpcProfile }, 30000)
-        submitted = true
-        holdRetainUntilSettled(route, sessionId, rpcProfile, release)
+        await host.request('prompt.submit', { session_id: runtimeSid, text: promptText, profile, submission_id: submissionId }, 30000)
+        patchDiscussThread(scopeKey, { reconnecting: false })
         return runtimeSid
-      } finally {
-        if (!submitted && typeof release === 'function') release()
-      }
+      }, { isCancelled, usePrimaryState: true, onRetry })
+      return res.cancelled ? null : res.value
     }
-    if (!isDiscussSeqCurrent(scopeKey, expectedSeq)) return null
+    if (route && typeof host.requestProfile === 'function') {
+      const rpcProfile = route.targetProfile || route.profile || profile
+      const res = await withGatewayRetry(async () => {
+        const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
+        let submitted = false
+        try {
+          if (isCancelled()) return null
+          const attached = await host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
+          if (isCancelled()) return null
+          const runtimeSid = str(attached?.session_id || sessionId).trim() || sessionId
+          sessionToDiscussScope.set(runtimeSid, { scopeKey, entry })
+          patchDiscussThread(scopeKey, { runtimeId: runtimeSid })
+          if (isCancelled()) return null
+          discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
+          await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: promptText, profile: rpcProfile, submission_id: submissionId }, 30000)
+          submitted = true
+          patchDiscussThread(scopeKey, { reconnecting: false })
+          holdRetainUntilSettled(route, sessionId, rpcProfile, release)
+          return runtimeSid
+        } finally {
+          if (!submitted && typeof release === 'function') release()
+        }
+      }, { isCancelled, usePrimaryState: false, onRetry })
+      return res.cancelled ? null : res.value
+    }
+    if (isCancelled()) return null
     const sent = host.composer?.submit?.(sessionId, promptText)
     if (sent) {
       discussTurnControl.set(scopeKey, { seq: expectedSeq, phase: 'submitted', cancelled: false })
+      patchDiscussThread(scopeKey, { reconnecting: false })
       return sessionId
     }
     throw new Error('Gateway prompt submission unavailable on this connection')
@@ -4630,6 +4749,7 @@ export function createStore(ctx) {
     patchDiscussThread(sk, {
       loaded: true,
       running: true,
+      reconnecting: false,
       interrupting: false,
       streamingText: '',
       activeTool: null,
@@ -4643,16 +4763,29 @@ export function createStore(ctx) {
       let startLastAsstId = baselineLastAsstId
       if (!sid) {
         const p = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
-        const ensured = await ctx.rest(`/discuss${p}`, restOpts(entry, routedGateway(), {
-          method: 'POST',
-          timeoutMs: 12000,
-          body: {
-            target_key: tkey,
-            title: entry.title,
-            context: buildDiscussContext(entry)
+        const routed = routedGateway()
+        const restRes = await withGatewayRetry(
+          () => ctx.rest(`/discuss${p}`, restOpts(entry, routed, {
+            method: 'POST',
+            timeoutMs: 12000,
+            body: {
+              target_key: tkey,
+              title: entry.title,
+              context: buildDiscussContext(entry)
+            }
+          })),
+          {
+            isCancelled: () => !isDiscussSeqCurrent(sk, turnSeq),
+            usePrimaryState: !entry.gateway || entry.gateway === routed,
+            onRetry: () => {
+              if (isDiscussSeqCurrent(sk, turnSeq)) {
+                patchDiscussThread(sk, { reconnecting: true })
+              }
+            }
           }
-        }))
-        if (!isDiscussSeqCurrent(sk, turnSeq)) return false
+        )
+        if (restRes.cancelled || !isDiscussSeqCurrent(sk, turnSeq)) return false
+        const ensured = restRes.value
         sid = str(ensured?.session_id).trim()
         if (!sid) throw new Error('Could not create discussion session')
         const gw = str(entry.gateway || LOCAL)
@@ -4665,6 +4798,7 @@ export function createStore(ctx) {
         const initMsgs = ensuredMsgs.length ? [...ensuredMsgs, userMsg] : [...prevMsgs, userMsg]
         patchDiscussThread(sk, {
           sessionId: sid,
+          reconnecting: false,
           totalAssistantCount: wm.count,
           lastAssistantId: wm.lastId,
           messages: initMsgs
@@ -4683,6 +4817,7 @@ export function createStore(ctx) {
       setDiscussDraft(entry.uid, trimmed)
       patchDiscussThread(sk, {
         running: false,
+        reconnecting: false,
         interrupting: false,
         streamingText: '',
         activeTool: null,
@@ -4712,6 +4847,7 @@ export function createStore(ctx) {
       }
       patchDiscussThread(sk, prev => ({
         running: false,
+        reconnecting: false,
         interrupting: false,
         streamingText: '',
         activeTool: null,
@@ -5975,6 +6111,7 @@ export function AttentionDiscussSection({ store, entry }) {
   const draftValue = str(discussDraftsMap[entry.uid] || '')
   const messages = Array.isArray(thread?.messages) ? thread.messages : []
   const running = Boolean(thread?.running)
+  const reconnecting = Boolean(thread?.reconnecting)
   const streamingText = str(thread?.streamingText || '')
   const activeTool = str(thread?.activeTool || '').trim()
   const errorText = str(thread?.error || '').trim()
@@ -6133,7 +6270,7 @@ export function AttentionDiscussSection({ store, entry }) {
             ? jsx('span', {
                 'data-slot': 'attention-discuss-status',
                 style: { color: C.accent, fontWeight: 600, fontSize: '0.6875rem' },
-                children: activeTool ? `· Running ${activeTool}…` : '· Thinking…'
+                children: reconnecting ? '· Reconnecting to gateway…' : activeTool ? `· Running ${activeTool}…` : '· Thinking…'
               })
             : null,
           jsxs('div', {
