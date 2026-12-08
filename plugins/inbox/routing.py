@@ -81,20 +81,24 @@ def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
     name = f'_inbox_routing_bridge_{path.stat().st_mtime_ns}'
     bridge = sys.modules.get(name)
     if bridge is None or getattr(bridge, '_hermes_loading', False):
-        lock = sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock())
-        with lock:
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
             bridge = sys.modules.get(name)
             if bridge is None or getattr(bridge, '_hermes_loading', False):
                 spec = importlib.util.spec_from_file_location(name, path)
                 module = importlib.util.module_from_spec(spec)
                 module._hermes_loading = True
+                prev = sys.modules.get(name)
                 sys.modules[name] = module
                 try:
                     spec.loader.exec_module(module)
-                    module._hermes_loading = False
                 except BaseException:
-                    sys.modules.pop(name, None)
+                    if prev is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = prev
                     raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
                 bridge = module
     remote = bridge.project_connection(home)
     if remote is not None:

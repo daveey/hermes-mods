@@ -25,24 +25,26 @@ def _load(path, name):
     import threading
     name = f"{name}_{path.stat().st_mtime_ns}"
     mod = sys.modules.get(name)
-    if mod is not None and not getattr(mod, '_hermes_loading', False):
-        return mod
-    lock = sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock())
-    with lock:
-        mod = sys.modules.get(name)
-        if mod is not None and not getattr(mod, '_hermes_loading', False):
-            return mod
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        module._hermes_loading = True
-        sys.modules[spec.name] = module
-        try:
-            spec.loader.exec_module(module)
-            module._hermes_loading = False
-        except BaseException:
-            sys.modules.pop(spec.name, None)
-            raise
-        return module
+    if mod is None or getattr(mod, '_hermes_loading', False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, '_hermes_loading', False):
+                spec = importlib.util.spec_from_file_location(name, path)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                prev = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = prev
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
+    return mod
 
 
 _base = _load(Path(__file__).with_name('dbapi.py'), '_inbox_cp_dbapi')

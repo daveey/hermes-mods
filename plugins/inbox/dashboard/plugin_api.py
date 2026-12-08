@@ -108,54 +108,37 @@ def _aurora_asks():
     return _load_aurora_asks_mod()
 
 
-def _store():
-    key = f"_hermes_inbox_store_{int(_STORE.stat().st_mtime_ns)}"
+def _load_mtime_module(path: Path, prefix: str):
+    key = f"{prefix}_{int(path.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
             mod = sys.modules.get(key)
             if mod is None or getattr(mod, "_hermes_loading", False):
-                spec = importlib.util.spec_from_file_location(key, _STORE)
+                spec = importlib.util.spec_from_file_location(key, path)
                 mod = importlib.util.module_from_spec(spec)
                 mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
+                prev = sys.modules.get(spec.name)
                 sys.modules[spec.name] = mod
                 try:
                     spec.loader.exec_module(mod)
                 except BaseException:
-                    if _prev_mod is None:
+                    if prev is None:
                         sys.modules.pop(spec.name, None)
                     else:
-                        sys.modules[spec.name] = _prev_mod
+                        sys.modules[spec.name] = prev
                     raise
                 finally:
-                    mod.__dict__.pop('_hermes_loading', None)
+                    mod.__dict__.pop("_hermes_loading", None)
     return mod
+
+
+def _store():
+    return _load_mtime_module(_STORE, "_hermes_inbox_store")
 
 
 def _repopt():
-    key = f"_hermes_inbox_repopt_{int(_REPOPT.stat().st_mtime_ns)}"
-    mod = sys.modules.get(key)
-    if mod is None or getattr(mod, "_hermes_loading", False):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod = sys.modules.get(key)
-            if mod is None or getattr(mod, "_hermes_loading", False):
-                spec = importlib.util.spec_from_file_location(key, _REPOPT)
-                mod = importlib.util.module_from_spec(spec)
-                mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-    return mod
+    return _load_mtime_module(_REPOPT, "_hermes_inbox_repopt")
 
 
 def _profile() -> str:
