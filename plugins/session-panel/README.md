@@ -32,6 +32,33 @@ A bundle holds what the panel would otherwise fetch itself, in the same shapes:
 | `done` | `/api/plugins/user-steps/session-cards?ids=<lineage>` rows (finished cards and settled remote receipts) |
 | `cards` | `{id: {detail, board}}`: a slim `/api/plugins/kanban/tasks/<id>` for every card on a linked card's dependency chain (open parents and card ids named in waits, parks and asks; six hops, 80 cards, stopping at running or finished cards): the task row with `wake_check` and `ready_since`, parents with status, the newest 40 events, the last run, the queue note, and `owner` for a replica card. Left out because they move without changing anything the chain shows: heartbeat events, `last_heartbeat_at`, and the read-time-stamped `execution_observations` of the queue note (the card rows in `tasks` keep the evidence the panel judges). A full detail is ~48 KB and ~700 ms on the hub; this is a few KB and under 5 ms. |
 
+## Lane controls and mid-flight directives
+
+The session header exposes a Paused badge and Pause/Resume Lane control for the
+session's detected lane. State comes from `GET /lane-control?lane=…` (CP
+`GET /v1/lanes`), on mount and every 30 seconds while the panel is visible.
+Mutations use `POST /lane-control` with `lane`, `action`, and `expected_epoch`;
+the backend forwards the epoch to `POST /v1/lanes/{lane}/pause|resume`. Resume
+conflicts refresh state and require another click, never an automatic retry.
+The current CP pause endpoint accepts the epoch but only resume enforces CAS.
+
+Running card rows show `unacked_directive_count` and an inline Send Directive
+composer. `POST /directive` forwards `card_id` and `body` to CP
+`POST /v1/cards/{id}/directives`, explicitly authored as a Desktop human.
+A returned directive receipt means submitted, not acknowledged. Failed/unknown
+submissions retain the draft and are not retried automatically. All requests
+use the qualified Desktop gateway/profile; CP credentials stay in the backend.
+Contract-edit `409 card_running_locked` errors retain their structured fields
+and advise sending a directive instead of editing the active contract.
+
+Tests: `tests/test_lane_directives.py` exercises real local HTTP transport and
+mounted REST routes, validation, stale epochs, locked-card errors and reducer
+fields. `tests/test_current_aurora_card_detail.py` proves current-core detail
+translation retains the count without an additional card read.
+`desktop-plugins/session-panel/test/lane-directives.test.mjs` covers rendering,
+routing, polling cleanup, pending submissions and draft preservation. These
+are fixture tests, not evidence that an existing Desktop process has reloaded.
+
 ## Done-row hydration cost
 
 Run-stat hydration maps canonical string card IDs back to their first original

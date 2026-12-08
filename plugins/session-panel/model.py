@@ -272,7 +272,10 @@ def row_view(row, kind='card'):
     return {'id': str(row.get('id') or ''), 'key': key(row), 'kind': kind,
             'gateway': row.get('gateway') or '', 'profile': row.get('profile') or 'default',
             'board': row.get('board') or 'default', 'title': clean(row.get('title')) or str(row.get('id') or 'task'),
-            'detail': '', 'details': [], 'actions': actions}
+            'detail': '', 'details': [], 'actions': actions,
+            **({'lane': row['lane']} if isinstance(row.get('lane'), str) and row['lane'] else {}),
+            **({'unacked_directive_count': row['unacked_directive_count']}
+               if type(row.get('unacked_directive_count')) is int and row['unacked_directive_count'] >= 0 else {})}
 
 
 SKEW_S = 120  # worker clocks run a little ahead of the hub's; core rejects `now < observed_at` outright

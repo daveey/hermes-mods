@@ -1436,7 +1436,27 @@ class CoreReaders:
             if active:
                 detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
                 if callable(detail_fn):
-                    return self._trim_card_detail(detail_fn(card_id, board=board or 'default'))
+                    # Preserve additive CP fields through older core translators without
+                    # another per-card read or process-global monkeypatching.
+                    client = (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
+                    captured = {}
+
+                    class CaptureClient:
+                        def __getattr__(self, name):
+                            return getattr(client, name)
+
+                        def get_card(self, cid):
+                            raw = client.get_card(cid)
+                            if cid == card_id and isinstance(raw, dict):
+                                captured.update(raw.get('card') or {})
+                            return raw
+
+                    rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
+                    if isinstance(rec, dict):
+                        task = (rec.get('detail') or {}).get('task')
+                        if isinstance(task, dict) and 'unacked_directive_count' in captured:
+                            task['unacked_directive_count'] = captured['unacked_directive_count']
+                    return self._trim_card_detail(rec)
                 return self._aurora_cp_card_detail(card_id, board or 'default')
         except ImportError:
             if primary or self._env_aurora_kanban():
@@ -2871,6 +2891,69 @@ class CardActionBody(BaseModel):
     note: Optional[str] = Field(default=None, max_length=4096)
 
 
+class LaneControlBody(BaseModel):
+    lane: str = Field(min_length=1, max_length=256)
+    action: str = Field(pattern='^(pause|resume)$')
+    expected_epoch: int = Field(ge=0, strict=True)
+    reason: str = Field(default='', max_length=4096)
+
+
+class DirectiveBody(BaseModel):
+    card_id: str = Field(min_length=1, max_length=256)
+    body: str = Field(min_length=1, max_length=16384)
+    session: Optional[str] = Field(default=None, max_length=512)
+
+
+def _cp_http_error(exc):
+    code = exc.status if exc.status is not None and 400 <= exc.status < 500 else 502
+    detail = exc.detail
+    if isinstance(detail, dict) and isinstance(detail.get('detail'), dict):
+        detail = detail['detail']
+    if isinstance(detail, dict) and detail.get('error') == 'card_running_locked':
+        detail = {**detail, 'message': 'This card is running. Its contract cannot be edited; use Send Directive to guide the worker.'}
+    return HTTPException(code, detail if isinstance(detail, dict) else str(exc))
+
+
+@router.get('/lane-control')
+async def get_lane_control(lane: str = Query(..., min_length=1, max_length=256)):
+    aa = _aurora_asks_module()
+
+    def _read():
+        try:
+            return json_safe(aa.default_client().lane_control(lane))
+        except aa.AuroraAsksError as exc:
+            raise _cp_http_error(exc) from exc
+
+    return await _on_decision(_read)
+
+
+@router.post('/lane-control')
+async def post_lane_control(body: LaneControlBody):
+    aa = _aurora_asks_module()
+
+    def _submit():
+        try:
+            return json_safe(aa.default_client().lane_control(
+                body.lane, action=body.action, expected_epoch=body.expected_epoch, reason=body.reason))
+        except aa.AuroraAsksError as exc:
+            raise _cp_http_error(exc) from exc
+
+    return await _on_decision(_submit)
+
+
+@router.post('/directive')
+async def post_directive(body: DirectiveBody):
+    aa = _aurora_asks_module()
+
+    def _submit():
+        try:
+            return json_safe(aa.default_client().send_directive(body.card_id, body.body))
+        except aa.AuroraAsksError as exc:
+            raise _cp_http_error(exc) from exc
+
+    return await _on_decision(_submit)
+
+
 @router.get('/asks')
 async def get_asks(session: str = Query(..., min_length=1, max_length=512)):
     """Zero-LLM direct read of active asks from Aurora Control Plane."""
@@ -2880,8 +2963,7 @@ async def get_asks(session: str = Query(..., min_length=1, max_length=512)):
         try:
             res = aa.get_session_asks(session, include_lineage=True)
         except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(code, str(exc)) from exc
+            raise _cp_http_error(exc) from exc
         return json_safe({
             'ok': True,
             'session_id': res['session_id'],
@@ -2922,8 +3004,7 @@ async def post_decide(body: DecideBody):
                 actor='human:desktop',
             )
         except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(code, str(exc)) from exc
+            raise _cp_http_error(exc) from exc
         return json_safe(res)
 
     return await _on_decision(_submit)
@@ -2945,8 +3026,7 @@ async def post_withdraw(body: WithdrawBody):
                 actor='human:desktop',
             )
         except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(code, str(exc)) from exc
+            raise _cp_http_error(exc) from exc
         return json_safe({
             'ok': True,
             'state': 'withdrawn',
@@ -3307,8 +3387,7 @@ async def post_card_action(body: CardActionBody):
                 actor='human:desktop',
             )
         except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(code, str(exc)) from exc
+            raise _cp_http_error(exc) from exc
         return json_safe(res)
 
     return await _on_decision(_submit)
