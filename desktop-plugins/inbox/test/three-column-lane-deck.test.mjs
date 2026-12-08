@@ -539,3 +539,45 @@ test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100, never mis
     host.state.cwd = prevCwd
   }
 })
+
+test('purgeCronTranscriptTailCache strips Cronjob Response bubbles from hermes.transcript-tail.v2 localStorage entries while preserving human turns', () => {
+  const map = new Map()
+  const craftmaxSuffix = '["hermes-hub","default","local-craftmax"]'
+  const cogletSuffix = '["hermes-hub","default","local-coglet"]'
+  map.set(`hermes.transcript-tail.v2:${craftmaxSuffix}`, JSON.stringify({
+    savedAt: 1796700000,
+    messages: [
+      { id: 'm1', role: 'user', parts: [{ type: 'text', text: "Can we do more parallel workers' cards?" }] },
+      { id: 'm2', role: 'assistant', parts: [{ type: 'text', text: 'Yes. Six craftmax cards are running now.' }] },
+      { id: 'm3', role: 'user', parts: [{ type: 'text', text: 'Cronjob Response: repo-manager-craftmax\n(job_id: 0b37757bee4d)\n-------------' }] }
+    ]
+  }))
+  map.set(`hermes.transcript-tail.v2:${cogletSuffix}`, JSON.stringify({
+    savedAt: 1796700001,
+    messages: [
+      { id: 'c1', role: 'user', parts: [{ type: 'text', text: 'Cronjob Response: repo-manager-coglet\n(job_id: f08440740699)\n-------------' }] }
+    ]
+  }))
+  map.set('hermes.transcript-tail.v2-index', JSON.stringify([craftmaxSuffix, cogletSuffix]))
+
+  let reloads = 0
+  const fakeStorage = {
+    get length() { return map.size },
+    key: i => [...map.keys()][i] ?? null,
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k)
+  }
+  const fakeWin = {
+    location: { hash: '#/local-craftmax', search: '', reload() { reloads++ } },
+    localStorage: fakeStorage
+  }
+
+  assert.equal(m.purgeCronTranscriptTailCache(fakeWin), true)
+  assert.equal(reloads, 1, 'reloads once when currently viewing a session whose cached tail had cron spam')
+  const updatedCraftmax = JSON.parse(map.get(`hermes.transcript-tail.v2:${craftmaxSuffix}`))
+  assert.deepEqual(updatedCraftmax.messages.map(x => x.id), ['m1', 'm2'], 'preserves real human and assistant messages while stripping Cronjob Response row')
+  assert.equal(map.has(`hermes.transcript-tail.v2:${cogletSuffix}`), false, 'removes tail entry entirely when all cached tail rows were cron spam')
+  assert.deepEqual(JSON.parse(map.get('hermes.transcript-tail.v2-index')), [craftmaxSuffix])
+  assert.equal(m.purgeCronTranscriptTailCache(fakeWin), false, 'idempotent no-op on subsequent launches')
+})
