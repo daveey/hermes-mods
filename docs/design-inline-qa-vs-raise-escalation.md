@@ -58,7 +58,7 @@ Once a thread has `raised_exception = true`:
 - **Display title:** Uses the card or digest item's human-readable title (`display_title`), never a raw synthetic ID (`card:<uuid>`) or truncated first line of a reply.
 - **Follow-up updates stay attached:** Subsequent worker runs, Vetter diagnostics, or operator comments referencing the same `consolidation_key` append to the single Inbox item's timeline (`updates[]` / `peek_messages`), incrementing `update_count` and refreshing `updated_at` in place. No duplicate ask rows are created.
 - **Resolution syncs back inline:** Resolving the Inbox item via `POST /v1/asks/{ask_id}/resolve` (or `submit_decide()` in `aurora_asks.py`) records the decision on the consolidated ask, closes the Inbox row, and renders the resolution summary inline on the originating card/digest thread.
-- **Re-raising after resolution:** If a new exception is raised on the same card/digest after the previous consolidated ask was resolved, a new consolidated ask is opened (consolidation uniqueness is scoped to open asks: `WHERE state IN ('open', 'needs_context')`).
+- **Re-raising after resolution:** If a new exception is raised on the same card/digest after the previous consolidated ask was resolved, a new consolidated ask is opened (consolidation uniqueness is scoped to open asks: `WHERE state = 'open'`).
 
 ---
 
@@ -66,11 +66,11 @@ Once a thread has `raised_exception = true`:
 
 ### 4.1 Structural Fields (Aurora CP)
 
-Add explicit columns (or typed fields with a partial unique index) on Aurora CP's ask/thread model:
+Add explicit columns and a partial unique index on Aurora CP's `session_asks` table (note `session_asks_state_check` restricts `state` to `('open', 'answered', 'released', 'archived', 'withdrawn')`, and `build_open_attention_asks()` queries `WHERE a.state = 'open'`):
 
 ```sql
--- Additive columns on asks / card_qa_threads (Aurora CP migration)
-ALTER TABLE asks
+-- Additive columns on session_asks (Aurora CP migration)
+ALTER TABLE session_asks
   ADD COLUMN IF NOT EXISTS thread_scope TEXT NOT NULL DEFAULT 'human_ask',
   ADD COLUMN IF NOT EXISTS raised_exception BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS consolidation_key TEXT,
@@ -78,19 +78,19 @@ ALTER TABLE asks
   ADD COLUMN IF NOT EXISTS update_count INTEGER NOT NULL DEFAULT 0;
 
 -- Enforce at most one open consolidated ask per source object
-CREATE UNIQUE INDEX IF NOT EXISTS idx_asks_open_consolidation_key
-  ON asks (consolidation_key)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_asks_open_consolidation_key
+  ON session_asks (consolidation_key)
   WHERE consolidation_key IS NOT NULL
-    AND state IN ('open', 'needs_context');
+    AND state = 'open';
 ```
 
 Field semantics:
 
 - `thread_scope`:
-  - `'human_ask'` — existing native human-authority asks (`clear_authority = 'human'`, `session_asks`, Vetter fail-safe). Unchanged behavior.
+  - `'human_ask'` — existing native human-authority asks (`session_asks`, human-held cards, Vetter fail-safe). Unchanged behavior.
   - `'inline_qa'` — ordinary card/digest Q&A created via `Send`. Excluded from Attention Inbox.
   - `'raised_exception'` — Q&A thread escalated via `Raise` (`raised_exception = TRUE`). Included in Attention Inbox as a single consolidated item.
-- `raised_exception`: explicit `BOOLEAN` (`FALSE` for `inline_qa`, `TRUE` when escalated via `Raise`). Any JSONB fallback check must use NULL-safe PostgreSQL predicates (`metadata->'raised_exception' IS DISTINCT FROM 'false'::jsonb`), never negated nullable boolean casts.
+- `raised_exception`: explicit `BOOLEAN` (`FALSE` for `inline_qa`, `TRUE` when escalated via `Raise`). Any JSONB fallback check must test positive truthiness with `metadata->'raised_exception' = 'true'::jsonb` (or `IS NOT DISTINCT FROM 'true'::jsonb`), and exclude raised items with `metadata->'raised_exception' IS DISTINCT FROM 'true'::jsonb` (never `IS DISTINCT FROM 'false'::jsonb`, which evaluates to `TRUE` when the key is `NULL`/absent).
 - `consolidation_key`: deterministic key per source object:
   - Card Q&A: `card:<card_id>`
   - Digest / story Q&A: `digest:<digest_id>`
@@ -130,16 +130,23 @@ Field semantics:
        "idempotency_key": "raise-uuid-1"
      }
      ```
-   - Atomically upserts on `consolidation_key` (for open asks):
-     - If no open ask exists for `consolidation_key`: creates one ask with `thread_scope = 'raised_exception'`, `raised_exception = true`, `clear_authority = 'human'`, `display_title`, and attaches any prior inline Q&A turns into `context.qa_history`.
+   - Atomically upserts on `consolidation_key` (for open `session_asks` rows):
+     - If no open ask exists for `consolidation_key`: creates one `session_asks` row with `state = 'open'`, `thread_scope = 'raised_exception'`, `raised_exception = true`, `display_title`, and attaches any prior inline Q&A turns into `context.qa_history`. Raising an exception on an active, running, or completed card does **not** force a `card_holds` row onto the card unless the operator explicitly pauses/holds it.
      - If an open ask already exists for `consolidation_key`: appends the new message/update to that existing ask, increments `update_count`, updates `updated_at`, and returns the existing `ask_id` (`consolidated: true`).
 
-3. **Attention Inbox Query (`GET /v1/asks`):**
-   - Default query excludes inline Q&A rows:
+3. **Attention Inbox Query (`GET /v1/asks` & `build_open_attention_asks()`):**
+   - `state_projection.py` currently filters `session_asks` with `WHERE a.state = 'open'` and suppresses any `a.card_id IS NOT NULL` row unless its card matches `HUMAN_BLOCKED_CARD_PREDICATE_SQL` (a `blocked` card with a `clear_authority = 'human'` hold in `card_holds` or `block_kind IN ('human', 'needs_input')`).
+   - Update `build_open_attention_asks()` with two explicit structural clauses:
      ```sql
-     WHERE state IN ('open', 'needs_context')
-       AND (thread_scope <> 'inline_qa' OR raised_exception IS TRUE)
+     WHERE a.state = 'open'
+       AND (a.thread_scope <> 'inline_qa' OR a.raised_exception IS TRUE)
+       AND (
+         a.card_id IS NULL
+         OR a.raised_exception IS TRUE
+         OR (<HUMAN_BLOCKED_CARD_PREDICATE_SQL>)
+       )
      ```
+   - This guarantees: (a) `inline_qa` rows never enter Attention Inbox, and (b) explicitly raised exceptions (`a.raised_exception IS TRUE`) remain visible in `GET /v1/asks` even when their originating card is `running`, `ready`, or `done` (not blocked on a `card_holds` row).
    - Optional query param `?include_inline_qa=true` (used only by card/digest detail drawers, never by Attention Inbox) returns inline Q&A threads for a specific `card_id` or `session_id`.
 
 ---
@@ -155,9 +162,9 @@ Field semantics:
      - `consolidation_key`: optional `str`
      - `update_count`: non-negative `int`
    - Prefer `display_title` over raw question first-line fallback when `raised_exception` is `True`.
-2. **`list_open_asks()` & `panel_requests_many()` (lines 1530+, 1644+):**
-   - Defense-in-depth client filter: skip any ask where `thread_scope == 'inline_qa'` and `raised_exception is not True`, ensuring an older Aurora CP build or fallback `get_all_state()` snapshot never leaks inline Q&A into Attention Inbox.
-   - Deduplicate by `consolidation_key` (in addition to `ask_id` / `request_id`) inside `_append_unique_request()` so consolidated threads never render twice in the Inbox list.
+2. **All open-ask & session-ask read paths (`_extract_asks_from_state()`, `list_open_asks()`, `panel_requests()`, `panel_requests_many()`):**
+   - Defense-in-depth client filter via a shared helper `_is_inline_only_qa(ask)` (`thread_scope == 'inline_qa' and ask.get('raised_exception') is not True`): skip inline-only Q&A across `_extract_asks_from_state()` (line 412+), `list_open_asks()` (line 1530+), `panel_requests()` (line 1617+), and `panel_requests_many()` (line 1644+, including its fallback to `self.panel_requests()` when `len(raw_asks) >= 500` or `/v1/asks` returns `404`/`405`/`501`).
+   - Deduplicate by `consolidation_key` (alongside `requestId` / `ask_id` inside `_append_unique_request()`, line 1522+) so consolidated threads never render twice in the Inbox list.
 3. **New submission helpers:**
    - `submit_inline_qa(*, source_kind, source_id, session_id, body, idempotency_key=None, actor='human:desktop')`
    - `submit_raise(*, source_kind, source_id, session_id, display_title, body, consolidation_key=None, idempotency_key=None, actor='human:desktop')`
@@ -182,8 +189,8 @@ Field semantics:
 ## 6. Rollout & Verification Plan
 
 1. **Phase 1 — Aurora CP (additive, land independently):**
-   - Migration adding `thread_scope`, `raised_exception`, `consolidation_key`, `display_title`, `update_count`, and the partial unique index `idx_asks_open_consolidation_key`.
-   - `GET /v1/asks` filter excluding `thread_scope = 'inline_qa' AND raised_exception IS FALSE`.
+   - Migration adding `thread_scope`, `raised_exception`, `consolidation_key`, `display_title`, `update_count` on `session_asks`, and the partial unique index `idx_session_asks_open_consolidation_key`.
+   - `build_open_attention_asks()` (`GET /v1/asks`) filter excluding `thread_scope = 'inline_qa' AND raised_exception IS FALSE` and relaxing `HUMAN_BLOCKED_CARD_PREDICATE_SQL` when `a.raised_exception IS TRUE`.
    - `POST /v1/state/actions` support for `action: "inline_qa"` and `action: "raise"` with idempotent upsert on `consolidation_key`.
    - Unit + SQL query-plan tests (`test_cp_query_plans.py`).
 2. **Phase 2 — `hermes-mods` adapter & Desktop UI:**

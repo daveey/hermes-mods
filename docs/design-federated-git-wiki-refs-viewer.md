@@ -86,7 +86,11 @@ Matching `GitWikiStore.batch_cat()` in `scripts/git_wiki.py`:
 - **Snapshot load:** One `git for-each-ref --format="%(refname)\t%(objectname)\t%(objecttype)" refs/wiki/ refs/notes/wiki/` call collects all ref OIDs.
 - **Cache invalidation:** Compute a lightweight fingerprint (SHA-256 of sorted `(refname, oid)` pairs). If unchanged since the last request, return the in-memory parsed index immediately (sub-millisecond).
 - **Batched object read:** On fingerprint change, fetch only unseen `<oid>:meta.json`, `<oid>:body.md`, `<oid>:type.json`, and `refs/notes/wiki/edges` note blobs via a single `git cat-file --batch` subprocess.
-- **Guardrails:** Enforce strict ref-name validation (`^[A-Za-z0-9._/-]+$`, rejecting `..` and control chars), per-subprocess timeout (`5s`), and per-blob size cap (`2 MiB`, with truncation notice) so malformed or oversized refs cannot stall the backend.
+- **Guardrails:**
+  - Decode URL-encoded `<slug>` parameters *before* validation, rejecting `%00`, newlines (`\r`/`\n`), `..`, `@{`, `.lock` suffixes, and leading/trailing/double slashes.
+  - Enforce a strict segment-level slug regex (`^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$`, rejecting any leading `-` to prevent Git CLI option injection) and verify constructed ref names with `git check-ref-format`.
+  - Always pass `--end-of-options` (or `--`) before ref/object arguments in `git log`, `git rev-parse`, and `git for-each-ref`.
+  - Enforce per-subprocess timeout (`5s`) and per-blob size cap (`2 MiB`, with truncation notice) so malformed or oversized refs cannot stall the backend.
 
 ---
 
@@ -99,10 +103,10 @@ Served under `/api/plugins/git-wiki/*` by `hermes-always-on-backend@<active-port
 | Endpoint | Purpose | Response Highlights |
 | --- | --- | --- |
 | `GET /api/plugins/git-wiki/index` | Catalog of all active (non-retired) nodes, repo sources, taxa counts, effective type maps (`_effective_type_maps`), and `R_eq`/`R_dir` + SCC summary stats. | `{ fingerprint, repos, taxa_counts, types, stats: { node_count, link_count, r_eq, r_dir, scc_count }, nodes: [...] }` |
-| `GET /api/plugins/git-wiki/node/<slug>` | Full node payload: `meta.json`, raw `body.md`, outgoing & incoming typed edges from `refs/notes/wiki/edges`, equivalence-class siblings, snapshot tags (`refs/wiki/tags/<slug>/*`), and author/tagger provenance. | `{ slug, repo_sources, meta, body_md, edges: { out, in }, equiv_scc, snapshots, provenance }` |
+| `GET /api/plugins/git-wiki/node/<path:slug>` | Full node payload (supports multi-segment slugs): `meta.json`, raw `body.md`, blueprint metadata, outgoing & incoming typed edges from `refs/notes/wiki/edges`, equivalence-class siblings, snapshot tags (`refs/wiki/tags/<slug>/*`), and author/tagger provenance. | `{ slug, repo_sources, meta, body_md, blueprint_url, edges: { out, in }, equiv_scc, snapshots, provenance }` |
 | `GET /api/plugins/git-wiki/graph` | Neighborhood (`?root=<slug>&depth=2`) or full graph payload for interactive navigation, filterable by `repo`, `taxon`, and `link_type`. | `{ nodes: [...], edges: [...], sccs: [...] }` |
 | `GET /api/plugins/git-wiki/search` | Substring/token search across slug, title, `body.md`, and `meta.json` over the OID-cached snapshot (`?q=...&repo=...&taxon=...`). | `{ query, total, hits: [{ slug, title, taxon, repo_sources, snippet }] }` |
-| `GET /api/plugins/git-wiki/blueprint/<slug>` | Serves embedded `.excalidraw.svg` / Mermaid / SVG diagram blobs referenced by blueprint nodes with strict CSP (`image/svg+xml` sanitized or sandboxed `<img>`). | Raw SVG / diagram payload + metadata. |
+| `GET /api/plugins/git-wiki/blueprint/<path:slug>` | Serves sanitized `.excalidraw.svg` / SVG diagram blobs referenced by blueprint nodes (`Content-Type: image/svg+xml`). | Mandatory server-side SVG sanitization (stripping `<script>`, `on*` handlers, `javascript:` URIs, `<foreignObject>`) **plus** response headers `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`. Metadata is served separately via `/node/<path:slug>`. |
 
 All endpoints are `GET`-only (`405 Method Not Allowed` for mutations) and return a clean empty state (`{ repos: [], nodes: [], hint: "No refs/wiki/* found" }`) when no configured repo has wiki refs yet.
 
@@ -112,7 +116,7 @@ Three-pane read-only reader integrated into the Hermes Desktop workspace:
 
 1. **Left Rail (Index & Filters):** Search box, repo filter pills (`All`, `hermes-mods`, `daveey-hermes`, `control-plane`, …), taxon filter chips (`concept`, `construction`, `obstruction`, `handoff`, …), and hierarchical/alphabetical node list.
 2. **Center Pane (Reader & Blueprint Canvas):**
-   - Renders `body.md` with clickable wiki cross-links (resolving `[[slug]]` and `[label][type:slug]` through `_effective_type_maps()`), Mermaid diagrams, and pan/zoom blueprint sheets (inspired by Throw//Catch `/blueprints` in `theory.git` `d53cebab`).
+   - Renders `body.md` with clickable wiki cross-links (resolving `[[slug]]` and `[label][type:slug]` through `_effective_type_maps()`), Mermaid diagrams, and pan/zoom blueprint sheets rendered via `<img src="/api/plugins/git-wiki/blueprint/...">` or `<iframe sandbox>` (inspired by Throw//Catch `/blueprints` in `theory.git` `d53cebab`).
    - Top metadata strip shows `slug`, `taxon`, originating repo badge(s), commit OID, and version snapshot switcher (`refs/wiki/tags/<slug>/*`).
 3. **Right Rail (Typed Graph & Provenance):**
    - **Outgoing & Incoming Backlinks** grouped by canonical link type (`depends-on` / `required-by`, `obstructs` / `obstructed-by`, `repairs` / `repaired-by`, `bridges`, etc.) with one-click navigation.
@@ -123,7 +127,7 @@ Three-pane read-only reader integrated into the Hermes Desktop workspace:
 
 `repopt viz` (burndown / DAG / kaizen / ROI visualizer) consumes the exact same read-only Python library (`plugins/git-wiki/reader.py`) to expose a **"Wiki & Specs"** view:
 
-- **Static export mode:** `repopt viz` calls `reader.export_snapshot(repo_paths)` to embed a self-contained JSON payload alongside its existing burndown/DAG data — zero runtime server or database required.
+- **Static export mode:** `repopt viz` calls `reader.export_snapshot(repo_paths)` to embed a self-contained JSON payload alongside its existing burndown/DAG data — zero runtime server or database required. Because static HTML exports do not carry HTTP server CSP headers, `export_snapshot()` runs the same server-side SVG sanitizer over any embedded blueprint SVGs and the `repopt viz` UI renders them exclusively inside `<iframe sandbox>` or data-URI `<img>` elements (never raw `innerHTML`) to prevent stored XSS.
 - **Cross-linking:** Specs in `docs/specs/` and cards/PRs in the `repopt` DAG can reference `wiki:<slug>` anchors that open directly in the Wiki & Specs drawer, keeping architectural rationale one click away from execution telemetry.
 
 ---
