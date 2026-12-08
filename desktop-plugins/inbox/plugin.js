@@ -272,6 +272,60 @@ export function syncStyleTag(attr, datasetKey, css, enabled) {
 export const syncInboxSelectionStyle = enabled =>
   syncStyleTag(INBOX_STYLE_ATTR, 'hermesInboxStyle', INBOX_SELECTION_CSS, enabled)
 
+export const LANE_SESSIONS_STYLE_ATTR = 'data-hermes-lane-sessions-style'
+const cssAttrVal = v => str(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+
+export function buildLaneLinkedSidebarCss(laneSessionsByLane) {
+  if (!laneSessionsByLane || typeof laneSessionsByLane !== 'object') return ''
+  const ids = new Set()
+  for (const info of Object.values(laneSessionsByLane)) {
+    if (info?.primarySessionId) ids.add(str(info.primarySessionId).trim())
+    if (Array.isArray(info?.threads)) {
+      for (const th of info.threads) {
+        if (th?.id) ids.add(str(th.id).trim())
+      }
+    }
+  }
+  ids.delete('')
+  if (!ids.size) return ''
+  const hideRules = []
+  const notClauses = [HIDDEN_SIDEBAR_ROW_NOT]
+  for (const id of ids) {
+    const esc = cssAttrVal(id)
+    hideRules.push(`[data-sidebar-session-id="${esc}"]`, `[data-sidebar-session-id$=":${esc}"]`)
+    notClauses.push(`:not([data-sidebar-session-id="${esc}"])`, `:not([data-sidebar-session-id$=":${esc}"])`)
+  }
+  const combinedNot = notClauses.join('')
+  return `${hideRules.join(',')}{display:none!important}`
+    + `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${combinedNot})),`
+    + `[data-sessions-project]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${combinedNot})),`
+    + `[data-sessions-project][data-hermes-lane-project="true"]:not(:has([data-sidebar-session-id]${combinedNot})){display:none!important}`
+}
+
+export function syncLaneLinkedSidebarStyle(laneSessionsByLane, laneNames = [], enabled = true) {
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    const known = new Set((Array.isArray(laneNames) ? laneNames : []).map(n => str(n).trim().toLowerCase()).filter(Boolean))
+    try {
+      for (const el of document.querySelectorAll('[data-sessions-project]')) {
+        if (!enabled || !known.size) {
+          if (el.dataset?.hermesLaneProject) delete el.dataset.hermesLaneProject
+          continue
+        }
+        const btn = typeof el.querySelector === 'function' ? el.querySelector('[data-slot="row-button"]') : null
+        const label = str(btn?.textContent || '').trim().toLowerCase()
+        if (label && known.has(label)) {
+          if (el.dataset) el.dataset.hermesLaneProject = 'true'
+          else el.setAttribute?.('data-hermes-lane-project', 'true')
+        } else if (el.dataset?.hermesLaneProject) {
+          delete el.dataset.hermesLaneProject
+        }
+      }
+    } catch {}
+  }
+  const css = enabled ? buildLaneLinkedSidebarCss(laneSessionsByLane) : ''
+  return syncStyleTag(LANE_SESSIONS_STYLE_ATTR, 'hermesLaneSessionsStyle', css, Boolean(enabled && css))
+}
+
 /** Run `tick` every `ms` while the window is visible, and `onShow` when it is shown again. Exported for tests. */
 export function pollWhileVisible(ctx, tick, ms, onShow = tick) {
   ctx.setInterval(() => { if (!isHidden()) tick() }, ms)
@@ -1294,6 +1348,7 @@ export function createStore(ctx) {
   const $loopViewLoading = atom(false)
   const $loopViewError = atom('')
   const $loopActionBusy = atom('')
+  const $decidedSpecFiles = atom({})
   const $setupPreview = atom(null)
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
@@ -2290,12 +2345,17 @@ export function createStore(ctx) {
   }
 
   const submitSpecDecision = async ({ lane = '', repo_path = '', spec_file = '', decision = 'approve', reason = '' } = {}) => {
-    const sf = str(spec_file).trim().split('/').pop()
-    if (!sf) return null
-    $loopActionBusy.set(`spec:${sf}`)
+    const rawRef = str(spec_file).trim().replace(/^\/+/, '')
+    const sf = rawRef.split('/').pop()
+    if (!rawRef || !sf) return null
+    const laneKey = str(lane).trim()
+    const optKey = `${laneKey}:${rawRef}`
+    const optBaseKey = `${laneKey}:${sf}`
+    $loopActionBusy.set(`spec:${rawRef}`)
+    $decidedSpecFiles.set({ ...($decidedSpecFiles.get() || {}), [optKey]: decision, [optBaseKey]: decision })
     try {
-      const body = { spec_file: sf, decision }
-      if (str(lane).trim()) body.lane = str(lane).trim()
+      const body = { spec_file: rawRef, decision }
+      if (laneKey) body.lane = laneKey
       if (str(repo_path).trim()) body.repo_path = str(repo_path).trim()
       if (str(reason).trim()) body.reason = str(reason).trim()
       const res = await ctx.rest('/loops/spec-decision', loopsRestOpts({
@@ -2303,10 +2363,30 @@ export function createStore(ctx) {
         timeoutMs: 15_000,
         body
       }))
-      if (str(lane).trim()) void fetchLoopView(lane, { campaign: $selectedLoopCampaign.get(), silent: true })
+      if (laneKey) {
+        const refreshed = await fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true })
+        const stillPending = Array.isArray(refreshed?.pending_idea_approvals)
+          && refreshed.pending_idea_approvals.some(sp => {
+            const ref = str(sp?.file || sp?.path || sp?.spec_file || sp?.basename || sp?.id || '').trim().replace(/^\/+/, '')
+            return ref === rawRef || ref.split('/').pop() === sf
+          })
+        if (refreshed && !stillPending) {
+          const cur = { ...($decidedSpecFiles.get() || {}) }
+          delete cur[optKey]
+          delete cur[optBaseKey]
+          $decidedSpecFiles.set(cur)
+        }
+      }
+      void fetchLoops({ silent: true })
+      const verb = decision === 'approve' ? 'Approved' : (decision === 'defer' || decision === 'backlog' ? 'Moved to backlog' : 'Rejected')
+      host.notify?.(`${verb}: ${sf.replace(/\.md$/i, '')}`)
       return res
     } catch (e) {
-      host.notifyError?.(e, `Could not ${decision} spec`)
+      const cur = { ...($decidedSpecFiles.get() || {}) }
+      delete cur[optKey]
+      delete cur[optBaseKey]
+      $decidedSpecFiles.set(cur)
+      host.notifyError?.(e, `Could not ${decision} idea/spec`)
       return null
     } finally {
       $loopActionBusy.set('')
@@ -2400,8 +2480,13 @@ export function createStore(ctx) {
     if (id.startsWith('project_inbox_') || id.includes(':project_inbox_')) return true
     if (id.startsWith('card_sess_') || id.includes(':card_sess_')) return true
     if (Boolean(s.archived) || Boolean(s.automated)) return true
-    const src = str(s.source || s.created_source || '').trim().toLowerCase()
-    if (src === 'cron' || src === 'oneshot') return true
+    const rawSrc = str(s.source || '').trim().toLowerCase()
+    const createdSrc = str(s.created_source ?? s?.metadata?.created_source ?? '').trim().toLowerCase()
+    // Gateway peer-refresh rewrites `sessions.source` on `local-*` chats to `'local'` while
+    // preserving `created_source` (`'desktop'`, `'gui'`, `'cli'`, `'acp'`, etc.). Unwrap
+    // `'local'` through `created_source` and accept only interactive Desktop/GUI human chats.
+    const src = rawSrc === 'local' ? (createdSrc || 'local') : (rawSrc || createdSrc)
+    if (src && src !== 'desktop' && src !== 'gui' && src !== 'local') return true
     const title = str(s.title || '').trim()
     if (/^repo-manager-/i.test(title) || /background tasks$/i.test(title)) return true
     return false
@@ -2439,21 +2524,34 @@ export function createStore(ctx) {
   }
 
   let laneSessionsInflight = null
+  const probedUnknownSessions = new Map()
+  const probedLaneThreads = new Map()
+  const probedNonLaneIds = new Set()
   const fetchLaneSessions = async ({ silent = true } = {}) => {
     if (laneSessionsInflight) return laneSessionsInflight
     const run = (async () => {
       try {
-        // Use source-filtered /api/profiles/sessions (limit <= 100) so high-frequency
-        // cron/oneshot runs never starve interactive desktop/gui lane chats (`repopt: <Repo>`).
-        // Fall back to /api/sessions?limit=100 if an older gateway lacks /api/profiles/sessions.
+        // Use source-filtered /api/profiles/sessions (limit <= 100, including peer-refreshed
+        // `source='local'` rows) so high-frequency cron/oneshot runs never starve interactive
+        // desktop/gui lane chats (`repopt: <Repo>`). Fall back to /api/sessions?limit=100.
         let res = null
         try {
           res = await callDesktopCoreApi(
-            '/api/profiles/sessions?limit=100&offset=0&min_messages=0&archived=exclude&order=recent&profile=all&sources=desktop,gui',
+            '/api/profiles/sessions?limit=100&offset=0&min_messages=0&archived=exclude&order=recent&profile=all&sources=desktop,gui,local',
             { timeoutMs: 8_000 }
           )
         } catch {
           res = null
+        }
+        if (!Array.isArray(res?.sessions) && !Array.isArray(res)) {
+          try {
+            res = await callDesktopCoreApi(
+              '/api/sessions?limit=100&offset=0&archived=exclude&order=recent&sources=desktop,gui,local',
+              { timeoutMs: 8_000 }
+            )
+          } catch {
+            res = null
+          }
         }
         if (!Array.isArray(res?.sessions) && !Array.isArray(res)) {
           res = await callDesktopCoreApi(
@@ -2499,6 +2597,16 @@ export function createStore(ctx) {
             bucket.primarySessionId = sid
             bucket.primaryTitle = threadRow.title
           }
+        }
+        for (const [probedId, entry] of probedLaneThreads.entries()) {
+          const b = byLane[entry.lane]
+          if (b && !b.threads.some(t => t.id === probedId)) {
+            b.threads.push(entry.threadRow)
+          }
+        }
+        for (const id of probedNonLaneIds) {
+          const matchedAny = Object.values(byLane).some(b => b.threads.some(t => t.id === id))
+          if (!matchedAny) nonLane[id] = true
         }
         for (const lane of Object.keys(byLane)) {
           const b = byLane[lane]
@@ -2557,18 +2665,97 @@ export function createStore(ctx) {
         return lane
       }
     }
-    const nonLane = $nonLaneSessionIds.get() || {}
-    if (nonLane[plain] || nonLane[clean]) return ''
-    const focusedSid = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
-    const focusedPlain = focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
-    if (focusedPlain && (focusedPlain === plain || focusedSid === clean)) {
-      const focusedCwd = str(host.state?.cwd?.get?.() || '').trim()
-      if (focusedCwd) {
-        const cwdLane = matchLaneSpec({ cwd: focusedCwd })
-        if (cwdLane) return cwdLane
-      }
-    }
     return ''
+  }
+
+  const resolveUnknownSessionLane = async sid => {
+    const clean = str(sid).trim()
+    if (!clean) return ''
+    const plain = clean.includes(':') ? clean.split(':').pop() : clean
+    if (!plain) return ''
+    const existing = matchLaneForSessionId(clean)
+    if (existing) return existing
+    const curNonLane = $nonLaneSessionIds.get() || {}
+    if (curNonLane[plain] || curNonLane[clean]) return ''
+    if (probedUnknownSessions.has(plain)) return probedUnknownSessions.get(plain)
+    const job = (async () => {
+      try {
+        const res = await callDesktopCoreApi(`/api/sessions/${encodeURIComponent(plain)}`, { timeoutMs: 6_000 })
+        const row = res?.session && typeof res.session === 'object' ? res.session : res
+        const rowId = str(row?.id || row?.session_id || '').trim()
+        if (!rowId) return ''
+        if (!isSyntheticOrAutomatedSession(row)) {
+          const title = str(row.title || '').trim()
+          const cwd = str(row.cwd || '').trim().replace(/\/+$/, '')
+          const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
+          const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
+          const matchedLane = matchLaneSpec({ repoptTarget, cwd })
+          if (matchedLane) {
+            const prevByLane = $laneSessionsByLane.get() || {}
+            const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
+            const isRepoptPrimary = Boolean(repoptMatch)
+            const lastActive = Number(row.last_active ?? row.last_activity_at ?? row.started_at ?? 0) || 0
+            const outcomeKind = str(row.outcome?.kind || row.outcome?.status?.kind || '').toLowerCase()
+            const threadRow = {
+              id: rowId,
+              title: title || `Chat · ${matchedLane}`,
+              isRepoptPrimary,
+              lastActive,
+              unread: Boolean(row.unread),
+              running: outcomeKind === 'running' || Boolean(row.is_active)
+            }
+            probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
+            probedNonLaneIds.delete(plain)
+            probedNonLaneIds.delete(clean)
+            const nextThreads = [
+              threadRow,
+              ...(Array.isArray(prevBucket.threads) ? prevBucket.threads.filter(t => t.id !== rowId) : [])
+            ]
+            const nextPrimaryId = isRepoptPrimary
+              ? (prevBucket.primarySessionId || rowId)
+              : (prevBucket.primarySessionId || nextThreads[0]?.id || rowId)
+            const nextPrimaryTitle = isRepoptPrimary
+              ? (prevBucket.primaryTitle || threadRow.title)
+              : (prevBucket.primaryTitle || nextThreads[0]?.title || threadRow.title)
+            $laneSessionsByLane.set({
+              ...prevByLane,
+              [matchedLane]: {
+                primarySessionId: nextPrimaryId,
+                primaryTitle: nextPrimaryTitle,
+                threads: nextThreads
+              }
+            })
+            const nowFocused = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
+            const nowPlain = nowFocused.includes(':') ? nowFocused.split(':').pop() : nowFocused
+            if ((nowPlain === plain || nowFocused === clean) && focusedSessionMatchesLoopsGateway()) {
+              $laneDeckAutoHidden.set(false)
+              if ($selectedLoopLane.get() !== matchedLane) {
+                $selectedLoopLane.set(matchedLane)
+                void fetchLoopView(matchedLane, { silent: true })
+              }
+            }
+            emitLaneDeckChanged()
+            return matchedLane
+          }
+        }
+        probedNonLaneIds.add(plain)
+        probedNonLaneIds.add(clean)
+        $nonLaneSessionIds.set({ ...($nonLaneSessionIds.get() || {}), [plain]: true, [clean]: true })
+        const nowFocused = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
+        const nowPlain = nowFocused.includes(':') ? nowFocused.split(':').pop() : nowFocused
+        if ((nowPlain === plain || nowFocused === clean) && $laneDeckMode.get() !== 'portfolio') {
+          $laneDeckAutoHidden.set(true)
+        }
+        emitLaneDeckChanged()
+        return ''
+      } catch {
+        return ''
+      } finally {
+        probedUnknownSessions.delete(plain)
+      }
+    })()
+    probedUnknownSessions.set(plain, job)
+    return job
   }
 
   const syncFocusedSessionLane = sid => {
@@ -2599,12 +2786,22 @@ export function createStore(ctx) {
         emitLaneDeckChanged()
       }
     }
+    if (!nonLane[plain] && !nonLane[clean] && knownLaneSpecs().length > 0) {
+      void resolveUnknownSessionLane(clean)
+    }
   }
 
   const hydrateThreeColumnAfterLoops = async () => {
     await fetchLaneSessions({ silent: true })
     const focusedSid = str(host.state.focusedStoredSessionId?.get?.() || '').trim()
-    const focusedLane = focusedSid ? matchLaneForSessionId(focusedSid) : ''
+    let focusedLane = focusedSid ? matchLaneForSessionId(focusedSid) : ''
+    if (focusedSid && !focusedLane) {
+      const plain = focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
+      const nonLane = $nonLaneSessionIds.get() || {}
+      if (!nonLane[plain] && !nonLane[focusedSid]) {
+        focusedLane = await resolveUnknownSessionLane(focusedSid)
+      }
+    }
     const curSel = str($selectedLoopLane.get() || '').trim()
     if (focusedLane) {
       $laneDeckAutoHidden.set(false)
@@ -4643,6 +4840,7 @@ export function createStore(ctx) {
     $loopViewLoading,
     $loopViewError,
     $loopActionBusy,
+    $decidedSpecFiles,
     $setupPreview,
     $setupPreviewLoading,
     $setupPreviewError,
@@ -8056,11 +8254,15 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
               }),
-              ...rows.flatMap(row => {
+              ...rows.map(row => {
                 const tpmCell = fmtLaneTokensPerMin(row.tokensPerMin)
-                const active = Boolean(selectedLane === row.lane && ((deckVisible && laneDeckMode !== 'portfolio') || (onLoops && loopsMode === 'detail')))
-                const isExpanded = Boolean(expandedLanes?.[row.lane])
-                const laneThreads = Array.isArray(laneSessionsByLane?.[row.lane]?.threads) ? laneSessionsByLane[row.lane].threads : []
+                const focusedLane = typeof focusedSid === 'string' && focusedSid && store.matchLaneForSessionId
+                  ? store.matchLaneForSessionId(focusedSid)
+                  : ''
+                const active = Boolean(
+                  (selectedLane === row.lane && ((deckVisible && laneDeckMode !== 'portfolio') || (onLoops && loopsMode === 'detail')))
+                  || (!onLoops && laneDeckMode !== 'portfolio' && focusedLane === row.lane)
+                )
                 const blkCount = Math.max(row.blocked, row.cbTripped)
                 const dotColor = row.needsYou > 0
                   ? '#ef4444'
@@ -8115,41 +8317,25 @@ export function LanesSidebarSection({ store }) {
                     'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
                     title: tipParts.join(' · '),
                     onClick: () => (store.selectSidebarLane ? store.selectSidebarLane(row.lane) : store.openLoopDetail?.(row.lane, 'progress')),
-                    className: `group/contrib-row w-full min-h-[1.625rem] rounded-md pl-2 pr-2 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover) focus-visible:bg-(--chrome-action-hover) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40${active ? ' bg-(--chrome-action-hover)' : ''}`,
+                    className: `group/contrib-row w-full min-h-[1.625rem] rounded-md pl-2 pr-2 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover) focus-visible:bg-(--chrome-action-hover) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40${active ? ' bg-(--ui-control-active-background,var(--chrome-action-hover))' : ''}`,
                     style: {
                       display: 'grid',
                       gridTemplateColumns: LANES_GRID_COLS,
                       columnGap: 6,
                       alignItems: 'center',
-                      border: 0
+                      border: 0,
+                      ...(active
+                        ? {
+                            background: 'var(--ui-control-active-background, color-mix(in srgb, var(--accent) 16%, transparent))',
+                            boxShadow: 'inset 2px 0 0 var(--theme-primary, var(--accent))'
+                          }
+                        : {})
                     },
                     children: [
                       jsxs('span', {
                         'data-slot': 'lane-col-name',
                         style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                         children: [
-                          laneThreads.length > 1
-                            ? jsx('span', {
-                                role: 'button',
-                                tabIndex: -1,
-                                'data-slot': 'lane-thread-toggle',
-                                'aria-label': isExpanded ? `Collapse ${row.title} threads` : `Expand ${row.title} threads`,
-                                title: `${laneThreads.length} human threads in ${row.title}`,
-                                onClick: e => {
-                                  e?.stopPropagation?.()
-                                  store.toggleSidebarLaneExpanded?.(row.lane)
-                                },
-                                style: {
-                                  fontSize: '0.56rem',
-                                  lineHeight: 1,
-                                  color: C.muted,
-                                  flexShrink: 0,
-                                  width: 9,
-                                  textAlign: 'center'
-                                },
-                                children: isExpanded ? '▾' : '▸'
-                              })
-                            : null,
                           jsx('span', {
                             'aria-hidden': 'true',
                             style: {
@@ -8265,37 +8451,7 @@ export function LanesSidebarSection({ store }) {
                   },
                   row.lane
                 )
-
-                if (!isExpanded || laneThreads.length === 0) return [mainRow]
-                const childNodes = laneThreads.map(th => {
-                  const plainFocused = typeof focusedSid === 'string' && focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
-                  const thActive = plainFocused === th.id || focusedSid === th.id
-                  return jsxs('button', {
-                    type: 'button',
-                    'data-slot': 'lane-child-thread',
-                    'data-lane': row.lane,
-                    'data-session-id': th.id,
-                    onClick: () => {
-                      store.selectSidebarLane?.(row.lane, { openChat: false })
-                      void store.openLaneHumanSession?.(th.id)
-                    },
-                    className: `w-full rounded-md pl-6 pr-2 py-0.5 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover)${thActive ? ' bg-(--chrome-action-hover) font-semibold text-foreground' : ' text-(--ui-text-tertiary)'}`,
-                    style: { display: 'flex', alignItems: 'center', gap: 5, border: 0, fontSize: '0.73rem' },
-                    children: [
-                      jsx('span', {
-                        style: {
-                          width: 4,
-                          height: 4,
-                          borderRadius: 999,
-                          flexShrink: 0,
-                          background: th.running ? '#22c55e' : (th.isRepoptPrimary ? 'var(--accent)' : 'rgba(148,163,184,0.45)')
-                        }
-                      }),
-                      jsx('span', { className: 'min-w-0 truncate', children: th.title })
-                    ]
-                  }, `${row.lane}:${th.id}`)
-                })
-                return [mainRow, ...childNodes]
+                return mainRow
               })
             ]
           })
@@ -13968,6 +14124,7 @@ export function LaneDeckRightPane({ store }) {
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
+  const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
@@ -14164,11 +14321,17 @@ export function LaneDeckRightPane({ store }) {
   })
   const allLanesAskCount = attention.filter(e => e && !e.resolvedByAgent).length
   const viewWaitingFallback = (waitingScope === 'lane' && laneAttentionAsks.length === 0 && Array.isArray(view?.waiting_on_you))
-    ? view.waiting_on_you.filter(w => w && w.ask)
+    ? view.waiting_on_you.filter(w => w && w.ask && w.kind !== 'idea_approval')
     : []
-  const rawPendingIdeas = Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
-    ? view.pending_idea_approvals
-    : normalizeLoopSpecs(view).filter(s => str(s.stage).toLowerCase() === 'proposed')
+  const rawPendingIdeas = (
+    Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
+      ? view.pending_idea_approvals
+      : normalizeLoopSpecs(view).filter(s => str(s.stage).toLowerCase() === 'proposed')
+  ).filter(sp => {
+    const ref = str(sp?.file || sp?.path || sp?.spec_file || sp?.basename || sp?.id || '').trim().replace(/^\/+/, '')
+    const base = ref.split('/').pop()
+    return !decidedSpecs[`${laneKey}:${ref}`] && !decidedSpecs[`${laneKey}:${base}`]
+  })
   const waitingTotal = laneAttentionAsks.length + viewWaitingFallback.length + rawPendingIdeas.length
 
   // Guardian & Active Meta-Operations (Accelerate Graph & Retro)
@@ -15034,7 +15197,7 @@ export function LaneDeckRightPane({ store }) {
                       ]
                     }, str(w.card_id))
                   ),
-                  ...rawPendingIdeas.slice(0, 5).map((sp, idx) => {
+                  ...rawPendingIdeas.slice(0, 12).map((sp, idx) => {
                     const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
                     const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
                     return jsxs('div', {
@@ -15743,6 +15906,13 @@ export default {
     const syncAllPanes = () => {
       syncLaneDeckPane()
       syncDrawerPane()
+      const ld = store.$loopsData.get() || {}
+      const laneNames = [
+        ...(Array.isArray(ld.loops) ? ld.loops.map(l => l?.lane) : []),
+        ...(Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes.map(p => p?.lane || p?.name) : []),
+        ...(Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop.map(x => x?.lane || x?.name) : [])
+      ].filter(Boolean)
+      syncLaneLinkedSidebarStyle(store.$laneSessionsByLane.get(), laneNames, true)
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
         try { window.dispatchEvent(new Event(LANE_DECK_CHANGED_EVENT)) } catch {}
       }
@@ -15765,6 +15935,7 @@ export default {
     ]
     ctx.onDispose?.(() => {
       for (const off of paneListeners) off?.()
+      syncLaneLinkedSidebarStyle(null, [], false)
       if (typeof unregisterLaneDeckPane === 'function') {
         unregisterLaneDeckPane()
         unregisterLaneDeckPane = null
