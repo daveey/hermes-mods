@@ -6639,7 +6639,7 @@ export function AttentionLoopProvenance({ store, entry }) {
 
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
-export const LANES_GRID_COLS = 'minmax(0, 1fr) 26px 26px 28px 38px'
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 26px 26px 32px 38px'
 
 /** Compact unitless tok/m cell value (column header carries the `tok/m` unit). */
 export function fmtLaneTokensPerMin(v) {
@@ -6891,8 +6891,6 @@ export function LanesSidebarSection({ store }) {
         ? `${cappedRunning} running of ${totalMaxSlots} capped slots + ${uncappedRunning} uncapped (${totalRunning} total)`
         : `${totalRunning} running of ${totalMaxSlots} active max slots`)
     : `${totalRunning} running`
-  const totalBlocked = rows.reduce((s, r) => s + Math.max(r.blocked, r.cbTripped), 0)
-  const totalCbTripped = rows.reduce((s, r) => s + r.cbTripped, 0)
   const throttledCount = rows.filter(r => r.isThrottled).length
   const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
   const fleetStarved = Array.isArray(loopsData?.fleet_saturation?.starved_lanes)
@@ -6949,20 +6947,6 @@ export function LanesSidebarSection({ store }) {
                       whiteSpace: 'nowrap'
                     },
                     children: headerRunText
-                  })
-                : null,
-              totalBlocked > 0
-                ? jsx('span', {
-                    'data-slot': 'lanes-header-blocked',
-                    title: `${totalBlocked} blocked or stuck cards${totalCbTripped > 0 ? ` (${totalCbTripped} CB tripped)` : ''}`,
-                    style: {
-                      fontSize: '0.62rem',
-                      fontWeight: totalCbTripped > 0 ? 700 : 500,
-                      color: totalCbTripped > 0 ? '#ef4444' : C.muted,
-                      fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap'
-                    },
-                    children: `${totalBlocked} blk`
                   })
                 : null,
               throttledCount > 0
@@ -7067,7 +7051,7 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: { ...colHdrStyle('left'), paddingLeft: 14 }, children: 'lane' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Running processes now', children: 'run' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Max concurrent slots', children: 'max' }),
-                  jsx('span', { style: colHdrStyle('right'), title: 'Blocked or stuck cards', children: 'blk' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Cards waiting for human input', children: 'asks' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
               }),
@@ -7157,23 +7141,6 @@ export function LanesSidebarSection({ store }) {
                             className: `min-w-0 truncate text-[0.8125rem] leading-[1.35] group-hover/contrib-row:text-foreground${row.needsYou > 0 || active ? ' font-semibold text-foreground' : ' text-(--ui-text-secondary)'}`,
                             children: row.title
                           }),
-                          row.needsYou > 0
-                            ? jsx('span', {
-                                'data-slot': 'lane-row-needs-you',
-                                style: {
-                                  flexShrink: 0,
-                                  padding: '0 4px',
-                                  borderRadius: 999,
-                                  background: 'color-mix(in srgb, #ef4444 18%, transparent)',
-                                  color: '#ef4444',
-                                  fontWeight: 700,
-                                  fontSize: '0.6rem',
-                                  fontVariantNumeric: 'tabular-nums',
-                                  lineHeight: 1.35
-                                },
-                                children: `!${row.needsYou}`
-                              })
-                            : null,
                           row.isStarved
                             ? jsx('span', {
                                 'data-slot': 'lane-row-starved',
@@ -7256,15 +7223,11 @@ export function LanesSidebarSection({ store }) {
                         children: row.maxSlots != null ? String(row.maxSlots) : '—'
                       }),
                       jsx('span', {
-                        'data-slot': 'lane-col-blk',
-                        style: blkCount <= 0
-                          ? cellNumStyle(C.muted, 400, 0.4)
-                          : (row.needsYou > 0 || row.cbTripped > 0)
-                            ? cellNumStyle('#ef4444', 700, 1)
-                            : row.isStuck
-                              ? cellNumStyle('#f59e0b', 650, 1)
-                              : cellNumStyle(C.muted, 400, 0.9),
-                        children: blkCount > 0 ? String(blkCount) : '—'
+                        'data-slot': 'lane-col-asks',
+                        style: row.needsYou > 0
+                          ? cellNumStyle('#ef4444', 700, 1)
+                          : cellNumStyle(C.muted, 400, 0.4),
+                        children: row.needsYou > 0 ? String(row.needsYou) : '—'
                       }),
                       jsx('span', {
                         'data-slot': 'lane-col-tpm',
