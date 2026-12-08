@@ -124,3 +124,54 @@ def test_no_primary_retains_sqlite(live):
         assert isinstance(con, sqlite3.Connection)
     finally:
         con.close()
+
+
+@pytest.mark.parametrize('source', ['env', '.env', 'aurora-cp.env'])
+def test_store_specific_inbox_flag_routes_without_primary(live, monkeypatch, source):
+    """Non-hub Macs (HERMES_AURORA_PRIMARY=0/unset) activate PG Inbox via HERMES_AURORA_INBOX=1."""
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    if source == 'env':
+        monkeypatch.setenv('HERMES_AURORA_INBOX', '1')
+    else:
+        (live / source).write_text('HERMES_AURORA_PRIMARY=0\nHERMES_AURORA_INBOX=1\n')
+    inbox = store.Inbox(home=live)
+    con = inbox._side()
+    try:
+        assert not isinstance(con, sqlite3.Connection)
+        assert inbox.exists()
+        assert not inbox.path.exists()
+    finally:
+        con.close()
+
+
+def test_explicit_falsy_inbox_flag_overrides_primary_in_tests_and_fails_closed_live(live, monkeypatch):
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_INBOX', '0')
+    con = store.Inbox(home=live)._side()
+    try:
+        assert isinstance(con, sqlite3.Connection)
+    finally:
+        con.close()
+    bridge = store.Inbox._pg_bridge()
+    monkeypatch.setattr(bridge, 'test_sqlite_allowed', lambda: False)
+    with pytest.raises(sqlite3.OperationalError, match='HERMES_AURORA_INBOX=1'):
+        bridge.config(live)
+
+
+def test_concurrent_pg_bridge_load_never_exposes_partial_dbapi_module(tmp_path):
+    """Concurrent ThreadPoolExecutor callers (_gather_items_payload) must wait for _load() exec_module."""
+    import concurrent.futures
+    import sys
+
+    bridge_path = HERE / 'pg_bridge.py'
+    dbapi_key = f"_inbox_cp_dbapi_{(HERE / 'dbapi.py').stat().st_mtime_ns}"
+    guard_key = f"_inbox_cp_guard_{(HERE.parent / 'aurora_cp.py').stat().st_mtime_ns}"
+    bridge_key = f"_hermes_inbox_pg_bridge_{bridge_path.stat().st_mtime_ns}"
+    for key in (dbapi_key, guard_key, bridge_key):
+        sys.modules.pop(key, None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(store.Inbox._pg_bridge) for _ in range(16)]
+        mods = [f.result() for f in futures]
+    assert all(hasattr(m, 'Connection') and hasattr(m._base, 'CPPostgresConnection') for m in mods)
+
