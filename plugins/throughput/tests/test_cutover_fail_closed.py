@@ -71,3 +71,76 @@ def test_live_series_never_selects_sqlite(tmp_path, monkeypatch, enabled):
     except sqlite3.OperationalError:
         return
     assert cfg is not None
+
+
+def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
+    import http.client
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    from throughput_under_test import pg_bridge
+
+    monkeypatch.setattr(pg_bridge, '_TRANSIENT_RETRY_DELAYS', (0.0, 0.0, 0.0))
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = json.dumps(body).encode('utf-8')
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    begin_outcomes = [
+        http.client.RemoteDisconnected('CP restarting'),
+        urllib.error.HTTPError('http://cp', 503, 'Unavailable', {}, io.BytesIO(b'{"detail":"restarting"}')),
+        _Resp({'tx_id': 'tx-123'}),
+    ]
+    seen_paths = []
+
+    def fake_urlopen(req, timeout=30):
+        seen_paths.append(req.full_url)
+        nxt = begin_outcomes.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='account_usage')
+    conn.begin()
+    assert conn._tx_id == 'tx-123'
+    assert len(seen_paths) == 3
+
+    # Non-idempotent tx/exec must NOT retry on RemoteDisconnected.
+    exec_calls = []
+
+    def fail_once(req, timeout=30):
+        exec_calls.append(req.full_url)
+        raise http.client.RemoteDisconnected('mid-tx disconnect')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fail_once)
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute('SELECT 1')
+    assert len(exec_calls) == 1
+
+    # Single-shot read-only exec DOES retry on transient 502/RemoteDisconnected.
+    ro_outcomes = [
+        http.client.RemoteDisconnected('CP restarting'),
+        _Resp({'results': [{'columns': ['ok'], 'rows': [[1]], 'rowcount': 1}]}),
+    ]
+    ro_calls = []
+
+    def fake_ro(req, timeout=30):
+        ro_calls.append(req.full_url)
+        nxt = ro_outcomes.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_ro)
+    ro_conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='account_usage', read_only=True)
+    row = ro_conn.execute('SELECT 1').fetchone()
+    assert row[0] == 1
+    assert len(ro_calls) == 2
