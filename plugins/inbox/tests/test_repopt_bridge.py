@@ -2506,6 +2506,7 @@ class LoopHeartbeatsTests(unittest.TestCase):
                 return {
                     "lanes": [
                         {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
+                        {"name": "default", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": 4},
                     ]
                 }
             if path == "/v1/asks":
@@ -2570,6 +2571,10 @@ class LoopHeartbeatsTests(unittest.TestCase):
         self.assertEqual(loops_by["repoptimizer"]["title"], "repoptimizer", "strips owner/ org prefix from missing_lane repo slug")
         self.assertEqual(loops_by["alpha"]["needs_you"], 2)
         self.assertEqual(loops_by["alpha"]["tokens_per_sec"], 10.0)
+        self.assertEqual(loops_by["alpha"]["tokens_per_min"], 600.0)
+        unlinked_aurora = {ln["lane"]: ln for ln in results[0]["lanes_without_loop"]}
+        self.assertIn("health", unlinked_aurora["default"], "lanes_without_loop carries health from aurora_lanes")
+        self.assertIn("saturation", unlinked_aurora["default"], "lanes_without_loop carries saturation from aurora_lanes")
 
 
 if __name__ == "__main__":

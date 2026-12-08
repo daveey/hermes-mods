@@ -56,8 +56,6 @@ test('profile items: item.profile wins, routes even on the routed gateway, REST 
   assert.equal(m.routeFor({ gateway: 'local', profile: 'default' }, 'local', gws), null)
   assert.equal(m.itemPath({ session_id: 'x', profile: 'alpha-follow' }, 'accept'), '/items/x/accept?profile=alpha-follow')
   assert.equal(m.itemPath({ session_id: 'a b', profile: 'default' }, 'archive'), '/items/a%20b/archive')
-  assert.equal(m.sessionPath({ session_id: 'x', profile: 'alpha-follow' }), '/api/sessions/x?profile=alpha-follow')
-  assert.equal(m.sessionPath({ session_id: 'x' }), '/api/sessions/x')
 })
 
 function fakeCtx(answers) {
@@ -364,45 +362,21 @@ test('act with confirm: cancelling sends nothing', async () => {
   delete globalThis.confirm
 })
 
-test('row actions: row:true actions without input sit next to Archive in the sidebar row', () => {
-  assert.deepEqual(m.rowActions(XPOST).map(a => a.id), ['approve'])
-  assert.deepEqual(m.rowActions({ session_id: 'old' }), [])
-  assert.deepEqual(m.rowActions({ actions: [{ id: 'e', row: true, input: {} }] }), [])
+test('inputDefault and counterText: defaults from fields and counts code points', () => {
   assert.equal(m.inputDefault(XPOST, XPOST.actions[1]), 'Cells are agents.')
   assert.equal(m.inputDefault(XPOST, XPOST.actions[3]), '')
   assert.equal(m.counterText('abc', 280), '3/280')
+  assert.equal(m.counterText('ab😀', 280), '3/280')
 })
 
-test('sidebar row: RowActions renders the row action buttons before Archive and runs act', async () => {
-  const ctx = fakeCtx(() => ({ ok: true, items: [] }))
-  const store = m.createStore(ctx)
-  store.$items.set([XPOST])
-  const tree = m.RowActions({ store, item: XPOST })
-  const kids = tree.props.children
-  assert.equal(kids.length, 3)  // approve, Junk, Archive
-  assert.equal(kids[0].props.action.id, 'approve')
-  assert.equal(kids[1].props.action.id, 'junk')
-  kids[0].props.onClick()
-  await new Promise(r => setTimeout(r, 0))
-  assert.deepEqual(ctx.calls[0][1].body, { action: 'approve' })
-  assert.equal(m.RowActions({ store, item: { session_id: 'old' } }).props.children.length, 2)  // Junk + Archive
-})
-
-test('Junk row button POSTs /items/<id>/junk', async () => {
+test('act(junk) POSTs /items/<id>/junk', async () => {
   const ctx = fakeCtx(() => ({ ok: true, items: [] }))
   const store = m.createStore(ctx)
   const it = { session_id: 'j1', gateway: 'local' }
   store.$items.set([it])
-  const kids = m.RowActions({ store, item: it }).props.children
-  kids[0].props.onClick()
-  await new Promise(r => setTimeout(r, 0))
+  await store.act(it, { id: 'junk', kind: 'junk' })
   assert.equal(ctx.calls[0][0], '/items/j1/junk')
   assert.equal(ctx.calls[0][1].method, 'POST')
-})
-
-test('review fixes: prompt actions never become row buttons; counter counts code points', () => {
-  assert.deepEqual(m.rowActions({ actions: [{ id: 'p', kind: 'prompt', row: true, prompt: 'x' }] }), [])
-  assert.equal(m.counterText('ab😀', 280), '3/280')
 })
 
 // ── task actions ────────────────────────────────────────────────────────────
@@ -462,10 +436,8 @@ test('task act failure keeps the card in the list after refresh and shows the er
   assert.deepEqual(store.$items.get().map(i => i.session_id), ['t1'])
 })
 
-test('task buttons: in the bar with the template as tooltip; row button only without input', () => {
+test('task buttons: included in barActions in primary-first order before Archive', () => {
   assert.deepEqual(m.barActions(TASK_ITEM).map(a => a.id), ['approve', 'skip', 'later', 'archive'])
-  assert.deepEqual(m.rowActions(TASK_ITEM).map(a => a.id), ['skip'])
-  assert.deepEqual(m.rowActions({ actions: [{ id: 'l', kind: 'task', row: true, input: {} }] }), [])
 })
 
 test('task act without a returned task id shows no toast', async () => {
@@ -629,24 +601,4 @@ test('closing a card that is not the open chat never navigates; archive of the o
   b.ctx.openNextSession = () => assert.fail('a next message exists')
   assert.equal(await b.store.act(XPOST, { id: 'archive', kind: 'archive' }), true)
   assert.deepEqual(opened, ['n2'])
-})
-
-test('sidebar row Archive goes through act (steps when the row is the open chat)', async () => {
-  const opened = []
-  host.openSession = async sid => { opened.push(sid) }
-  const { ctx, store } = keyStore('x1')
-  const only = { session_id: 'n2', gateway: 'local' }
-  store.$items.set([only])
-  const archive = m.RowActions({ store, item: only }).props.children[1]
-  host.state.focusedStoredSessionId = { get: () => 'n2', listen: () => () => {} }
-  const stepped = []
-  ctx.openNextSession = sid => (stepped.push(sid), true)
-  archive.props.onClick()
-  await new Promise(r => setTimeout(r, 0))
-  assert.equal(ctx.calls[0][0], '/items/n2/archive')
-  assert.deepEqual(stepped, ['n2'])
-})
-
-test('rowMeta formats age and poster shorthand', () => {
-  assert.equal(m.rowMeta({ updated_at: 0, poster: 'cron' }), 'cron')
 })
