@@ -2113,6 +2113,39 @@ export function createStore(ctx) {
     }
   }
 
+  let saturateInflight = null
+  const saturateLoops = async ({ lane = '' } = {}) => {
+    if (saturateInflight) return saturateInflight
+    const laneKey = str(lane).trim()
+    const busyKey = laneKey ? `saturate:${laneKey}` : 'saturate:all'
+    $loopActionBusy.set(busyKey)
+    const run = (async () => {
+      try {
+        const body = laneKey ? { lane: laneKey } : {}
+        const res = await ctx.rest('/loops/saturate', loopsRestOpts({
+          method: 'POST',
+          timeoutMs: 50_000,
+          body
+        }))
+        const refreshes = [fetchLoops({ silent: true, force: true })]
+        const selLane = str($selectedLoopLane.get()).trim()
+        if (selLane && (!laneKey || selLane === laneKey)) {
+          refreshes.push(fetchLoopView(selLane, { campaign: $selectedLoopCampaign.get(), silent: true }))
+        }
+        await Promise.allSettled(refreshes)
+        return res
+      } catch (e) {
+        host.notifyError?.(e, laneKey ? `Could not refill ${laneKey}` : 'Could not saturate starved lanes')
+        return null
+      } finally {
+        saturateInflight = null
+        $loopActionBusy.set('')
+      }
+    })()
+    saturateInflight = run
+    return run
+  }
+
   const openLoopsPortfolio = () => {
     $loopsMode.set('portfolio')
     $selectedDagKey.set(null)
@@ -3550,6 +3583,7 @@ export function createStore(ctx) {
     submitLoopIdea,
     runLoopDoctor,
     submitSpecDecision,
+    saturateLoops,
     openLoopsPortfolio,
     openLoopDetail,
     openLoopSetup,
@@ -6457,6 +6491,9 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
   const loops = Array.isArray(ld.loops) ? ld.loops : []
   const projectRoleMixes = Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : []
   const lanesWithoutLoop = Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop : []
+  const auroraLanesObj = ld.aurora_lanes && typeof ld.aurora_lanes === 'object' && !Array.isArray(ld.aurora_lanes)
+    ? ld.aurora_lanes
+    : {}
 
   const parseMaxCap = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
   const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
@@ -6504,18 +6541,21 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
   const rows = laneOrder.map(lane => {
     const lp = loopByLane.get(lane) || null
     const pm = projMixByLane.get(lane) || null
-    const al = extraByLane.get(lane) || null
+    const al = extraByLane.get(lane) || (auroraLanesObj[lane] && typeof auroraLanesObj[lane] === 'object' ? auroraLanesObj[lane] : null)
+    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
+      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
+      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
     const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null) || (al?.role_mix && typeof al.role_mix === 'object' ? al.role_mix : null)
     const totals = rm?.totals || {}
     const rawTitle = str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane).trim() || lane
     const title = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawTitle) ? rawTitle.split('/')[1] : rawTitle
-    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? 0) || 0
-    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? 0) || 0
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? saturation?.running ?? 0) || 0
+    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
     const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
-    const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs)
+    const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
-    const isPaused = Boolean(lp?.paused ?? al?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
+    const isPaused = Boolean(lp?.paused ?? al?.paused ?? pm?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
     const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
@@ -6530,6 +6570,40 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
     )
     const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
+    const concAttr = describeConcurrencyAttribution({
+      max_concurrent_runs: pm?.max_concurrent_runs ?? lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? maxSlots,
+      max_concurrent_runs_set_by: pm?.max_concurrent_runs_set_by ?? lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? null,
+      max_concurrent_runs_reason: pm?.max_concurrent_runs_reason ?? lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? null,
+      max_concurrent_runs_expires_at: pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
+    }, saturation)
+    const isStarved = Boolean(saturation?.starved)
+    const isBurstActive = concAttr.kind === 'burst'
+    const floorVal = !missingLane && saturation && saturation.min_active_runs != null
+      ? parseMaxCap(saturation.min_active_runs)
+      : null
+    const tier = lp && saturation?.tier ? str(saturation.tier).trim() : null
+    const researchCap = lp && saturation && saturation.research_cap != null
+      ? (Number(saturation.research_cap) || 0)
+      : null
+    const redMainResearchActive = Boolean(
+      lp && researchCap !== null && researchCap > 0 && (
+        saturation?.red_main_research_active
+        || str(saturation?.main_state).toLowerCase() === 'red'
+        || tier === 'fix_main'
+        || concAttr.kind === 'throttle'
+      )
+    )
+    const backlog = saturation && (
+      saturation.ideas_count != null
+      || saturation.proposed_count != null
+      || saturation.active_specs_count != null
+    )
+      ? {
+          ideas: Number(saturation.ideas_count ?? 0) || 0,
+          proposed: Number(saturation.proposed_count ?? 0) || 0,
+          active: Number(saturation.active_specs_count ?? 0) || 0
+        }
+      : null
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
     const hasHold = Boolean(nextGate?.hasHumanHold)
     const backendNeedsYou = Math.max(
@@ -6566,8 +6640,19 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       running,
       ready,
       maxSlots,
+      maxCap: maxSlots,
+      hasMaxCap: maxSlots !== null,
       blocked,
       cbTripped,
+      saturation,
+      concAttr,
+      isStarved,
+      isBurstActive,
+      floorVal,
+      tier,
+      researchCap,
+      redMainResearchActive,
+      backlog,
       needsYou,
       tokensPerMin,
       tokensPerSec: Math.round((tokensPerMin / 60) * 10) / 10,
@@ -6603,6 +6688,7 @@ export function LanesSidebarSection({ store }) {
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
   const loopsMode = useValue(store.$loopsMode || FALLBACK_BOOL_ATOM)
   const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
+  const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM)
 
   const rows = buildSidebarLaneRows({
     loopsData,
@@ -6622,6 +6708,9 @@ export function LanesSidebarSection({ store }) {
   const totalCbTripped = rows.reduce((s, r) => s + r.cbTripped, 0)
   const throttledCount = rows.filter(r => r.isThrottled).length
   const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
+  const fleetStarved = Array.isArray(loopsData?.fleet_saturation?.starved_lanes)
+    ? loopsData.fleet_saturation.starved_lanes.filter(Boolean)
+    : rows.filter(r => r.hasLoop && r.isStarved).map(r => r.lane)
 
   const colHdrStyle = align => ({
     textAlign: align,
@@ -6726,20 +6815,51 @@ export function LanesSidebarSection({ store }) {
                 : null
             ]
           }),
-          jsx('button', {
-            type: 'button',
-            'data-slot': 'lanes-section-toggle',
-            'data-action': 'toggle-lanes-section',
-            'aria-label': lanesOpen ? 'Collapse Lanes' : 'Expand Lanes',
-            'aria-expanded': lanesOpen ? 'true' : 'false',
-            title: lanesOpen ? 'Collapse Lanes list' : 'Expand Lanes list',
-            onClick: e => {
-              e?.stopPropagation?.()
-              store.toggleLanesOpen?.()
-            },
-            className: 'grid size-5 shrink-0 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground cursor-pointer',
-            style: { border: 0, background: 'transparent', fontSize: '0.6875rem', marginRight: 2 },
-            children: lanesOpen ? '▾' : '▸'
+          jsxs('div', {
+            style: { display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 },
+            children: [
+              fleetStarved.length > 0
+                ? jsx('button', {
+                    type: 'button',
+                    'data-slot': 'lanes-header-saturate',
+                    'data-action': 'saturate-fleet',
+                    title: `Saturate ${fleetStarved.length} starved lane${fleetStarved.length === 1 ? '' : 's'} (${fleetStarved.join(', ')})`,
+                    disabled: Boolean(actionBusy),
+                    onClick: e => {
+                      e?.stopPropagation?.()
+                      void store.saturateLoops?.()
+                    },
+                    style: {
+                      padding: '1px 5px',
+                      borderRadius: 999,
+                      border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
+                      background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                      color: '#f59e0b',
+                      fontSize: '0.58rem',
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      cursor: actionBusy ? 'default' : 'pointer',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: actionBusy === 'saturate:all' ? 'Saturating…' : 'Saturate'
+                  })
+                : null,
+              jsx('button', {
+                type: 'button',
+                'data-slot': 'lanes-section-toggle',
+                'data-action': 'toggle-lanes-section',
+                'aria-label': lanesOpen ? 'Collapse Lanes' : 'Expand Lanes',
+                'aria-expanded': lanesOpen ? 'true' : 'false',
+                title: lanesOpen ? 'Collapse Lanes list' : 'Expand Lanes list',
+                onClick: e => {
+                  e?.stopPropagation?.()
+                  store.toggleLanesOpen?.()
+                },
+                className: 'grid size-5 shrink-0 place-items-center rounded text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground cursor-pointer',
+                style: { border: 0, background: 'transparent', fontSize: '0.6875rem', marginRight: 2 },
+                children: lanesOpen ? '▾' : '▸'
+              })
+            ]
           })
         ]
       }),
@@ -6772,14 +6892,26 @@ export function LanesSidebarSection({ store }) {
                 const blkCount = Math.max(row.blocked, row.cbTripped)
                 const dotColor = row.needsYou > 0
                   ? '#ef4444'
-                  : (row.isThrottled || row.isPaused || row.isStuck)
+                  : (row.isThrottled || row.isPaused || row.isStuck || row.isStarved)
                     ? '#f59e0b'
                     : row.running > 0
                       ? '#22c55e'
                       : 'var(--ui-text-quaternary, rgba(255,255,255,0.28))'
+                const utilPct = row.maxSlots != null && row.maxSlots > 0
+                  ? Math.round((row.running / row.maxSlots) * 100)
+                  : null
                 const tipParts = [
                   row.title,
-                  row.maxSlots != null ? `${row.running}/${row.maxSlots} running` : `${row.running} running`,
+                  row.maxSlots != null
+                    ? `${row.running}/${row.maxSlots} running${utilPct !== null ? ` (${utilPct}%)` : ''}`
+                    : `${row.running} running`,
+                  row.floorVal !== null ? `floor ${row.floorVal} (${row.running}+${row.ready})` : null,
+                  row.tier ? `tier: ${row.tier}` : null,
+                  row.researchCap !== null
+                    ? `R:${row.researchCap}${row.redMainResearchActive ? ' (red-main active)' : ''}`
+                    : null,
+                  row.backlog ? `backlog ${row.backlog.ideas}/${row.backlog.proposed}/${row.backlog.active}` : null,
+                  row.concAttr && row.concAttr.kind !== 'default' ? row.concAttr.tooltip : null,
                   row.needsYou > 0 ? `${row.needsYou} needing your input` : null,
                   row.isThrottled ? `throttled${row.throttleReason ? `: ${row.throttleReason}` : ''}` : null,
                   blkCount > 0 ? `${blkCount} blocked${row.cbTripped > 0 ? ` (${row.cbTripped} CB tripped)` : ''}` : null,
@@ -6806,6 +6938,8 @@ export function LanesSidebarSection({ store }) {
                     'data-lane': row.lane,
                     'data-active': active ? 'true' : undefined,
                     'data-throttled': row.isThrottled ? 'true' : undefined,
+                    'data-starved': row.isStarved ? 'true' : undefined,
+                    'data-burst': row.isBurstActive ? 'true' : undefined,
                     'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
                     title: tipParts.join(' · '),
                     onClick: () => store.openLoopDetail?.(row.lane, 'progress'),
@@ -6820,7 +6954,7 @@ export function LanesSidebarSection({ store }) {
                     children: [
                       jsxs('span', {
                         'data-slot': 'lane-col-name',
-                        style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                        style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                         children: [
                           jsx('span', {
                             'aria-hidden': 'true',
@@ -6853,6 +6987,41 @@ export function LanesSidebarSection({ store }) {
                                   lineHeight: 1.35
                                 },
                                 children: `!${row.needsYou}`
+                              })
+                            : null,
+                          row.isStarved
+                            ? jsx('span', {
+                                'data-slot': 'lane-row-starved',
+                                style: {
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 999,
+                                  background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
+                                  color: '#f59e0b',
+                                  fontWeight: 700,
+                                  fontSize: '0.55rem',
+                                  lineHeight: 1.35
+                                },
+                                children: 'STARVED'
+                              })
+                            : null,
+                          row.isBurstActive
+                            ? jsx('span', {
+                                'data-slot': 'lane-row-burst',
+                                style: {
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 999,
+                                  background: 'color-mix(in srgb, #06b6d4 16%, transparent)',
+                                  color: '#06b6d4',
+                                  fontWeight: 700,
+                                  fontSize: '0.55rem',
+                                  fontVariantNumeric: 'tabular-nums',
+                                  lineHeight: 1.35
+                                },
+                                children: row.concAttr?.restoreCap != null && row.maxSlots != null
+                                  ? `BURST ${row.concAttr.restoreCap}→${row.maxSlots}`
+                                  : 'BURST'
                               })
                             : null,
                           row.isThrottled
@@ -6896,7 +7065,9 @@ export function LanesSidebarSection({ store }) {
                         'data-slot': 'lane-col-max',
                         style: row.isThrottled
                           ? cellNumStyle('#f59e0b', 700, 1)
-                          : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
+                          : row.isBurstActive
+                            ? cellNumStyle('#06b6d4', 700, 1)
+                            : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
                         children: row.maxSlots != null ? String(row.maxSlots) : '—'
                       }),
                       jsx('span', {
@@ -7817,6 +7988,203 @@ export function isHumanConcurrencyPin(item) {
   const lower = setBy.toLowerCase()
   if (lower.startsWith('repopt:') || lower.startsWith('repo-manager:')) return false
   return true
+}
+
+export function parseConcurrencyRestoreCap(reason) {
+  const m = /\[restore_cap=(\d+)\]/.exec(str(reason))
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+const _SATURATION_TIERS = {
+  fix_main: {
+    tier: 'fix_main',
+    label: 'fix_main',
+    color: '#ef4444',
+    description: 'Tier 1 (fix_main): Red main CI — repair card + read-only research_cap slots active'
+  },
+  burst_build: {
+    tier: 'burst_build',
+    label: 'burst_build',
+    color: '#06b6d4',
+    description: 'Tier 2a (burst_build): Elastic burst capacity active while fleet is under-utilized'
+  },
+  decompose: {
+    tier: 'decompose',
+    label: 'decompose',
+    color: '#3b82f6',
+    description: 'Tier 2b (decompose): Decomposing active specs to replenish ready buffer'
+  },
+  promote: {
+    tier: 'promote',
+    label: 'promote',
+    color: '#a855f7',
+    description: 'Tier 3 (promote): Critic/promoter triage of ideas & proposed specs'
+  },
+  ideate_research: {
+    tier: 'ideate_research',
+    label: 'ideate_research',
+    color: '#10b981',
+    description: 'Tier 4 (ideate_research): Rotating-lens scout research & ideation'
+  },
+  ideate: {
+    tier: 'ideate',
+    label: 'ideate',
+    color: '#10b981',
+    description: 'Starved lane ideation & research refill'
+  },
+  build: {
+    tier: 'build',
+    label: 'build',
+    color: C.muted,
+    description: 'Steady-state builder execution'
+  },
+  idle: {
+    tier: 'idle',
+    label: 'idle',
+    color: C.muted,
+    description: 'Idle / within activity floor'
+  },
+  paused: {
+    tier: 'paused',
+    label: 'paused',
+    color: '#f59e0b',
+    description: 'Lane paused'
+  }
+}
+
+export function saturationTierMeta(tier) {
+  const key = str(tier).trim()
+  if (!key) return null
+  return _SATURATION_TIERS[key] || {
+    tier: key,
+    label: key,
+    color: C.muted,
+    description: `Saturation tier: ${key}`
+  }
+}
+
+export function describeConcurrencyAttribution(item, saturation = null) {
+  const parseNonNeg = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
+  const cap = parseNonNeg(item?.max_concurrent_runs ?? saturation?.cap)
+  const setBy = str(item?.max_concurrent_runs_set_by ?? saturation?.set_by ?? '').trim()
+  const reason = str(item?.max_concurrent_runs_reason ?? saturation?.set_reason ?? '').trim()
+  const expiresAt = str(item?.max_concurrent_runs_expires_at ?? '').trim()
+  const restoreCap = parseNonNeg(saturation?.restore_cap) ?? parseConcurrencyRestoreCap(reason)
+  const humanPin = isHumanConcurrencyPin({ max_concurrent_runs: cap, max_concurrent_runs_set_by: setBy })
+  const lowerActor = setBy.toLowerCase()
+  const isRedMainThrottle = /red_main_cap/i.test(reason) || (lowerActor === 'repopt:watch-main' && !/restore|green/i.test(reason))
+  const isRestored = lowerActor === 'repopt:saturate-restore' || (lowerActor === 'repopt:watch-main' && /restore|green/i.test(reason))
+  const burstByActor = lowerActor === 'repopt:saturate' || /saturation_burst/i.test(reason)
+  const burstFromSat = Boolean(saturation?.burst_active) && !setBy && !isRedMainThrottle && !isRestored
+  const burstActive = !humanPin && !isRedMainThrottle && !isRestored && (burstByActor || burstFromSat) && (restoreCap === null || cap === null || cap > restoreCap)
+
+  if (humanPin) {
+    return {
+      kind: 'human',
+      cap,
+      setBy,
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: false,
+      color: '#f59e0b',
+      badgeLabel: `Human ceiling: ${cap} (${setBy})`,
+      tooltip: [
+        `Human ceiling: max_concurrent_runs=${cap} pinned by ${setBy}`,
+        reason ? `Reason: ${reason}` : '',
+        expiresAt ? `Expires: ${expiresAt}` : 'No TTL (persists until cleared)',
+        'repopt:saturate elastic burst & watch-main auto-throttle defer to human ceilings'
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  if (isRedMainThrottle) {
+    return {
+      kind: 'throttle',
+      cap,
+      setBy: setBy || 'repopt:watch-main',
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: false,
+      color: '#ef4444',
+      badgeLabel: restoreCap !== null
+        ? `CI Guard${cap !== null ? ` ${cap}` : ''} [restore_cap=${restoreCap}]`
+        : `CI Guard${cap !== null ? ` ${cap}` : ''}`,
+      tooltip: [
+        'Red-main CI throttle by repopt:watch-main',
+        cap !== null ? `cap=${cap}` : '',
+        restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
+        reason ? `reason=${reason}` : ''
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  if (isRestored) {
+    return {
+      kind: 'restored',
+      cap,
+      setBy,
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: false,
+      color: C.muted,
+      badgeLabel: cap !== null ? `Restored cap ${cap}` : 'Restored cap',
+      tooltip: [
+        lowerActor === 'repopt:watch-main'
+          ? 'Restored after green main by repopt:watch-main'
+          : 'Restored from elastic burst by repopt:saturate-restore',
+        cap !== null ? `cap=${cap}` : '',
+        reason ? `reason=${reason}` : ''
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  if (burstActive) {
+    return {
+      kind: 'burst',
+      cap,
+      setBy: setBy || 'repopt:saturate',
+      reason,
+      expiresAt,
+      restoreCap,
+      burstActive: true,
+      color: '#06b6d4',
+      badgeLabel: restoreCap !== null && cap !== null
+        ? `BURST ${restoreCap}→${cap} [restore_cap=${restoreCap}]`
+        : 'BURST · repopt:saturate',
+      tooltip: [
+        'Elastic burst by repopt:saturate',
+        cap !== null ? `cap=${cap}` : '',
+        restoreCap !== null ? `[restore_cap=${restoreCap}] (steps down to ${restoreCap} at ≥85% fleet utilization)` : '',
+        saturation?.tier ? `tier=${str(saturation.tier)}` : '',
+        reason ? `reason=${reason}` : ''
+      ].filter(Boolean).join(' · ')
+    }
+  }
+
+  return {
+    kind: 'default',
+    cap,
+    setBy,
+    reason,
+    expiresAt,
+    restoreCap,
+    burstActive: false,
+    color: C.muted,
+    badgeLabel: '',
+    tooltip: cap !== null
+      ? [
+          `Max concurrency ceiling: ${cap}`,
+          setBy ? `set by ${setBy}` : '',
+          restoreCap !== null ? `[restore_cap=${restoreCap}]` : '',
+          reason || ''
+        ].filter(Boolean).join(' · ')
+      : 'Uncapped concurrency'
+  }
 }
 
 function fmtShortPinExpiry(expiresAt) {
@@ -9275,127 +9643,322 @@ export function LoopsPage({ store }) {
             })
           : null,
 
-        // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill
-        jsxs('div', {
-          'data-slot': 'loops-header-card',
-          style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 10px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
-          children: [
-            jsxs('div', {
-              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
-              children: [
-                jsx('h2', { style: { margin: 0, fontSize: '0.88rem', fontWeight: 700 }, children: str(header.title || header.repo_name || selectedLane) }),
-                jsx('span', {
-                  'data-slot': 'loops-r4-pill',
-                  style: { padding: '1px 6px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 12%, transparent)', color: '#22c55e', fontSize: '0.64rem', fontWeight: 650 },
-                  children: str(header.r4_health || metrics.r4_health || 'R4 OK')
-                }),
-                spineServices.length > 0
-                  ? jsxs('div', {
-                      'data-slot': 'loops-spine-pills',
-                      style: { display: 'inline-flex', flexWrap: 'wrap', gap: 4 },
-                      children: spineServices.map((svc, idx) => {
-                        const isOk = svc.ok === true || ['ok', 'active', 'pass'].includes(str(svc.status).toLowerCase())
-                        const dotColor = isOk ? '#22c55e' : (svc.ok === false ? '#ef4444' : loopToneColor(svc.status))
-                        return jsxs('span', {
-                          style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.64rem' },
-                          children: [
-                            jsx('span', { style: { width: 5, height: 5, borderRadius: '50%', background: dotColor } }),
-                            jsx('span', { children: str(svc.name ?? svc.label ?? svc.id) })
-                          ]
-                        }, idx)
+        // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill + Saturation Telemetry
+        (() => {
+          const detailLoop = loops.find(l => str(l?.lane) === selectedLane) || null
+          const detailProjMix = projectRoleMixes.find(p => str(p?.lane) === selectedLane) || null
+          const detailAurora = (loopsData?.aurora_lanes && typeof loopsData.aurora_lanes === 'object' && !Array.isArray(loopsData.aurora_lanes)
+            ? loopsData.aurora_lanes[selectedLane]
+            : null)
+            || (Array.isArray(loopsData?.lanes_without_loop)
+              ? loopsData.lanes_without_loop.find(l => str(l?.lane || l?.name) === selectedLane)
+              : null)
+            || null
+          const detailSat = (view?.saturation && typeof view.saturation === 'object' ? view.saturation : null)
+            || (detailLoop?.saturation && typeof detailLoop.saturation === 'object' ? detailLoop.saturation : null)
+            || (detailProjMix?.saturation && typeof detailProjMix.saturation === 'object' ? detailProjMix.saturation : null)
+            || (detailAurora?.saturation && typeof detailAurora.saturation === 'object' ? detailAurora.saturation : null)
+          const detailAttr = describeConcurrencyAttribution({
+            max_concurrent_runs: maxConc,
+            max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? detailSat?.set_by ?? null,
+            max_concurrent_runs_reason: header.concurrency?.reason ?? detailLoop?.max_concurrent_runs_reason ?? detailProjMix?.max_concurrent_runs_reason ?? detailAurora?.max_concurrent_runs_reason ?? detailSat?.set_reason ?? null,
+            max_concurrent_runs_expires_at: header.concurrency?.expires_at ?? header.concurrency?.pinned_until ?? detailLoop?.max_concurrent_runs_expires_at ?? detailProjMix?.max_concurrent_runs_expires_at ?? detailAurora?.max_concurrent_runs_expires_at ?? null
+          }, detailSat)
+          const detailHasLoop = typeof detailSat?.has_loop === 'boolean'
+            ? detailSat.has_loop
+            : (detailLoop ? true : (typeof detailAurora?.has_loop === 'boolean' ? detailAurora.has_loop : (typeof detailProjMix?.has_loop === 'boolean' ? detailProjMix.has_loop : true)))
+          const detailMissingLane = str(view?.lane_status) === 'missing_lane' || str(detailLoop?.status || detailLoop?.lane_status) === 'missing_lane'
+          const parseNonNegNum = v => (v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null)
+          const detailTierMeta = detailHasLoop ? saturationTierMeta(detailSat?.tier) : null
+          const detailReady = Number(detailSat?.ready ?? header.pipeline?.next_up ?? detailLoop?.ready ?? detailAurora?.ready ?? 0) || 0
+          const detailFloor = detailSat?.min_active_runs != null ? parseNonNegNum(detailSat.min_active_runs) : null
+          const detailStarved = Boolean(detailSat?.starved)
+          const detailResearchCap = detailHasLoop && detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
+          const detailWmState = str(detailSat?.main_state ?? header.main?.state ?? detailLoop?.health?.watch_main?.main_state ?? '').trim().toLowerCase()
+          const detailRedMain = detailHasLoop && (Boolean(detailSat?.red_main_research_active) || detailWmState === 'red' || str(detailSat?.tier) === 'fix_main' || detailAttr.kind === 'throttle')
+          const hasDetailBacklog = Boolean(detailHasLoop && detailSat && (detailSat.ideas_count != null || detailSat.proposed_count != null || detailSat.active_specs_count != null))
+          const detailRefillBusy = actionBusy === `saturate:${selectedLane}`
+
+          return jsxs('div', {
+            'data-slot': 'loops-header-card',
+            style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 10px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+                children: [
+                  jsx('h2', { style: { margin: 0, fontSize: '0.88rem', fontWeight: 700 }, children: str(header.title || header.repo_name || selectedLane) }),
+                  jsx('span', {
+                    'data-slot': 'loops-r4-pill',
+                    style: { padding: '1px 6px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 12%, transparent)', color: '#22c55e', fontSize: '0.64rem', fontWeight: 650 },
+                    children: str(header.r4_health || metrics.r4_health || 'R4 OK')
+                  }),
+                  spineServices.length > 0
+                    ? jsxs('div', {
+                        'data-slot': 'loops-spine-pills',
+                        style: { display: 'inline-flex', flexWrap: 'wrap', gap: 4 },
+                        children: spineServices.map((svc, idx) => {
+                          const isOk = svc.ok === true || ['ok', 'active', 'pass'].includes(str(svc.status).toLowerCase())
+                          const dotColor = isOk ? '#22c55e' : (svc.ok === false ? '#ef4444' : loopToneColor(svc.status))
+                          return jsxs('span', {
+                            style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.64rem' },
+                            children: [
+                              jsx('span', { style: { width: 5, height: 5, borderRadius: '50%', background: dotColor } }),
+                              jsx('span', { children: str(svc.name ?? svc.label ?? svc.id) })
+                            ]
+                          }, idx)
+                        })
                       })
-                    })
-                  : null,
-                jsxs('div', {
-                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-                  children: [
-                    (() => {
-                      const basePips = [1, 2, 4, 6, 8, 12, 16]
-                      const pips = basePips.includes(maxConc) ? basePips : [...basePips, maxConc].sort((a, b) => a - b)
-                      const setConc = n => {
-                        const clamped = Math.max(1, Math.min(24, Number(n) || 1))
-                        if (clamped === maxConc) return
-                        void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: clamped })
-                      }
-                      return jsxs('div', {
-                        'data-slot': 'loops-concurrency-pips',
-                        role: 'group',
-                        'aria-label': 'Max concurrency',
-                        style: { display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: '0.68rem', color: C.muted },
-                        children: [
-                          jsx('span', { style: { marginRight: 2, fontWeight: 600 }, children: 'Max:' }),
-                          jsx('button', {
-                            type: 'button',
-                            className: BTN,
-                            'data-action': 'concurrency-dec',
-                            title: 'Decrease max concurrency',
-                            disabled: Boolean(actionBusy) || maxConc <= 1,
-                            onClick: () => setConc(maxConc - 1),
-                            style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
-                            children: '−'
-                          }),
-                          ...pips.map(n => {
-                            const active = n === maxConc
-                            return jsx('button', {
+                    : null,
+                  jsxs('div', {
+                    style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+                    children: [
+                      detailAttr.badgeLabel
+                        ? jsx('span', {
+                            'data-slot': 'loops-concurrency-attribution',
+                            'data-attribution': detailAttr.kind,
+                            title: detailAttr.tooltip,
+                            style: {
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid color-mix(in srgb, ${detailAttr.color} 55%, transparent)`,
+                              background: `color-mix(in srgb, ${detailAttr.color} 12%, transparent)`,
+                              color: detailAttr.color,
+                              fontSize: '0.64rem',
+                              fontWeight: 700,
+                              fontVariantNumeric: 'tabular-nums',
+                              whiteSpace: 'nowrap'
+                            },
+                            children: detailAttr.badgeLabel
+                          })
+                        : null,
+                      (() => {
+                        const basePips = [1, 2, 4, 6, 8, 12, 16]
+                        const pipSet = new Set(basePips)
+                        pipSet.add(maxConc)
+                        if (detailAttr.restoreCap !== null && detailAttr.restoreCap > 0) pipSet.add(detailAttr.restoreCap)
+                        const pips = [...pipSet].sort((a, b) => a - b)
+                        const setConc = n => {
+                          const clamped = Math.max(1, Math.min(24, Number(n) || 1))
+                          if (clamped === maxConc) return
+                          void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: clamped })
+                        }
+                        return jsxs('div', {
+                          'data-slot': 'loops-concurrency-pips',
+                          'data-attribution': detailAttr.kind,
+                          title: detailAttr.tooltip,
+                          role: 'group',
+                          'aria-label': 'Max concurrency',
+                          style: { display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: '0.68rem', color: C.muted },
+                          children: [
+                            jsx('span', { style: { marginRight: 2, fontWeight: 600 }, children: 'Max:' }),
+                            jsx('button', {
                               type: 'button',
                               className: BTN,
-                              'data-slot': 'concurrency-pip',
-                              'data-value': String(n),
-                              'aria-pressed': active ? 'true' : 'false',
-                              disabled: Boolean(actionBusy),
-                              onClick: () => setConc(n),
-                              style: {
-                                height: 20,
-                                minWidth: 21,
-                                padding: '0 5px',
-                                fontSize: '0.67rem',
-                                fontWeight: active ? 700 : 500,
-                                fontVariantNumeric: 'tabular-nums',
-                                ...(active ? ACCENT : {})
-                              },
-                              children: String(n)
-                            }, n)
-                          }),
-                          jsx('button', {
+                              'data-action': 'concurrency-dec',
+                              title: 'Decrease max concurrency',
+                              disabled: Boolean(actionBusy) || maxConc <= 1,
+                              onClick: () => setConc(maxConc - 1),
+                              style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
+                              children: '−'
+                            }),
+                            ...pips.map(n => {
+                              const active = n === maxConc
+                              const isRestoreTarget = !active && detailAttr.restoreCap !== null && n === detailAttr.restoreCap
+                              return jsx('button', {
+                                type: 'button',
+                                className: BTN,
+                                'data-slot': 'concurrency-pip',
+                                'data-value': String(n),
+                                'data-restore-cap': isRestoreTarget ? 'true' : undefined,
+                                title: isRestoreTarget
+                                  ? `Base [restore_cap=${n}] before ${detailAttr.kind === 'burst' ? 'repopt:saturate elastic burst' : 'CI Guard throttle'}`
+                                  : undefined,
+                                'aria-pressed': active ? 'true' : 'false',
+                                disabled: Boolean(actionBusy),
+                                onClick: () => setConc(n),
+                                style: {
+                                  height: 20,
+                                  minWidth: 21,
+                                  padding: '0 5px',
+                                  fontSize: '0.67rem',
+                                  fontWeight: active || isRestoreTarget ? 700 : 500,
+                                  fontVariantNumeric: 'tabular-nums',
+                                  ...(isRestoreTarget ? { border: `1px dashed ${detailAttr.color}`, color: detailAttr.color } : {}),
+                                  ...(active ? ACCENT : {})
+                                },
+                                children: String(n)
+                              }, n)
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'concurrency-inc',
+                              title: 'Increase max concurrency',
+                              disabled: Boolean(actionBusy) || maxConc >= 24,
+                              onClick: () => setConc(maxConc + 1),
+                              style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
+                              children: '+'
+                            })
+                          ]
+                        })
+                      })(),
+                      jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'toggle-loop-pause',
+                        disabled: Boolean(actionBusy),
+                        style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
+                        onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused }),
+                        children: paused ? '▶ Resume' : '⏸ Pause'
+                      })
+                    ]
+                  })
+                ]
+              }),
+              detailSat
+                ? jsxs('div', {
+                    'data-slot': 'loops-detail-saturation',
+                    style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.64rem' },
+                    children: [
+                      detailStarved
+                        ? jsx('span', {
+                            'data-slot': 'detail-starved-pill',
+                            title: `Starved: ${running}+${detailReady} < floor ${detailFloor ?? 2}`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
+                              background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                              color: '#f59e0b',
+                              fontWeight: 700,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: 'STARVED'
+                          })
+                        : null,
+                      detailHasLoop && !detailMissingLane && detailStarved
+                        ? jsx('button', {
                             type: 'button',
                             className: BTN,
-                            'data-action': 'concurrency-inc',
-                            title: 'Increase max concurrency',
-                            disabled: Boolean(actionBusy) || maxConc >= 24,
-                            onClick: () => setConc(maxConc + 1),
-                            style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
-                            children: '+'
+                            'data-slot': 'detail-refill-btn',
+                            'data-action': 'refill-lane',
+                            'data-lane': selectedLane,
+                            title: `Run repopt saturate for ${selectedLane}`,
+                            disabled: Boolean(actionBusy),
+                            onClick: () => void store.saturateLoops?.({ lane: selectedLane }),
+                            style: { height: 19, padding: '0 7px', fontSize: '0.63rem', fontWeight: 650, ...ACCENT },
+                            children: detailRefillBusy ? 'Refilling…' : 'Refill'
                           })
-                        ]
-                      })
-                    })(),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      'data-action': 'toggle-loop-pause',
-                      disabled: Boolean(actionBusy),
-                      style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
-                      onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused }),
-                      children: paused ? '▶ Resume' : '⏸ Pause'
-                    })
-                  ]
-                })
-              ]
-            }),
-            workers.length > 0
-              ? jsxs('div', {
-                  'data-slot': 'loops-worker-fleet',
-                  style: { display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: '0.65rem', color: C.muted },
-                  children: workers.map((w, idx) =>
-                    jsx('span', {
-                      style: { padding: '1px 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
-                      children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
-                    }, idx)
-                  )
-                })
-              : null
-          ]
-        }),
+                        : null,
+                      !detailHasLoop && maxConc > 0
+                        ? jsx('span', {
+                            'data-slot': 'detail-utilization-pill',
+                            title: `Aurora lane utilization: ${running} running / ${maxConc} max concurrent (${Math.round((running / maxConc) * 100)}%)`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid ${C.border}`,
+                              color: running > 0 ? '#22c55e' : C.muted,
+                              fontWeight: 650,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: `${running}/${maxConc} (${Math.round((running / maxConc) * 100)}%)`
+                          })
+                        : null,
+                      detailTierMeta
+                        ? jsx('span', {
+                            'data-slot': 'detail-tier-pill',
+                            'data-tier': detailTierMeta.tier,
+                            title: detailTierMeta.description,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid color-mix(in srgb, ${detailTierMeta.color} 45%, ${C.border})`,
+                              background: `color-mix(in srgb, ${detailTierMeta.color} 10%, transparent)`,
+                              color: detailTierMeta.color,
+                              fontWeight: 650,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: `tier: ${detailTierMeta.label}`
+                          })
+                        : null,
+                      detailFloor !== null
+                        ? jsx('span', {
+                            'data-slot': 'detail-floor-pill',
+                            'data-floor-met': detailStarved ? 'false' : 'true',
+                            title: `Minimum activity floor: ${running} running + ${detailReady} ready ${detailStarved ? '<' : '≥'} floor ${detailFloor}`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid ${detailStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`,
+                              color: detailStarved ? '#f59e0b' : C.muted,
+                              fontWeight: detailStarved ? 700 : 600,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: `floor ${detailFloor}`
+                          })
+                        : null,
+                      detailResearchCap !== null
+                        ? jsx('span', {
+                            'data-slot': 'detail-research-cap-pill',
+                            'data-red-main': detailRedMain ? 'true' : 'false',
+                            title: detailRedMain
+                              ? `Read-only research slots kept active while main is red (up to ${detailResearchCap} non-merging promote/scout cards)`
+                              : `Read-only research slot cap: ${detailResearchCap}`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: detailRedMain && detailResearchCap > 0
+                                ? '1px solid color-mix(in srgb, #14b8a6 60%, transparent)'
+                                : `1px solid ${C.border}`,
+                              background: detailRedMain && detailResearchCap > 0
+                                ? 'color-mix(in srgb, #14b8a6 14%, transparent)'
+                                : 'transparent',
+                              color: detailRedMain && detailResearchCap > 0 ? '#14b8a6' : C.muted,
+                              fontWeight: detailRedMain && detailResearchCap > 0 ? 700 : 600,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: detailRedMain && detailResearchCap > 0
+                              ? `R:${detailResearchCap} · red-main active`
+                              : `R:${detailResearchCap}`
+                          })
+                        : null,
+                      hasDetailBacklog
+                        ? jsx('span', {
+                            'data-slot': 'detail-backlog-pill',
+                            title: `Backlog depth (ideas / proposed / active): ${Number(detailSat.ideas_count ?? 0) || 0} ideas / ${Number(detailSat.proposed_count ?? 0) || 0} proposed specs / ${Number(detailSat.active_specs_count ?? 0) || 0} active specs`,
+                            style: {
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              border: `1px solid ${C.border}`,
+                              color: C.muted,
+                              fontWeight: 600,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
+                            children: `backlog ${Number(detailSat.ideas_count ?? 0) || 0} / ${Number(detailSat.proposed_count ?? 0) || 0} / ${Number(detailSat.active_specs_count ?? 0) || 0}`
+                          })
+                        : null
+                    ]
+                  })
+                : null,
+              workers.length > 0
+                ? jsxs('div', {
+                    'data-slot': 'loops-worker-fleet',
+                    style: { display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: '0.65rem', color: C.muted },
+                    children: workers.map((w, idx) =>
+                      jsx('span', {
+                        style: { padding: '1px 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
+                        children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
+                      }, idx)
+                    )
+                  })
+                : null
+            ]
+          })
+        })(),
 
         // 4 Sub-Tabs
         jsx('div', {
@@ -10339,6 +10902,9 @@ export function LoopsPage({ store }) {
   }
 
   // Merge configured `loops` + `projectRoleMixes` into ONE unified deduplicated list (no duplicate listing!)
+  const auroraLanesObj = loopsData?.aurora_lanes && typeof loopsData.aurora_lanes === 'object' && !Array.isArray(loopsData.aurora_lanes)
+    ? loopsData.aurora_lanes
+    : {}
   const loopByLane = new Map(loops.map(l => [str(l.lane), l]))
   const projMixByLane = new Map(projectRoleMixes.map(p => [str(p.lane), p]))
   const auroraLaneByName = new Map(extraAuroraLanes.map(l => [str(l.lane || l.name), l]))
@@ -10354,7 +10920,13 @@ export function LoopsPage({ store }) {
   const unifiedProjects = unifiedLanes.map(lane => {
     const lp = loopByLane.get(lane) || null
     const pm = projMixByLane.get(lane) || null
-    const al = !lp ? (auroraLaneByName.get(lane) || null) : null
+    const al = !lp ? (auroraLaneByName.get(lane) || (auroraLanesObj[lane] && typeof auroraLanesObj[lane] === 'object' ? auroraLanesObj[lane] : null)) : null
+    const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
+      || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
+      || (al?.health && typeof al.health === 'object' ? al.health : null)
+    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
+      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
+      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
     const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null)
     const totals = rm?.totals || {}
     const settled = Number(lp?.done ?? lp?.settled ?? 0) || 0
@@ -10362,16 +10934,17 @@ export function LoopsPage({ store }) {
     const pct = Number.isFinite(Number(lp?.pct ?? lp?.settled_pct))
       ? Math.round(Number(lp.pct ?? lp.settled_pct))
       : (total > 0 ? Math.round((settled / total) * 100) : 0)
-    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? 0) || 0
-    const parsedMaxR = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs)
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? pm?.running ?? saturation?.running ?? 0) || 0
+    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
+    const parsedMaxR = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
     const hasMaxCap = parsedMaxR !== null
     const maxR = hasMaxCap ? parsedMaxR : 4
-    const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? 0) || 0
-    const blocked = Number(lp?.blocked ?? al?.blocked ?? 0) || 0
+    const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? pm?.scheduled ?? 0) || 0
+    const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? 0) || 0
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
-    const isPaused = Boolean(lp?.paused ?? al?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
-    const throttleReason = str(lp?.max_concurrent_runs_reason || '')
+    const isPaused = Boolean(lp?.paused ?? al?.paused ?? pm?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
+    const throttleReason = str(lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? pm?.max_concurrent_runs_reason ?? '')
     const isThrottled = Boolean(lp) && !missingLane && !isPaused && (Boolean(lp.concurrency_capped) || lp.limiter?.kind === 'concurrency' || (hasMaxCap && running > maxR))
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : (lp?.next_gate ? { title: str(lp.next_gate) } : null)
     const hasHumanHold = Boolean(nextGate?.hasHumanHold)
@@ -10396,7 +10969,7 @@ export function LoopsPage({ store }) {
                 : r4Degraded
                   ? { tone: 'yellow', color: '#f59e0b', label: r4Health || 'degraded', slot: 'project-status-badge', title: `${r4Health || 'R4 degraded'} — elevated failure/timeout ratio` }
                   : !lp
-                    ? { tone: 'green', color: '#22c55e', label: running > 0 ? 'running' : 'lane', slot: 'project-lane-badge', title: running > 0 ? `Aurora lane · ${running} running` : 'Aurora-only lane' }
+                    ? { tone: 'green', color: '#22c55e', label: running > 0 ? 'running' : 'lane', slot: 'project-lane-badge', title: running > 0 ? (hasMaxCap ? `Aurora lane · ${running}/${maxR} running` : `Aurora lane · ${running} running`) : 'Aurora-only lane' }
                     : running > 0
                       ? { tone: 'green', color: '#22c55e', label: 'running', slot: 'project-status-badge', title: r4Health ? `${r4Health} · ${hasMaxCap ? `${running}/${maxR}` : running} active` : `${hasMaxCap ? `${running}/${maxR}` : running} active` }
                       : total > 0 && settled >= total
@@ -10418,15 +10991,15 @@ export function LoopsPage({ store }) {
       max_concurrent_runs_reason: pinReason,
       max_concurrent_runs_expires_at: pinExpiresAt
     })
-    const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
-      || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
-      || (al?.health && typeof al.health === 'object' ? al.health : null)
-    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
-      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
-      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
+    const concAttr = describeConcurrencyAttribution({
+      max_concurrent_runs: pinMaxRuns ?? (hasMaxCap ? maxR : null),
+      max_concurrent_runs_set_by: pinSetBy,
+      max_concurrent_runs_reason: pinReason,
+      max_concurrent_runs_expires_at: pinExpiresAt
+    }, saturation)
     return {
       lane,
-      title: str(lp?.title || lp?.repo_name || pm?.title || lane),
+      title: str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane),
       hasLoop: Boolean(lp),
       loop: lp,
       auroraLane: al,
@@ -10434,11 +11007,13 @@ export function LoopsPage({ store }) {
       roleMix: rm,
       health,
       saturation,
+      concAttr,
       totals,
       settled,
       total,
       pct,
       running,
+      ready,
       hasMaxCap,
       maxR,
       scheduled,
@@ -10662,6 +11237,26 @@ export function LoopsPage({ store }) {
                     },
                     children: `${fleetSatThrottled.length} red-main`
                   })
+                : null,
+              fleetSatStarved.length > 0
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-slot': 'fleet-saturate-btn',
+                    'data-action': 'saturate-fleet',
+                    title: `Refill starved lanes via repopt saturate (${fleetSatStarved.join(', ')})`,
+                    disabled: Boolean(actionBusy),
+                    onClick: () => void store.saturateLoops?.(),
+                    style: {
+                      height: 22,
+                      padding: '0 9px',
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      whiteSpace: 'nowrap',
+                      ...ACCENT
+                    },
+                    children: actionBusy === 'saturate:all' ? 'Saturating…' : 'Saturate'
+                  })
                 : null
             ]
           })
@@ -10852,17 +11447,64 @@ export function LoopsPage({ store }) {
               }, 'hdr'),
               ...unifiedProjects.map(item => {
                 const {
-                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, saturation, totals,
-                  settled, total, pct, running, hasMaxCap, maxR, scheduled, blocked,
-                  cbTripped, missingLane, throttleReason, isThrottled,
+                  lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, saturation, concAttr, totals,
+                  settled, total, pct, running, ready, hasMaxCap, maxR, scheduled, blocked,
+                  cbTripped, missingLane, isPaused, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge,
                   pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
                 } = item
                 const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
                 const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
                 const isStarved = Boolean(saturation?.starved)
-                const isBurstActive = Boolean(saturation?.burst_active)
-                const hasHeartbeats = Boolean(mgrHealth || wmHealth || isStarved || isBurstActive)
+                const isBurstActive = concAttr?.kind === 'burst'
+                const tierMeta = hasLoop ? saturationTierMeta(saturation?.tier) : null
+                const floorVal = !missingLane && saturation && saturation.min_active_runs != null
+                  ? parseMaxCap(saturation.min_active_runs)
+                  : null
+                const researchCapVal = hasLoop && saturation && saturation.research_cap != null
+                  ? (Number(saturation.research_cap) || 0)
+                  : null
+                const rowMainState = str(saturation?.main_state ?? wmHealth?.main_state ?? '').trim().toLowerCase()
+                const isRedMainResearch = Boolean(saturation?.red_main_research_active)
+                  || rowMainState === 'red'
+                  || str(saturation?.tier) === 'fix_main'
+                  || concAttr?.kind === 'throttle'
+                const hasBacklogCounts = Boolean(saturation && (
+                  saturation.ideas_count != null
+                  || saturation.proposed_count != null
+                  || saturation.active_specs_count != null
+                ))
+                const showAuroraUtilPill = Boolean(!hasLoop && hasMaxCap && maxR > 0 && (saturation || isBurstActive || concAttr?.kind === 'throttle'))
+                const hasHeartbeats = Boolean(
+                  mgrHealth
+                  || wmHealth
+                  || isStarved
+                  || isBurstActive
+                  || tierMeta
+                  || floorVal !== null
+                  || researchCapVal !== null
+                  || hasBacklogCounts
+                  || showAuroraUtilPill
+                )
+                const isRefillBusy = actionBusy === `saturate:${lane}`
+                const utilPct = hasMaxCap && maxR > 0
+                  ? (saturation?.utilization_pct != null && Number.isFinite(Number(saturation.utilization_pct))
+                      ? Math.round(Number(saturation.utilization_pct))
+                      : Math.round((running / maxR) * 100))
+                  : null
+                const liveCellTooltip = [
+                  hasLoop
+                    ? (hasMaxCap ? `${running}/${maxR} active${utilPct !== null ? ` (${utilPct}%)` : ''}` : `${running} active (uncapped Aurora lane)`)
+                    : (hasMaxCap ? `Aurora lane · ${running}/${maxR} active${utilPct !== null ? ` (${utilPct}%)` : ''}` : `Aurora lane · ${running} active (uncapped)`),
+                  floorVal !== null ? `floor ${floorVal} (${running}+${ready})` : '',
+                  concAttr && concAttr.kind !== 'default' ? concAttr.tooltip : '',
+                  hasLoop && etaStrForTip() ? etaStrForTip() : ''
+                ].filter(Boolean).join(' · ')
+                function etaStrForTip() {
+                  const es = fmtLoopEta(loop?.rolling_eta_days ?? loop?.rollingEtaDays)
+                  const ct = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
+                  return [es ? `ETA ${es}` : '', ct > 0 ? `+${ct} today` : ''].filter(Boolean).join(' · ')
+                }
                 const policySource = projMix || (!missingLane ? loop : null) || auroraLane
                 const isExpanded = Boolean(expandedProjects[lane])
                 const closedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
@@ -10991,9 +11633,7 @@ export function LoopsPage({ store }) {
                         !missingLane && (hasLoop || running > 0 || hasMaxCap)
                           ? jsx('span', {
                               'data-slot': 'project-live-cell',
-                              title: hasLoop
-                                ? (etaStr ? `ETA ${etaStr}${closedToday > 0 ? ` · +${closedToday} today` : ''}` : (!hasMaxCap ? 'Uncapped Aurora lane' : undefined))
-                                : (hasMaxCap ? `Aurora lane · ${running}/${maxR} active` : `Aurora lane · ${running} active (uncapped)`),
+                              title: liveCellTooltip || undefined,
                               style: { textAlign: 'right', fontSize: '0.74rem', fontWeight: 650, color: isThrottled ? '#ef4444' : (running > 0 ? '#22c55e' : C.muted), whiteSpace: 'nowrap' },
                               children: hasMaxCap ? `${running}/${maxR}↻` : `${running}↻`
                             })
@@ -11153,7 +11793,7 @@ export function LoopsPage({ store }) {
                               ? jsx('span', {
                                   'data-slot': 'loop-starved-pill',
                                   'data-lane': lane,
-                                  title: `Starved: ${Number(saturation?.running ?? running) || 0}+${Number(saturation?.ready ?? 0) || 0} < floor ${Number(saturation?.min_active_runs ?? 2) || 2}`,
+                                  title: `Starved: ${Number(saturation?.running ?? running) || 0}+${Number(saturation?.ready ?? ready) || 0} < floor ${Number(saturation?.min_active_runs ?? 2) || 2}`,
                                   style: {
                                     display: 'inline-flex',
                                     alignItems: 'center',
@@ -11171,15 +11811,44 @@ export function LoopsPage({ store }) {
                                   children: 'STARVED'
                                 })
                               : null,
+                            isStarved && hasLoop
+                              ? jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  'data-slot': 'loop-refill-btn',
+                                  'data-action': 'refill-lane',
+                                  'data-lane': lane,
+                                  title: `Refill starved lane ${lane} via repopt saturate`,
+                                  disabled: Boolean(actionBusy),
+                                  onClick: e => {
+                                    e?.stopPropagation?.()
+                                    void store.saturateLoops?.({ lane })
+                                  },
+                                  style: {
+                                    height: 19,
+                                    padding: '0 7px',
+                                    borderRadius: 999,
+                                    fontSize: '0.62rem',
+                                    fontWeight: 700,
+                                    whiteSpace: 'nowrap',
+                                    ...ACCENT
+                                  },
+                                  children: isRefillBusy ? 'Refilling…' : 'Refill'
+                                })
+                              : null,
                             isBurstActive
                               ? jsx('span', {
                                   'data-slot': 'loop-burst-pill',
                                   'data-lane': lane,
-                                  title: [
-                                    'Burst capacity active',
-                                    saturation?.cap != null ? `cap=${saturation.cap}` : '',
-                                    saturation?.tier ? `tier=${str(saturation.tier)}` : ''
-                                  ].filter(Boolean).join(' · '),
+                                  'data-restore-cap': concAttr?.restoreCap !== null && concAttr?.restoreCap !== undefined ? String(concAttr.restoreCap) : undefined,
+                                  title: concAttr?.kind === 'burst'
+                                    ? concAttr.tooltip
+                                    : [
+                                        'Burst capacity active (repopt:saturate)',
+                                        saturation?.cap != null ? `cap=${saturation.cap}` : '',
+                                        saturation?.restore_cap != null ? `[restore_cap=${saturation.restore_cap}]` : '',
+                                        saturation?.tier ? `tier=${str(saturation.tier)}` : ''
+                                      ].filter(Boolean).join(' · '),
                                   style: {
                                     display: 'inline-flex',
                                     alignItems: 'center',
@@ -11194,8 +11863,134 @@ export function LoopsPage({ store }) {
                                     fontVariantNumeric: 'tabular-nums',
                                     whiteSpace: 'nowrap'
                                   },
-                                  children: 'BURST'
+                                  children: concAttr?.restoreCap !== null && concAttr?.restoreCap !== undefined && hasMaxCap
+                                    ? `BURST ${concAttr.restoreCap}→${maxR}`
+                                    : 'BURST'
                                 })
+                              : null,
+                            showAuroraUtilPill
+                              ? jsx('span', {
+                                  'data-slot': 'loop-utilization-pill',
+                                  'data-lane': lane,
+                                  title: `Aurora lane utilization: ${running} / ${maxR} active (${utilPct ?? 0}%)`,
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: `1px solid ${C.border}`,
+                                    color: running > 0 ? '#22c55e' : C.muted,
+                                    fontSize: '0.63rem',
+                                    fontWeight: 650,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: `${running}/${maxR} (${utilPct ?? 0}%)`
+                                })
+                              : null,
+                            tierMeta
+                              ? jsx('span', {
+                                  'data-slot': 'loop-tier-pill',
+                                  'data-lane': lane,
+                                  'data-tier': tierMeta.tier,
+                                  title: tierMeta.description,
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: `1px solid color-mix(in srgb, ${tierMeta.color} 45%, ${C.border})`,
+                                    background: `color-mix(in srgb, ${tierMeta.color} 10%, transparent)`,
+                                    color: tierMeta.color,
+                                    fontSize: '0.63rem',
+                                    fontWeight: 650,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: tierMeta.label
+                                })
+                              : null,
+                            floorVal !== null
+                              ? jsx('span', {
+                                  'data-slot': 'loop-floor-pill',
+                                  'data-lane': lane,
+                                  'data-floor-met': isStarved ? 'false' : 'true',
+                                  title: `Activity floor: ${running} running + ${ready} ready ${isStarved ? '<' : '≥'} floor ${floorVal}`,
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`,
+                                    color: isStarved ? '#f59e0b' : (isPaused ? C.muted : '#22c55e'),
+                                    fontSize: '0.63rem',
+                                    fontWeight: isStarved ? 700 : 600,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: `floor ${floorVal}`
+                                })
+                              : null,
+                            researchCapVal !== null
+                              ? jsx('span', {
+                                  'data-slot': 'loop-research-cap-pill',
+                                  'data-lane': lane,
+                                  'data-red-main': isRedMainResearch ? 'true' : 'false',
+                                  title: isRedMainResearch
+                                    ? `Read-only research slots kept active while main is red (up to ${researchCapVal} non-merging promote/scout cards)`
+                                    : `Read-only research slot cap: ${researchCapVal}`,
+                                  style: {
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    border: isRedMainResearch && researchCapVal > 0
+                                      ? '1px solid color-mix(in srgb, #14b8a6 60%, transparent)'
+                                      : `1px solid ${C.border}`,
+                                    background: isRedMainResearch && researchCapVal > 0
+                                      ? 'color-mix(in srgb, #14b8a6 14%, transparent)'
+                                      : 'transparent',
+                                    color: isRedMainResearch && researchCapVal > 0 ? '#14b8a6' : C.muted,
+                                    fontSize: '0.63rem',
+                                    fontWeight: isRedMainResearch && researchCapVal > 0 ? 700 : 600,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    whiteSpace: 'nowrap'
+                                  },
+                                  children: `R:${researchCapVal}`
+                                })
+                              : null,
+                            hasBacklogCounts
+                              ? (() => {
+                                  const bIdeas = Number(saturation.ideas_count ?? 0) || 0
+                                  const bProp = Number(saturation.proposed_count ?? 0) || 0
+                                  const bAct = Number(saturation.active_specs_count ?? 0) || 0
+                                  return jsx('span', {
+                                    'data-slot': 'loop-backlog-pill',
+                                    'data-lane': lane,
+                                    'data-ideas': String(bIdeas),
+                                    'data-proposed': String(bProp),
+                                    'data-active-specs': String(bAct),
+                                    title: `Backlog depth (ideas / proposed / active): ${bIdeas} ideas / ${bProp} proposed specs / ${bAct} active specs`,
+                                    style: {
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      border: `1px solid ${C.border}`,
+                                      color: C.muted,
+                                      fontSize: '0.63rem',
+                                      fontWeight: 600,
+                                      fontVariantNumeric: 'tabular-nums',
+                                      whiteSpace: 'nowrap'
+                                    },
+                                    children: `backlog ${bIdeas} / ${bProp} / ${bAct}`
+                                  })
+                                })()
                               : null
                           ]
                         })
@@ -11277,41 +12072,57 @@ export function LoopsPage({ store }) {
                                 })
                               : null,
 
-                            // Pipeline stats + Velocity + Windowed Burnup mini-chart
-                            hasLoop
-                              ? jsxs('div', {
-                                  style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 },
+                            // Pipeline stats + Velocity + Windowed Burnup mini-chart (configured loops & Aurora-only lanes)
+                            jsxs('div', {
+                              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 },
+                              children: [
+                                jsxs('div', {
+                                  'data-slot': 'loop-pipeline-stats',
+                                  style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' },
                                   children: [
-                                    jsxs('div', {
-                                      'data-slot': 'loop-pipeline-stats',
-                                      style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' },
-                                      children: [
-                                        jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: running > 0 ? '#3b82f6' : C.muted }, children: `${running} running` }),
-                                        scheduled > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${scheduled} sched` }) : null,
-                                        blocked > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${blocked} blocked` }) : null,
-                                        cbTripped > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: '1px solid color-mix(in srgb, #f59e0b 50%, transparent)', color: '#f59e0b', fontWeight: 650 }, children: `${cbTripped} CB tripped` }) : null,
-                                        pendingSpecs > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.accent}`, color: C.accent, fontWeight: 600 }, children: `${pendingSpecs} pending spec${pendingSpecs === 1 ? '' : 's'}` }) : null,
-                                        probesSum && (probesSum.passing > 0 || probesSum.failing > 0)
-                                          ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${probesSum.failing > 0 ? '#ef4444' : C.border}`, color: probesSum.failing > 0 ? '#ef4444' : '#22c55e' }, children: `probes ${probesSum.passing}/${probesSum.total}` })
-                                          : null,
-                                        groupsTotal > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${groupsDone}/${groupsTotal} tracks` }) : null,
-                                        closedToday > 0 || rollingRate > 0
-                                          ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: [closedToday > 0 ? `+${closedToday} today` : '', rollingRate > 0 ? `${Math.round(rollingRate)}/d` : '', etaStr ? `ETA ${etaStr}` : ''].filter(Boolean).join(' · ') })
-                                          : null
-                                      ]
+                                    jsx('span', {
+                                      style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: running > 0 ? '#3b82f6' : C.muted },
+                                      children: hasMaxCap ? `${running}/${maxR} running${utilPct !== null ? ` (${utilPct}%)` : ''}` : `${running} running`
                                     }),
-                                    windowedBurnSeries.length >= 2
-                                      ? jsxs('div', {
-                                          style: { width: 180, marginLeft: 'auto', display: 'flex', flexDirection: 'column', gap: 2 },
-                                          children: [
-                                            jsx('span', { style: { fontSize: '0.62rem', color: C.muted, textAlign: 'right' }, children: `${activeWin} burnup` }),
-                                            jsx(LoopsMiniSparkline, { series: windowedBurnSeries, windowLabel: activeWin })
-                                          ]
+                                    ready > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${ready} ready` }) : null,
+                                    scheduled > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${scheduled} sched` }) : null,
+                                    blocked > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${blocked} blocked` }) : null,
+                                    floorVal !== null
+                                      ? jsx('span', {
+                                          style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 50%, transparent)' : C.border}`, color: isStarved ? '#f59e0b' : C.muted },
+                                          children: `floor ${floorVal} (${running}+${ready})`
                                         })
+                                      : null,
+                                    concAttr && concAttr.badgeLabel
+                                      ? jsx('span', {
+                                          'data-slot': 'expanded-concurrency-attribution',
+                                          title: concAttr.tooltip,
+                                          style: { padding: '2px 7px', borderRadius: 6, border: `1px solid color-mix(in srgb, ${concAttr.color} 50%, transparent)`, color: concAttr.color, fontWeight: 650 },
+                                          children: concAttr.badgeLabel
+                                        })
+                                      : null,
+                                    hasLoop && cbTripped > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: '1px solid color-mix(in srgb, #f59e0b 50%, transparent)', color: '#f59e0b', fontWeight: 650 }, children: `${cbTripped} CB tripped` }) : null,
+                                    hasLoop && pendingSpecs > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.accent}`, color: C.accent, fontWeight: 600 }, children: `${pendingSpecs} pending spec${pendingSpecs === 1 ? '' : 's'}` }) : null,
+                                    hasLoop && probesSum && (probesSum.passing > 0 || probesSum.failing > 0)
+                                      ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${probesSum.failing > 0 ? '#ef4444' : C.border}`, color: probesSum.failing > 0 ? '#ef4444' : '#22c55e' }, children: `probes ${probesSum.passing}/${probesSum.total}` })
+                                      : null,
+                                    hasLoop && groupsTotal > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${groupsDone}/${groupsTotal} tracks` }) : null,
+                                    hasLoop && (closedToday > 0 || rollingRate > 0)
+                                      ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: [closedToday > 0 ? `+${closedToday} today` : '', rollingRate > 0 ? `${Math.round(rollingRate)}/d` : '', etaStr ? `ETA ${etaStr}` : ''].filter(Boolean).join(' · ') })
                                       : null
                                   ]
-                                })
-                              : null,
+                                }),
+                                hasLoop && windowedBurnSeries.length >= 2
+                                  ? jsxs('div', {
+                                      style: { width: 180, marginLeft: 'auto', display: 'flex', flexDirection: 'column', gap: 2 },
+                                      children: [
+                                        jsx('span', { style: { fontSize: '0.62rem', color: C.muted, textAlign: 'right' }, children: `${activeWin} burnup` }),
+                                        jsx(LoopsMiniSparkline, { series: windowedBurnSeries, windowLabel: activeWin })
+                                      ]
+                                    })
+                                  : null
+                              ]
+                            }),
 
                             // Detailed role breakdown for this project
                             sortedRoles.length > 0
