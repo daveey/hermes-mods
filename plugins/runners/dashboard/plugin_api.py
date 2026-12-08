@@ -389,7 +389,12 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             continue
         wid = str(w['worker_id'])
         seen_s = parse_ts(w.get('last_seen_at'))
+        drain_at_s = parse_ts(w.get('drain_requested_at'))
         meta = w.get('metadata') if isinstance(w.get('metadata'), dict) else {}
+        raw_metrics = meta.get('metrics') if isinstance(meta.get('metrics'), dict) else None
+        if raw_metrics is not None and isinstance(raw_metrics.get('at'), str):
+            metrics_s = parse_ts(raw_metrics['at'])
+            raw_metrics = {**raw_metrics, 'at': metrics_s * 1000.0} if metrics_s is not None else None
         machines[wid] = {
             'max_card_runs': w.get('max_slots'),
             'last_seen': seen_s * 1000.0 if seen_s is not None else None,
@@ -397,7 +402,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'labels': list(w.get('capabilities') or []),
             'hold': bool(w.get('draining')),
             'hold_reason': w.get('drain_reason'),
-            'metrics': meta.get('metrics') if isinstance(meta.get('metrics'), dict) else None,
+            'hold_owner': w.get('drain_owner'),
+            'hold_at': drain_at_s * 1000.0 if drain_at_s is not None else None,
+            'metrics': raw_metrics,
             'state': 'active',
         }
     host = socket.gethostname().split('.')[0]
@@ -405,13 +412,22 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     leases = []
     try:
         for card in cp['list_cards'](base_url, token, status='running', limit=500, timeout=5.0):
-            holder = card.get('worker_id') or card.get('lease_holder') or (card.get('metadata') or {}).get('worker_id')
+            holder = (
+                card.get('lease_owner')
+                or card.get('worker_id')
+                or card.get('lease_holder')
+                or (card.get('metadata') or {}).get('worker_id')
+            )
             if not holder:
                 continue
-            started_s = parse_ts(card.get('started_at') or card.get('updated_at'))
+            started_s = parse_ts(
+                card.get('current_run_started_at')
+                or card.get('started_at')
+                or card.get('updated_at')
+            )
             leases.append({
                 'holder': str(holder),
-                'board': str(card.get('board') or 'default'),
+                'board': str(card.get('lane') or card.get('board') or 'default'),
                 'task': str(card.get('id') or ''),
                 'title': str(card.get('title') or ''),
                 'started_at': started_s * 1000.0 if started_s is not None else None,
@@ -419,23 +435,34 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     except Exception:
         pass
     waiting = None
+    parked = []
+    held = []
     try:
         ready_cards = cp['list_cards'](base_url, token, status='ready', limit=500, timeout=5.0)
-        waiting = [
-            {
+        waiting = []
+        for c in ready_cards:
+            entry = {
                 'id': str(c.get('id') or ''),
                 'task': str(c.get('id') or ''),
-                'board': str(c.get('board') or 'default'),
+                'board': str(c.get('lane') or c.get('board') or 'default'),
+                'title': str(c.get('title') or ''),
                 'status': 'ready',
-                'runs_on': c.get('runs_on'),
+                'runs_on': c.get('required_capabilities') or c.get('runs_on'),
             }
-            for c in ready_cards
-        ]
+            if (c.get('unmet_dependencies') or 0) > 0:
+                parked.append({**entry, 'label': 'parked', 'wait': 'dependency_wait'})
+            elif c.get('effectively_deferred') or c.get('is_deferred'):
+                parked.append({**entry, 'label': 'parked', 'wait': 'deferred'})
+            elif c.get('block_kind'):
+                held.append({**entry, 'hold_reason': str(c['block_kind'])})
+            else:
+                waiting.append(entry)
     except Exception:
         waiting = None
     registry = {'me': me, 'machines': machines}
     return fleet.gateway_workers(registry, leases, now_ms, registry_age_s=0.0,
-                                 local_cap=_local_cap(), waiting=waiting)
+                                 local_cap=_local_cap(), waiting=waiting,
+                                 parked=parked or None, held=held or None)
 
 
 def _gateway_section(*, queue_classifier=None):

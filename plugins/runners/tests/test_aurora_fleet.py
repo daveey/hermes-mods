@@ -1,0 +1,144 @@
+"""Regression tests for Aurora CP gateway worker fleet projection."""
+import importlib.util
+from pathlib import Path
+
+from plugins.runners import fleet as fleet_mod
+
+
+def _load_plugin_api():
+    path = Path(__file__).resolve().parents[1] / 'dashboard' / 'plugin_api.py'
+    spec = importlib.util.spec_from_file_location('_test_runners_plugin_api', path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch):
+    api = _load_plugin_api()
+    real_cp = api._aurora_cp()
+
+    now_iso = '2026-12-08T09:21:00+00:00'
+    now_ms = real_cp['parse_ts'](now_iso) * 1000.0
+
+    workers_payload = {
+        'workers': [
+            {
+                'worker_id': 'worker-a1',
+                'host_type': 'ec2-asg',
+                'capabilities': ['linux', 'pool:worker'],
+                'max_slots': 16,
+                'active_slots': 2,
+                'status': 'online',
+                'draining': False,
+                'drain_reason': None,
+                'last_seen_at': '2026-12-08T09:20:55+00:00',
+                'metadata': {
+                    'metrics': {
+                        'at': '2026-12-08T09:20:32.214007Z',
+                        'cpus': 16,
+                        'cpu_load1': 7.95,
+                        'mem_used_pct': 19.9,
+                        'disk_free_gb': 147.0,
+                        'disk_total_gb': 289.6,
+                    },
+                },
+            },
+            {
+                'worker_id': 'macbook',
+                'host_type': 'mac',
+                'capabilities': ['macos'],
+                'max_slots': 1,
+                'active_slots': 0,
+                'status': 'online',
+                'draining': True,
+                'drain_reason': 'manual drain',
+                'drain_owner': 'david',
+                'drain_requested_at': '2026-12-08T09:00:00+00:00',
+                'last_seen_at': '2026-12-08T09:20:40+00:00',
+                'metadata': {},
+            },
+        ],
+    }
+
+    running_cards = [
+        {
+            'id': 't_aaa',
+            'title': 'Fix fleet panel',
+            'lane': 'hermes',
+            'status': 'running',
+            'lease_owner': 'worker-a1',
+            'current_run_started_at': '2026-12-08T09:10:00+00:00',
+            'started_at': '2026-12-08T08:00:00+00:00',
+        },
+        {
+            'id': 't_bbb',
+            'title': 'Coglet deadline work',
+            'lane': 'coglet',
+            'status': 'running',
+            'lease_owner': 'worker-a1',
+            'started_at': '2026-12-08T09:15:00+00:00',
+        },
+    ]
+
+    ready_cards = [
+        {
+            'id': 't_wait',
+            'title': 'Claimable ready card',
+            'lane': 'babybear',
+            'status': 'ready',
+            'unmet_dependencies': 0,
+            'effectively_deferred': False,
+            'required_capabilities': ['pool:worker'],
+        },
+        {
+            'id': 't_dep',
+            'title': 'Waiting on parent',
+            'lane': 'babybear',
+            'status': 'ready',
+            'unmet_dependencies': 1,
+            'effectively_deferred': False,
+        },
+        {
+            'id': 't_def',
+            'title': 'Deferred card',
+            'lane': 'hermes',
+            'status': 'ready',
+            'unmet_dependencies': 0,
+            'effectively_deferred': True,
+        },
+    ]
+
+    fake_cp = dict(real_cp)
+    fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
+    fake_cp['get'] = lambda _url, _tok, path, **_kw: workers_payload if path == '/v1/workers' else {}
+    fake_cp['list_cards'] = lambda _url, _tok, status=None, **_kw: (
+        running_cards if status == 'running' else ready_cards if status == 'ready' else []
+    )
+    monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
+    monkeypatch.setattr(api, '_local_cap', lambda: None)
+
+    section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    assert section is not None
+    assert section['state'] == 'ready'
+    assert section['waiting'] == 1
+    assert section['parked'] == 2
+
+    by_name = {m['name']: m for m in section['machines']}
+    w1 = by_name['worker-a1']
+    assert w1['state'] == 'active'
+    assert w1['slots'] == 16
+    assert len(w1['running']) == 2
+    assert {r['task'] for r in w1['running']} == {'t_aaa', 't_bbb'}
+    assert {r['board'] for r in w1['running']} == {'hermes', 'coglet'}
+    assert w1['load'] is not None
+    assert w1['load']['stale'] is False
+    assert w1['load']['cpu_load1'] == 7.95
+    assert w1['load']['mem_used_pct'] == 19.9
+    assert w1['load']['disk_free_gb'] == 147.0
+
+    mbp = by_name['macbook']
+    assert mbp['state'] == 'draining'
+    assert mbp['hold_reason'] == 'manual drain'
+    assert mbp['hold_owner'] == 'david'
+    assert mbp['hold_at'] == real_cp['parse_ts']('2026-12-08T09:00:00+00:00') * 1000.0
