@@ -2644,15 +2644,21 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.equal(text(slot(laneRows[0], 'lane-col-run')[0]), '12')
     assert.equal(text(slot(laneRows[0], 'lane-col-asks')[0]), '1')
     laneRows[0].props.onClick()
-    assert.equal(fakeWin.location.hash, '#/loops')
+    assert.equal(fakeWin.location.hash, '#/', '3-column lane click opens/focuses chat in middle column instead of hijacking middle pane to #/loops')
     assert.equal(store.$loopsMode.get(), 'detail')
+    assert.equal(store.$laneDeckMode.get(), 'detail')
     assert.equal(store.$selectedLoopLane.get(), 'babybear')
+    const laneDeckReg = [...registrations].reverse().find(r => r.id === 'lane-deck' && r.area === 'panes')
+    assert.ok(laneDeckReg, 'registers right-docked inbox:lane-deck in panes area')
+    assert.deepEqual(laneDeckReg.data.dock, { pane: 'workspace', pos: 'right', enforce: true })
     slot(lanesTree, 'lanes-section-header')[0].props.onClick()
     assert.equal(store.$loopsMode.get(), 'portfolio')
+    assert.equal(store.$laneDeckMode.get(), 'portfolio')
     let stoppedProp = false
     slot(lanesTree, 'lanes-header-needs-you')[0].props.onClick({ stopPropagation() { stoppedProp = true } })
     assert.equal(stoppedProp, true, 'clicking N asks pill in LANES header stops propagation')
     assert.equal(fakeWin.location.hash, '#/attention', 'clicking N asks pill opens Attention Inbox directly')
+    store.syncRouteState()
 
     // 3. HorizontalMailDrawer renders section title + rows, hides 0-count filter pills, single Hide button, j/k nav, and row click -> /attention
     const drawerTree = render(drawerReg.render())
@@ -2698,12 +2704,13 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.ok(openInSessBtn)
     await openInSessBtn.props.onClick()
     await sleep(5)
-    assert.equal(desktopApiCalls.length, 1)
-    assert.equal(desktopApiCalls[0].path, '/api/plugins/session-panel/open-working-session')
-    assert.equal(desktopApiCalls[0].body.card_id, 'c_nav_1')
+    const workingSessCalls = desktopApiCalls.filter(c => c.path === '/api/plugins/session-panel/open-working-session')
+    assert.equal(workingSessCalls.length, 1)
+    assert.equal(workingSessCalls[0].body.card_id, 'c_nav_1')
     assert.deepEqual(openedSessions, ['card_sess_c_nav_1'])
 
-    // 6. Collapsing the right-pane Needs You section shrinks it to the 30px header bar and falls /attention back to split view; clicking ▸ Needs You expands back to 178px
+    // 6. Collapsing the Needs You section on /attention shrinks it to the 30px header bar and falls /attention back to split view; clicking ▸ Needs You expands back to 178px
+    emitHash('#/attention')
     hideBtn.props.onClick()
     assert.equal(store.$drawerCollapsed.get(), true)
     const latestDrawerReg = [...registrations].reverse().find(r => r.id === 'needs-you-drawer' && r.area === 'panes')

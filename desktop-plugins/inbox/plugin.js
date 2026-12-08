@@ -42,10 +42,13 @@ export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
 export const ATTENTION_PATH = '/attention'
 export const LOOPS_PATH = '/loops'
+export const ROLE_LOG_PATH = '/role-log'
 export const NEEDS_YOU_DRAWER_PANE_ID = 'inbox:needs-you-drawer'
+export const LANE_DECK_PANE_ID = 'inbox:lane-deck'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 export const SINGLE_LEFT_PANEL_KEY = 'hermes.inbox.singleLeftPanel.v1'
+export const LANE_DECK_CHANGED_EVENT = 'hermes-lane-deck-change'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
 const EMPTY_LOOPS_ATOM = atom({ loops: [] })
@@ -117,8 +120,8 @@ const HIDDEN_SIDEBAR_ROW_NOT = ':not([data-sidebar-session-id="needs_you_inbox"]
 export const INBOX_SELECTION_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
-  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *{-webkit-user-select:text;user-select:text}',
-  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *{-webkit-user-select:none;user-select:none}',
+  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *,[data-slot="lane-deck-pane"],[data-slot="lane-deck-pane"] *,[data-slot="role-log-page"],[data-slot="role-log-page"] *{-webkit-user-select:text;user-select:text}',
+  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *,[data-slot="lane-deck-pane"] button,[data-slot="lane-deck-pane"] button *,[data-slot="role-log-page"] button,[data-slot="role-log-page"] button *{-webkit-user-select:none;user-select:none}',
   '[data-sidebar-session-id="needs_you_inbox"],[data-sidebar-session-id$=":needs_you_inbox"],[data-sidebar-session-id^="project_inbox_"],[data-sidebar-session-id*=":project_inbox_"]{display:none!important}',
   `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})),[data-sessions-project]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})){display:none!important}`,
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
@@ -126,9 +129,9 @@ export const INBOX_SELECTION_CSS = [
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
-  '[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
-  '[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
-  '[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="loops-nav-pill"],[data-slot="lane-deck-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
+  '[data-slot="loops-nav-pill"]:hover,[data-slot="lane-deck-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
+  '[data-slot="loops-nav-pill"][aria-pressed="true"]:hover,[data-slot="lane-deck-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
   '[data-slot="horizontal-mail-row"]{transition:background-color 100ms ease,border-color 100ms ease}',
   '[data-slot="horizontal-mail-row"]:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)!important}',
   '[data-slot="horizontal-mail-row"][aria-selected="true"]{background:color-mix(in srgb,var(--accent) 11%,transparent)!important}',
@@ -1242,6 +1245,7 @@ export function createStore(ctx) {
   const $resolvedInDiscuss = atom({}) // { [uid]: entry }
   const $onAttentionRoute = atom(false)
   const $onLoopsRoute = atom(false)
+  const $onRoleLogRoute = atom(false)
   const $currentRoutePath = atom(currentHashPath())
   const $lastSessionRoute = atom('/')
 
@@ -1257,6 +1261,20 @@ export function createStore(ctx) {
     ctx.storage?.set?.('lanesOpen', next)
   }
   const toggleLanesOpen = () => setLanesOpen(!$lanesOpen.get())
+
+  // Three-Column Right-Pane Lane Deck state
+  const $laneDeckOpen = atom(ctx.storage?.get?.('laneDeckOpen', true) ?? true)
+  const $laneDeckAutoHidden = atom(false)
+  const $laneDeckMode = atom('detail') // 'detail' | 'portfolio'
+  const $laneDeckTab = atom('ops') // 'ops' | 'dag' | 'burndown'
+  const $throttleDrawerOpen = atom(false)
+  const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
+  const $expandedSidebarLanes = atom({})
+  const $laneSessionsByLane = atom({})
+  const $nonLaneSessionIds = atom({})
+  const $roleLogInspector = atom(null)
+  const $localRoleOverrides = atom({})
+  const $localThrottleOverrides = atom({})
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
   const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null, fleet_saturation: null })
@@ -1633,7 +1651,7 @@ export function createStore(ctx) {
   }
 
   const recordNonAttentionRoute = path => {
-    if (!path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) return
+    if (!path || path === ATTENTION_PATH || path === LOOPS_PATH || path === ROLE_LOG_PATH || OVERLAY_PATH_RE.test(path)) return
     $lastSessionRoute.set(path)
   }
 
@@ -1654,15 +1672,24 @@ export function createStore(ctx) {
     if (path === ATTENTION_PATH) {
       if (!$onAttentionRoute.get()) $onAttentionRoute.set(true)
       if ($onLoopsRoute.get()) $onLoopsRoute.set(false)
+      if ($onRoleLogRoute.get()) $onRoleLogRoute.set(false)
       return
     }
     if (path === LOOPS_PATH) {
       if ($onAttentionRoute.get()) $onAttentionRoute.set(false)
       if (!$onLoopsRoute.get()) $onLoopsRoute.set(true)
+      if ($onRoleLogRoute.get()) $onRoleLogRoute.set(false)
+      return
+    }
+    if (path === ROLE_LOG_PATH) {
+      if ($onAttentionRoute.get()) $onAttentionRoute.set(false)
+      if ($onLoopsRoute.get()) $onLoopsRoute.set(false)
+      if (!$onRoleLogRoute.get()) $onRoleLogRoute.set(true)
       return
     }
     if ($onAttentionRoute.get()) $onAttentionRoute.set(false)
     if ($onLoopsRoute.get()) $onLoopsRoute.set(false)
+    if ($onRoleLogRoute.get()) $onRoleLogRoute.set(false)
     if (rawPath && rawPath !== '/' && !OVERLAY_PATH_RE.test(rawPath)) {
       recordNonAttentionRoute(rawPath)
     }
@@ -1872,6 +1899,7 @@ export function createStore(ctx) {
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
           fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
         })
+        void hydrateThreeColumnAfterLoops()
       } else if (primaryErr || lastErr) {
         const prev = $loopsData.get()
         const hasPrev = (Array.isArray(prev?.loops) && prev.loops.length > 0) || (Array.isArray(prev?.project_role_mixes) && prev.project_role_mixes.length > 0)
@@ -2331,6 +2359,754 @@ export function createStore(ctx) {
     $loopsMode.set('setup')
     host.navigate?.(LOOPS_PATH)
     if (rp) void previewLoopBootstrap(rp)
+  }
+
+  // ── Three-Column Lane Deck & Human Session Mapping ───────────────────────
+
+  const emitLaneDeckChanged = () => {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+      try { window.dispatchEvent(new Event(LANE_DECK_CHANGED_EVENT)) } catch {}
+    }
+  }
+
+  const callDesktopCoreApi = async (path, extra = {}) => {
+    const gw = str($loopsGateway.get() || routedGateway()).trim() || LOCAL
+    const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+    const opts = { path, connectionId: gw, method: extra.method || 'GET', timeoutMs: extra.timeoutMs || 10_000, ...(extra.body ? { body: extra.body } : {}) }
+    if (typeof api === 'function') return api(opts)
+    if (typeof ctx.api === 'function') return ctx.api(opts)
+    return null
+  }
+
+  const isSyntheticOrAutomatedSession = s => {
+    if (!s || typeof s !== 'object') return true
+    const id = str(s.id || s.session_id).trim()
+    if (!id || id === 'needs_you_inbox' || id.endsWith(':needs_you_inbox')) return true
+    if (id.startsWith('project_inbox_') || id.includes(':project_inbox_')) return true
+    if (id.startsWith('card_sess_') || id.includes(':card_sess_')) return true
+    if (Boolean(s.archived) || Boolean(s.automated)) return true
+    const src = str(s.source || s.created_source || '').trim().toLowerCase()
+    if (src === 'cron' || src === 'oneshot') return true
+    const title = str(s.title || '').trim()
+    if (/^repo-manager-/i.test(title) || /background tasks$/i.test(title)) return true
+    return false
+  }
+
+  const knownLaneSpecs = () => {
+    const ld = $loopsData.get() || {}
+    const out = new Map()
+    const add = obj => {
+      const lane = str(obj?.lane || obj?.name).trim()
+      if (!lane || out.has(lane)) return
+      out.set(lane, {
+        lane,
+        repoPath: str(obj?.repo_path || '').trim().replace(/\/+$/, ''),
+        title: str(obj?.title || obj?.repo_name || lane).trim()
+      })
+    }
+    for (const l of (Array.isArray(ld.loops) ? ld.loops : [])) add(l)
+    for (const p of (Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : [])) add(p)
+    for (const x of (Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop : [])) add(x)
+    return [...out.values()]
+  }
+
+  let laneSessionsInflight = null
+  const fetchLaneSessions = async ({ silent = true } = {}) => {
+    if (laneSessionsInflight) return laneSessionsInflight
+    const run = (async () => {
+      try {
+        const res = await callDesktopCoreApi('/api/sessions?source=desktop&limit=80', { timeoutMs: 8_000 })
+        const list = Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res) ? res : [])
+        if (!list.length && !silent) return $laneSessionsByLane.get()
+        const specs = knownLaneSpecs()
+        const byLane = {}
+        const nonLane = {}
+        for (const sp of specs) {
+          byLane[sp.lane] = { primarySessionId: '', primaryTitle: '', threads: [] }
+        }
+        for (const s of list) {
+          if (isSyntheticOrAutomatedSession(s)) continue
+          const sid = str(s.id || s.session_id).trim()
+          const title = str(s.title || '').trim()
+          const cwd = str(s.cwd || '').trim().replace(/\/+$/, '')
+          const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
+          const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
+          let matchedLane = ''
+          for (const sp of specs) {
+            const lnLow = sp.lane.toLowerCase()
+            const lnNorm = lnLow.replace(/[^a-z0-9_-]/g, '')
+            if (repoptTarget && (repoptTarget === lnLow || repoptTarget === lnNorm)) {
+              matchedLane = sp.lane
+              break
+            }
+            if (sp.repoPath && cwd && (cwd === sp.repoPath || cwd.startsWith(`${sp.repoPath}/`))) {
+              matchedLane = sp.lane
+              break
+            }
+            if (cwd && (cwd.endsWith(`/code/${sp.lane}`) || cwd.endsWith(`/${sp.lane}`))) {
+              matchedLane = sp.lane
+              break
+            }
+          }
+          if (!matchedLane) {
+            nonLane[sid] = true
+            continue
+          }
+          const bucket = byLane[matchedLane] || (byLane[matchedLane] = { primarySessionId: '', primaryTitle: '', threads: [] })
+          const isRepoptPrimary = Boolean(repoptMatch)
+          const lastActive = Number(s.last_active ?? s.last_activity_at ?? s.started_at ?? 0) || 0
+          const outcomeKind = str(s.outcome?.kind || s.outcome?.status?.kind || '').toLowerCase()
+          const threadRow = {
+            id: sid,
+            title: title || `Chat · ${matchedLane}`,
+            isRepoptPrimary,
+            lastActive,
+            unread: Boolean(s.unread),
+            running: outcomeKind === 'running' || Boolean(s.is_active)
+          }
+          bucket.threads.push(threadRow)
+          if (isRepoptPrimary && !bucket.primarySessionId) {
+            bucket.primarySessionId = sid
+            bucket.primaryTitle = threadRow.title
+          }
+        }
+        for (const lane of Object.keys(byLane)) {
+          const b = byLane[lane]
+          b.threads.sort((x, y) => {
+            if (x.isRepoptPrimary !== y.isRepoptPrimary) return x.isRepoptPrimary ? -1 : 1
+            return y.lastActive - x.lastActive
+          })
+          if (!b.primarySessionId && b.threads.length > 0) {
+            b.primarySessionId = b.threads[0].id
+            b.primaryTitle = b.threads[0].title
+          }
+        }
+        if (Object.keys(byLane).length > 0) $laneSessionsByLane.set(byLane)
+        $nonLaneSessionIds.set(nonLane)
+        emitLaneDeckChanged()
+        return byLane
+      } catch {
+        return $laneSessionsByLane.get()
+      } finally {
+        laneSessionsInflight = null
+      }
+    })()
+    laneSessionsInflight = run
+    return run
+  }
+
+  const matchLaneForSessionId = sid => {
+    const clean = str(sid).trim()
+    if (!clean) return ''
+    const plain = clean.includes(':') ? clean.split(':').pop() : clean
+    const byLane = $laneSessionsByLane.get() || {}
+    for (const [lane, info] of Object.entries(byLane)) {
+      if (info?.primarySessionId === plain || info?.primarySessionId === clean) return lane
+      if (Array.isArray(info?.threads) && info.threads.some(t => t.id === plain || t.id === clean)) return lane
+    }
+    const views = $loopViewByLane.get() || {}
+    for (const [lane, vw] of Object.entries(views)) {
+      const candidates = [
+        ...(Array.isArray(vw?.waiting_on_you) ? vw.waiting_on_you : []),
+        ...(Array.isArray(vw?.active) ? vw.active : [])
+      ]
+      if (candidates.some(c => str(c?.owning_session_id) === plain || str(c?.working_session_id) === plain)) {
+        return lane
+      }
+    }
+    return ''
+  }
+
+  const syncFocusedSessionLane = sid => {
+    const clean = str(sid).trim()
+    if (!clean) return
+    const plain = clean.includes(':') ? clean.split(':').pop() : clean
+    const matchedLane = matchLaneForSessionId(clean)
+    if (matchedLane) {
+      if ($laneDeckAutoHidden.get()) $laneDeckAutoHidden.set(false)
+      if ($selectedLoopLane.get() !== matchedLane) {
+        $selectedLoopLane.set(matchedLane)
+        void fetchLoopView(matchedLane, { silent: true })
+      }
+      emitLaneDeckChanged()
+      return
+    }
+    const nonLane = $nonLaneSessionIds.get() || {}
+    if (nonLane[plain] || nonLane[clean]) {
+      const hasSessionAsk = ($attention.get() || []).some(e => {
+        const esid = str(e?.session_id || '').trim()
+        return esid === plain || esid === clean
+      })
+      if (!hasSessionAsk && $laneDeckMode.get() !== 'portfolio') {
+        $laneDeckAutoHidden.set(true)
+        emitLaneDeckChanged()
+      }
+    }
+  }
+
+  const hydrateThreeColumnAfterLoops = async () => {
+    await fetchLaneSessions({ silent: true })
+    const focusedSid = str(host.state.focusedStoredSessionId?.get?.() || '').trim()
+    const focusedLane = focusedSid ? matchLaneForSessionId(focusedSid) : ''
+    const curSel = str($selectedLoopLane.get() || '').trim()
+    if (focusedLane) {
+      $laneDeckAutoHidden.set(false)
+      if (curSel !== focusedLane) $selectedLoopLane.set(focusedLane)
+      if (!$loopViewByLane.get()?.[focusedLane]) void fetchLoopView(focusedLane, { silent: true })
+      return
+    }
+    if (!curSel) {
+      const rows = buildSidebarLaneRows({
+        loopsData: $loopsData.get(),
+        loopsGateway: $loopsGateway.get(),
+        attention: $attention.get(),
+        asksHealthy: $asksHealthy.get(),
+        matchLoopForEntry
+      })
+      if (rows.length > 0) {
+        $selectedLoopLane.set(rows[0].lane)
+        void fetchLoopView(rows[0].lane, { silent: true })
+      }
+    }
+  }
+
+  const setLaneDeckOpen = val => {
+    const next = Boolean(val)
+    $laneDeckOpen.set(next)
+    if (next) $laneDeckAutoHidden.set(false)
+    ctx.storage?.set?.('laneDeckOpen', next)
+    if (next) {
+      host.undismissPane?.(LANE_DECK_PANE_ID)
+      host.revealPane?.(LANE_DECK_PANE_ID)
+    }
+    emitLaneDeckChanged()
+  }
+
+  const toggleLaneDeck = () => setLaneDeckOpen(!$laneDeckOpen.get() || $laneDeckAutoHidden.get())
+
+  const toggleSidebarLaneExpanded = lane => {
+    const key = str(lane).trim()
+    if (!key) return
+    const cur = $expandedSidebarLanes.get() || {}
+    const nextVal = !cur[key]
+    $expandedSidebarLanes.set({ ...cur, [key]: nextVal })
+    if (nextVal) void fetchLaneSessions({ silent: true })
+  }
+
+  const openLaneHumanSession = async (sessionId, { fallbackExitRoute = true } = {}) => {
+    const sid = str(sessionId).trim()
+    const gw = str($loopsGateway.get() || routedGateway()).trim() || LOCAL
+    if (sid && typeof host.openSession === 'function') {
+      const route = routeFor({ gateway: gw, profile: 'default' }, routedGateway(), host.state.gateways?.get?.() ?? [])
+      try {
+        await host.openSession(sid, route ? { route } : {})
+        const curPath = currentHashPath()
+        if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
+          host.navigate?.(`/${sid}`)
+        }
+        return true
+      } catch (e) {
+        log('openLaneHumanSession fallback', sid, str(e?.message || e))
+      }
+    }
+    if (fallbackExitRoute) {
+      const curPath = currentHashPath()
+      if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
+        const back = str($lastSessionRoute.get() || '/').trim() || '/'
+        host.navigate?.(back)
+      }
+    }
+    return false
+  }
+
+  const resolvePrimaryLaneSessionId = async laneKey => {
+    let map = $laneSessionsByLane.get() || {}
+    if (str(map[laneKey]?.primarySessionId).trim()) return str(map[laneKey].primarySessionId).trim()
+    const vw = $loopViewByLane.get()?.[laneKey]
+    const fromView = [...(Array.isArray(vw?.waiting_on_you) ? vw.waiting_on_you : []), ...(Array.isArray(vw?.active) ? vw.active : [])]
+      .map(c => str(c?.owning_session_id || '').trim())
+      .find(id => id && !id.startsWith('project_inbox_') && id !== 'needs_you_inbox')
+    if (fromView) return fromView
+    map = await fetchLaneSessions({ silent: true })
+    return str(map?.[laneKey]?.primarySessionId || '').trim()
+  }
+
+  /** Three-Column Lane Selection: focuses/opens human Lane Chat in Middle Column + opens Lane Deck in Right Column. */
+  const selectSidebarLane = (lane, { openChat = true, tab = null } = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) { openLaneDeckPortfolio(); return }
+    $selectedLoopLane.set(laneKey)
+    $loopsMode.set('detail')
+    $laneDeckMode.set('detail')
+    if (tab) $laneDeckTab.set(tab)
+    $laneDeckAutoHidden.set(false)
+    setLaneDeckOpen(true)
+    void fetchLoopView(laneKey)
+    if (openChat) {
+      const cachedSid = str($laneSessionsByLane.get()?.[laneKey]?.primarySessionId || '').trim()
+      if (cachedSid) {
+        void openLaneHumanSession(cachedSid)
+      } else {
+        // Immediately exit /loops, /attention, or /role-log back to chat, then open resolved repopt: <Repo> session once fetched
+        const curPath = currentHashPath()
+        if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
+          host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
+        }
+        void resolvePrimaryLaneSessionId(laneKey).then(sid => {
+          if (sid && $selectedLoopLane.get() === laneKey) void openLaneHumanSession(sid, { fallbackExitRoute: false })
+        })
+      }
+    }
+  }
+
+  /** Opens All-Lanes Fleet Matrix in the Right Column without hijacking Middle Chat into #/loops. */
+  const openLaneDeckPortfolio = () => {
+    $loopsMode.set('portfolio')
+    $laneDeckMode.set('portfolio')
+    $laneDeckAutoHidden.set(false)
+    setLaneDeckOpen(true)
+    const curPath = currentHashPath()
+    if (curPath === LOOPS_PATH || curPath === ROLE_LOG_PATH) {
+      host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
+    }
+    void fetchLoops({ silent: true })
+  }
+
+  const ROLE_TO_DIAL_KEY = {
+    accelerate: 'accelerate',
+    scout: 'discover',
+    builder: 'build',
+    judge: 'judge',
+    retro_probes: 'retro_hygiene',
+    retro: 'retro_hygiene',
+    critic_promoter: 'discover'
+  }
+
+  const mapRoleOptionToLevel = (role, optionLabel) => {
+    const opt = str(optionLabel).trim().toLowerCase()
+    if (!opt || opt === 'off' || opt === 'paused') return { level: 'off', limitUsd: null }
+    if (role === 'critic_promoter') {
+      if (opt.includes('ask')) return { level: 'low', limitUsd: 'ask_all' }
+      if (opt.includes('30')) return { level: 'high', limitUsd: 30 }
+      if (opt.includes('15')) return { level: 'med', limitUsd: 15 }
+      return { level: 'low', limitUsd: 5 }
+    }
+    if (role === 'vetter') {
+      if (opt.includes('conserv')) return { level: 'low', limitUsd: 'ask_all' }
+      if (opt.includes('auton')) return { level: 'high', limitUsd: 30 }
+      return { level: 'med', limitUsd: 15 }
+    }
+    if (['2h', '6h·10%', 'floor', 'specs', '40c·4h', 'low'].includes(opt)) return { level: 'low', limitUsd: null }
+    if (['1h', '2h·20%', 'steady', 'risk-tier', '25c·2h', 'med'].includes(opt)) return { level: 'med', limitUsd: null }
+    if (['30m', '30m·30%', 'burst', 'every pr', '15c·1h', 'high'].includes(opt)) return { level: 'high', limitUsd: null }
+    return { level: 'med', limitUsd: null }
+  }
+
+  const setLaneRoleFrequency = async (lane, role, optionLabel, { ttlSeconds = null } = {}) => {
+    const laneKey = str(lane).trim()
+    const roleKey = str(role).trim()
+    const opt = str(optionLabel).trim()
+    if (!laneKey || !roleKey || !opt) return null
+    const ovKey = `${laneKey}:${roleKey}`
+    const prevOv = $localRoleOverrides.get() || {}
+    $localRoleOverrides.set({ ...prevOv, [ovKey]: opt })
+    const { level, limitUsd } = mapRoleOptionToLevel(roleKey, opt)
+    $loopActionBusy.set(`role-freq:${ovKey}`)
+    try {
+      try {
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-frequency`, loopsRestOpts({
+          method: 'POST',
+          timeoutMs: 12_000,
+          body: {
+            role: roleKey,
+            option: opt,
+            frequency: opt,
+            level,
+            ...(limitUsd !== null ? { limit_usd: limitUsd } : {}),
+            ...(ttlSeconds ? { ttl_seconds: Number(ttlSeconds) } : {})
+          }
+        }))
+        void Promise.allSettled([
+          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+          fetchLoops({ silent: true })
+        ])
+        return res
+      } catch (err) {
+        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
+      }
+      // Fallback to live /loops/lanes/{lane}/role-policy (and governor pause/resume symmetry when builder changes)
+      const ld = $loopsData.get() || {}
+      const lp = (Array.isArray(ld.loops) ? ld.loops : []).find(l => str(l.lane) === laneKey) || {}
+      if (roleKey === 'builder') {
+        const curThrotMap = $localThrottleOverrides.get() || {}
+        const curThrot = curThrotMap[laneKey] || null
+        if (level === 'off') {
+          const prePauseCap = curThrot?.cap > 0
+            ? curThrot.cap
+            : (Number(lp.max_concurrent_runs) > 0 ? Number(lp.max_concurrent_runs) : null)
+          $localThrottleOverrides.set({
+            ...curThrotMap,
+            [laneKey]: { mode: 'pause', cap: 0, paused: true, ttlSeconds: null, prePauseCap }
+          })
+          await updateLoopGovernor(laneKey, { paused: true, max_concurrent_runs: 0, reason: 'role_builder_paused' })
+        } else {
+          const wasPaused = Boolean(curThrot?.paused)
+            || curThrot?.cap === 0
+            || Boolean(lp.paused)
+            || str(lp.status).toLowerCase() === 'paused'
+            || (lp.max_concurrent_runs != null && Number(lp.max_concurrent_runs) === 0)
+          if (wasPaused) {
+            const restoredCap = level === 'high'
+              ? Math.max(16, Number(curThrot?.prePauseCap) || 16)
+              : (curThrot?.prePauseCap != null ? curThrot.prePauseCap : null)
+            const nextMap = { ...curThrotMap }
+            if (restoredCap == null) delete nextMap[laneKey]
+            else nextMap[laneKey] = { mode: level === 'high' ? 'burst' : 'pin', cap: restoredCap, paused: false, ttlSeconds: level === 'high' ? (Number(ttlSeconds) || 7200) : null }
+            $localThrottleOverrides.set(nextMap)
+            await updateLoopGovernor(laneKey, {
+              paused: false,
+              max_concurrent_runs: restoredCap,
+              ...(level === 'high' ? { ttl_seconds: Number(ttlSeconds) || 7200 } : {}),
+              reason: 'role_builder_resumed'
+            })
+          }
+        }
+      }
+      const dialKey = ROLE_TO_DIAL_KEY[roleKey]
+      if (dialKey) {
+        const curState = resolveRolePolicyState(lp.role_policy, lp.effective_role_policy, ld.role_policy_presets)
+        const nextDials = { ...curState.dials, [dialKey]: level }
+        return await updateLaneRolePolicy(laneKey, {
+          dials: nextDials,
+          ...(ttlSeconds ? { ttl_seconds: Number(ttlSeconds) } : {})
+        })
+      }
+      return { ok: true, local: true }
+    } catch (e) {
+      $localRoleOverrides.set(prevOv)
+      host.notifyError?.(e, `Could not update ${roleKey} frequency`)
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) return null
+    const prevOv = $localThrottleOverrides.get() || {}
+    let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : null
+    let nextPaused = Boolean(paused)
+    let nextTtl = ttlSeconds != null && Number(ttlSeconds) > 0 ? Number(ttlSeconds) : null
+    let reason = 'operator_governor'
+    if (mode === 'auto') {
+      nextCap = null
+      nextPaused = false
+      nextTtl = null
+      reason = 'operator_auto_elastic'
+    } else if (mode === 'pause') {
+      nextCap = 0
+      nextPaused = true
+      reason = 'operator_pause'
+    } else if (mode === 'burst') {
+      nextCap = nextCap != null && nextCap > 0 ? nextCap : 20
+      nextPaused = false
+      nextTtl = nextTtl || 7200
+      reason = 'operator_burst_2h'
+    } else if (mode === 'override_ci') {
+      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : (nextCap || 12)
+      nextPaused = false
+      nextTtl = nextTtl || 7200
+      reason = 'operator_override_ci_guard'
+    }
+    $localThrottleOverrides.set({
+      ...prevOv,
+      [laneKey]: { mode, cap: nextCap, paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
+    })
+    const payload = {
+      mode,
+      max_concurrent_runs: nextCap,
+      paused: nextPaused,
+      ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
+      ...(targetSharePct != null ? { target_share_pct: Number(targetSharePct) } : {}),
+      reason
+    }
+    $loopActionBusy.set(`throttle:${laneKey}`)
+    try {
+      try {
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
+          method: 'POST',
+          timeoutMs: 12_000,
+          body: payload
+        }))
+        await Promise.allSettled([
+          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+          fetchLoops({ silent: true, force: true })
+        ])
+        return res
+      } catch (err) {
+        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
+      }
+      return await updateLoopGovernor(laneKey, payload)
+    } catch (e) {
+      $localThrottleOverrides.set(prevOv)
+      host.notifyError?.(e, 'Could not update lane throttle')
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const triggerLaneRole = async (lane, role) => {
+    const laneKey = str(lane).trim()
+    const roleKey = str(role).trim().toLowerCase()
+    if (!laneKey || !roleKey) return null
+    $loopActionBusy.set(`trigger-role:${laneKey}:${roleKey}`)
+    try {
+      try {
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/trigger-role`, loopsRestOpts({
+          method: 'POST',
+          timeoutMs: 25_000,
+          body: { role: roleKey }
+        }))
+        await Promise.allSettled([
+          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+          fetchLoops({ silent: true, force: true })
+        ])
+        host.notify?.({ kind: 'success', message: `Triggered ${roleKey} on ${laneKey}` })
+        return res
+      } catch (err) {
+        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
+      }
+      if (roleKey === 'accelerate') return await triggerLaneGuardian(laneKey, 'accelerate')
+      if (roleKey === 'retro' || roleKey === 'retro_probes' || roleKey === 'retro_hygiene') return await triggerLaneGuardian(laneKey, 'retro')
+      if (roleKey === 'judge' || roleKey === 'vetter') return await runLoopDoctor({ lane: laneKey, run_probes: true })
+      return await saturateLoops({ lane: laneKey })
+    } catch (e) {
+      host.notifyError?.(e, `Could not trigger ${roleKey}`)
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const normalizeTranscriptMessages = rawMsgs => {
+    const arr = Array.isArray(rawMsgs) ? rawMsgs : []
+    const out = []
+    for (const m of arr) {
+      if (!m || typeof m !== 'object') continue
+      const role = str(m.role || 'assistant').toLowerCase()
+      if (role === 'system') continue
+      const content = str(m.content || m.text || '').trim()
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : []
+      if (tcs.length > 0) {
+        const callSummary = tcs.map(tc => {
+          const fn = str(tc?.function?.name || tc?.name || 'tool')
+          let argPreview = str(tc?.function?.arguments || '')
+          try {
+            const parsed = JSON.parse(argPreview)
+            argPreview = str(parsed.command || parsed.query || parsed.path || argPreview)
+          } catch {}
+          return `${fn}: ${firstLine(argPreview).slice(0, 140)}`
+        }).join('\n')
+        out.push({
+          id: str(m.id || m.message_uid || out.length),
+          role: 'tool_call',
+          timestamp: m.timestamp || null,
+          text: content ? `${content}\n${callSummary}` : callSummary
+        })
+        continue
+      }
+      if (!content) continue
+      out.push({
+        id: str(m.id || m.message_uid || out.length),
+        role,
+        timestamp: m.timestamp || null,
+        text: content.length > 1600 ? `${content.slice(0, 1600)}…` : content
+      })
+    }
+    return out
+  }
+
+  const fetchRunTranscript = async (laneKey, runObj) => {
+    if (!runObj) return []
+    if (Array.isArray(runObj.messages) && runObj.messages.length > 0) {
+      return normalizeTranscriptMessages(runObj.messages)
+    }
+    const sid = str(runObj.session_id || runObj.working_session_id || '').trim()
+    const rid = str(runObj.run_id || runObj.id || '').trim()
+    try {
+      const qs = new URLSearchParams()
+      if (rid) qs.set('run_id', rid)
+      if (sid) qs.set('session_id', sid)
+      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?${qs.toString()}`, loopsRestOpts({ timeoutMs: 10_000 }))
+      if (Array.isArray(res?.messages) && res.messages.length > 0) return normalizeTranscriptMessages(res.messages)
+      if (Array.isArray(res?.transcript) && res.transcript.length > 0) return normalizeTranscriptMessages(res.transcript)
+    } catch {}
+    if (sid) {
+      try {
+        const res = await callDesktopCoreApi(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=40`, { timeoutMs: 10_000 })
+        if (Array.isArray(res?.messages) && res.messages.length > 0) return normalizeTranscriptMessages(res.messages)
+      } catch {}
+    }
+    const fallbackLines = [
+      runObj.title ? `Task: ${runObj.title}` : '',
+      runObj.status ? `Status: ${runObj.status}${runObj.worker_id ? ` · worker: ${runObj.worker_id}` : ''}` : '',
+      runObj.summary ? `Summary: ${runObj.summary}` : '',
+      runObj.numerical_summary ? `Metrics: ${JSON.stringify(runObj.numerical_summary)}` : ''
+    ].filter(Boolean)
+    return fallbackLines.length > 0
+      ? [{ id: 'summary', role: 'assistant', timestamp: runObj.started_at || runObj.at || null, text: fallbackLines.join('\n') }]
+      : [{ id: 'empty', role: 'assistant', timestamp: null, text: 'No transcript turns recorded yet for this run.' }]
+  }
+
+  const openRoleSessionLogs = async (lane, role, { runId = null, wide = false, label = '' } = {}) => {
+    const laneKey = str(lane || $selectedLoopLane.get() || '').trim()
+    const roleKey = str(role || 'builder').trim()
+    if (!laneKey) return null
+    const roleTitle = str(label || roleKey).trim()
+    $roleLogInspector.set({
+      lane: laneKey,
+      role: roleKey,
+      label: roleTitle,
+      loading: true,
+      error: '',
+      runs: [],
+      selectedRunId: runId,
+      transcriptByRun: {}
+    })
+    if (wide) host.navigate?.(ROLE_LOG_PATH)
+    try {
+      let runs = []
+      try {
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-logs?role=${encodeURIComponent(roleKey)}&limit=15`, loopsRestOpts({ timeoutMs: 10_000 }))
+        if (Array.isArray(res?.runs)) runs = res.runs
+        else if (Array.isArray(res?.items)) runs = res.items
+      } catch (err) {
+        if (!/404|405|not found/i.test(str(err?.message || err))) {
+          log('role-logs endpoint fallback', str(err?.message || err))
+        }
+      }
+      if (!runs.length) {
+        const vw = $loopViewByLane.get()?.[laneKey] || {}
+        const tl = Array.isArray(vw.role_timeline) ? vw.role_timeline : []
+        const roleRow = tl.find(r => str(r?.role) === roleKey) || null
+        const ticks = Array.isArray(roleRow?.ticks_12h) ? roleRow.ticks_12h : []
+        const activeCards = Array.isArray(vw.active) ? vw.active : []
+        for (const t of [...ticks].reverse()) {
+          const rid = str(t.run_id || t.session_id || t.card_id || `tick-${t.at}`).trim()
+          const cardMatch = activeCards.find(c => str(c.card_id) === str(t.card_id) || str(c.lease?.run_id || '') === rid) || null
+          runs.push({
+            id: rid,
+            run_id: str(t.run_id || ''),
+            session_id: str(t.session_id || cardMatch?.working_session_id || (t.card_id ? `card_sess_${t.card_id}` : '')),
+            card_id: str(t.card_id || cardMatch?.card_id || ''),
+            title: str(t.title || cardMatch?.title || `${roleTitle} run`),
+            status: str(t.status || 'done'),
+            started_at: t.at || null,
+            numerical_summary: t.numerical_summary || null
+          })
+        }
+        // Also discover recent cron/automated sessions for this lane from /api/sessions
+        try {
+          const sessRes = await callDesktopCoreApi('/api/sessions?limit=35', { timeoutMs: 8_000 })
+          const allSess = Array.isArray(sessRes?.sessions) ? sessRes.sessions : []
+          for (const s of allSess) {
+            const stitle = str(s?.title || '').trim()
+            const scwd = str(s?.cwd || '').trim().replace(/\/+$/, '')
+            const sid = str(s?.id || '').trim()
+            if (!sid) continue
+            const matchesLane = stitle.toLowerCase().includes(`repo-manager-${laneKey.toLowerCase()}`)
+              || scwd.endsWith(`/${laneKey}`)
+            const isAutoOrCron = Boolean(s?.automated) || str(s?.source || '') === 'cron' || /^repo-manager-/i.test(stitle)
+            if (matchesLane && isAutoOrCron && !runs.some(r => r.session_id === sid || r.id === sid)) {
+              runs.push({
+                id: sid,
+                run_id: sid,
+                session_id: sid,
+                title: stitle || `repo-manager-${laneKey}`,
+                status: str(s?.outcome?.kind || 'done'),
+                started_at: s?.started_at || s?.last_active || null,
+                summary: str(s?.preview || '').slice(0, 220)
+              })
+            }
+          }
+        } catch {}
+      }
+      const chosenId = (runId && runs.some(r => str(r.id || r.run_id) === str(runId)))
+        ? str(runId)
+        : str(runs[0]?.id || runs[0]?.run_id || '')
+      const chosenRun = runs.find(r => str(r.id || r.run_id) === chosenId) || runs[0] || null
+      const transcript = chosenRun ? await fetchRunTranscript(laneKey, chosenRun) : []
+      const nextState = {
+        lane: laneKey,
+        role: roleKey,
+        label: roleTitle,
+        loading: false,
+        error: '',
+        runs,
+        selectedRunId: chosenId || null,
+        transcriptByRun: chosenId ? { [chosenId]: transcript } : {}
+      }
+      $roleLogInspector.set(nextState)
+      return nextState
+    } catch (e) {
+      $roleLogInspector.set({
+        lane: laneKey,
+        role: roleKey,
+        label: roleTitle,
+        loading: false,
+        error: str(e?.message || e),
+        runs: [],
+        selectedRunId: null,
+        transcriptByRun: {}
+      })
+      return null
+    }
+  }
+
+  const selectRoleSessionRun = async runId => {
+    const cur = $roleLogInspector.get()
+    const rid = str(runId).trim()
+    if (!cur || !rid) return
+    if (cur.transcriptByRun?.[rid]) {
+      $roleLogInspector.set({ ...cur, selectedRunId: rid })
+      return
+    }
+    $roleLogInspector.set({ ...cur, selectedRunId: rid, loading: true })
+    const runObj = (cur.runs || []).find(r => str(r.id || r.run_id) === rid) || null
+    const transcript = await fetchRunTranscript(cur.lane, runObj)
+    const latest = $roleLogInspector.get()
+    if (!latest || latest.lane !== cur.lane || latest.role !== cur.role) return
+    $roleLogInspector.set({
+      ...latest,
+      loading: false,
+      selectedRunId: rid,
+      transcriptByRun: { ...(latest.transcriptByRun || {}), [rid]: transcript }
+    })
+  }
+
+  const closeRoleSessionLogs = () => {
+    $roleLogInspector.set(null)
+    if (currentHashPath() === ROLE_LOG_PATH) {
+      host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
+    }
+  }
+
+  const openRoleLogWide = () => {
+    if (!$roleLogInspector.get()) return
+    host.navigate?.(ROLE_LOG_PATH)
+  }
+
+  const returnFromRoleLogToChat = () => {
+    const cur = $roleLogInspector.get()
+    const laneKey = str(cur?.lane || $selectedLoopLane.get() || '').trim()
+    const cachedSid = laneKey ? str($laneSessionsByLane.get()?.[laneKey]?.primarySessionId || '').trim() : ''
+    if (cachedSid) {
+      void openLaneHumanSession(cachedSid)
+      return
+    }
+    host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
   }
 
   const matchLoopForEntry = entry => {
@@ -3696,10 +4472,22 @@ export function createStore(ctx) {
     $resolvedInDiscuss,
     $onAttentionRoute,
     $onLoopsRoute,
+    $onRoleLogRoute,
     $currentRoutePath,
     $lastSessionRoute,
     $drawerCollapsed,
     $lanesOpen,
+    $laneDeckOpen,
+    $laneDeckAutoHidden,
+    $laneDeckMode,
+    $laneDeckTab,
+    $throttleDrawerOpen,
+    $laneDeckWaitingScope,
+    $expandedSidebarLanes,
+    $laneSessionsByLane,
+    $roleLogInspector,
+    $localRoleOverrides,
+    $localThrottleOverrides,
     $loopsData,
     $loopsWindow,
     $loopsGateway,
@@ -3753,6 +4541,23 @@ export function createStore(ctx) {
     openLoopsPortfolio,
     openLoopDetail,
     openLoopSetup,
+    fetchLaneSessions,
+    matchLaneForSessionId,
+    syncFocusedSessionLane,
+    selectSidebarLane,
+    openLaneDeckPortfolio,
+    openLaneHumanSession,
+    setLaneDeckOpen,
+    toggleLaneDeck,
+    toggleSidebarLaneExpanded,
+    setLaneRoleFrequency,
+    setLaneThrottle,
+    triggerLaneRole,
+    openRoleSessionLogs,
+    selectRoleSessionRun,
+    closeRoleSessionLogs,
+    openRoleLogWide,
+    returnFromRoleLogToChat,
     setLanesOpen,
     toggleLanesOpen,
     matchLoopForEntry,
@@ -6459,10 +7264,14 @@ export function TitlebarNavTabs({ store }) {
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
+  const laneDeckOpen = Boolean(useValue(store.$laneDeckOpen || FALLBACK_BOOL_ATOM))
+  const laneDeckAutoHidden = Boolean(useValue(store.$laneDeckAutoHidden || FALLBACK_BOOL_ATOM))
+  const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
 
   if (isAuxiliaryDesktopWindow() || isPortalShellActive()) return null
 
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
+  const deckActive = Boolean(laneDeckOpen && !laneDeckAutoHidden && !onLoops)
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const extraList = Array.isArray(loopsData?.lanes_without_loop) ? loopsData.lanes_without_loop : []
   const runningLoops = loopsList.reduce((acc, l) => acc + (Number(l?.running ?? l?.active_runs ?? 0) || 0), 0)
@@ -6529,7 +7338,38 @@ export function TitlebarNavTabs({ store }) {
               })
             : null
         ]
-      })
+      }),
+      loopsList.length > 0
+        ? jsxs('button', {
+            type: 'button',
+            'data-slot': 'lane-deck-nav-pill',
+            'data-action': 'toggle-lane-deck',
+            'aria-pressed': deckActive ? 'true' : 'false',
+            title: deckActive ? 'Hide Right-Column Lane Deck' : 'Show Right-Column Lane Deck (3-Column View)',
+            style: pillStyle(deckActive),
+            onPointerDown: e => e?.stopPropagation?.(),
+            onClick: () => {
+              if (onLoops) {
+                store.selectSidebarLane?.(typeof selectedLane === 'string' && selectedLane ? selectedLane : loopsList[0]?.lane)
+                return
+              }
+              store.toggleLaneDeck?.()
+            },
+            children: [
+              jsx('span', { children: 'Lane Deck' }),
+              typeof selectedLane === 'string' && selectedLane
+                ? jsx('span', {
+                    style: {
+                      fontSize: '0.625rem',
+                      fontWeight: 650,
+                      color: deckActive ? 'var(--accent)' : C.muted
+                    },
+                    children: selectedLane
+                  })
+                : null
+            ]
+          })
+        : null
     ]
   })
 }
@@ -6866,6 +7706,12 @@ export function LanesSidebarSection({ store }) {
   const loopsMode = useValue(store.$loopsMode || FALLBACK_BOOL_ATOM)
   const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM)
+  const laneDeckOpen = Boolean(useValue(store.$laneDeckOpen || FALLBACK_BOOL_ATOM))
+  const laneDeckAutoHidden = Boolean(useValue(store.$laneDeckAutoHidden || FALLBACK_BOOL_ATOM))
+  const laneDeckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM)
+  const expandedLanes = useValue(store.$expandedSidebarLanes || FALLBACK_BOOL_ATOM) || {}
+  const laneSessionsByLane = useValue(store.$laneSessionsByLane || FALLBACK_BOOL_ATOM) || {}
+  const focusedSid = useValue(host.state?.focusedStoredSessionId || FALLBACK_BOOL_ATOM)
 
   const rows = buildSidebarLaneRows({
     loopsData,
@@ -6877,6 +7723,7 @@ export function LanesSidebarSection({ store }) {
   if (!rows.length) return null
 
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
+  const deckVisible = Boolean(laneDeckOpen && !laneDeckAutoHidden)
   const totalRunning = rows.reduce((s, r) => s + r.running, 0)
   const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
   const cappedRunning = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.running : 0), 0)
@@ -6923,9 +7770,9 @@ export function LanesSidebarSection({ store }) {
                 type: 'button',
                 'data-slot': 'lanes-section-header',
                 'data-action': 'open-loops-portfolio',
-                'aria-pressed': onLoops && loopsMode === 'portfolio' ? 'true' : 'false',
-                title: 'Open global Repo & Campaign Loops view (⌘⇧L)',
-                onClick: () => store.openLoopsPortfolio?.(),
+                'aria-pressed': (deckVisible && laneDeckMode === 'portfolio') || (onLoops && loopsMode === 'portfolio') ? 'true' : 'false',
+                title: 'Show All Lanes Fleet Matrix in Right Column (keeps Middle Chat open)',
+                onClick: () => (store.openLaneDeckPortfolio ? store.openLaneDeckPortfolio() : store.openLoopsPortfolio?.()),
                 className: 'flex min-w-0 items-center gap-1.5 pl-2 bg-transparent text-left leading-none cursor-pointer',
                 style: { border: 0, paddingRight: 2 },
                 children: [
@@ -7070,9 +7917,11 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
               }),
-              ...rows.map(row => {
+              ...rows.flatMap(row => {
                 const tpmCell = fmtLaneTokensPerMin(row.tokensPerMin)
-                const active = Boolean(onLoops && loopsMode === 'detail' && selectedLane === row.lane)
+                const active = Boolean(selectedLane === row.lane && ((deckVisible && laneDeckMode !== 'portfolio') || (onLoops && loopsMode === 'detail')))
+                const isExpanded = Boolean(expandedLanes?.[row.lane])
+                const laneThreads = Array.isArray(laneSessionsByLane?.[row.lane]?.threads) ? laneSessionsByLane[row.lane].threads : []
                 const blkCount = Math.max(row.blocked, row.cbTripped)
                 const dotColor = row.needsYou > 0
                   ? '#ef4444'
@@ -7114,7 +7963,7 @@ export function LanesSidebarSection({ store }) {
                   lineHeight: 1.2
                 })
 
-                return jsxs(
+                const mainRow = jsxs(
                   'button',
                   {
                     type: 'button',
@@ -7126,7 +7975,7 @@ export function LanesSidebarSection({ store }) {
                     'data-burst': row.isBurstActive ? 'true' : undefined,
                     'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
                     title: tipParts.join(' · '),
-                    onClick: () => store.openLoopDetail?.(row.lane, 'progress'),
+                    onClick: () => (store.selectSidebarLane ? store.selectSidebarLane(row.lane) : store.openLoopDetail?.(row.lane, 'progress')),
                     className: `group/contrib-row w-full min-h-[1.625rem] rounded-md pl-2 pr-2 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover) focus-visible:bg-(--chrome-action-hover) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40${active ? ' bg-(--chrome-action-hover)' : ''}`,
                     style: {
                       display: 'grid',
@@ -7140,6 +7989,28 @@ export function LanesSidebarSection({ store }) {
                         'data-slot': 'lane-col-name',
                         style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                         children: [
+                          laneThreads.length > 1
+                            ? jsx('span', {
+                                role: 'button',
+                                tabIndex: -1,
+                                'data-slot': 'lane-thread-toggle',
+                                'aria-label': isExpanded ? `Collapse ${row.title} threads` : `Expand ${row.title} threads`,
+                                title: `${laneThreads.length} human threads in ${row.title}`,
+                                onClick: e => {
+                                  e?.stopPropagation?.()
+                                  store.toggleSidebarLaneExpanded?.(row.lane)
+                                },
+                                style: {
+                                  fontSize: '0.56rem',
+                                  lineHeight: 1,
+                                  color: C.muted,
+                                  flexShrink: 0,
+                                  width: 9,
+                                  textAlign: 'center'
+                                },
+                                children: isExpanded ? '▾' : '▸'
+                              })
+                            : null,
                           jsx('span', {
                             'aria-hidden': 'true',
                             style: {
@@ -7255,6 +8126,37 @@ export function LanesSidebarSection({ store }) {
                   },
                   row.lane
                 )
+
+                if (!isExpanded || laneThreads.length === 0) return [mainRow]
+                const childNodes = laneThreads.map(th => {
+                  const plainFocused = typeof focusedSid === 'string' && focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
+                  const thActive = plainFocused === th.id || focusedSid === th.id
+                  return jsxs('button', {
+                    type: 'button',
+                    'data-slot': 'lane-child-thread',
+                    'data-lane': row.lane,
+                    'data-session-id': th.id,
+                    onClick: () => {
+                      store.selectSidebarLane?.(row.lane, { openChat: false })
+                      void store.openLaneHumanSession?.(th.id)
+                    },
+                    className: `w-full rounded-md pl-6 pr-2 py-0.5 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover)${thActive ? ' bg-(--chrome-action-hover) font-semibold text-foreground' : ' text-(--ui-text-tertiary)'}`,
+                    style: { display: 'flex', alignItems: 'center', gap: 5, border: 0, fontSize: '0.73rem' },
+                    children: [
+                      jsx('span', {
+                        style: {
+                          width: 4,
+                          height: 4,
+                          borderRadius: 999,
+                          flexShrink: 0,
+                          background: th.running ? '#22c55e' : (th.isRepoptPrimary ? 'var(--accent)' : 'rgba(148,163,184,0.45)')
+                        }
+                      }),
+                      jsx('span', { className: 'min-w-0 truncate', children: th.title })
+                    ]
+                  }, `${row.lane}:${th.id}`)
+                })
+                return [mainRow, ...childNodes]
               })
             ]
           })
@@ -12631,10 +13533,1814 @@ export function LoopsPage({ store }) {
   })
 }
 
+// ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
+
+export const CANONICAL_DECK_ROLES = [
+  {
+    role: 'accelerate',
+    title: 'Accelerate Graph',
+    short: 'Accelerate',
+    color: '#3b82f6',
+    dialKey: 'accelerate',
+    options: ['Off', '2h', '1h', '30m'],
+    levelToOption: { off: 'Off', low: '2h', med: '1h', high: '30m' }
+  },
+  {
+    role: 'scout',
+    title: 'Scout',
+    short: 'Scout',
+    color: '#10b981',
+    dialKey: 'discover',
+    options: ['Off', '6h·10%', '2h·20%', '30m·30%'],
+    levelToOption: { off: 'Off', low: '6h·10%', med: '2h·20%', high: '30m·30%' }
+  },
+  {
+    role: 'critic_promoter',
+    title: 'Critic → Promoter',
+    short: 'Critic/Promoter',
+    color: '#a855f7',
+    dialKey: 'discover',
+    options: ['Ask All', 'Auto <=$5', 'Auto <=$15', 'Auto <=$30'],
+    optionDisplay: { 'Ask All': 'Ask All', 'Auto <=$5': '≤$5', 'Auto <=$15': '≤$15', 'Auto <=$30': '≤$30' },
+    levelToOption: { off: 'Ask All', low: 'Auto <=$5', med: 'Auto <=$15', high: 'Auto <=$30' }
+  },
+  {
+    role: 'builder',
+    title: 'Builder',
+    short: 'Builder',
+    color: '#22c55e',
+    dialKey: 'build',
+    options: ['Paused', 'Floor', 'Steady', 'Burst'],
+    levelToOption: { off: 'Paused', low: 'Floor', med: 'Steady', high: 'Burst' }
+  },
+  {
+    role: 'judge',
+    title: 'Judge',
+    short: 'Judge',
+    color: '#f59e0b',
+    dialKey: 'judge',
+    options: ['Off', 'Specs', 'Risk-Tier', 'Every PR'],
+    levelToOption: { off: 'Off', low: 'Specs', med: 'Risk-Tier', high: 'Every PR' }
+  },
+  {
+    role: 'retro_probes',
+    title: 'Retro & Probes',
+    short: 'Retro',
+    color: '#ec4899',
+    dialKey: 'retro_hygiene',
+    options: ['Off', '40c·4h', '25c·2h', '15c·1h'],
+    levelToOption: { off: 'Off', low: '40c·4h', med: '25c·2h', high: '15c·1h' }
+  },
+  {
+    role: 'vetter',
+    title: 'Vetter',
+    short: 'Vetter',
+    color: '#06b6d4',
+    dialKey: null,
+    options: ['Conservative', 'Standard', 'Autonomous'],
+    levelToOption: { off: 'Conservative', low: 'Conservative', med: 'Standard', high: 'Autonomous' }
+  }
+]
+
+function fmtRelShort(ts) {
+  if (ts == null || ts === '') return '—'
+  const ms = typeof ts === 'number'
+    ? (ts > 1e12 ? ts : ts * 1000)
+    : Date.parse(str(ts))
+  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000))
+  if (sec < 60) return `${sec}s ago`
+  const min = Math.round(sec / 60)
+  if (min < 60) return `${min}m ago`
+  const hr = Math.round(min / 60)
+  if (hr < 48) return `${hr}h ago`
+  return `${Math.round(hr / 24)}d ago`
+}
+
+function RoleTranscriptView({ store, inspector, compact = true }) {
+  if (!inspector) return null
+  const runs = Array.isArray(inspector.runs) ? inspector.runs : []
+  const selId = str(inspector.selectedRunId || runs[0]?.id || runs[0]?.run_id || '')
+  const transcript = (selId && inspector.transcriptByRun?.[selId]) || []
+  return jsxs('div', {
+    'data-slot': 'lane-deck-role-logs',
+    'data-role': inspector.role,
+    'data-lane': inspector.lane,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 8,
+      padding: compact ? 10 : 14,
+      borderRadius: 9,
+      border: `1px solid color-mix(in srgb, var(--accent) 40%, ${C.border})`,
+      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+            children: [
+              jsx('span', {
+                style: { padding: '1px 6px', borderRadius: 4, background: 'color-mix(in srgb, var(--accent) 16%, transparent)', color: 'var(--accent)', fontSize: '0.62rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' },
+                children: 'Role Session Log'
+              }),
+              jsx('strong', { style: { fontSize: '0.77rem' }, children: `${inspector.label} · ${inspector.lane}` })
+            ]
+          }),
+          jsxs('div', {
+            style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'refresh-role-logs',
+                onClick: () => void store.openRoleSessionLogs?.(inspector.lane, inspector.role, { runId: selId || null, wide: !compact, label: inspector.label }),
+                style: { height: 21, padding: '0 7px', fontSize: '0.66rem' },
+                children: '↻ Refresh'
+              }),
+              compact
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'open-role-log-wide',
+                    onClick: () => store.openRoleLogWide?.(),
+                    style: { height: 21, padding: '0 7px', fontSize: '0.66rem', color: 'var(--accent)' },
+                    children: 'Open Wide in Middle ↗'
+                  })
+                : null,
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'close-role-logs',
+                onClick: () => store.closeRoleSessionLogs?.(),
+                style: { height: 21, padding: '0 6px', fontSize: '0.66rem' },
+                children: '✕'
+              })
+            ]
+          })
+        ]
+      }),
+      runs.length > 0
+        ? jsx('div', {
+            'data-slot': 'role-log-run-pills',
+            style: { display: 'flex', alignItems: 'center', gap: 5, overflowX: 'auto', paddingBottom: 2 },
+            children: runs.slice(0, 12).map((r, idx) => {
+              const rid = str(r.id || r.run_id || idx)
+              const active = rid === selId
+              const st = str(r.status || 'done').toLowerCase()
+              const dotCol = st === 'running' ? '#3b82f6' : (st === 'failed' || st === 'error' ? '#ef4444' : '#22c55e')
+              return jsxs('button', {
+                type: 'button',
+                'data-slot': 'role-log-run-pill',
+                'data-run-id': rid,
+                onClick: () => void store.selectRoleSessionRun?.(rid),
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  height: 21,
+                  padding: '0 7px',
+                  borderRadius: 999,
+                  fontSize: '0.65rem',
+                  fontWeight: active ? 700 : 500,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  border: active ? '1px solid var(--accent)' : `1px solid ${C.border}`,
+                  background: active ? 'color-mix(in srgb, var(--accent) 15%, transparent)' : 'transparent',
+                  color: active ? 'var(--foreground)' : C.muted
+                },
+                children: [
+                  jsx('span', { style: { width: 5, height: 5, borderRadius: 999, background: dotCol } }),
+                  jsx('span', { children: r.started_at ? fmtRelShort(r.started_at) : `Run #${idx + 1}` })
+                ]
+              }, rid)
+            })
+          })
+        : null,
+      inspector.loading
+        ? jsx('div', { style: { fontSize: '0.73rem', color: C.muted, padding: '8px 2px' }, children: 'Loading session transcript…' })
+        : inspector.error
+          ? jsx('div', { style: { fontSize: '0.73rem', color: '#ef4444', padding: '6px 2px' }, children: inspector.error })
+          : jsx('div', {
+              'data-slot': 'role-log-transcript',
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                maxHeight: compact ? 260 : '68vh',
+                overflowY: 'auto',
+                paddingRight: 2
+              },
+              children: transcript.length > 0
+                ? transcript.map((m, idx) => {
+                    const roleTag = str(m.role || 'assistant').toUpperCase()
+                    const tagColor = m.role === 'user' ? '#38bdf8' : (m.role === 'tool' || m.role === 'tool_call' ? '#a855f7' : '#22c55e')
+                    return jsxs('div', {
+                      'data-slot': 'role-log-turn',
+                      style: {
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${C.border}`,
+                        background: 'color-mix(in srgb, var(--background, #0b0d12) 65%, transparent)',
+                        fontSize: '0.71rem',
+                        lineHeight: 1.4
+                      },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 },
+                          children: [
+                            jsx('span', { style: { fontSize: '0.6rem', fontWeight: 700, color: tagColor, letterSpacing: '0.05em' }, children: roleTag }),
+                            m.timestamp ? jsx('span', { style: { fontSize: '0.6rem', color: C.muted }, children: fmtRelShort(m.timestamp) }) : null
+                          ]
+                        }),
+                        jsx('pre', {
+                          style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '0.68rem', color: 'var(--foreground)' },
+                          children: str(m.text)
+                        })
+                      ]
+                    }, `${m.id || idx}`)
+                  })
+                : jsx('div', { style: { fontSize: '0.72rem', color: C.muted, padding: '6px 2px' }, children: 'No recent role runs recorded yet. Click ▶ on any role to run an immediate pass.' })
+            })
+    ]
+  })
+}
+
+export function RoleLogWidePage({ store }) {
+  const inspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
+  const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
+  return jsxs('div', {
+    'data-slot': 'role-log-page',
+    style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '16px 20px', height: '100%', overflowY: 'auto' },
+    children: [
+      jsxs('div', {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          padding: '8px 12px',
+          borderRadius: 8,
+          border: '1px solid color-mix(in srgb, #f59e0b 45%, var(--border))',
+          background: 'color-mix(in srgb, #f59e0b 10%, transparent)'
+        },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 8 },
+            children: [
+              jsx('span', {
+                style: { padding: '2px 7px', borderRadius: 4, background: 'color-mix(in srgb, #f59e0b 20%, transparent)', color: '#f59e0b', fontSize: '0.65rem', fontWeight: 700, letterSpacing: '0.06em' },
+                children: 'READ-ONLY ROLE LOG'
+              }),
+              jsx('span', {
+                style: { fontSize: '0.76rem', color: 'var(--foreground)' },
+                children: inspector ? `Inspecting automated ${inspector.label} runs for ${inspector.lane}` : `Role log viewer (${selectedLane || 'lane'})`
+              })
+            ]
+          }),
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'back-to-human-chat',
+            onClick: () => store.returnFromRoleLogToChat?.(),
+            style: { ...ACCENT, height: 26, padding: '0 11px', fontSize: '0.74rem', fontWeight: 650 },
+            children: '← Back to Human Chat'
+          })
+        ]
+      }),
+      inspector
+        ? jsx(RoleTranscriptView, { store, inspector, compact: false })
+        : jsx('div', { style: { fontSize: '0.8rem', color: C.muted, padding: 12 }, children: 'Select a role log from the Right-Column Lane Deck to inspect its transcript.' })
+    ]
+  })
+}
+
+export function LaneDeckRightPane({ store }) {
+  const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
+  const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
+  const attention = useValue(store.$attention) || []
+  const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
+  const selectedLaneRaw = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
+  const deckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM) || 'detail'
+  const deckTab = useValue(store.$laneDeckTab || FALLBACK_BOOL_ATOM) || 'ops'
+  const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
+  const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
+  const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
+  const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
+  const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
+  const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
+  const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
+
+  const [sliderCap, setSliderCap] = useState(null)
+  const [pinTtl, setPinTtl] = useState('7200')
+  const [sharePct, setSharePct] = useState(25)
+  const [policyTtl, setPolicyTtl] = useState('')
+  const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
+  const [quickIdeaText, setQuickIdeaText] = useState('')
+
+  const rows = buildSidebarLaneRows({
+    loopsData,
+    loopsGateway: typeof loopsGateway === 'string' ? loopsGateway : '',
+    attention,
+    asksHealthy,
+    matchLoopForEntry: store.matchLoopForEntry
+  })
+
+  const laneKey = str(typeof selectedLaneRaw === 'string' && selectedLaneRaw ? selectedLaneRaw : rows[0]?.lane || '').trim()
+  const row = rows.find(r => r.lane === laneKey) || rows[0] || null
+  const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
+  const loop = loopsList.find(l => str(l?.lane) === laneKey) || null
+  const view = (laneKey && viewsByLane?.[laneKey]) || null
+
+  useEffect(() => {
+    if (laneKey && !viewsByLane?.[laneKey]) {
+      void store.fetchLoopView?.(laneKey, { silent: true })
+    }
+  }, [laneKey])
+
+  // Portfolio ("All Lanes") mode inside the Right Column
+  if (deckMode === 'portfolio' || !row) {
+    const totalRun = rows.reduce((s, r) => s + r.running, 0)
+    const totalTpm = rows.reduce((s, r) => s + r.tokensPerMin, 0)
+    const totalAsks = rows.reduce((s, r) => s + r.needsYou, 0)
+    return jsxs('div', {
+      'data-slot': 'lane-deck-pane',
+      'data-mode': 'portfolio',
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        overflowY: 'auto',
+        borderLeft: `1px solid ${C.border}`,
+        background: 'var(--background)'
+      },
+      children: [
+        jsxs('div', {
+          'data-slot': 'lane-deck-portfolio-header',
+          style: {
+            position: 'sticky',
+            top: 0,
+            zIndex: 5,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '10px 12px',
+            borderBottom: `1px solid ${C.border}`,
+            background: 'var(--background)'
+          },
+          children: [
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: 7 },
+              children: [
+                jsx('strong', { style: { fontSize: '0.84rem' }, children: 'All Lanes · Fleet Deck' }),
+                jsx('span', { style: { fontSize: '0.68rem', color: '#22c55e', fontWeight: 650, fontVariantNumeric: 'tabular-nums' }, children: `${totalRun} running` }),
+                jsx('span', { style: { fontSize: '0.68rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `· ${fmtLaneTokensPerMin(totalTpm)} tok/m` }),
+                totalAsks > 0
+                  ? jsx('span', { style: { padding: '1px 6px', borderRadius: 999, background: 'color-mix(in srgb, #ef4444 16%, transparent)', color: '#ef4444', fontSize: '0.64rem', fontWeight: 700 }, children: `${totalAsks} waiting` })
+                  : null
+              ]
+            }),
+            jsxs('div', {
+              style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
+              children: [
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  title: 'Open full-width Loops page',
+                  onClick: () => store.openLoopsPortfolio?.(),
+                  style: { height: 22, padding: '0 7px', fontSize: '0.68rem' },
+                  children: 'Full View ⤢'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'close-lane-deck',
+                  title: 'Collapse Right Column',
+                  onClick: () => store.setLaneDeckOpen?.(false),
+                  style: { height: 22, padding: '0 6px', fontSize: '0.68rem' },
+                  children: '✕'
+                })
+              ]
+            })
+          ]
+        }),
+        jsx('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: 7, padding: 12 },
+          children: rows.map(r => {
+            const statusCol = r.needsYou > 0 ? '#ef4444' : (r.isThrottled || r.isPaused ? '#f59e0b' : (r.running > 0 ? '#22c55e' : C.muted))
+            const statusLbl = r.isPaused ? 'PAUSED' : (r.isThrottled ? 'THROTTLED' : (r.isBurstActive ? 'BURST' : (r.running > 0 ? 'RUNNING' : 'IDLE')))
+            return jsxs('button', {
+              type: 'button',
+              'data-slot': 'lane-deck-portfolio-card',
+              'data-lane': r.lane,
+              onClick: () => store.selectSidebarLane?.(r.lane),
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5,
+                padding: '9px 11px',
+                borderRadius: 9,
+                border: `1px solid ${r.needsYou > 0 ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
+                background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)',
+                textAlign: 'left',
+                cursor: 'pointer',
+                color: 'inherit'
+              },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: 6 },
+                      children: [
+                        jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: statusCol } }),
+                        jsx('strong', { style: { fontSize: '0.8rem' }, children: r.title }),
+                        jsx('span', { style: { padding: '1px 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${statusCol} 45%, transparent)`, color: statusCol, fontSize: '0.58rem', fontWeight: 700 }, children: statusLbl })
+                      ]
+                    }),
+                    jsx('span', { style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${fmtLaneTokensPerMin(r.tokensPerMin)} tok/m` })
+                  ]
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.69rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                  children: [
+                    jsx('span', { style: { color: r.running > 0 ? '#22c55e' : C.muted, fontWeight: 600 }, children: `${r.running}/${r.maxSlots ?? '∞'} slots` }),
+                    jsx('span', { children: `${r.ready} ready` }),
+                    r.needsYou > 0
+                      ? jsx('span', { style: { color: '#ef4444', fontWeight: 700 }, children: `${r.needsYou} waiting on you` })
+                      : jsx('span', { children: '0 waiting' })
+                  ]
+                })
+              ]
+            }, r.lane)
+          })
+        })
+      ]
+    })
+  }
+
+  // Resolve lane vitals, throttle/CI state, waiting items, roles, meta-ops, and active/upcoming tasks
+  const throtOv = localThrottleOv[laneKey] || null
+  const effectivePaused = throtOv ? Boolean(throtOv.paused) : row.isPaused
+  const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
+  const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {}, row.saturation)
+  const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
+  const mainCiState = str(wm?.main_state || row.saturation?.main_state || (concAttr.kind === 'throttle' ? 'red' : 'green')).toLowerCase()
+  const isCiRed = mainCiState === 'red' || concAttr.kind === 'throttle'
+  const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
+  const settled = Number(loop?.settled ?? view?.loop?.settled ?? 0) || 0
+  const totalCards = Number(loop?.total ?? view?.loop?.total ?? 0) || 0
+  const settledPct = totalCards > 0 ? Math.round((settled / totalCards) * 100) : 0
+  const liveTpm = Number(view?.lane_summary?.live_tokens_per_min ?? loop?.live_tokens_per_min ?? row.tokensPerMin ?? 0) || 0
+
+  const statusBadge = effectivePaused
+    ? { label: 'PAUSED', color: '#f59e0b' }
+    : isCiRed
+      ? { label: 'CI RED', color: '#ef4444' }
+      : row.isThrottled
+        ? { label: 'THROTTLED', color: '#f59e0b' }
+        : row.isBurstActive || throtOv?.mode === 'burst'
+          ? { label: 'BURST', color: '#06b6d4' }
+          : row.isStarved
+            ? { label: 'STARVED', color: '#f59e0b' }
+            : row.running > 0
+              ? { label: 'RUNNING', color: '#22c55e' }
+              : { label: 'IDLE', color: C.muted }
+
+  // Waiting on You items (lane-filtered attention asks + view.waiting_on_you fallback + pending idea/spec approvals)
+  const laneAttentionAsks = attention.filter(e => {
+    if (!e || e.resolvedByAgent) return false
+    if (waitingScope === 'all') return true
+    const m = store.matchLoopForEntry?.(e)
+    const raw = e.raw || {}
+    const ln = str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase()
+    return ln === laneKey.toLowerCase()
+  })
+  const allLanesAskCount = attention.filter(e => e && !e.resolvedByAgent).length
+  const viewWaitingFallback = (waitingScope === 'lane' && laneAttentionAsks.length === 0 && Array.isArray(view?.waiting_on_you))
+    ? view.waiting_on_you.filter(w => w && w.ask)
+    : []
+  const rawPendingIdeas = Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
+    ? view.pending_idea_approvals
+    : normalizeLoopSpecs(view).filter(s => str(s.stage).toLowerCase() === 'proposed')
+  const waitingTotal = laneAttentionAsks.length + viewWaitingFallback.length + rawPendingIdeas.length
+
+  // Guardian & Active Meta-Operations (Accelerate Graph & Retro)
+  const guardianSummary = summarizeLaneGuardian(view || loop || {})
+  const guardianState = (view?.guardian?.guardian_state || view?.lane_summary?.guardian_state || loop?.guardian_state || {})
+  const activeMetaList = Array.isArray(guardianState.active_meta_ops) ? guardianState.active_meta_ops : []
+  const roleTimeline = Array.isArray(view?.role_timeline)
+    ? view.role_timeline
+    : (Array.isArray(view?.telemetry?.role_timeline) ? view.telemetry.role_timeline : [])
+  const roleRowByKey = Object.fromEntries(roleTimeline.filter(r => r && r.role).map(r => [str(r.role), r]))
+
+  const accelMeta = activeMetaList.find(m => /accel/i.test(str(m?.role || m?.kind))) || null
+  const retroMeta = activeMetaList.find(m => /retro/i.test(str(m?.role || m?.kind))) || null
+  const accelTl = roleRowByKey.accelerate || null
+  const retroTl = roleRowByKey.retro_probes || roleRowByKey.retro || null
+  const accelLastNum = accelMeta?.numerical_summary
+    || [...(Array.isArray(accelTl?.ticks_12h) ? accelTl.ticks_12h : [])].reverse().find(t => t?.numerical_summary)?.numerical_summary
+    || null
+  const retroLastNum = retroMeta?.numerical_summary
+    || [...(Array.isArray(retroTl?.ticks_12h) ? retroTl.ticks_12h : [])].reverse().find(t => t?.numerical_summary)?.numerical_summary
+    || null
+  const isAccelRunning = Boolean(
+    guardianSummary.status === 'accelerating'
+    || guardianSummary.activeAccelerateCardId
+    || (Number(accelTl?.active_count) || 0) > 0
+    || str(accelMeta?.status).toLowerCase() === 'running'
+  )
+  const isRetroRunning = Boolean(
+    guardianSummary.status === 'retro_running'
+    || guardianSummary.activeRetroCardId
+    || (Number(retroTl?.active_count) || 0) > 0
+    || str(retroMeta?.status).toLowerCase() === 'running'
+  )
+
+  // Role policy presets & dials
+  const policyState = resolveRolePolicyState(
+    loop?.role_policy ?? view?.telemetry?.rolesAndRoi?.role_policy,
+    loop?.effective_role_policy ?? view?.telemetry?.rolesAndRoi?.effective_role_policy,
+    loopsData?.role_policy_presets
+  )
+  const presets = normalizeRolePolicyPresets(loopsData?.role_policy_presets)
+
+  // Working On Now & Working On Soon
+  const activeNowCards = (Array.isArray(view?.active) ? view.active : [])
+    .filter(c => c && str(c.status).toLowerCase() !== 'done' && str(c.group) !== 'needs_you')
+  const workingSoonCards = Array.isArray(view?.working_soon) && view.working_soon.length > 0
+    ? view.working_soon
+    : (Array.isArray(view?.telemetry?.working_soon) ? view.telemetry.working_soon : [])
+
+  const burnSeries = Array.isArray(view?.telemetry?.burnSeries)
+    ? view.telemetry.burnSeries
+    : (Array.isArray(loop?.burn_series) ? loop.burn_series : [])
+
+  // Health / Error / Throttle messages
+  const healthAlerts = []
+  if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
+  if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
+  else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
+  if (row.cbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${row.cbTripped} circuit-breaker card${row.cbTripped === 1 ? '' : 's'} tripped` })
+  if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
+  if (row.isStarved) healthAlerts.push({ tone: '#f59e0b', text: `Queue starved (${row.running}+${row.ready} < floor ${row.floorVal ?? 2})` })
+
+  const curSliderVal = sliderCap !== null ? sliderCap : (effectiveCap != null ? effectiveCap : Math.max(8, row.running || 8))
+
+  return jsxs('div', {
+    'data-slot': 'lane-deck-pane',
+    'data-lane': laneKey,
+    'data-mode': 'detail',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      height: '100%',
+      overflowY: 'auto',
+      borderLeft: `1px solid ${C.border}`,
+      background: 'var(--background)'
+    },
+    children: [
+      // ── 1. Sticky Vitals HUD ────────────────────────────────────────────────
+      jsxs('div', {
+        'data-slot': 'lane-deck-hud',
+        style: {
+          position: 'sticky',
+          top: 0,
+          zIndex: 6,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          padding: '10px 12px',
+          borderBottom: `1px solid ${C.border}`,
+          background: 'var(--background)'
+        },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'lane-deck-all-lanes',
+                    title: 'Switch Right Column to All Lanes Fleet Matrix',
+                    onClick: () => store.openLaneDeckPortfolio?.(),
+                    style: { height: 21, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
+                    children: '← All'
+                  }),
+                  jsx('strong', { 'data-slot': 'lane-deck-title', style: { fontSize: '0.86rem', truncate: 'true' }, children: row.title }),
+                  jsx('span', {
+                    'data-slot': 'lane-deck-status-badge',
+                    style: {
+                      padding: '1px 6px',
+                      borderRadius: 999,
+                      border: `1px solid color-mix(in srgb, ${statusBadge.color} 50%, transparent)`,
+                      background: `color-mix(in srgb, ${statusBadge.color} 14%, transparent)`,
+                      color: statusBadge.color,
+                      fontSize: '0.6rem',
+                      fontWeight: 700,
+                      letterSpacing: '0.04em'
+                    },
+                    children: statusBadge.label
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-slot': 'lane-deck-throttle-btn',
+                    'data-action': 'toggle-throttle-drawer',
+                    'aria-expanded': throttleOpen ? 'true' : 'false',
+                    onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+                    style: {
+                      height: 22,
+                      padding: '0 7px',
+                      fontSize: '0.67rem',
+                      fontWeight: 650,
+                      borderColor: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined,
+                      color: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined
+                    },
+                    children: `⚡ ${effectiveCap != null ? `${row.running}/${effectiveCap}` : 'Cap'}`
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'toggle-quick-idea',
+                    onClick: () => setQuickIdeaOpen(v => !v),
+                    style: { height: 22, padding: '0 7px', fontSize: '0.67rem' },
+                    children: '+ Idea'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    title: 'Open full-width Loops detail page',
+                    onClick: () => store.openLoopDetail?.(laneKey, 'progress'),
+                    style: { height: 22, padding: '0 6px', fontSize: '0.67rem' },
+                    children: '⤢'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'close-lane-deck',
+                    title: 'Collapse Right Column',
+                    onClick: () => store.setLaneDeckOpen?.(false),
+                    style: { height: 22, padding: '0 6px', fontSize: '0.67rem' },
+                    children: '✕'
+                  })
+                ]
+              })
+            ]
+          }),
+
+          // Quick +Idea inline input
+          quickIdeaOpen
+            ? jsxs('div', {
+                'data-slot': 'lane-deck-idea-form',
+                style: { display: 'flex', alignItems: 'center', gap: 5 },
+                children: [
+                  jsx('input', {
+                    type: 'text',
+                    value: quickIdeaText,
+                    placeholder: `Add optimization idea for ${row.title}…`,
+                    onChange: e => setQuickIdeaText(e.target.value),
+                    onKeyDown: e => {
+                      if (e.key === 'Escape') setQuickIdeaOpen(false)
+                      if (e.key === 'Enter' && quickIdeaText.trim()) {
+                        const val = quickIdeaText.trim()
+                        setQuickIdeaText('')
+                        setQuickIdeaOpen(false)
+                        void store.submitLoopIdea?.({ lane: laneKey, repo_path: loop?.repo_path || '', title: val })
+                      }
+                    },
+                    style: { flex: 1, height: 24, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.73rem' }
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    disabled: !quickIdeaText.trim() || actionBusy === 'idea',
+                    onClick: () => {
+                      const val = quickIdeaText.trim()
+                      if (!val) return
+                      setQuickIdeaText('')
+                      setQuickIdeaOpen(false)
+                      void store.submitLoopIdea?.({ lane: laneKey, repo_path: loop?.repo_path || '', title: val })
+                    },
+                    style: { ...ACCENT, height: 24, padding: '0 8px', fontSize: '0.68rem' },
+                    children: 'Add'
+                  })
+                ]
+              })
+            : null,
+
+          // 4 At-a-Glance Vitals KPI Cells
+          jsxs('div', {
+            'data-slot': 'lane-deck-kpis',
+            style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6 },
+            children: [
+              jsxs('div', {
+                'data-slot': 'lane-kpi-running',
+                onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+                style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)', cursor: 'pointer' },
+                children: [
+                  jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Running' }),
+                  jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: `${row.running}/${effectiveCap ?? '∞'}` }),
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${row.ready} ready` })
+                ]
+              }),
+              jsxs('div', {
+                'data-slot': 'lane-kpi-waiting',
+                style: {
+                  padding: '6px 7px',
+                  borderRadius: 7,
+                  border: `1px solid ${waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
+                  background: waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 8%, transparent)' : 'color-mix(in srgb, var(--foreground) 2.5%, transparent)'
+                },
+                children: [
+                  jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Needs You' }),
+                  jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: waitingTotal > 0 ? '#ef4444' : '#22c55e', fontVariantNumeric: 'tabular-nums' }, children: String(waitingTotal) }),
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: rawPendingIdeas.length > 0 ? `${rawPendingIdeas.length} ideas` : (waitingTotal > 0 ? 'blocked' : 'all clear') })
+                ]
+              }),
+              jsxs('div', {
+                'data-slot': 'lane-kpi-burn',
+                style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)' },
+                children: [
+                  jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Tok / Min' }),
+                  jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: fmtLaneTokensPerMin(liveTpm) }),
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: settledPct > 0 ? `${settledPct}% done` : 'live rate' })
+                ]
+              }),
+              jsxs('div', {
+                'data-slot': 'lane-kpi-ci',
+                style: {
+                  padding: '6px 7px',
+                  borderRadius: 7,
+                  border: `1px solid ${isCiRed ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
+                  background: isCiRed ? 'color-mix(in srgb, #ef4444 8%, transparent)' : 'color-mix(in srgb, var(--foreground) 2.5%, transparent)'
+                },
+                children: [
+                  jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Git CI' }),
+                  jsx('div', { style: { fontSize: '0.78rem', fontWeight: 700, color: isCiRed ? '#ef4444' : '#22c55e' }, children: isCiRed ? 'MAIN RED' : 'GREEN' }),
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${inCiMq} CI/MQ` })
+                ]
+              })
+            ]
+          }),
+
+          // Health / Error / Throttle Strip
+          healthAlerts.length > 0
+            ? jsxs('div', {
+                'data-slot': 'lane-deck-health-strip',
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  border: `1px solid color-mix(in srgb, ${healthAlerts[0].tone} 45%, transparent)`,
+                  background: `color-mix(in srgb, ${healthAlerts[0].tone} 11%, transparent)`,
+                  fontSize: '0.68rem'
+                },
+                children: [
+                  jsx('span', {
+                    style: { color: healthAlerts[0].tone, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                    children: `⚠ ${healthAlerts.map(a => a.text).join(' · ')}`
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    onClick: () => (row.isStarved && !row.isThrottled ? void store.saturateLoops?.({ lane: laneKey }) : store.$throttleDrawerOpen.set(!throttleOpen)),
+                    style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
+                    children: row.isStarved && !row.isThrottled ? 'Refill' : (throttleOpen ? 'Hide' : 'Adjust')
+                  })
+                ]
+              })
+            : jsx('div', {
+                'data-slot': 'lane-deck-health-strip',
+                style: { fontSize: '0.65rem', color: C.muted, display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                children: [
+                  jsx('span', { children: '✓ Healthy · No errors or throttles active' }, 'ok'),
+                  totalCards > 0 ? jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} cards settled` }, 'settled') : null
+                ]
+              })
+        ]
+      }),
+
+      // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
+      throttleOpen
+        ? jsxs('div', {
+            'data-slot': 'lane-deck-throttle-drawer',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              margin: '10px 12px 0',
+              padding: 10,
+              borderRadius: 9,
+              border: '1px solid color-mix(in srgb, #f59e0b 45%, var(--border))',
+              background: 'color-mix(in srgb, #f59e0b 6%, transparent)'
+            },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                children: [
+                  jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Throttle & Concurrency Governor' }),
+                  jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: concAttr.badgeLabel || (effectiveCap != null ? `Cap: ${effectiveCap}` : 'Auto Elastic') })
+                ]
+              }),
+              concAttr.tooltip
+                ? jsx('div', { style: { fontSize: '0.66rem', color: C.muted, lineHeight: 1.35 }, children: concAttr.tooltip })
+                : null,
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'throttle-mode-auto',
+                    disabled: Boolean(actionBusy),
+                    onClick: () => {
+                      setSliderCap(null)
+                      void store.setLaneThrottle?.(laneKey, { mode: 'auto', targetSharePct: sharePct })
+                    },
+                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(effectiveCap == null && !effectivePaused ? ACCENT : {}) },
+                    children: 'Auto Elastic'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'throttle-mode-pin',
+                    disabled: Boolean(actionBusy),
+                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
+                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(concAttr.kind === 'human' && !effectivePaused ? ACCENT : {}) },
+                    children: `Pin Ceiling (${curSliderVal})`
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'throttle-mode-burst',
+                    disabled: Boolean(actionBusy),
+                    onClick: () => {
+                      const burstVal = Math.max(16, curSliderVal)
+                      setSliderCap(burstVal)
+                      void store.setLaneThrottle?.(laneKey, { mode: 'burst', maxConcurrentRuns: burstVal, ttlSeconds: 7200, targetSharePct: sharePct })
+                    },
+                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#06b6d4', borderColor: 'color-mix(in srgb, #06b6d4 50%, var(--border))' },
+                    children: '🚀 Burst (2h)'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'throttle-mode-pause',
+                    disabled: Boolean(actionBusy),
+                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'pause', maxConcurrentRuns: 0, paused: true }),
+                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#f59e0b' },
+                    children: effectivePaused ? '▶ Resume' : '⏸ Pause (0)'
+                  }),
+                  isCiRed
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-override-ci',
+                        disabled: Boolean(actionBusy),
+                        onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'override_ci', restoreCap: concAttr.restoreCap || 12, ttlSeconds: 7200 }),
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#ef4444', borderColor: '#ef4444' },
+                        children: `Override CI Guard → Restore ${concAttr.restoreCap || 12}`
+                      })
+                    : null
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 4 },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.67rem' },
+                    children: [
+                      jsx('span', { children: `Max Concurrent Slots: ${curSliderVal}` }),
+                      jsxs('div', {
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+                        children: [
+                          jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'TTL:' }),
+                          ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
+                            jsx('button', {
+                              type: 'button',
+                              onClick: () => setPinTtl(sec),
+                              style: {
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
+                                background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
+                                color: pinTtl === sec ? 'var(--foreground)' : C.muted,
+                                fontSize: '0.61rem',
+                                cursor: 'pointer'
+                              },
+                              children: lbl
+                            }, sec || 'always')
+                          )
+                        ]
+                      })
+                    ]
+                  }),
+                  jsx('input', {
+                    type: 'range',
+                    'data-slot': 'lane-throttle-cap-slider',
+                    min: 0,
+                    max: 32,
+                    value: curSliderVal,
+                    onChange: e => setSliderCap(Number(e.target.value)),
+                    onMouseUp: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
+                    style: { width: '100%' }
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.66rem', color: C.muted },
+                    children: [
+                      jsx('span', { children: 'Target Fleet Pool Share' }),
+                      jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${sharePct}%` })
+                    ]
+                  }),
+                  jsx('input', {
+                    type: 'range',
+                    'data-slot': 'lane-throttle-share-slider',
+                    min: 5,
+                    max: 60,
+                    step: 5,
+                    value: sharePct,
+                    onChange: e => setSharePct(Number(e.target.value)),
+                    style: { width: '100%' }
+                  })
+                ]
+              })
+            ]
+          })
+        : null,
+
+      // ── Body Container ──────────────────────────────────────────────────────
+      jsxs('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 12px 18px' },
+        children: [
+          // ── 3. Active Meta-Operations Spotlight (Accelerate Graph & Retro) ──
+          jsxs('div', {
+            'data-slot': 'lane-deck-meta-ops',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 7,
+              padding: 10,
+              borderRadius: 9,
+              border: `1px solid ${(isAccelRunning || isRetroRunning) ? 'color-mix(in srgb, #3b82f6 50%, var(--border))' : C.border}`,
+              background: (isAccelRunning || isRetroRunning)
+                ? 'color-mix(in srgb, #3b82f6 6%, transparent)'
+                : 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+            },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                children: [
+                  jsx('strong', { style: { fontSize: '0.75rem' }, children: 'Meta-Operations · Accelerate & Retro' }),
+                  jsx('span', {
+                    style: { fontSize: '0.63rem', color: (isAccelRunning || isRetroRunning) ? '#3b82f6' : C.muted, fontWeight: 650 },
+                    children: isAccelRunning && isRetroRunning
+                      ? '2 RUNNING LIVE'
+                      : isAccelRunning
+                        ? 'ACCELERATE RUNNING'
+                        : isRetroRunning
+                          ? 'RETRO RUNNING'
+                          : guardianSummary.label
+                  })
+                ]
+              }),
+              // Accelerate Graph Numerical Summary + Session Log card
+              jsxs('div', {
+                'data-slot': 'meta-op-card-accelerate',
+                'data-running': isAccelRunning ? 'true' : 'false',
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '8px 9px',
+                  borderRadius: 7,
+                  border: `1px solid ${isAccelRunning ? 'color-mix(in srgb, #3b82f6 50%, var(--border))' : C.border}`,
+                  background: isAccelRunning ? 'color-mix(in srgb, #3b82f6 8%, transparent)' : 'transparent'
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: 6 },
+                        children: [
+                          jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: isAccelRunning ? '#3b82f6' : '#64748b' } }),
+                          jsx('strong', { style: { fontSize: '0.73rem' }, children: 'Accelerate Graph' }),
+                          jsx('span', {
+                            style: { padding: '0 5px', borderRadius: 4, fontSize: '0.58rem', fontWeight: 700, color: isAccelRunning ? '#3b82f6' : C.muted, background: isAccelRunning ? 'color-mix(in srgb, #3b82f6 16%, transparent)' : 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                            children: isAccelRunning ? 'RUNNING' : (accelTl?.last_run_at ? fmtRelShort(accelTl.last_run_at) : 'IDLE')
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                        children: [
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'trigger-meta-accelerate',
+                            disabled: Boolean(actionBusy),
+                            onClick: () => void store.triggerLaneRole?.(laneKey, 'accelerate'),
+                            style: { height: 20, padding: '0 6px', fontSize: '0.63rem' },
+                            children: '▶ Run'
+                          }),
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'open-meta-accelerate-logs',
+                            onClick: () => void store.openRoleSessionLogs?.(laneKey, 'accelerate', { label: 'Accelerate Graph' }),
+                            style: { height: 20, padding: '0 6px', fontSize: '0.63rem', color: 'var(--accent)' },
+                            children: '📜 Session Log'
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    'data-slot': 'meta-op-accelerate-metrics',
+                    style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5 },
+                    children: [
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Gates Boosted' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: String(accelLastNum?.gates_boosted ?? accelLastNum?.priority_boosts ?? guardianSummary.suggestions.filter(s => s.kind === 'root_blocker').length) })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Drag Signals' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: String(accelLastNum?.edges_cut ?? guardianSummary.anomalyCount) })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'CI / MQ' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: str(accelLastNum?.ci_pr_drag ?? `${inCiMq} open`) })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'ETA / Gain' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: str(accelLastNum?.eta_impact ?? (loop?.rolling_eta_days != null ? `${Number(loop.rolling_eta_days).toFixed(1)}d` : '—')) })
+                        ]
+                      })
+                    ]
+                  })
+                ]
+              }),
+              // Retro & Simplification Numerical Summary + Session Log card
+              jsxs('div', {
+                'data-slot': 'meta-op-card-retro',
+                'data-running': isRetroRunning ? 'true' : 'false',
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '8px 9px',
+                  borderRadius: 7,
+                  border: `1px solid ${isRetroRunning ? 'color-mix(in srgb, #ec4899 50%, var(--border))' : C.border}`,
+                  background: isRetroRunning ? 'color-mix(in srgb, #ec4899 8%, transparent)' : 'transparent'
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: 6 },
+                        children: [
+                          jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: isRetroRunning ? '#ec4899' : '#64748b' } }),
+                          jsx('strong', { style: { fontSize: '0.73rem' }, children: 'Retro & Simplify' }),
+                          jsx('span', {
+                            style: { padding: '0 5px', borderRadius: 4, fontSize: '0.58rem', fontWeight: 700, color: isRetroRunning ? '#ec4899' : C.muted, background: isRetroRunning ? 'color-mix(in srgb, #ec4899 16%, transparent)' : 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                            children: isRetroRunning ? 'RUNNING' : `${guardianSummary.retroCommits}/${guardianSummary.retroCommitThreshold} commits`
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                        children: [
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'trigger-meta-retro',
+                            disabled: Boolean(actionBusy),
+                            onClick: () => void store.triggerLaneRole?.(laneKey, 'retro_probes'),
+                            style: { height: 20, padding: '0 6px', fontSize: '0.63rem' },
+                            children: '▶ Run'
+                          }),
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'open-meta-retro-logs',
+                            onClick: () => void store.openRoleSessionLogs?.(laneKey, 'retro_probes', { label: 'Retro & Probes' }),
+                            style: { height: 20, padding: '0 6px', fontSize: '0.63rem', color: 'var(--accent)' },
+                            children: '📜 Session Log'
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    'data-slot': 'meta-op-retro-metrics',
+                    style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5 },
+                    children: [
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Net LOC' }),
+                          jsx('div', {
+                            style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: Number(retroLastNum?.net_loc_delta) < 0 ? '#22c55e' : 'var(--foreground)' },
+                            children: retroLastNum?.net_loc_delta != null
+                              ? `${Number(retroLastNum.net_loc_delta) > 0 ? '+' : ''}${retroLastNum.net_loc_delta}`
+                              : '—'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Files Audited' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: str(retroLastNum?.files_audited ?? '—') })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Notes Budget' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: retroLastNum?.notes_tokens_after != null ? `${retroLastNum.notes_tokens_after}/${retroLastNum.notes_token_budget || 4000}` : '≤4k tok' })
+                        ]
+                      }),
+                      jsxs('div', {
+                        style: { padding: '4px 6px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)' },
+                        children: [
+                          jsx('div', { style: { fontSize: '0.55rem', color: C.muted }, children: 'Friction 24h' }),
+                          jsx('div', { style: { fontSize: '0.73rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: retroLastNum?.traps_graduated != null ? `${retroLastNum.traps_graduated} traps` : `${guardianSummary.retroFriction}/${guardianSummary.retroFrictionThreshold}` })
+                        ]
+                      })
+                    ]
+                  })
+                ]
+              })
+            ]
+          }),
+
+          // ── 4. Pinned Waiting on You (Blocked Cards + Pending Idea Approvals) ─
+          waitingTotal === 0
+            ? jsxs('div', {
+                'data-slot': 'lane-deck-waiting',
+                'data-empty': 'true',
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  padding: '7px 10px',
+                  borderRadius: 8,
+                  border: `1px solid ${C.border}`,
+                  background: 'color-mix(in srgb, #22c55e 6%, transparent)',
+                  fontSize: '0.72rem'
+                },
+                children: [
+                  jsx('span', { style: { color: '#22c55e', fontWeight: 600 }, children: `✓ 0 blocked cards or ideas waiting on you in ${row.title}` }),
+                  allLanesAskCount > 0
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'),
+                        style: { height: 20, padding: '0 7px', fontSize: '0.63rem', color: '#ef4444' },
+                        children: `All Lanes (${allLanesAskCount})`
+                      })
+                    : null
+                ]
+              })
+            : jsxs('div', {
+                'data-slot': 'lane-deck-waiting',
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 7,
+                  padding: 10,
+                  borderRadius: 9,
+                  border: '1px solid color-mix(in srgb, #ef4444 45%, var(--border))',
+                  background: 'color-mix(in srgb, #ef4444 5%, transparent)'
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: 6 },
+                        children: [
+                          jsx('strong', { style: { fontSize: '0.76rem', color: '#ef4444' }, children: `Waiting on You (${waitingTotal})` }),
+                          allLanesAskCount > laneAttentionAsks.length
+                            ? jsx('button', {
+                                type: 'button',
+                                onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'),
+                                style: {
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  border: `1px solid ${C.border}`,
+                                  background: 'transparent',
+                                  color: C.muted,
+                                  fontSize: '0.61rem',
+                                  cursor: 'pointer'
+                                },
+                                children: waitingScope === 'all' ? `This Lane` : `All Lanes (${allLanesAskCount})`
+                              })
+                            : null
+                        ]
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        onClick: () => store.openInboxTab?.(),
+                        style: { height: 20, padding: '0 7px', fontSize: '0.63rem' },
+                        children: 'Inbox View ↗'
+                      })
+                    ]
+                  }),
+                  ...laneAttentionAsks.slice(0, 6).map(entry => {
+                    const choices = Array.isArray(entry.choices) && entry.choices.length > 0
+                      ? entry.choices.slice(0, 3)
+                      : (entry.recommended ? [entry.recommended] : [])
+                    return jsxs('div', {
+                      'data-slot': 'lane-waiting-ask-card',
+                      'data-uid': entry.uid,
+                      style: {
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5,
+                        padding: '8px 9px',
+                        borderRadius: 7,
+                        border: `1px solid ${C.border}`,
+                        background: 'var(--background)'
+                      },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.74rem', lineHeight: 1.3 }, children: entry.title || 'Blocked Card' }),
+                            entry.impact
+                              ? jsx('span', { style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, #f59e0b 16%, transparent)', color: '#f59e0b', fontSize: '0.6rem', fontWeight: 700, flexShrink: 0 }, children: entry.impact })
+                              : null
+                          ]
+                        }),
+                        entry.question || entry.summary
+                          ? jsx('div', {
+                              style: { fontSize: '0.69rem', color: C.muted, lineHeight: 1.35, display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
+                              children: str(entry.question || entry.summary)
+                            })
+                          : null,
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 2 },
+                          children: [
+                            ...choices.map((ch, cIdx) =>
+                              jsx('button', {
+                                type: 'button',
+                                className: BTN,
+                                'data-action': 'lane-waiting-decide',
+                                onClick: () => void store.decideAsk?.(entry, ch),
+                                style: { height: 22, padding: '0 8px', fontSize: '0.66rem', ...(cIdx === 0 ? ACCENT : {}) },
+                                children: str(ch.label || ch.id || 'Approve').slice(0, 34)
+                              }, str(ch.id || cIdx))
+                            ),
+                            choices.length === 0 && entry.card_id
+                              ? jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  onClick: () => void store.unblockAskNow?.(entry),
+                                  style: { ...ACCENT, height: 22, padding: '0 8px', fontSize: '0.66rem' },
+                                  children: 'Unblock Now'
+                                })
+                              : null,
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'lane-waiting-open-session',
+                              onClick: () => void store.openWorkingSession?.(entry),
+                              style: { height: 22, padding: '0 7px', fontSize: '0.65rem' },
+                              children: '← Open in Chat'
+                            })
+                          ]
+                        })
+                      ]
+                    }, entry.uid)
+                  }),
+                  ...viewWaitingFallback.slice(0, 4).map(w =>
+                    jsxs('div', {
+                      'data-slot': 'lane-waiting-ask-card',
+                      style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '8px 9px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'var(--background)' },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.74rem' }, children: str(w.title || w.card_id) }),
+                        w.ask?.question
+                          ? jsx('div', { style: { fontSize: '0.69rem', color: C.muted, lineHeight: 1.35 }, children: firstLine(w.ask.question).slice(0, 140) })
+                          : null,
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 5 },
+                          children: [
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              onClick: () => void store.openCardWorkingSession?.({ cardId: w.card_id, workerSessionId: w.working_session_id || '' }),
+                              style: { ...ACCENT, height: 22, padding: '0 8px', fontSize: '0.66rem' },
+                              children: '← Discuss & Resolve in Chat'
+                            })
+                          ]
+                        })
+                      ]
+                    }, str(w.card_id))
+                  ),
+                  ...rawPendingIdeas.slice(0, 5).map((sp, idx) => {
+                    const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
+                    const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
+                    return jsxs('div', {
+                      'data-slot': 'lane-waiting-idea-card',
+                      style: {
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5,
+                        padding: '8px 9px',
+                        borderRadius: 7,
+                        border: '1px solid color-mix(in srgb, #a855f7 40%, var(--border))',
+                        background: 'var(--background)'
+                      },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.73rem' }, children: specTitle }),
+                            jsx('span', { style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, #a855f7 16%, transparent)', color: '#a855f7', fontSize: '0.58rem', fontWeight: 700 }, children: 'IDEA APPROVAL' })
+                          ]
+                        }),
+                        sp.summary
+                          ? jsx('div', { style: { fontSize: '0.68rem', color: C.muted }, children: str(sp.summary).slice(0, 150) })
+                          : null,
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 5 },
+                          children: [
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'approve-spec-idea',
+                              disabled: Boolean(actionBusy),
+                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }),
+                              style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' },
+                              children: 'Approve Build'
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              disabled: Boolean(actionBusy),
+                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }),
+                              style: { height: 21, padding: '0 7px', fontSize: '0.65rem' },
+                              children: 'Backlog'
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              disabled: Boolean(actionBusy),
+                              onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }),
+                              style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' },
+                              children: 'Reject'
+                            })
+                          ]
+                        })
+                      ]
+                    }, specFile || `idea-${idx}`)
+                  })
+                ]
+              }),
+
+          // ── 5. Sub-View Tabs (Live Ops | Blocker DAG | Burndown) ───────────
+          jsxs('div', {
+            'data-slot': 'lane-deck-tabs',
+            style: { display: 'flex', alignItems: 'center', gap: 5 },
+            children: [
+              ['ops', 'Live Ops & Roles'],
+              ['dag', 'Blocker DAG'],
+              ['burndown', 'Burndown']
+            ].map(([tid, tlabel]) => {
+              const active = deckTab === tid
+              return jsx('button', {
+                type: 'button',
+                'data-slot': 'lane-deck-tab',
+                'data-tab': tid,
+                'aria-pressed': active ? 'true' : 'false',
+                onClick: () => store.$laneDeckTab.set(tid),
+                style: {
+                  height: 23,
+                  padding: '0 9px',
+                  borderRadius: 6,
+                  fontSize: '0.7rem',
+                  fontWeight: active ? 650 : 500,
+                  cursor: 'pointer',
+                  border: active ? '1px solid var(--accent)' : `1px solid ${C.border}`,
+                  background: active ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent',
+                  color: active ? 'var(--foreground)' : C.muted
+                },
+                children: tlabel
+              }, tid)
+            })
+          }),
+
+          // ── Tab 2: Blocker DAG ─────────────────────────────────────────────
+          deckTab === 'dag'
+            ? (view
+                ? jsx(LoopsDagView, { store, view, lane: laneKey })
+                : jsx('div', { style: { fontSize: '0.74rem', color: C.muted, padding: 10 }, children: 'Loading blocker DAG…' }))
+            : null,
+
+          // ── Tab 3: Burndown ────────────────────────────────────────────────
+          deckTab === 'burndown'
+            ? jsxs('div', {
+                'data-slot': 'lane-deck-burndown',
+                style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                    children: [
+                      jsx('strong', { style: { fontSize: '0.76rem' }, children: 'Scope Burnup & Remaining Burndown' }),
+                      jsx('span', { style: { fontSize: '0.68rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} (${settledPct}%)` })
+                    ]
+                  }),
+                  burnSeries.length > 0
+                    ? jsx(LoopsBurnChart, { series: burnSeries, mode: 'burn', height: 110 })
+                    : jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No burndown series recorded yet for this lane.' })
+                ]
+              })
+            : null,
+
+          // ── Tab 1: Live Ops (Roles + Frequencies + Session Logs + Work Queues)
+          deckTab === 'ops'
+            ? jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 10 },
+                children: [
+                  // 6. Roles, Concrete Frequencies & Session Logs
+                  jsxs('div', {
+                    'data-slot': 'lane-deck-roles',
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: 9,
+                      border: `1px solid ${C.border}`,
+                      background: 'color-mix(in srgb, var(--foreground) 1.8%, transparent)'
+                    },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+                        children: [
+                          jsx('strong', { style: { fontSize: '0.76rem' }, children: 'Roles, Frequencies & Session Logs' }),
+                          jsxs('div', {
+                            style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' },
+                            children: [
+                              ...presets.map(p => {
+                                const isAct = policyState.activePreset === p.id
+                                return jsx('button', {
+                                  type: 'button',
+                                  'data-slot': 'lane-role-preset-pill',
+                                  'data-preset': p.id,
+                                  disabled: Boolean(actionBusy),
+                                  onClick: () => void store.updateLaneRolePolicy?.(laneKey, {
+                                    preset: p.id,
+                                    ...(policyTtl ? { ttl_seconds: Number(policyTtl) } : {})
+                                  }),
+                                  style: {
+                                    padding: '1px 6px',
+                                    borderRadius: 5,
+                                    fontSize: '0.62rem',
+                                    fontWeight: isAct ? 700 : 500,
+                                    cursor: 'pointer',
+                                    border: isAct ? '1px solid var(--accent)' : `1px solid ${C.border}`,
+                                    background: isAct ? 'color-mix(in srgb, var(--accent) 15%, transparent)' : 'transparent',
+                                    color: isAct ? 'var(--foreground)' : C.muted
+                                  },
+                                  children: p.label
+                                }, p.id)
+                              }),
+                              jsx('select', {
+                                'aria-label': 'Role policy TTL',
+                                value: policyTtl,
+                                onChange: e => setPolicyTtl(e.target.value),
+                                style: { height: 20, fontSize: '0.61rem', borderRadius: 4, border: `1px solid ${C.border}`, background: 'transparent', color: C.muted, padding: '0 3px' },
+                                children: ROLE_POLICY_TTLS.map(t => jsx('option', { value: t.id, children: t.label }, t.id || 'always'))
+                              })
+                            ]
+                          })
+                        ]
+                      }),
+
+                      // All 7 Canonical Loop Roles
+                      ...CANONICAL_DECK_ROLES.map(spec => {
+                        const tlRow = roleRowByKey[spec.role] || null
+                        const opts = Array.isArray(tlRow?.frequency_options) && tlRow.frequency_options.length > 0
+                          ? tlRow.frequency_options
+                          : spec.options
+                        const dialLevel = spec.dialKey ? str(policyState.dials?.[spec.dialKey] || 'med').toLowerCase() : str(tlRow?.level || 'med').toLowerCase()
+                        const ovVal = localRoleOv[`${laneKey}:${spec.role}`]
+                        const currentOpt = ovVal
+                          || (tlRow?.next_trigger_label && opts.includes(tlRow.next_trigger_label) ? tlRow.next_trigger_label : null)
+                          || spec.levelToOption[dialLevel]
+                          || opts[Math.min(2, opts.length - 1)]
+                        const activeCnt = Number(tlRow?.active_count || 0) || 0
+                        const ticks = Array.isArray(tlRow?.ticks_12h) ? tlRow.ticks_12h : []
+                        const logsActive = roleInspector && roleInspector.lane === laneKey && roleInspector.role === spec.role
+
+                        return jsxs('div', {
+                          'data-slot': 'lane-role-row',
+                          'data-role': spec.role,
+                          style: {
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                            padding: '7px 8px',
+                            borderRadius: 7,
+                            border: `1px solid ${logsActive ? 'var(--accent)' : C.border}`,
+                            background: 'var(--background)'
+                          },
+                          children: [
+                            jsxs('div', {
+                              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                              children: [
+                                jsxs('div', {
+                                  style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                                  children: [
+                                    jsx('span', { style: { width: 7, height: 7, borderRadius: 999, background: spec.color, flexShrink: 0 } }),
+                                    jsx('strong', { style: { fontSize: '0.73rem' }, children: spec.title }),
+                                    activeCnt > 0
+                                      ? jsx('span', {
+                                          style: { padding: '0 5px', borderRadius: 999, background: 'color-mix(in srgb, #22c55e 16%, transparent)', color: '#22c55e', fontSize: '0.59rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' },
+                                          children: `${activeCnt} active`
+                                        })
+                                      : null
+                                  ]
+                                }),
+                                jsxs('div', {
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                                  children: [
+                                    jsx('button', {
+                                      type: 'button',
+                                      className: BTN,
+                                      'data-slot': 'lane-role-trigger-btn',
+                                      'data-role': spec.role,
+                                      title: `Trigger ${spec.title} pass immediately`,
+                                      disabled: Boolean(actionBusy),
+                                      onClick: () => void store.triggerLaneRole?.(laneKey, spec.role),
+                                      style: { height: 20, padding: '0 6px', fontSize: '0.62rem' },
+                                      children: '▶'
+                                    }),
+                                    jsx('button', {
+                                      type: 'button',
+                                      className: BTN,
+                                      'data-slot': 'lane-role-logs-btn',
+                                      'data-role': spec.role,
+                                      title: `Inspect ${spec.title} session logs`,
+                                      onClick: () => (logsActive
+                                        ? store.closeRoleSessionLogs?.()
+                                        : void store.openRoleSessionLogs?.(laneKey, spec.role, { label: spec.title })),
+                                      style: {
+                                        height: 20,
+                                        padding: '0 6px',
+                                        fontSize: '0.62rem',
+                                        color: logsActive ? 'var(--accent)' : undefined,
+                                        borderColor: logsActive ? 'var(--accent)' : undefined
+                                      },
+                                      children: ticks.length > 0 ? `📜 Logs (${ticks.length})` : '📜 Logs'
+                                    })
+                                  ]
+                                })
+                              ]
+                            }),
+                            // Concrete Clickable Frequency / Threshold Pills
+                            jsxs('div', {
+                              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+                              children: [
+                                jsx('div', {
+                                  'data-slot': 'lane-role-freq-pills',
+                                  'data-role': spec.role,
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' },
+                                  children: opts.map(opt => {
+                                    const activeOpt = str(currentOpt).toLowerCase() === str(opt).toLowerCase()
+                                    const disp = spec.optionDisplay?.[opt] || opt
+                                    return jsx('button', {
+                                      type: 'button',
+                                      'data-slot': 'lane-role-freq-pill',
+                                      'data-role': spec.role,
+                                      'data-option': opt,
+                                      'aria-pressed': activeOpt ? 'true' : 'false',
+                                      onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: policyTtl ? Number(policyTtl) : null }),
+                                      style: {
+                                        padding: '1px 6px',
+                                        borderRadius: 5,
+                                        fontSize: '0.62rem',
+                                        fontWeight: activeOpt ? 700 : 500,
+                                        cursor: 'pointer',
+                                        border: activeOpt ? `1px solid ${spec.color}` : `1px solid ${C.border}`,
+                                        background: activeOpt ? `color-mix(in srgb, ${spec.color} 16%, transparent)` : 'transparent',
+                                        color: activeOpt ? 'var(--foreground)' : C.muted
+                                      },
+                                      children: disp
+                                    }, opt)
+                                  })
+                                }),
+                                // 12h Pulse Timeline Dots + Last/Next Readout
+                                jsxs('div', {
+                                  'data-slot': 'lane-role-timeline',
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                                  children: [
+                                    ticks.length > 0
+                                      ? jsx('div', {
+                                          style: { display: 'inline-flex', alignItems: 'center', gap: 2 },
+                                          children: ticks.slice(-10).map((t, tIdx) => {
+                                            const st = str(t?.status || '').toLowerCase()
+                                            const dotC = st === 'running' ? '#3b82f6' : (st === 'failed' || st === 'error' ? '#ef4444' : '#22c55e')
+                                            return jsx('button', {
+                                              type: 'button',
+                                              title: `${spec.title} · ${st || 'run'} (${fmtRelShort(t.at)}) — click for log`,
+                                              onClick: () => void store.openRoleSessionLogs?.(laneKey, spec.role, { runId: t.run_id || null, label: spec.title }),
+                                              style: { width: 7, height: 7, padding: 0, borderRadius: 999, border: 0, background: dotC, cursor: 'pointer' }
+                                            }, str(t.run_id || tIdx))
+                                          })
+                                        })
+                                      : null,
+                                    jsx('span', {
+                                      style: { fontSize: '0.59rem', color: C.muted, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+                                      children: tlRow?.last_run_at
+                                        ? `last ${fmtRelShort(tlRow.last_run_at)}`
+                                        : `next: ${spec.optionDisplay?.[currentOpt] || currentOpt}`
+                                    })
+                                  ]
+                                })
+                              ]
+                            })
+                          ]
+                        }, spec.role)
+                      }),
+
+                      // Inline Role Session Log Inspector (when open for this lane)
+                      roleInspector && roleInspector.lane === laneKey
+                        ? jsx(RoleTranscriptView, { store, inspector: roleInspector, compact: true })
+                        : null
+                    ]
+                  }),
+
+                  // 7. Working On Now & Working On Soon
+                  jsxs('div', {
+                    'data-slot': 'lane-deck-work-queues',
+                    style: { display: 'flex', flexDirection: 'column', gap: 8 },
+                    children: [
+                      // Working On Now
+                      jsxs('div', {
+                        'data-slot': 'lane-deck-working-now',
+                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
+                        children: [
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                            children: [
+                              jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Now (${activeNowCards.length})` }),
+                              jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: `${row.running} active leases` })
+                            ]
+                          }),
+                          activeNowCards.length > 0
+                            ? activeNowCards.slice(0, 8).map(c => {
+                                const cid = str(c.card_id || c.id)
+                                const prNum = extractPrNum(c)
+                                const worker = str(c.lease?.worker_id || c.worker || '').trim()
+                                const phase = str(c.phase || c.status || 'running').toUpperCase()
+                                return jsxs('div', {
+                                  'data-slot': 'lane-working-now-row',
+                                  'data-card-id': cid,
+                                  style: {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 6,
+                                    padding: '6px 8px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${C.border}`,
+                                    background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+                                  },
+                                  children: [
+                                    jsxs('div', {
+                                      style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 },
+                                      children: [
+                                        jsx('span', { style: { fontSize: '0.72rem', fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(c.title || cid) }),
+                                        jsxs('div', {
+                                          style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.61rem', color: C.muted },
+                                          children: [
+                                            jsx('span', { style: { color: '#22c55e', fontWeight: 700 }, children: phase }),
+                                            worker ? jsx('span', { children: `· ${worker}` }) : null,
+                                            prNum ? jsx('span', { style: { color: 'var(--accent)' }, children: `· #${prNum}` }) : null
+                                          ]
+                                        })
+                                      ]
+                                    }),
+                                    jsx('button', {
+                                      type: 'button',
+                                      className: BTN,
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: str(c.working_session_id || '') }),
+                                      style: { height: 20, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
+                                      children: 'Session ↗'
+                                    })
+                                  ]
+                                }, cid)
+                              })
+                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: 'No active tasks running right now.' })
+                        ]
+                      }),
+
+                      // Working On Soon
+                      jsxs('div', {
+                        'data-slot': 'lane-deck-working-soon',
+                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
+                        children: [
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                            children: [
+                              jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Soon (${workingSoonCards.length})` }),
+                              jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: 'Ready + Unblocking' })
+                            ]
+                          }),
+                          workingSoonCards.length > 0
+                            ? workingSoonCards.slice(0, 6).map((w, idx) => {
+                                const cid = str(w.card_id || w.id || idx)
+                                const st = str(w.state || 'READY').toUpperCase()
+                                const isUnblocking = st.includes('UNBLOCK')
+                                const badgeCol = isUnblocking ? '#06b6d4' : '#22c55e'
+                                return jsxs('div', {
+                                  'data-slot': 'lane-working-soon-row',
+                                  'data-card-id': cid,
+                                  style: {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 6,
+                                    padding: '5px 8px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${C.border}`
+                                  },
+                                  children: [
+                                    jsx('span', {
+                                      style: { fontSize: '0.71rem', minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                                      children: str(w.title || cid)
+                                    }),
+                                    jsxs('div', {
+                                      style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+                                      children: [
+                                        Number(w.downstream_fanout) > 0
+                                          ? jsx('span', { style: { fontSize: '0.6rem', color: '#f59e0b', fontWeight: 700 }, children: `+${w.downstream_fanout}` })
+                                          : null,
+                                        jsx('span', {
+                                          style: { padding: '0 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${badgeCol} 45%, transparent)`, color: badgeCol, fontSize: '0.57rem', fontWeight: 700 },
+                                          children: isUnblocking ? 'UNBLOCKING' : 'READY'
+                                        })
+                                      ]
+                                    })
+                                  ]
+                                }, cid)
+                              })
+                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: `${row.ready} ready cards queued.` })
+                        ]
+                      })
+                    ]
+                  })
+                ]
+              })
+            : null
+        ]
+      })
+    ]
+  })
+}
+
 export default {
   id: ID,
   name: 'Inbox',
-  description: 'Unified Attention Inbox, Horizontal Mail Top-Drawer, and Repo & Campaign Loops.',
+  description: 'Unified Attention Inbox, Three-Column Lane Deck, and Repo & Campaign Loops.',
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
@@ -12644,7 +15350,7 @@ export default {
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
     // Defer initial loops fetch slightly so PROJECTS and Inbox hydrate first without contention.
-    const bootLoopsTimer = setTimeout(() => { void store.fetchLoops({ silent: true }) }, currentHashPath() === LOOPS_PATH ? 0 : 1200)
+    const bootLoopsTimer = setTimeout(() => { void store.fetchLoops({ silent: true }) }, currentHashPath() === LOOPS_PATH ? 0 : 800)
     ctx.onDispose?.(() => clearTimeout(bootLoopsTimer))
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
@@ -12658,21 +15364,29 @@ export default {
     pollWhileVisible(
       ctx,
       () => {
-        if (currentHashPath() === LOOPS_PATH) {
+        const deckActive = Boolean(store.$laneDeckOpen.get() && !store.$laneDeckAutoHidden.get())
+        if (currentHashPath() === LOOPS_PATH || deckActive) {
           loopsOffRouteTicks = 0
           void store.fetchLoops({ silent: true })
+          const selLane = str(store.$selectedLoopLane.get() || '').trim()
+          if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true })
           return
         }
         loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3
         if (loopsOffRouteTicks === 0) void store.fetchLoops({ silent: true })
       },
       LOOPS_POLL_MS,
-      () => { void store.fetchLoops({ silent: true }) }
+      () => {
+        void store.fetchLoops({ silent: true })
+        const selLane = str(store.$selectedLoopLane.get() || '').trim()
+        if (selLane) void store.fetchLoopView(selLane, { silent: true })
+      }
     )
-    // Focusing a message (from any door) marks it read and syncs hash route state.
+    // Focusing a message (from any door) marks it read, syncs hash route state, and scopes the Right-Column Lane Deck.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => {
       store.syncRouteState()
       store.markRead(itemFor(store.$items.get(), sid))
+      store.syncFocusedSessionLane(sid)
     })
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
@@ -12715,12 +15429,81 @@ export default {
     }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
     ctx.register({ id: 'lanes-section', area: SIDEBAR_SECTIONS, order: 5, render: () => jsx(LanesSidebarSection, { store }) })
+
+    const isLaneDeckVisible = () => {
+      if (isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
+      if (!store.$laneDeckOpen.get() || store.$laneDeckAutoHidden.get()) return false
+      const curPath = store.$currentRoutePath.get() || currentHashPath()
+      if (store.$onLoopsRoute.get() || curPath === LOOPS_PATH) return false
+      const ld = store.$loopsData.get() || {}
+      const hasAnyLane = (Array.isArray(ld.loops) && ld.loops.length > 0)
+        || (Array.isArray(ld.project_role_mixes) && ld.project_role_mixes.length > 0)
+        || (Array.isArray(ld.lanes_without_loop) && ld.lanes_without_loop.length > 0)
+        || Boolean(store.$selectedLoopLane.get())
+      return hasAnyLane
+    }
+
+    if (typeof window !== 'undefined') {
+      window.__hermesLaneDeckCoversSession = sessionId => {
+        if (!isLaneDeckVisible()) return false
+        const sid = str(sessionId).trim()
+        if (!sid) return false
+        return Boolean(store.matchLaneForSessionId(sid) || store.$selectedLoopLane.get())
+      }
+      ctx.onDispose?.(() => {
+        delete window.__hermesLaneDeckCoversSession
+      })
+    }
+
+    let unregisterLaneDeckPane = null
+    const syncLaneDeckPane = () => {
+      const showDeck = isLaneDeckVisible()
+      if (!showDeck) {
+        if (typeof unregisterLaneDeckPane === 'function') {
+          unregisterLaneDeckPane()
+          unregisterLaneDeckPane = null
+        }
+        return
+      }
+      if (unregisterLaneDeckPane) return
+      const dispose = ctx.register({
+        id: 'lane-deck',
+        area: PANES_AREA,
+        title: 'Lane Deck',
+        data: {
+          id: LANE_DECK_PANE_ID,
+          title: 'Lane Deck',
+          tabTitle: () => 'Lane Deck',
+          tabTitleText: () => 'Lane Deck',
+          placement: 'right',
+          dock: { pane: 'workspace', pos: 'right', enforce: true },
+          width: '480px',
+          minWidth: '360px',
+          maxWidth: '720px',
+          headerVeto: true,
+          collapsible: true,
+          hideOnly: true
+        },
+        render: () => jsx(LaneDeckRightPane, { store })
+      })
+      unregisterLaneDeckPane = typeof dispose === 'function' ? dispose : () => {}
+      host.undismissPane?.(LANE_DECK_PANE_ID)
+      host.revealPane?.(LANE_DECK_PANE_ID)
+    }
+
     let unregisterDrawerPane = null
     let registeredDrawerHeight = null
     const syncDrawerPane = () => {
       const count = (store.$attention.get() || []).length
       const collapsed = Boolean(store.$drawerCollapsed.get())
-      const shouldShow = count > 0
+      const curPath = store.$currentRoutePath.get() || currentHashPath()
+      const onChatWithLaneDeck = isLaneDeckVisible()
+        && !store.$onAttentionRoute.get()
+        && curPath !== ATTENTION_PATH
+        && !store.$onLoopsRoute.get()
+        && curPath !== LOOPS_PATH
+      // Suppress the 178px automated top drawer above pure human chat when the Right-Column Lane Deck is open
+      const shouldShow = count > 0 && !onChatWithLaneDeck
       const nextHeight = collapsed ? '30px' : '178px'
       if (!shouldShow) {
         if (typeof unregisterDrawerPane === 'function') {
@@ -12759,12 +15542,32 @@ export default {
       host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
       host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     }
-    syncDrawerPane()
-    const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)
-    const offAttentionDrawer = store.$attention.listen?.(syncDrawerPane)
+
+    const syncAllPanes = () => {
+      syncLaneDeckPane()
+      syncDrawerPane()
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+        try { window.dispatchEvent(new Event(LANE_DECK_CHANGED_EVENT)) } catch {}
+      }
+    }
+    syncAllPanes()
+    const paneListeners = [
+      store.$drawerCollapsed.listen?.(syncAllPanes),
+      store.$attention.listen?.(syncAllPanes),
+      store.$laneDeckOpen.listen?.(syncAllPanes),
+      store.$laneDeckAutoHidden.listen?.(syncAllPanes),
+      store.$loopsData.listen?.(syncAllPanes),
+      store.$selectedLoopLane.listen?.(syncAllPanes),
+      store.$onLoopsRoute.listen?.(syncAllPanes),
+      store.$onAttentionRoute.listen?.(syncAllPanes),
+      store.$currentRoutePath.listen?.(syncAllPanes)
+    ]
     ctx.onDispose?.(() => {
-      offCollapsedDrawer?.()
-      offAttentionDrawer?.()
+      for (const off of paneListeners) off?.()
+      if (typeof unregisterLaneDeckPane === 'function') {
+        unregisterLaneDeckPane()
+        unregisterLaneDeckPane = null
+      }
       if (typeof unregisterDrawerPane === 'function') {
         unregisterDrawerPane()
         unregisterDrawerPane = null
@@ -12773,8 +15576,10 @@ export default {
     })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
     ctx.register({ id: 'loops-page', area: ROUTES_AREA, data: { path: LOOPS_PATH }, render: () => jsx(LoopsPage, { store }) })
+    ctx.register({ id: 'role-log-page', area: ROUTES_AREA, data: { path: ROLE_LOG_PATH }, render: () => jsx(RoleLogWidePage, { store }) })
     const openAttention = () => store.openInboxTab()
     const openLoops = () => store.openLoopsPortfolio()
+    const toggleDeck = () => store.toggleLaneDeck()
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
@@ -12784,6 +15589,11 @@ export default {
       id: 'open-loops',
       area: PALETTE_AREA,
       data: { id: 'inbox.openLoops', action: 'inbox.openLoops', title: 'Open Repo & Campaign Loops', label: 'Open Repo & Campaign Loops', handler: openLoops, onSelect: openLoops, run: openLoops }
+    })
+    ctx.register({
+      id: 'toggle-lane-deck',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.toggleLaneDeck', action: 'inbox.toggleLaneDeck', title: 'Toggle Right-Column Lane Deck', label: 'Toggle Right-Column Lane Deck', handler: toggleDeck, onSelect: toggleDeck, run: toggleDeck }
     })
     ctx.register({
       id: 'keybind-attention',

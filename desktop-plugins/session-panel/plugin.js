@@ -2459,7 +2459,19 @@ export function Panel() {
     hostedScopes.set(scope, (hostedScopes.get(scope) || 0) + 1); hostingChanged()
     return () => { const n = (hostedScopes.get(scope) || 1) - 1; if (n > 0) hostedScopes.set(scope, n); else hostedScopes.delete(scope); hostingChanged() }
   }, [scope])
-  useEffect(() => { const fn = () => tick(v => v + 1); modelSubs.add(fn); return () => modelSubs.delete(fn) }, [])
+  useEffect(() => {
+    const fn = () => tick(v => v + 1)
+    modelSubs.add(fn)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('hermes-lane-deck-change', fn)
+    }
+    return () => {
+      modelSubs.delete(fn)
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('hermes-lane-deck-change', fn)
+      }
+    }
+  }, [])
   useEffect(() => {
     const timer = setInterval(() => { if (!document.hidden) tick(v => v + 1) }, 1000)
     return () => clearInterval(timer)
@@ -2484,6 +2496,9 @@ export function Panel() {
   }, [scope, retry])
   const model = decisionPresentation(cachedModel(route), route)
   if (!route.session) return null
+  if (typeof window !== 'undefined' && typeof window.__hermesLaneDeckCoversSession === 'function' && window.__hermesLaneDeckCoversSession(route.session)) {
+    return null
+  }
   if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',
     children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Retry when this gateway/profile serves the session panel.` }, 'error'))
   if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'))
@@ -2531,7 +2546,9 @@ export function Panel() {
       })
     },
     onOpenLoop: lane => {
-      if (typeof window !== 'undefined' && window.__inbox?.store?.openLoopDetail) {
+      if (typeof window !== 'undefined' && window.__inbox?.store?.selectSidebarLane) {
+        window.__inbox.store.selectSidebarLane(lane)
+      } else if (typeof window !== 'undefined' && window.__inbox?.store?.openLoopDetail) {
         window.__inbox.store.openLoopDetail(lane, 'progress')
       } else {
         host.navigate?.('/loops')
