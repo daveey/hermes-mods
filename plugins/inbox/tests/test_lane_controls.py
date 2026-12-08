@@ -1,0 +1,184 @@
+"""Contract tests for the Three-Column lane control bridge (no live writes)."""
+from contextlib import nullcontext
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+HERE = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def env(tmp_path):
+    bridge = load("_lane_controls_bridge_test", HERE / "repopt_bridge.py")
+    bridge._cp_config = Mock(return_value=("https://example.com", "test"))
+    bridge._cp_request = Mock(return_value={"lane": {"effective_role_policy": {"dials": {"accelerate": "med"}}}})
+    bridge.invalidate_cache = Mock()
+    return bridge, tmp_path
+
+
+@pytest.mark.parametrize("level,minutes", [("off", None), ("low", 120), ("med", 60), ("high", 30)])
+def test_frequency_cp_then_atomic_cron_and_retry(env, level, minutes):
+    bridge, home = env
+    record = {"id": "job1", "schedule": {"kind": "interval", "minutes": 60}}
+    events = []
+    def cp(*args, **kw):
+        if args[2] == "GET":
+            return {"lanes": [{"name": "alpha", "effective_role_policy": {"dials": {"judge": "high", "accelerate": "low"}}}]}
+        events.append("cp")
+        assert kw["body"]["role_policy"]["dials"]["judge"] == "high"
+        return {"lane": {"effective_role_policy": {"dials": {"accelerate": level}}}}
+    def update(jid, updates):
+        events.append("cron")
+        record.update(updates)
+        return dict(record)
+    jobs = SimpleNamespace(use_cron_store=lambda home: nullcontext(), resolve_job_ref=Mock(return_value=record), update_job=Mock(side_effect=update), get_job=Mock(side_effect=lambda jid: dict(record)))
+    with patch.dict(sys.modules, {"cron": SimpleNamespace(jobs=jobs)}), patch.object(bridge, "_cp_request", side_effect=cp):
+        for _ in range(2):
+            assert bridge.update_role_frequency(home, "alpha", {"dials": {"accelerate": level}})["ok"]
+    assert events == ["cp", "cron", "cp", "cron"]
+    assert record["enabled"] == (level != "off")
+    if minutes:
+        assert record["schedule"] == {"kind": "interval", "minutes": minutes}
+    assert record["attach_to_session"] is False
+    assert record["deliver"] == record["failure_deliver"] == "local"
+
+
+def test_frequency_partial_failure_and_preset(env):
+    bridge, home = env
+    jobs = SimpleNamespace(use_cron_store=lambda home: nullcontext(), resolve_job_ref=Mock(return_value={"id": "j"}), update_job=Mock(side_effect=RuntimeError("disk full")))
+    with patch.dict(sys.modules, {"cron": SimpleNamespace(jobs=jobs)}):
+        with pytest.raises(RuntimeError, match="disk full"):
+            bridge.update_role_frequency(home, "alpha", {"preset": "balanced"})
+        assert bridge._cp_request.call_count == 1
+        bridge._cp_request.side_effect = RuntimeError("CP unavailable")
+        jobs.update_job.reset_mock()
+        with pytest.raises(RuntimeError, match="CP unavailable"):
+            bridge.update_role_frequency(home, "alpha", {"preset": "balanced"})
+        jobs.update_job.assert_not_called()
+
+
+def test_approval_contract_and_attribution(env):
+    bridge, home = env
+    payload = {"actor": "repopt:saturate", "approval_overrides": {"critic_promoter": {"limit_usd": 15, "ttl_seconds": 7200}, "vetter": None}}
+    bridge.update_role_frequency(home, "a", payload)
+    body = bridge._cp_request.call_args.kwargs["body"]
+    assert body == {"actor": "operator:desktop", "approval_overrides": payload["approval_overrides"]}
+    for bad in [True, 5.0, 10, "15", [], {}]:
+        with pytest.raises(ValueError):
+            bridge.update_role_frequency(home, "a", {"approval_overrides": {"critic_promoter": {"limit_usd": bad}}})
+
+
+@pytest.mark.parametrize("mode,cap,ttl", [("elastic", None, None), ("pinned", 8, None), ("burst", 12, 7200), ("paused", 0, None), ("override_ci_guard", 4, 21600)])
+def test_throttle_modes_and_human_pin(env, mode, cap, ttl):
+    bridge, home = env
+    bridge.update_throttle(home, "a", {"mode": mode, "max_concurrent_runs": cap, "ttl_seconds": ttl, "target_share_pct": 40, "actor": "repopt:watch-main"})
+    body = bridge._cp_request.call_args.kwargs["body"]
+    assert body["actor"] == "operator:desktop"
+    assert body["target_share_pct"] == 40
+    if mode == "elastic":
+        assert body["clear_max_concurrent_runs"] is True
+    else:
+        assert body["max_concurrent_runs"] == cap
+        assert body["max_concurrent_runs_ttl_seconds"] == ttl
+        assert "pin-red" in body["reason"]
+
+
+@pytest.mark.parametrize("payload", [{"mode": []}, {"mode": "elastic", "max_concurrent_runs": 4}, {"mode": "pinned", "max_concurrent_runs": True}, {"mode": "pinned", "max_concurrent_runs": 33}, {"mode": "burst", "max_concurrent_runs": 8}, {"mode": "paused", "ttl_seconds": 1}, {"mode": "elastic", "target_share_pct": 61}])
+def test_throttle_rejects_invalid_before_write(env, payload):
+    bridge, home = env
+    with pytest.raises(ValueError):
+        bridge.update_throttle(home, "a", payload)
+    bridge._cp_request.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["accelerate", "retro", "scout", "probes"])
+def test_manual_triggers(env, role):
+    bridge, home = env
+    bridge._cp_request.side_effect = [{"card_id": "c"}, {"card": {"id": "c", "worker_session_id": "s"}}] if role in {"accelerate", "retro"} else [{"card": {"id": "c", "worker_session_id": None}}]
+    result = bridge.trigger_role(home, "a", {"role": role, "idempotency_key": "click1"})
+    assert result == {"ok": True, "card_id": "c", "session_id": "s" if role in {"accelerate", "retro"} else None}
+    body = bridge._cp_request.call_args_list[0].kwargs["body"]
+    assert (body.get("actor") or body.get("created_by")) == "operator:desktop"
+    if role in {"scout", "probes"}:
+        assert body["max_runs"] == 1 and body["max_retries"] == 0
+        assert body["assignee"] == "default"
+
+
+def test_log_normalization_and_session_scope(env):
+    bridge, home = env
+    runs = [{"session_id": "s", "role": "scout"}]
+    msgs = [{"created_at": "now", "role": "assistant", "channel": "analysis", "content": "summary"},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "read_file", "arguments": "{}"}}, {"function": {"name": "kanban_comment", "arguments": "{}"}}, {"function": {"name": "kanban_complete", "arguments": "{}"}}]}]
+    bridge._cp_request.side_effect = [{"runs": runs}, {"messages": msgs}]
+    result = bridge.get_role_logs(home, "a", "scout")
+    assert [e["kind"] for e in result["entries"]] == ["thought", "tool", "mutation", "done"]
+    assert bridge._cp_request.call_args.kwargs["params"] == {"channel": "all", "order": "latest", "limit": 80}
+    bridge._cp_request.side_effect = None
+    bridge._cp_request.return_value = {"runs": runs}
+    with pytest.raises(KeyError):
+        bridge.get_role_logs(home, "a", "scout", "unrelated")
+
+
+def test_enrich_preserves_measured_signals_and_unknowns(env):
+    bridge, _ = env
+    mod = bridge._lane_controls()
+    view = {"role_timeline": [{"role": "accelerate", "tok_per_min": 15}], "active": [{"card_id": "c", "group": "running"}], "waiting_on_you": [{"card_id": "a"}], "pending_idea_approvals": [{"proposal_id": "p"}]}
+    summary = {"unblocked": 1, "priorities_changed": 2, "cards_created": 0, "caps_changed": 1}
+    lane = {"asks": [{"card_id": "a"}, {"card_id": "b"}], "guardian_state": {"active_meta_ops": [{"role": "accelerate", "numerical_summary": summary}]}, "max_concurrent_runs_set_by": "operator:desktop"}
+    result = mod.enrich_view(view, lane)
+    assert len(result["waiting_on_you"]) == 3
+    assert result["live_tokens_per_min"] == 15
+    assert result["active_meta_ops"][0]["numerical_summary"] == summary
+    assert result["working_now"][0]["card_id"] == "c"
+    assert result["throttle_attribution"]["set_by"] == "operator:desktop"
+    assert mod.enrich_view({}, {})["live_tokens_per_min"] is None
+
+
+def test_routes_use_real_bridge(env):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    bridge, home = env
+    api = load("_lane_controls_api_test", HERE / "dashboard" / "plugin_api.py")
+    app = fastapi.FastAPI()
+    app.include_router(api.router)
+    with patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)), patch.object(api, "_repopt", return_value=bridge):
+        client = TestClient(app)
+        assert client.put("/lanes/a/throttle", json={"mode": "elastic"}).status_code == 200
+        assert client.put("/lanes/a/throttle", json={"mode": "bad"}).status_code == 400
+        assert client.put("/lanes/a/role-frequency", json={"approval_overrides": {"critic_promoter": {"limit_usd": "ask_all"}}}).status_code == 200
+        assert client.post("/lanes/a/trigger-role", json={"role": "unknown"}).status_code == 400
+        bridge._cp_request.return_value = {"runs": []}
+        assert client.get("/lanes/a/role-logs?role=accelerate").json()["entries"] == []
+        assert client.get("/lanes/a/role-logs?role=accelerate&limit=0").status_code == 400
+
+
+def test_frequency_real_cron_profile_isolation(env):
+    jobs = pytest.importorskip("cron.jobs")
+    bridge, root = env
+    homes = [root / "default", root / "profiles" / "other"]
+    for home in homes:
+        home.mkdir(parents=True, exist_ok=True)
+        with jobs.use_cron_store(home):
+            jobs.create_job("bounded manager pass", "every 60m", name="repo-manager-alpha", deliver="local")
+    bridge._cp_request.return_value = {"lane": {"effective_role_policy": {"dials": {"accelerate": "high"}}}}
+    bridge.update_role_frequency(homes[1], "alpha", {"preset": "blitz_build"})
+    with jobs.use_cron_store(homes[0]):
+        assert jobs.resolve_job_ref("repo-manager-alpha")["schedule"]["minutes"] == 60
+    with jobs.use_cron_store(homes[1]):
+        actual = jobs.resolve_job_ref("repo-manager-alpha")
+        assert actual["schedule"]["minutes"] == 30
+        assert actual["attach_to_session"] is False
+        assert actual["deliver"] == actual["failure_deliver"] == "local"
+
