@@ -331,6 +331,99 @@ class SelectionConflict(SelectionRejected):
     """The selection changed since this tab last read it."""
 
 
+_ensured_cp_paths: set[str] = set()
+_TRANSIENT_RETRY_DELAYS = (0.25, 0.75, 1.5, 2.5)
+_PERMANENT_CP_MARKERS = (
+    'cp token is missing',
+    'test isolation',
+    'live cp',
+    'unauthorized',
+    'forbidden',
+    'http error 401',
+    'http error 403',
+    'no such table',
+    'syntax error',
+)
+_TRANSIENT_CP_MARKERS = (
+    'transaction_not_found',
+    'connection reset',
+    'remote end closed',
+    'remotedisconnected',
+    'broken pipe',
+    'timed out',
+    'timeout',
+    'temporary failure',
+    'service unavailable',
+    'bad gateway',
+    'gateway timeout',
+    'http error 502',
+    'http error 503',
+    'http error 504',
+    'urlopen error',
+    'incomplete read',
+    'eof occurred',
+    'cannot connect',
+    'server disconnected',
+    'pool is closing',
+    'connection is closed',
+)
+
+
+def _is_transient_cp_error(exc, *, allow_connection_refused=True, commit_stage=False):
+    import sqlite3
+    if isinstance(exc, (SelectionRejected, SelectionConflict, LeaseMissing, NotSelectable, sqlite3.IntegrityError)):
+        return False
+    msg = str(exc).lower()
+    if any(m in msg for m in _PERMANENT_CP_MARKERS):
+        return False
+    if commit_stage:
+        # At commit time, only transaction_not_found proves the CP process restarted
+        # before committing (Postgres rolled back the open tx). Other transport errors
+        # after sending /commit are ambiguous and must not replay one-shot writes.
+        return 'transaction_not_found' in msg
+    if 'connection refused' in msg:
+        return allow_connection_refused
+    if any(m in msg for m in _TRANSIENT_CP_MARKERS):
+        return True
+    return isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError))
+
+
+class _CommitFailed(Exception):
+    def __init__(self, original):
+        super().__init__(str(original))
+        self.original = original
+
+
+def _retry_transient_cp(op, *, delays=None, allow_connection_refused=True):
+    import time
+    schedule = _TRANSIENT_RETRY_DELAYS if delays is None else delays
+    attempt = 0
+    while True:
+        try:
+            return op()
+        except _CommitFailed as wrapped:
+            last_exc = wrapped.original
+            retryable = _is_transient_cp_error(
+                last_exc, allow_connection_refused=allow_connection_refused, commit_stage=True)
+        except Exception as exc:
+            last_exc = exc
+            retryable = _is_transient_cp_error(
+                last_exc, allow_connection_refused=allow_connection_refused, commit_stage=False)
+        if not retryable or attempt >= len(schedule):
+            raise last_exc
+        delay = schedule[attempt]
+        attempt += 1
+        if delay > 0:
+            time.sleep(delay)
+
+
+def _commit_guarded(db):
+    try:
+        db.commit()
+    except Exception as exc:
+        raise _CommitFailed(exc) from None
+
+
 class PendingStore:
     """Process-safe CAS and consume on one local host (including compute children).
 
@@ -340,14 +433,29 @@ class PendingStore:
     Tombstones preserve revision monotonicity after cancel/consume (no ABA race).
     """
     def __init__(self, path):
+        import sqlite3
         from pathlib import Path
         self.path = Path(path)
+        key = str(self.path.resolve())
+        if key in _ensured_cp_paths:
+            return
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute('''CREATE TABLE IF NOT EXISTS selection (
-                profile TEXT NOT NULL, session TEXT NOT NULL, provider TEXT NOT NULL,
-                revision INTEGER NOT NULL, model TEXT, account_id TEXT, state TEXT NOT NULL,
-                PRIMARY KEY(profile, session, provider))''')
+        with closing(self._connection()) as db:
+            if isinstance(db, sqlite3.Connection):
+                with db:
+                    db.execute('''CREATE TABLE IF NOT EXISTS selection (
+                        profile TEXT NOT NULL, session TEXT NOT NULL, provider TEXT NOT NULL,
+                        revision INTEGER NOT NULL, model TEXT, account_id TEXT, state TEXT NOT NULL,
+                        PRIMARY KEY(profile, session, provider))''')
+            else:
+                # Tables are managed by CP Postgres migrations; verify CP connectivity
+                # once per live path via a stateless single-shot query instead of
+                # opening a stateful tx/begin on every LLM call.
+                _retry_transient_cp(
+                    lambda: db.execute('SELECT 1 FROM selection LIMIT 1').fetchone(),
+                    allow_connection_refused=False,
+                )
+                _ensured_cp_paths.add(key)
 
     def _connection(self):
         import sqlite3
@@ -367,15 +475,19 @@ class PendingStore:
 
     def read(self, key):
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            return self._read(db, key)
+        def op():
+            with closing(self._connection()) as db:
+                return self._read(db, key)
+        return _retry_transient_cp(op)
 
     def has_pending(self, profile):
         """Whether ANY chat in *profile* has a queued selection (no owner needed)."""
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            return db.execute("SELECT 1 FROM selection WHERE profile=? AND state='pending' LIMIT 1",
-                              (profile,)).fetchone() is not None
+        def op():
+            with closing(self._connection()) as db:
+                return db.execute("SELECT 1 FROM selection WHERE profile=? AND state='pending' LIMIT 1",
+                                  (profile,)).fetchone() is not None
+        return _retry_transient_cp(op)
 
     @staticmethod
     def _write(db, key, row):
@@ -384,15 +496,18 @@ class PendingStore:
 
     def _change(self, key, expected_revision, *, model=None, account_id=None):
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute('BEGIN IMMEDIATE')
-            old = self._read(db, key)
-            if old['revision'] != expected_revision:
-                raise SelectionConflict('Selection changed in another tab; refresh before retrying')
-            row = dict(revision=old['revision'] + 1, model=model, account_id=account_id,
-                       state='pending' if account_id is not None else 'cancelled')
-            self._write(db, key, row)
-            return row
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                old = self._read(db, key)
+                if old['revision'] != expected_revision:
+                    raise SelectionConflict('Selection changed in another tab; refresh before retrying')
+                row = dict(revision=old['revision'] + 1, model=model, account_id=account_id,
+                           state='pending' if account_id is not None else 'cancelled')
+                self._write(db, key, row)
+                _commit_guarded(db)
+                return row
+        return _retry_transient_cp(op)
 
     def replace(self, key, *, expected_revision, model, account_id):
         if not model or not account_id:
@@ -405,12 +520,15 @@ class PendingStore:
     def invalidate_route(self, key, *, model):
         """Terminally reject old routes within this runtime conversation only."""
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute('BEGIN IMMEDIATE')
-            changed = db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
-                "WHERE profile=? AND session=? AND state='pending' AND (provider<>? OR model<>?)",
-                (*key, model)).rowcount
-            return bool(changed)
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                changed = db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
+                    "WHERE profile=? AND session=? AND state='pending' AND (provider<>? OR model<>?)",
+                    (*key, model)).rowcount
+                _commit_guarded(db)
+                return bool(changed)
+        return _retry_transient_cp(op)
 
     def reject_runtime(self, profile, runtime_id):
         """Reject pending routes for one runtime, on either storage backend.
@@ -422,42 +540,88 @@ class PendingStore:
         """
         import json
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute('BEGIN IMMEDIATE')
-            rows = db.execute("SELECT session, provider FROM selection "
-                              "WHERE profile=? AND state='pending'", (profile,)).fetchall()
-            changed = 0
-            for session, provider in rows:
-                identity = json.loads(session)
-                if isinstance(identity, list) and identity and identity[0] == runtime_id:
-                    changed += db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
-                        "WHERE profile=? AND session=? AND provider=? AND state='pending'",
-                        (profile, session, provider)).rowcount
-            return bool(changed)
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                rows = db.execute("SELECT session, provider FROM selection "
+                                  "WHERE profile=? AND state='pending'", (profile,)).fetchall()
+                changed = 0
+                for session, provider in rows:
+                    identity = json.loads(session)
+                    if isinstance(identity, list) and identity and identity[0] == runtime_id:
+                        changed += db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
+                            "WHERE profile=? AND session=? AND provider=? AND state='pending'",
+                            (profile, session, provider)).rowcount
+                _commit_guarded(db)
+                return bool(changed)
+        return _retry_transient_cp(op)
 
     def reject_pending(self, key):
         """Terminally reject this key's queued choice (visible on the next read)."""
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            return bool(db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
-                "WHERE profile=? AND session=? AND provider=? AND state='pending'", key).rowcount)
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                changed = db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
+                    "WHERE profile=? AND session=? AND provider=? AND state='pending'", key).rowcount
+                _commit_guarded(db)
+                return bool(changed)
+        return _retry_transient_cp(op)
 
     def reject_consumed(self, key, *, revision):
         # Do not clobber a newer click which arrived while credential I/O ran.
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
-                "WHERE profile=? AND session=? AND provider=? AND revision=? AND state='consumed'", (*key, revision))
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
+                    "WHERE profile=? AND session=? AND provider=? AND revision=? AND state='consumed'", (*key, revision))
+                _commit_guarded(db)
+        _retry_transient_cp(op)
 
     def consume(self, key, *, model):
         from contextlib import closing
-        with closing(self._connection()) as db, db:
-            db.execute('BEGIN IMMEDIATE')
-            row = self._read(db, key)
-            if row['state'] != 'pending' or row['model'] != model:
-                return None
-            self._write(db, key, {**row, 'revision': row['revision'] + 1, 'state': 'consumed'})
-            return row
+        def op():
+            with closing(self._connection()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                row = self._read(db, key)
+                if row['state'] != 'pending' or row['model'] != model:
+                    _commit_guarded(db)
+                    return None
+                self._write(db, key, {**row, 'revision': row['revision'] + 1, 'state': 'consumed'})
+                _commit_guarded(db)
+                return row
+        return _retry_transient_cp(op)
+
+    def consume_or_invalidate(self, key, *, model):
+        """Fast-path stateless check when nothing is pending; single atomic tx otherwise."""
+        from contextlib import closing
+        profile, session, _provider = key
+        def op():
+            with closing(self._connection()) as db:
+                pending = db.execute(
+                    "SELECT 1 FROM selection WHERE profile=? AND session=? AND state='pending' LIMIT 1",
+                    (profile, session),
+                ).fetchone()
+                if pending is None:
+                    return 'empty', None
+                db.execute('BEGIN IMMEDIATE')
+                changed = db.execute(
+                    "UPDATE selection SET state='rejected', revision=revision+1 "
+                    "WHERE profile=? AND session=? AND state='pending' AND (provider<>? OR model<>?)",
+                    (*key, model),
+                ).rowcount
+                if changed:
+                    _commit_guarded(db)
+                    return 'invalidated', None
+                row = self._read(db, key)
+                if row['state'] != 'pending' or row['model'] != model:
+                    _commit_guarded(db)
+                    return 'empty', None
+                self._write(db, key, {**row, 'revision': row['revision'] + 1, 'state': 'consumed'})
+                _commit_guarded(db)
+                return 'consumed', row
+        return _retry_transient_cp(op)
 
 
 @dataclass(frozen=True)
@@ -702,31 +866,33 @@ def _continuation_chains(home, ids):
                 row['model_config'] = cfg
                 row['metadata'] = meta
                 return row
-            chains = {}
-            for sid in ids:
-                chain, current = [sid], aurora_sessions.get_session(sid, profile_name=profile)
-                while current:
-                    current = normalized(current)
-                    parent_id = current.get('parent_session_id')
-                    if not parent_id or _is_explicit_fork_child_row(current, include_reset=True):
-                        break
-                    parent = aurora_sessions.get_session(parent_id, profile_name=profile)
-                    if not parent or parent.get('end_reason') != 'compression':
-                        break
-                    children = aurora_sessions.list_child_sessions(parent_id, profile_name=profile, limit=100)
-                    # A full page cannot prove uniqueness; do not alias a truncated census.
-                    if len(children) >= 100:
-                        raise SelectionRejected('Chat has ambiguous compression continuations')
-                    continuation_ids = [child['id'] for child in map(normalized, children)
-                                        if not _is_explicit_fork_child_row(child, include_reset=True)]
-                    if continuation_ids != [current['id']]:
-                        raise SelectionRejected('Chat has ambiguous compression continuations')
-                    if parent_id in chain or len(chain) >= 256:
-                        raise SelectionRejected('Chat continuation metadata is ambiguous')
-                    chain.append(parent_id)
-                    current = parent
-                chains[sid] = chain
-            return chains
+            def _read_chains():
+                chains = {}
+                for sid in ids:
+                    chain, current = [sid], aurora_sessions.get_session(sid, profile_name=profile)
+                    while current:
+                        current = normalized(current)
+                        parent_id = current.get('parent_session_id')
+                        if not parent_id or _is_explicit_fork_child_row(current, include_reset=True):
+                            break
+                        parent = aurora_sessions.get_session(parent_id, profile_name=profile)
+                        if not parent or parent.get('end_reason') != 'compression':
+                            break
+                        children = aurora_sessions.list_child_sessions(parent_id, profile_name=profile, limit=100)
+                        # A full page cannot prove uniqueness; do not alias a truncated census.
+                        if len(children) >= 100:
+                            raise SelectionRejected('Chat has ambiguous compression continuations')
+                        continuation_ids = [child['id'] for child in map(normalized, children)
+                                            if not _is_explicit_fork_child_row(child, include_reset=True)]
+                        if continuation_ids != [current['id']]:
+                            raise SelectionRejected('Chat has ambiguous compression continuations')
+                        if parent_id in chain or len(chain) >= 256:
+                            raise SelectionRejected('Chat continuation metadata is ambiguous')
+                        chain.append(parent_id)
+                        current = parent
+                    chains[sid] = chain
+                return chains
+            return _retry_transient_cp(_read_chains)
     except SelectionRejected:
         raise
     except Exception:
@@ -1537,7 +1703,12 @@ class ExecutionIntegration:
             if isinstance(cause, SelectionRejected):
                 agent._account_usage_refused_turn = (turn, str(cause))
             raise
-        except Exception:
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning(
+                'account_usage_selection_check_failed: %s: %s',
+                type(exc).__name__, exc, exc_info=True,
+            )
             message = 'Account selection could not be checked; retry after the local service recovers'
             agent._account_usage_refused_turn = (turn, message)
             raise _DownstreamExecutionError(SelectionRejected(message)) from None
@@ -1618,9 +1789,9 @@ class SelectionService:
 
     def _consume(self, owner):
         store = self.store()
-        if store.invalidate_route(owner.key, model=owner.model):
+        status, row = store.consume_or_invalidate(owner.key, model=owner.model)
+        if status == 'invalidated':
             raise SelectionRejected('Chat provider or model changed; account selection was rejected')
-        row = store.consume(owner.key, model=owner.model)
         if row is None:
             return None
         try:
