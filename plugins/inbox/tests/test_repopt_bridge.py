@@ -3044,7 +3044,8 @@ def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path
         "last_failure": {"detail": "GatewayUnavailableError: Gateway starting: deadline"},
     }]}), encoding="utf-8")
 
-    hb = repopt_bridge._collect_loop_heartbeats(tmp_path, lanes=["craftmax"])
+    with mock.patch.object(repopt_bridge, "_collect_gateway_health", return_value=None):
+        hb = repopt_bridge._collect_loop_heartbeats(tmp_path, lanes=["craftmax"])
     alerts = hb["system_health"]["alerts"]
     assert len(alerts) == 1
     assert alerts[0]["severity"] == "warn"
