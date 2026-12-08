@@ -235,6 +235,87 @@ export function ensureSingleLeftSidebarPanel(win = typeof window !== 'undefined'
   }
 }
 
+const TRANSCRIPT_TAIL_V2_PREFIX = 'hermes.transcript-tail.v2:'
+const TRANSCRIPT_TAIL_V2_INDEX = 'hermes.transcript-tail.v2-index'
+
+const isCronSpamCachedMessage = msg => {
+  if (!msg || typeof msg !== 'object' || msg.role !== 'user') return false
+  if (typeof msg.content === 'string' && msg.content.trimStart().startsWith('Cronjob Response:')) return true
+  if (Array.isArray(msg.parts)) {
+    return msg.parts.some(p => p && typeof p.text === 'string' && p.text.trimStart().startsWith('Cronjob Response:'))
+  }
+  return false
+}
+
+/** Strip legacy `Cronjob Response:` user rows from Desktop's localStorage transcript-tail cache
+ *  (`hermes.transcript-tail.v2:*`) so monotonic client tail hydration never re-appends purged cron spam. */
+export function purgeCronTranscriptTailCache(win = typeof window !== 'undefined' ? window : null) {
+  if (!win || isAuxiliaryDesktopWindow()) return false
+  let storage = null
+  try {
+    storage = win.localStorage || null
+  } catch {
+    storage = null
+  }
+  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return false
+  const cleanedSessionIds = new Set()
+  const removedSuffixes = new Set()
+  try {
+    const keys = []
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      for (let i = 0; i < storage.length; i++) {
+        const k = storage.key(i)
+        if (k && k.startsWith(TRANSCRIPT_TAIL_V2_PREFIX)) keys.push(k)
+      }
+    } else {
+      for (const k of Object.keys(storage)) {
+        if (k && k.startsWith(TRANSCRIPT_TAIL_V2_PREFIX)) keys.push(k)
+      }
+    }
+    for (const key of keys) {
+      const raw = storage.getItem(key)
+      if (!raw || !raw.includes('Cronjob Response:')) continue
+      let parsed = null
+      try { parsed = JSON.parse(raw) } catch { parsed = null }
+      if (!parsed || !Array.isArray(parsed.messages)) continue
+      const filtered = parsed.messages.filter(m => !isCronSpamCachedMessage(m))
+      if (filtered.length === parsed.messages.length) continue
+      const suffix = key.slice(TRANSCRIPT_TAIL_V2_PREFIX.length)
+      try {
+        const arr = JSON.parse(suffix)
+        if (Array.isArray(arr) && arr[2]) cleanedSessionIds.add(str(arr[2]).trim())
+      } catch {
+        cleanedSessionIds.add(suffix.trim())
+      }
+      if (filtered.length === 0) {
+        storage.removeItem?.(key)
+        removedSuffixes.add(suffix)
+      } else {
+        storage.setItem(key, JSON.stringify({ ...parsed, messages: filtered }))
+      }
+    }
+    if (removedSuffixes.size > 0) {
+      try {
+        const idxRaw = storage.getItem(TRANSCRIPT_TAIL_V2_INDEX)
+        const idxArr = idxRaw ? JSON.parse(idxRaw) : null
+        if (Array.isArray(idxArr)) {
+          storage.setItem(TRANSCRIPT_TAIL_V2_INDEX, JSON.stringify(idxArr.filter(s => !removedSuffixes.has(s))))
+        }
+      } catch {}
+    }
+    if (cleanedSessionIds.size > 0) {
+      const curSid = str(win.location?.hash || '').replace(/^#\/?/, '').split(/[?#]/)[0].trim()
+      if (curSid && cleanedSessionIds.has(curSid) && typeof win.location?.reload === 'function') {
+        win.location.reload()
+      }
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
 /** Mount or remove a `<style>` tag identified by `attr` / `datasetKey`. */
@@ -15696,6 +15777,7 @@ export default {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
     ensureSingleLeftSidebarPanel()
+    purgeCronTranscriptTailCache()
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
     ctx.onDispose?.(() => store.dispose())
