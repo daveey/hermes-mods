@@ -74,16 +74,36 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     dispatchEvent() {},
     hermesDesktop: {
       api: async ({ path }) => {
-        if (path.startsWith('/api/sessions?automated=false') || path.startsWith('/api/sessions?source=desktop')) {
+        const url = new URL(`http://localhost${path}`)
+        const limitParam = url.searchParams.get('limit')
+        if (limitParam !== null && Number(limitParam) > 100) {
+          throw new Error('422: Input should be less than or equal to 100')
+        }
+        if (url.pathname === '/api/profiles/sessions') {
+          assert.equal(url.searchParams.get('sources'), 'desktop,gui,local', 'includes peer-refreshed source=local desktop/gui chats while excluding cron bursts')
           return {
             sessions: [
-              { id: 'local-repopt-babybear', title: 'repopt: Babybear', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 200 },
-              { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'gui', automated: false, archived: false, last_active: 150 },
+              { id: 'local-repopt-babybear', title: 'repopt: Babybear', cwd: '/home/ubuntu/code/babybear', source: 'desktop', created_source: 'desktop', automated: false, archived: false, last_active: 200 },
+              { id: 'local-bb-child', title: 'Debug iOS Pod Runtime', cwd: '/home/ubuntu/code/babybear', source: 'gui', created_source: 'gui', automated: false, archived: false, last_active: 150 },
+              { id: 'local-bb-cli', title: 'CLI scratch turn', cwd: '/home/ubuntu/code/babybear', source: 'local', created_source: 'cli', automated: false, archived: false, last_active: 280 },
               { id: 'project_inbox_babybear', title: 'Baby Bear background tasks', cwd: '/home/ubuntu/code/babybear', source: 'desktop', automated: false, archived: false, last_active: 300 },
-              { id: 'local-cron-bb', title: 'repo-manager-babybear · Dec 08', cwd: '/home/ubuntu/code/babybear', source: 'cron', automated: true, archived: false, last_active: 250 },
-              { id: 'local-repopt-craftmax', title: 'repopt: Craftmax', cwd: '/home/ubuntu/code/craftmax', source: 'desktop', automated: false, archived: false, last_active: 190 },
+              { id: 'local-repopt-craftmax', title: 'repopt: Craftmax', cwd: '/home/ubuntu/code/craftmax', source: 'local', created_source: 'desktop', automated: false, archived: false, last_active: 190 },
               { id: 'direct-nonlane-chat', title: 'Personal Tax Notes', cwd: null, source: 'desktop', automated: false, archived: false, last_active: 180 }
             ]
+          }
+        }
+        if (url.pathname === '/api/sessions') {
+          // Simulate live hub behavior where /api/sessions returns 100 newest cron rows first
+          return {
+            sessions: Array.from({ length: 100 }, (_, i) => ({
+              id: `local-cron-bb-${i}`,
+              title: `repo-manager-babybear · run ${i}`,
+              cwd: '/home/ubuntu/code/babybear',
+              source: 'cron',
+              automated: true,
+              archived: false,
+              last_active: 500 - i
+            }))
           }
         }
         if (path.startsWith('/api/sessions/run-sess-accel-1/messages')) {
@@ -248,26 +268,29 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true, 'marks lane chat covered so session-panel top bar stays quiet')
     assert.equal(render(sp.Panel()), null, 'Session Panel returns null on lane chat when Right-Column Lane Deck covers it')
 
-    // 2. Left sidebar Lanes: expandable human threads (hiding project_inbox_* & cron) and clicking craftmax opens repopt: Craftmax in Middle Chat + scopes Right Deck
+    // 2. Left sidebar Lanes: single unified lane rows (no duplicate sub-session list) + CSS hiding of lane-linked sessions in PROJECTS
     const sidebarTree = render(m.LanesSidebarSection({ store }))
     const bbRow = slot(sidebarTree, 'lane-table-row').find(r => r.props['data-lane'] === 'babybear')
-    const toggleCaret = slot(bbRow, 'lane-thread-toggle')[0]
-    assert.ok(toggleCaret, 'shows thread expander caret when lane has multiple human repo chats')
-    toggleCaret.props.onClick({ stopPropagation() {} })
-    const expandedSidebar = render(m.LanesSidebarSection({ store }))
-    const childThreads = slot(expandedSidebar, 'lane-child-thread')
-    assert.deepEqual(
-      childThreads.map(t => t.props['data-session-id']),
-      ['local-repopt-babybear', 'local-bb-child'],
-      'lists only human repo chats under expanded lane, excluding project_inbox_* and repo-manager-* cron sessions'
-    )
+    assert.equal(bbRow.props['data-active'], 'true', 'marks focused babybear lane row active in LANES')
+    assert.equal(slot(bbRow, 'lane-thread-toggle').length, 0, 'does not render separate sub-session expander inside LANES')
+    assert.equal(slot(sidebarTree, 'lane-child-thread').length, 0, 'does not render separate child session rows under LANES')
 
-    const cmRow = slot(expandedSidebar, 'lane-table-row').find(r => r.props['data-lane'] === 'craftmax')
+    const hideCss = m.buildLaneLinkedSidebarCss(store.$laneSessionsByLane.get())
+    assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-babybear"\]/, 'hides repopt: Babybear from separate sidebar session lists')
+    assert.match(hideCss, /\[data-sidebar-session-id="local-bb-child"\]/, 'hides lane-linked repo chats from separate sidebar session lists')
+    assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-craftmax"\]/, 'hides repopt: Craftmax from separate sidebar session lists')
+    assert.match(hideCss, /\[data-sessions-project\]:not\(\[data-sessions-mode\]\)/, 'excludes root [data-sessions-mode="project"] sidebar container so entering a project never blanks LANES')
+    assert.doesNotMatch(hideCss, /direct-nonlane-chat/, 'keeps non-lane sessions visible in left sidebar')
+
+    const cmRow = slot(sidebarTree, 'lane-table-row').find(r => r.props['data-lane'] === 'craftmax')
     cmRow.props.onClick()
     await sleep(10)
     assert.equal(store.$selectedLoopLane.get(), 'craftmax')
     assert.ok(openedSessions.includes('local-repopt-craftmax'), 'clicking craftmax lane opens repopt: Craftmax human chat in Middle Column')
     assert.notEqual(fakeWin.location.hash, '#/loops', 'never navigates Middle Column to #/loops on lane click')
+    const afterClickSidebar = render(m.LanesSidebarSection({ store }))
+    const activeCmRow = slot(afterClickSidebar, 'lane-table-row').find(r => r.props['data-lane'] === 'craftmax')
+    assert.equal(activeCmRow.props['data-active'], 'true', 'highlights craftmax lane itself as active after clicking lane')
 
     // 3. Focusing a non-lane direct chat with 0 asks auto-collapses the Right Column; focusing repopt: Babybear re-opens & scopes to babybear
     focusAtom.set('direct-nonlane-chat')
@@ -394,11 +417,13 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await sleep(5)
     assert.equal(fakeWin.location.hash, '#/local-repopt-babybear', 'Back to Human Chat restores the lane human chat in Middle Column')
 
-    // Waiting on You: pending idea approval + Working On Now & Soon
+    // Waiting on You: pending idea approval (docs/ideas/... full relative path + optimistic hide) + Working On Now & Soon
     const approveIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'approve-spec-idea')[0]
     assert.ok(approveIdeaBtn, 'renders Approve Build button for pending idea/spec')
-    await approveIdeaBtn.props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve'))
+    const approvePromise = approveIdeaBtn.props.onClick()
+    assert.ok(Object.keys(store.$decidedSpecFiles.get()).length > 0, 'optimistically marks decided idea immediately on click')
+    await approvePromise
+    assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && String(c.body?.spec_file || '').endsWith('.md')))
     assert.equal(slot(deckWithLogs, 'lane-working-now-row').length, 1)
     assert.equal(slot(deckWithLogs, 'lane-working-soon-row').length, 2)
   } finally {
@@ -408,5 +433,109 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     host.state.focusedStoredSessionId = prevFocus
     host.openSession = prevOpenSession
     host.navigate = prevNav
+  }
+})
+
+test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100, never misclassifies detached/messaging chats via sticky host.state.cwd, and resolves unknown sessions via GET /api/sessions/{id}', async () => {
+  const prevWin = globalThis.window
+  const prevFocus = host.state.focusedStoredSessionId
+  const prevCwd = host.state.cwd
+  const focusAtom = atom('telegram-dm-chat')
+  // Simulate Hermes Desktop releaseWorkspaceCwdOwner() leaving the previous lane's cwd in $currentCwd
+  const cwdAtom = atom('/home/ubuntu/code/babybear')
+  host.state.focusedStoredSessionId = focusAtom
+  host.state.cwd = cwdAtom
+
+  const calledPaths = []
+  const disposers = []
+  const fakeWin = {
+    location: { hash: '#/telegram-dm-chat', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: {
+      api: async ({ path }) => {
+        calledPaths.push(path)
+        const url = new URL(`http://localhost${path}`)
+        const limitParam = url.searchParams.get('limit')
+        assert.ok(limitParam === null || Number(limitParam) <= 100, `limit must be <= 100: ${path}`)
+        if (url.pathname === '/api/profiles/sessions') {
+          throw new Error('404: Not Found')
+        }
+        if (url.pathname === '/api/sessions') {
+          return {
+            sessions: [
+              { id: 'local-repopt-hermes', title: 'repopt: Hermes', cwd: '/home/ubuntu/code/hermes', source: 'local', created_source: 'desktop', automated: false, archived: false, last_active: 200 },
+              { id: 'local-cli-hermes', title: 'CLI session', cwd: '/home/ubuntu/code/hermes', source: 'local', created_source: 'cli', automated: false, archived: false, last_active: 250 }
+            ]
+          }
+        }
+        if (url.pathname === '/api/sessions/telegram-dm-chat') {
+          return { id: 'telegram-dm-chat', title: 'Telegram DM', cwd: null, source: 'telegram', automated: false, archived: false }
+        }
+        if (url.pathname === '/api/sessions/local-over-100-bb') {
+          return { id: 'local-over-100-bb', title: 'Older Babybear Thread', cwd: '/home/ubuntu/code/babybear', source: 'local', created_source: 'desktop', automated: false, archived: false, last_active: 90 }
+        }
+        return {}
+      }
+    }
+  }
+  globalThis.window = fakeWin
+  const prevDoc = globalThis.document
+  globalThis.document = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    head: { appendChild() {}, querySelector() { return null } },
+    createElement() { return { setAttribute() {}, remove() {} } },
+    addEventListener() {},
+    removeEventListener() {}
+  }
+
+  try {
+    m.default.register({
+      storage: { get: (_k, d) => d, set() {} },
+      setInterval() {},
+      onDispose: fn => disposers.push(fn),
+      register: () => () => {},
+      rest: async path => {
+        if (path === '/items') return { feed: 'f', asks_ok: true, items: [], asks: [] }
+        if (path === '/loops') return { loops: [{ lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' }, { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }] }
+        return {}
+      }
+    })
+    const store = fakeWin.__inbox.store
+    store.$loopsData.set({
+      loops: [
+        { lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' },
+        { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }
+      ]
+    })
+    // Sticky host.state.cwd from previous lane must NOT misclassify an unknown/messaging chat
+    assert.equal(store.matchLaneForSessionId('telegram-dm-chat'), '')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('telegram-dm-chat'), false)
+    const byLane = await store.fetchLaneSessions({ silent: false })
+    assert.equal(byLane.hermes.primarySessionId, 'local-repopt-hermes')
+    assert.deepEqual(byLane.hermes.threads.map(t => t.id), ['local-repopt-hermes'], 'excludes source=local, created_source=cli rows')
+    assert.ok(calledPaths.some(p => p.startsWith('/api/profiles/sessions?') && p.includes('sources=desktop,gui,local')))
+    assert.ok(calledPaths.some(p => p.startsWith('/api/sessions?limit=100') && p.includes('sources=desktop,gui,local')))
+
+    // Focusing an unknown >100th repo chat resolves it authoritatively via GET /api/sessions/{id}
+    focusAtom.set('local-over-100-bb')
+    await sleep(15)
+    assert.equal(store.matchLaneForSessionId('local-over-100-bb'), 'babybear')
+    assert.equal(store.$selectedLoopLane.get(), 'babybear')
+
+    // Focusing telegram-dm-chat resolves via GET /api/sessions/telegram-dm-chat as non-lane and auto-hides deck
+    focusAtom.set('telegram-dm-chat')
+    await sleep(15)
+    assert.equal(store.matchLaneForSessionId('telegram-dm-chat'), '')
+    assert.equal(store.$laneDeckAutoHidden.get(), true)
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('telegram-dm-chat'), false)
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    host.state.focusedStoredSessionId = prevFocus
+    host.state.cwd = prevCwd
   }
 })

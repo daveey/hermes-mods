@@ -1403,6 +1403,74 @@ class RepoptBridgeTests(unittest.TestCase):
             self.assertIn("## Evidence & Outcome", txt)
             self.assertIn("Benchmarks show zero p95 win.", txt)
 
+            prop_defer = alpha / "docs" / "specs" / "proposed" / "batched-writes.md"
+            prop_defer.write_text(
+                "---\nstatus: proposed\npriority: high\nissue: 42\n---\n\n# Batched Writes Spec\n\n## Architecture\n\nPreserve full spec body and batching invariants.\n",
+                encoding="utf-8",
+            )
+            def_spec = self.bridge.decide_proposed_spec(
+                self.hermes_home,
+                {"lane": "alpha", "spec_file": "batched-writes.md", "decision": "defer", "reason": "After M4 lands."},
+            )
+            self.assertTrue(def_spec["ok"])
+            self.assertFalse(prop_defer.exists())
+            def_spec_txt = (alpha / def_spec["idea_path"]).read_text(encoding="utf-8")
+            self.assertIn("status: idea", def_spec_txt)
+            self.assertIn("priority: high", def_spec_txt)
+            self.assertIn("issue: 42", def_spec_txt)
+            self.assertIn("Preserve full spec body and batching invariants.", def_spec_txt)
+            self.assertIn("After M4 lands.", def_spec_txt)
+
+            # Pending ideas in docs/ideas/<slug>.md (status: proposed) support approve, defer/backlog, and reject
+            ideas_dir = alpha / "docs" / "ideas"
+            ideas_dir.mkdir(parents=True, exist_ok=True)
+            readme = ideas_dir / "README.md"
+            readme.write_text(
+                "# Ideas\n\n| Idea | Status | Priority | Issue | Source |\n| --- | --- | --- | --- | --- |\n"
+                "| [Measure Arc Rates](arc-rates.md) | `proposed` | high | #139 | `scout` |\n",
+                encoding="utf-8",
+            )
+            idea_doc = ideas_dir / "arc-rates.md"
+            idea_doc.write_text(
+                "---\nstatus: proposed\npriority: high\nissue: 139\nrequires_human_choice: true\n---\n\n# Measure Arc Rates\n\nBody.\n",
+                encoding="utf-8",
+            )
+
+            appr_idea = self.bridge.decide_proposed_spec(
+                self.hermes_home,
+                {"lane": "alpha", "spec_file": "docs/ideas/arc-rates.md", "decision": "approve"},
+            )
+            self.assertTrue(appr_idea["ok"])
+            self.assertEqual(appr_idea["source_kind"], "idea")
+            self.assertEqual(appr_idea["status"], "ready")
+            appr_txt = idea_doc.read_text(encoding="utf-8")
+            self.assertIn("status: ready", appr_txt)
+            self.assertIn("approved_by: david", appr_txt)
+            self.assertNotIn("requires_human_choice:", appr_txt)
+            self.assertIn("`ready`", readme.read_text(encoding="utf-8"))
+
+            defer_idea = self.bridge.decide_proposed_spec(
+                self.hermes_home,
+                {"lane": "alpha", "spec_file": "arc-rates.md", "decision": "defer"},
+            )
+            self.assertTrue(defer_idea["ok"])
+            self.assertEqual(defer_idea["status"], "idea")
+            defer_txt = idea_doc.read_text(encoding="utf-8")
+            self.assertIn("status: idea", defer_txt)
+            self.assertNotIn("approved_by:", defer_txt)
+            self.assertIn("`idea`", readme.read_text(encoding="utf-8"))
+
+            rej_idea = self.bridge.decide_proposed_spec(
+                self.hermes_home,
+                {"lane": "alpha", "spec_file": "docs/ideas/arc-rates.md", "decision": "reject", "reason": "Superseded."},
+            )
+            self.assertTrue(rej_idea["ok"])
+            self.assertEqual(rej_idea["status"], "rejected")
+            rej_txt = idea_doc.read_text(encoding="utf-8")
+            self.assertIn("status: rejected", rej_txt)
+            self.assertIn("Superseded.", rej_txt)
+            self.assertIn("`rejected`", readme.read_text(encoding="utf-8"))
+
     def test_mirror_discuss_comment_best_effort(self) -> None:
         posted: list[tuple] = []
         fake_cp = SimpleNamespace(
