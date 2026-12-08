@@ -2173,12 +2173,11 @@ def get_loop_view(
         raise RuntimeError("repoptimizer is not available")
 
     with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
-        if not force_refresh:
-            now = time.monotonic()
-            with _CACHE_LOCK:
-                hit = _VIEW_CACHE.get(cache_key)
-                if hit is not None and (now - hit[0]) < _TTL_S:
-                    return hit[1]
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            hit = _VIEW_CACHE.get(cache_key)
+            if hit is not None and (now - hit[0]) < _TTL_S:
+                return hit[1]
         return _compute_loop_view(
             home,
             repopt,

@@ -486,6 +486,47 @@ class RepoptBridgeTests(unittest.TestCase):
         sys.modules.pop("_test_repopt_bridge", None)
         self.tmp.cleanup()
 
+    def test_get_loop_view_singleflight_rechecks_cache_after_waiting(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        waiting = threading.Event()
+        result = {"lane": "alpha"}
+        cache_key = (str(self.hermes_home), "alpha", None)
+        real_key_lock = self.bridge._key_lock
+
+        def key_lock(locks, key):
+            if entered.is_set():
+                waiting.set()
+            return real_key_lock(locks, key)
+
+        def compute(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release first computation")
+            with self.bridge._CACHE_LOCK:
+                self.bridge._VIEW_CACHE[cache_key] = (self.bridge.time.monotonic(), result)
+            return result
+
+        with mock.patch.object(self.bridge, "_load_repoptimizer", return_value=object()), \
+             mock.patch.object(self.bridge, "_key_lock", side_effect=key_lock), \
+             mock.patch.object(self.bridge, "_compute_loop_view", side_effect=compute) as compute_mock:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.bridge.get_loop_view, self.hermes_home, "alpha")
+                try:
+                    self.assertTrue(entered.wait(5), "cold cache did not reach computation")
+                    second = pool.submit(self.bridge.get_loop_view, self.hermes_home, "alpha")
+                    self.assertTrue(waiting.wait(5), "second caller did not wait for singleflight")
+                finally:
+                    release.set()
+                self.assertIs(first.result(timeout=5), result)
+                self.assertIs(second.result(timeout=5), result)
+            self.assertEqual(compute_mock.call_count, 1)
+            self.assertIs(self.bridge.get_loop_view(self.hermes_home, "alpha"), result)
+            self.assertEqual(compute_mock.call_count, 1)
+
     def _setup_sample_repos(self) -> dict[str, Path]:
         alpha = self.code_root / "alpha-repo"
         _make_git_dir(alpha)
