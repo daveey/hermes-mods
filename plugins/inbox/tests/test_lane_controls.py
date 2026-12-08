@@ -1,4 +1,5 @@
 """Contract tests for the Three-Column lane control bridge (no live writes)."""
+from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
@@ -42,7 +43,7 @@ def test_frequency_cp_then_atomic_cron_and_retry(env, level, minutes):
         events.append("cron")
         record.update(updates)
         return dict(record)
-    jobs = SimpleNamespace(resolve_job_ref=Mock(return_value=record), update_job=Mock(side_effect=update), get_job=Mock(side_effect=lambda jid: dict(record)))
+    jobs = SimpleNamespace(use_cron_store=lambda home: nullcontext(), resolve_job_ref=Mock(return_value=record), update_job=Mock(side_effect=update), get_job=Mock(side_effect=lambda jid: dict(record)))
     with patch.dict(sys.modules, {"cron": SimpleNamespace(jobs=jobs)}), patch.object(bridge, "_cp_request", side_effect=cp):
         for _ in range(2):
             assert bridge.update_role_frequency(home, "alpha", {"dials": {"accelerate": level}})["ok"]
@@ -56,7 +57,7 @@ def test_frequency_cp_then_atomic_cron_and_retry(env, level, minutes):
 
 def test_frequency_partial_failure_and_preset(env):
     bridge, home = env
-    jobs = SimpleNamespace(resolve_job_ref=Mock(return_value={"id": "j"}), update_job=Mock(side_effect=RuntimeError("disk full")))
+    jobs = SimpleNamespace(use_cron_store=lambda home: nullcontext(), resolve_job_ref=Mock(return_value={"id": "j"}), update_job=Mock(side_effect=RuntimeError("disk full")))
     with patch.dict(sys.modules, {"cron": SimpleNamespace(jobs=jobs)}):
         with pytest.raises(RuntimeError, match="disk full"):
             bridge.update_role_frequency(home, "alpha", {"preset": "balanced"})
@@ -161,3 +162,22 @@ def test_routes_use_real_bridge(env):
         bridge._cp_request.return_value = {"runs": []}
         assert client.get("/lanes/a/role-logs?role=accelerate").json()["entries"] == []
         assert client.get("/lanes/a/role-logs?role=accelerate&limit=0").status_code == 400
+
+
+def test_frequency_real_cron_profile_isolation(env):
+    jobs = pytest.importorskip("cron.jobs")
+    bridge, root = env
+    homes = [root / "default", root / "profiles" / "other"]
+    for home in homes:
+        with jobs.use_cron_store(home):
+            jobs.create_job("bounded manager pass", "every 60m", name="repo-manager-alpha", deliver="local")
+    bridge._cp_request.return_value = {"lane": {"effective_role_policy": {"dials": {"accelerate": "high"}}}}
+    bridge.update_role_frequency(homes[1], "alpha", {"preset": "blitz_build"})
+    with jobs.use_cron_store(homes[0]):
+        assert jobs.resolve_job_ref("repo-manager-alpha")["schedule"]["minutes"] == 60
+    with jobs.use_cron_store(homes[1]):
+        actual = jobs.resolve_job_ref("repo-manager-alpha")
+        assert actual["schedule"]["minutes"] == 30
+        assert actual["attach_to_session"] is False
+        assert actual["deliver"] == actual["failure_deliver"] == "local"
+

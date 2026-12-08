@@ -85,7 +85,8 @@ def role_frequency(bridge, home, lane, payload):
     jobs = job = None
     if sync:
         from cron import jobs
-        job = jobs.resolve_job_ref(f"repo-manager-{lane}")
+        with jobs.use_cron_store(home):
+            job = jobs.resolve_job_ref(f"repo-manager-{lane}")
         if job is None:
             raise FileNotFoundError(f"repo-manager-{lane} cron job not found")
     try:
@@ -101,8 +102,9 @@ def role_frequency(bridge, home, lane, payload):
                        "attach_to_session": False, "deliver": "local", "failure_deliver": "local"}
             if level != "off":
                 updates["schedule"] = {"kind": "interval", "minutes": FREQUENCIES[level]}
-            updated = jobs.update_job(job["id"], updates)
-            actual = jobs.get_job(job["id"])
+            with jobs.use_cron_store(home):
+                updated = jobs.update_job(job["id"], updates)
+                actual = jobs.get_job(job["id"])
             if updated is None or actual is None or any(actual.get(k) != v for k, v in updates.items()):
                 raise RuntimeError("cron frequency sync failed; CP saved, retry to reconcile")
             result["cron"] = {"id": actual["id"], **updates}
