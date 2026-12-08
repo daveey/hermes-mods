@@ -169,6 +169,7 @@ def test_frequency_real_cron_profile_isolation(env):
     bridge, root = env
     homes = [root / "default", root / "profiles" / "other"]
     for home in homes:
+        home.mkdir(parents=True, exist_ok=True)
         with jobs.use_cron_store(home):
             jobs.create_job("bounded manager pass", "every 60m", name="repo-manager-alpha", deliver="local")
     bridge._cp_request.return_value = {"lane": {"effective_role_policy": {"dials": {"accelerate": "high"}}}}
