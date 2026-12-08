@@ -6916,60 +6916,73 @@ export function LanesSidebarSection({ store }) {
       jsxs('div', {
         className: 'group/section flex shrink-0 items-center justify-between pb-1 pt-1.5',
         children: [
-          jsxs('button', {
-            type: 'button',
-            'data-slot': 'lanes-section-header',
-            'data-action': 'open-loops-portfolio',
-            'aria-pressed': onLoops && loopsMode === 'portfolio' ? 'true' : 'false',
-            title: 'Open global Repo & Campaign Loops view (⌘⇧L)',
-            onClick: () => store.openLoopsPortfolio?.(),
-            className: 'flex min-w-0 items-center gap-1.5 pl-2 bg-transparent text-left leading-none cursor-pointer',
-            style: { border: 0, paddingRight: 4 },
+          jsxs('div', {
+            style: { display: 'flex', minWidth: 0, alignItems: 'center', gap: 4 },
             children: [
-              jsx('span', {
-                'aria-hidden': 'true',
-                className: 'dither inline-block size-2 shrink-0 rounded-[1px]',
-                style: { color: 'var(--theme-primary, var(--accent))' }
+              jsxs('button', {
+                type: 'button',
+                'data-slot': 'lanes-section-header',
+                'data-action': 'open-loops-portfolio',
+                'aria-pressed': onLoops && loopsMode === 'portfolio' ? 'true' : 'false',
+                title: 'Open global Repo & Campaign Loops view (⌘⇧L)',
+                onClick: () => store.openLoopsPortfolio?.(),
+                className: 'flex min-w-0 items-center gap-1.5 pl-2 bg-transparent text-left leading-none cursor-pointer',
+                style: { border: 0, paddingRight: 2 },
+                children: [
+                  jsx('span', {
+                    'aria-hidden': 'true',
+                    className: 'dither inline-block size-2 shrink-0 rounded-[1px]',
+                    style: { color: 'var(--theme-primary, var(--accent))' }
+                  }),
+                  jsx('span', {
+                    className: 'shrink-0 text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
+                    children: 'Lanes'
+                  }),
+                  (totalRunning > 0 || totalMaxSlots > 0)
+                    ? jsx('span', {
+                        'data-slot': 'lanes-header-running',
+                        title: headerRunTitle,
+                        style: {
+                          fontSize: '0.64rem',
+                          fontWeight: 650,
+                          color: totalRunning > 0 ? '#22c55e' : C.muted,
+                          fontVariantNumeric: 'tabular-nums',
+                          whiteSpace: 'nowrap'
+                        },
+                        children: headerRunText
+                      })
+                    : null,
+                  throttledCount > 0
+                    ? jsx('span', {
+                        'data-slot': 'lanes-header-throttled',
+                        title: `${throttledCount} lane${throttledCount === 1 ? '' : 's'} concurrency-throttled`,
+                        style: {
+                          padding: '1px 4px',
+                          borderRadius: 4,
+                          background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
+                          color: '#f59e0b',
+                          fontSize: '0.58rem',
+                          fontWeight: 700,
+                          fontVariantNumeric: 'tabular-nums',
+                          whiteSpace: 'nowrap'
+                        },
+                        children: `${throttledCount} throt`
+                      })
+                    : null
+                ]
               }),
-              jsx('span', {
-                className: 'shrink-0 text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
-                children: 'Lanes'
-              }),
-              (totalRunning > 0 || totalMaxSlots > 0)
-                ? jsx('span', {
-                    'data-slot': 'lanes-header-running',
-                    title: headerRunTitle,
-                    style: {
-                      fontSize: '0.64rem',
-                      fontWeight: 650,
-                      color: totalRunning > 0 ? '#22c55e' : C.muted,
-                      fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap'
-                    },
-                    children: headerRunText
-                  })
-                : null,
-              throttledCount > 0
-                ? jsx('span', {
-                    'data-slot': 'lanes-header-throttled',
-                    title: `${throttledCount} lane${throttledCount === 1 ? '' : 's'} concurrency-throttled`,
-                    style: {
-                      padding: '1px 4px',
-                      borderRadius: 4,
-                      background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
-                      color: '#f59e0b',
-                      fontSize: '0.58rem',
-                      fontWeight: 700,
-                      fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap'
-                    },
-                    children: `${throttledCount} throt`
-                  })
-                : null,
               totalNeedsYou > 0
-                ? jsx('span', {
+                ? jsx('button', {
+                    type: 'button',
                     'data-slot': 'lanes-header-needs-you',
+                    'data-action': 'open-attention-from-lanes',
+                    title: `Open Attention Inbox — ${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'} needing you (⌘⇧I)`,
+                    onClick: e => {
+                      e?.stopPropagation?.()
+                      store.openInboxTab?.()
+                    },
                     style: {
+                      border: 0,
                       padding: '1px 5px',
                       borderRadius: 999,
                       background: 'color-mix(in srgb, #ef4444 18%, transparent)',
@@ -6977,7 +6990,9 @@ export function LanesSidebarSection({ store }) {
                       fontSize: '0.6rem',
                       fontWeight: 700,
                       fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap'
+                      whiteSpace: 'nowrap',
+                      lineHeight: 1.2,
+                      cursor: 'pointer'
                     },
                     children: `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'}`
                   })
@@ -12742,7 +12757,7 @@ export default {
       unregisterDrawerPane = typeof dispose === 'function' ? dispose : () => {}
       registeredDrawerHeight = nextHeight
       host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
-      if (!collapsed) host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     }
     syncDrawerPane()
     const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)

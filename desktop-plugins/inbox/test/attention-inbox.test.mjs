@@ -2649,7 +2649,10 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     assert.equal(store.$selectedLoopLane.get(), 'babybear')
     slot(lanesTree, 'lanes-section-header')[0].props.onClick()
     assert.equal(store.$loopsMode.get(), 'portfolio')
-    fakeWin.location.hash = '#/attention'
+    let stoppedProp = false
+    slot(lanesTree, 'lanes-header-needs-you')[0].props.onClick({ stopPropagation() { stoppedProp = true } })
+    assert.equal(stoppedProp, true, 'clicking N asks pill in LANES header stops propagation')
+    assert.equal(fakeWin.location.hash, '#/attention', 'clicking N asks pill opens Attention Inbox directly')
 
     // 3. HorizontalMailDrawer renders section title + rows, hides 0-count filter pills, single Hide button, j/k nav, and row click -> /attention
     const drawerTree = render(drawerReg.render())
@@ -2876,7 +2879,8 @@ test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on ite
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
     host.paneVisibility = id => (id === m.NEEDS_YOU_DRAWER_PANE_ID ? drawerVisAtom : null)
     host.revealPane = id => { if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
-    host.undismissPane = id => { if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
+    // undismissPane clears dismissed state in core without revealing an unrevealed pane
+    host.undismissPane = () => {}
     host.navigate = p => { fakeWin.location.hash = `#${p}` }
 
     const ctx = {
@@ -2953,6 +2957,7 @@ test('Needs You drawer lifecycle: auto-collapses when empty, auto-expands on ite
     assert.equal(activeDrawerPanes, 1, 'mounts slim 30px collapsed Needs You header on right pane when items > 0')
     assert.equal(currentDrawerReg.data.height, '30px')
     assert.equal(currentDrawerReg.data.maxHeight, '30px')
+    assert.equal(drawerVisAtom.get(), true, '30px collapsed Needs You bar stays revealed after pane re-registration')
 
     // Dropping to 0 and re-arriving still respects explicit user Hide at 30px bar
     serverAsks = []
