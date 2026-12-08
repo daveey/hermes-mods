@@ -2672,10 +2672,50 @@ def _compute_loop_view(
         else:
             view["lane_summary"] = _lane_summary(raw_lane_obj)
 
+    if isinstance(view, dict):
+        _lane_controls().enrich_view(view, captured_lane.get("lane") or {})
     with _CACHE_LOCK:
         if _CACHE_GEN == start_gen:
             _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
+
+
+def _lane_controls():
+    path = Path(__file__).with_name("lane_controls.py")
+    key = str(path)
+    with _HELPER_LOCK:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _HELPER_CACHE.get(key)
+        if hit is None or hit[0] != stamp:
+            hit = (stamp, SimpleNamespace(**_load_helper_vars(path)))
+            _HELPER_CACHE[key] = hit
+        return hit[1]
+
+
+def _controls_bridge():
+    return SimpleNamespace(_cp_config=_cp_config, _cp_request=_cp_request,
+                           invalidate_cache=invalidate_cache)
+
+
+_LANE_CONTROL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def update_role_frequency(home, lane, payload):
+    with _key_lock(_LANE_CONTROL_LOCKS, str(home) + ":" + lane):
+        return _lane_controls().role_frequency(_controls_bridge(), home, lane, payload)
+
+
+def update_throttle(home, lane, payload):
+    return _lane_controls().throttle(_controls_bridge(), home, lane, payload)
+
+
+def trigger_role(home, lane, payload):
+    return _lane_controls().trigger_role(_controls_bridge(), home, lane, payload)
+
+
+def get_role_logs(home, lane, role, session_id=None, limit=80):
+    return _lane_controls().role_logs(_controls_bridge(), home, lane, role, session_id, limit)
 
 
 def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:

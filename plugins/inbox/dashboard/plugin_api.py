@@ -1344,6 +1344,30 @@ async def loop_view(
     )
 
 
+@router.put("/lanes/{lane}/role-frequency")
+async def lane_role_frequency(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_role_frequency(home, lane, payload))
+
+
+@router.put("/lanes/{lane}/throttle")
+async def lane_throttle(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_throttle(home, lane, payload))
+
+
+@router.post("/lanes/{lane}/trigger-role")
+async def lane_trigger_role(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().trigger_role(home, lane, payload))
+
+
+@router.get("/lanes/{lane}/role-logs")
+async def lane_role_logs(lane: str, role: str, session_id: Optional[str] = None, limit: int = 80, profile: Optional[str] = None) -> Dict[str, Any]:
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_role_logs(home, lane, role, session_id, limit))
+
+
 @router.put("/loops/{lane}/governor")
 async def loop_governor(
     lane: str,

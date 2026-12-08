@@ -16,6 +16,51 @@ The card ends with the full **Proposed:** prompt, or, when the poster passes `pr
 
 Re-posting with the same `key` updates the open message (new assistant note, title, prompt; marked unread again) instead of adding a duplicate. Once you replied to it (accepted, not archived), a re-post with that key lands in that chat as an unread update instead of opening a second card; after Archive the next post is a new card. At most 20 open messages are kept. Past that, the oldest read ones are archived.
 
+## Three-Column lane controls
+
+All paths below are relative to `/api/plugins/inbox`; the existing dashboard
+authentication and optional `profile` routing apply. Work runs off the event loop.
+
+- `PUT /lanes/{lane}/role-frequency`: `{preset?, dials?, ttl_seconds?, approval_overrides?}`.
+  Dials use CP keys `build`, `accelerate`, `retro_hygiene`, `judge`, `discover` and
+  `off|low|med|high`. Inline edits preserve other effective dials; presets replace
+  the policy. Approval overrides use independent `critic_promoter`/`vetter` keys,
+  `{limit_usd: "ask_all"|5|15|30, ttl_seconds?: 1..31536000}`; role null clears it.
+  CP stamps `operator:desktop`. CP is saved first, then one locked
+  `cron.jobs.update_job` rewrites `repo-manager-{lane}` (off disables; low/med/high
+  use 120/60/30-minute intervals). Delivery stays local and unattached. Either
+  failure returns an error; retry reconciles. This is not a distributed commit.
+  A policy TTL expires in CP; no background cron-expiry reconciler is installed
+  by this bridge, so the displayed cron schedule is the last explicit selection.
+- `PUT /lanes/{lane}/throttle`: `{mode, max_concurrent_runs?, ttl_seconds?, target_share_pct?}`.
+  Modes: elastic (null cap/TTL), pinned, burst (requires TTL), paused (cap zero),
+  override_ci_guard. Caps are strict integers 0..32; TTL is null/7200/21600/86400;
+  share is 5..60. Non-elastic selections use CP's existing human `no-throttle`
+  and `pin-red` markers: both watch-main and saturate honor these pins. This
+  means pinned/burst also bypass automated red-main throttling under the current
+  shared marker contract. TTL expiry returns to elastic, not an earlier cap.
+  Target share is persistent. Cap-zero pause is distinct from the CP pause-epoch
+  API; this endpoint never resumes an independently paused lane.
+- `POST /lanes/{lane}/trigger-role`: `{role, idempotency_key?}`. Accelerate/retro
+  reuse the guardian's active-card dedupe. Scout/probes require a per-click key
+  (1..128 characters), enqueue one bounded default-profile worker card and return
+  `{ok, card_id, session_id}`. Session ID can be null until a worker binds it.
+  Ambiguous POSTs are not retried internally.
+- `GET /lanes/{lane}/role-logs?role=accelerate&session_id=...&limit=80` returns
+  `{ok, runs, session_id, entries}`. Limit is 1..100. The latest CP run is selected
+  by default; an unbound latest run has empty entries. Explicit sessions must be
+  in the lane/role run list. Tool/reasoning/mutation/completion entries are
+  normalized from the latest chronological message page (`channel=all`). This
+  is a polling snapshot, not SSE. Probes uses the CP `all` filter then selects
+  probes locally because CP has no probes filter.
+- `/loops/view` additionally projects existing `role_timeline`, `active_meta_ops`
+  (including measured numerical summaries), `waiting_on_you`, `working_now`,
+  `working_soon`, `live_tokens_per_min`, `throttle_attribution` and
+  `approval_overrides`. Unmeasured token rate remains null, never fabricated.
+
+Tests: `tests/test_lane_controls.py` exercises bridge calls, validation, CP-before-cron
+failure/retry, actor attribution, bounded dispatch, log scoping and real FastAPI routes.
+
 ## Social cards (`thread` field)
 
 A typed card whose fields include `thread` (a JSON list of turns `{author, self, text, url, target}`, oldest first)
