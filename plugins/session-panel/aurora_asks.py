@@ -1438,6 +1438,33 @@ class AuroraAsksClient:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise AuroraAsksError(None, f'Aurora CP {method.upper()} {path} failed: {exc}') from exc
 
+    def lane_control(self, lane: str, *, action: Optional[str] = None,
+                     expected_epoch: Optional[int] = None, reason: str = '') -> dict[str, Any]:
+        name = str(lane or '').strip()
+        if not name:
+            raise AuroraAsksError(400, 'lane is required')
+        if action is None:
+            res = self._request('GET', '/v1/lanes')
+            for row in res.get('lanes', []) if isinstance(res, dict) else []:
+                if isinstance(row, dict) and row.get('name') == name:
+                    return {'lane': row}
+            raise AuroraAsksError(404, 'Lane not found')
+        if action not in ('pause', 'resume'):
+            raise AuroraAsksError(400, 'Unsupported lane action')
+        if type(expected_epoch) is not int or expected_epoch < 0:
+            raise AuroraAsksError(400, 'expected_epoch must be a nonnegative integer')
+        return self._request('POST', f'/v1/lanes/{urllib.parse.quote(name, safe="")}/{action}',
+                             body={'actor': 'human:desktop', 'expected_epoch': expected_epoch,
+                                   'reason': reason.strip() or 'Desktop operator request'})
+
+    def send_directive(self, card_id: str, body: str) -> dict[str, Any]:
+        cid, message = str(card_id or '').strip(), str(body or '').strip()
+        if not cid or not message:
+            raise AuroraAsksError(400, 'card_id and directive body are required')
+        return self._request('POST', f'/v1/cards/{urllib.parse.quote(cid, safe="")}/directives',
+                             body={'author': 'human:desktop', 'author_kind': 'human',
+                                   'body': message, 'run_id': None})
+
     def get_session_state(self, session_id: str, *, include_lineage: bool = True) -> Optional[dict[str, Any]]:
         """Fetch session state from Aurora CP with clean endpoint fallback and negative 404 caching."""
         sid = str(session_id or '').strip()

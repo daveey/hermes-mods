@@ -1206,6 +1206,124 @@ export function detectSessionLane(model, currentSession = null) {
   return ''
 }
 
+// All operator requests stay on the focused/qualified Desktop gateway; CP credentials never enter the renderer.
+const panelApi = (path, panel, opts = {}) => modelApi(`/api/plugins/session-panel/${path}`, {
+  connectionId: panel?.connectionId, profile: panel?.profile || 'default', ...opts
+})
+
+/** IPC errors may wrap a JSON HTTP detail in a message string. Keep the useful conflict text. */
+export function panelErrorMessage(error) {
+  let message = String(error?.message || error).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
+  let detail = error?.detail || error?.body?.detail
+  if (!detail) {
+    const start = message.indexOf('{')
+    if (start >= 0) { try { const parsed = JSON.parse(message.slice(start)); detail = parsed.detail || parsed } catch {} }
+  }
+  if (typeof detail === 'string') message = detail
+  else if (detail && typeof detail === 'object') message = detail.message || detail.reason || detail.error || detail.code || message
+  if (/card_running_locked/.test(`${message} ${detail?.code || ''} ${detail?.error || ''}`)) {
+    return 'This card is running and cannot be changed here. Use Send Directive to guide the running worker.'
+  }
+  return String(message)
+}
+
+export function readLaneControl(lane, panel = panelRoute()) {
+  return panelApi(`lane-control?lane=${encodeURIComponent(lane)}`, panel, { method: 'GET' })
+}
+export function updateLaneControl(lane, action, expected_epoch, reason = '', panel = panelRoute()) {
+  if (!lane || !['pause', 'resume'].includes(action) || !Number.isSafeInteger(expected_epoch) || expected_epoch < 0) throw Error('Refresh lane state before changing it.')
+  return panelApi('lane-control', panel, { method: 'POST', body: { lane, action, expected_epoch, reason } })
+}
+const knownLane = (value, lane) => value?.name === lane && typeof value.paused === 'boolean' && Number.isSafeInteger(value.pause_epoch) && value.pause_epoch >= 0
+
+/** Keyed by route + lane at the call site: late reads/writes never paint another owner. */
+export function LaneControl({ lane, panel }) {
+  const [value, setValue] = useState(null), [error, setError] = useState(''), [pending, setPending] = useState(false)
+  const [guard] = useState(() => ({ active: false, reading: false, writing: false }))
+  const read = async () => {
+    if (guard.reading || guard.writing) return
+    guard.reading = true
+    try {
+      const result = await readLaneControl(lane, panel)
+      if (!knownLane(result?.lane, lane)) throw Error('Lane state unavailable. Refresh before changing it.')
+      if (guard.active) setValue(result.lane)
+    } catch (e) {
+      if (guard.active) { setValue(null); setError(panelErrorMessage(e)) }
+    } finally { guard.reading = false }
+  }
+  useEffect(() => {
+    guard.active = true
+    void read()
+    const timer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void read() }, 30_000)
+    return () => { guard.active = false; clearInterval(timer) }
+  }, [])
+  const change = async () => {
+    if (guard.writing || guard.reading || !knownLane(value, lane)) return
+    guard.writing = true; setPending(true); setError('')
+    try {
+      const result = await updateLaneControl(lane, value.paused ? 'resume' : 'pause', value.pause_epoch, '', panel)
+      if (!knownLane(result?.lane, lane)) throw Error('Lane update outcome unknown. Refresh before changing it again.')
+      if (guard.active) setValue(result.lane)
+    } catch (e) {
+      const message = panelErrorMessage(e)
+      const stale = /stale_pause_epoch/.test(`${message} ${e?.message || ''} ${e?.detail?.code || ''} ${e?.detail?.error || ''}`)
+      if (guard.active) {
+        setValue(null)
+        setError(stale ? 'Lane changed elsewhere. Refreshing current state; click again to apply your choice.' : message)
+      }
+      // Read-only recovery, never repeat a POST (including ambiguous transport failures).
+      guard.writing = false
+      if (stale && guard.active) await read()
+    } finally { guard.writing = false; if (guard.active) setPending(false) }
+  }
+  return jsxs('span', { 'data-lane-control': lane, style: { display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }, children: [
+    value?.paused && jsx('span', { 'data-lane-paused': '', title: value.pause_reason || `${lane} is paused`, style: pill(SECTION_COLOR.waiting), children: 'Paused' }),
+    jsx('button', { type: 'button', 'data-lane-toggle': '', disabled: pending || !knownLane(value, lane), onClick: change,
+      title: `Control dispatch for lane ${lane}`, style: { ...ghostBtn, fontSize: 11, padding: '1px 6px' }, children: pending ? 'Updating…' : value?.paused ? 'Resume Lane' : 'Pause Lane' }),
+    error && jsx('span', { role: 'alert', 'data-lane-error': '', style: { fontSize: 11, color: ALERT_TEXT }, children: error }),
+    error && jsx('button', { type: 'button', disabled: pending, onClick: () => { setError(''); void read() }, style: { ...ghostBtn, fontSize: 11 }, children: 'Refresh lane' })
+  ] })
+}
+
+export function directiveRoute(row, panel = panelRoute()) {
+  const target = (row.actions || []).find(a => a.kind === 'open_card')?.target
+    || (row.actions || []).find(a => a.target?.id)?.target
+  const gateway = target?.gateway || row.gateway
+  const connectionId = gateway && String(gateway).toLowerCase() !== 'aurora' ? connectionForHubGateway(gateway) : panel?.connectionId
+  if (!connectionId) throw Error('Card owner connection unavailable.')
+  return { connectionId, profile: target?.profile || row.profile || panel?.profile || 'default', session: panel?.session }
+}
+export function sendCardDirective(row, body, panel = panelRoute()) {
+  const card_id = row.card_id || row.id
+  if (!card_id || !str(body).trim()) throw Error('A card and nonempty directive are required.')
+  const route = directiveRoute(row, panel)
+  return panelApi('directive', route, { method: 'POST', body: { card_id, body: str(body).trim(), ...(route.session ? { session: route.session } : {}) } })
+}
+export function DirectiveComposer({ row, panel }) {
+  const [open, setOpen] = useState(false), [draft, setDraft] = useState(''), [pending, setPending] = useState(false)
+  const [message, setMessage] = useState(''), [guard] = useState(() => ({ pending: false, active: true }))
+  useEffect(() => { guard.active = true; return () => { guard.active = false } }, [])
+  const submit = async () => {
+    if (guard.pending || !draft.trim()) return
+    guard.pending = true; setPending(true); setMessage('')
+    try {
+      const result = await sendCardDirective(row, draft, panel)
+      if (!result?.directive) throw Error('No directive receipt received; outcome unknown.')
+      if (guard.active) { setDraft(''); setMessage('Directive sent; awaiting worker acknowledgement.'); void feedReconcile(panel) }
+    } catch (e) {
+      if (guard.active) setMessage(`${panelErrorMessage(e)} Draft kept. Check the card before sending again if the outcome is unknown.`)
+    } finally { guard.pending = false; if (guard.active) setPending(false) }
+  }
+  return jsxs('div', { 'data-directive-composer': row.id, onClick: e => e.stopPropagation(), style: { marginTop: 3, fontSize: 11, display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }, children: [
+    jsx('button', { type: 'button', 'data-directive-open': '', disabled: pending, onClick: () => setOpen(v => !v), 'aria-expanded': open, style: { ...askLinkBtn, fontSize: 11 }, children: 'Send Directive' }),
+    open && jsx('input', { 'data-directive-input': '', 'aria-label': `Directive for ${row.id}`, value: draft, disabled: pending, placeholder: 'Guide the running worker…',
+      onChange: e => setDraft(e.target.value), onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); void submit() } },
+      style: { flex: '1 1 160px', minWidth: 0, border: '1px solid var(--border)', borderRadius: 4, background: 'transparent', color: 'var(--foreground)', padding: '2px 6px', font: 'inherit' } }),
+    open && jsx('button', { type: 'button', 'data-directive-send': '', disabled: pending || !draft.trim(), onClick: submit, style: { ...ghostBtn, fontSize: 11 }, children: pending ? 'Sending…' : 'Send' }),
+    message && jsx('span', { role: 'status', 'data-directive-result': '', children: message })
+  ] })
+}
+
 export async function submitSessionIdea({ lane = '', title = '', priority = 'P2' } = {}, panel = panelRoute()) {
   const cleanTitle = str(title).trim()
   if (!cleanTitle) return false
@@ -1228,7 +1346,7 @@ export async function submitSessionIdea({ lane = '', title = '', priority = 'P2'
   }
 }
 
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, onOpenLoop = null, onAddIdea = null, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, onOpenLoop = null, onAddIdea = null, operatorRoute = null, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -1618,6 +1736,9 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, minWidth: 0, flexWrap: 'wrap', rowGap: 1 }, children: [
           jsx('strong', { 'data-ask-title': '', title: hover, style: { flex: 1, minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
           ...badges,
+          section === 'running' && Number.isSafeInteger(row.unacked_directive_count) && row.unacked_directive_count > 0 && jsx('span', {
+            'data-unacked-directives': row.unacked_directive_count, style: pill(SECTION_COLOR.waiting),
+            title: 'Directives awaiting worker acknowledgement', children: `${row.unacked_directive_count} unacked directive${row.unacked_directive_count === 1 ? '' : 's'}` }),
           inline && jsx('span', { 'data-row-detail': '', 'data-run-meta': '', title: row.details?.join('\n') || detail,
             // Runtime ends in an elapsed clock. An unshrinkable metadata line
             // can extend past the clipped panel even though its DOM text exists.
@@ -1626,7 +1747,8 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         ] }),
         !inline && detail && jsx('div', { 'data-row-detail': '', style: { ...muted, overflowWrap: 'anywhere', ...(section === 'stuck' ? { color: SECTION_COLOR.stuck } : {}) }, children: detail }),
         // An answered ask: one status line on its own card ("Done · delivers when this turn ends"); gone once delivered.
-        row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text })
+        row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text }),
+        section === 'running' && operatorRoute && (row.source === 'card' || row.kind === 'card') && jsx(DirectiveComposer, { row, panel: operatorRoute }, `${routeKey(operatorRoute)}:${row.id}`)
       ] }),
       jsxs('span', { onClick: e => e.stopPropagation(), style: { display: 'flex', gap: 6, paddingTop: 1, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null), diamond] })
     ] }, row.key))
@@ -1773,6 +1895,9 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         jsx('span', { children: 'This session' })
       ] }),
       jsx('span', { 'data-session-status': '', title: STATE_LABEL[state] || state, style: { color: statusColor }, children: label }),
+      operatorRoute && detectSessionLane(model, currentSession) && jsx(LaneControl, {
+        lane: detectSessionLane(model, currentSession), panel: operatorRoute
+      }, `${routeKey(operatorRoute)}:${detectSessionLane(model, currentSession)}`),
       (() => {
         const ws = !freshness.stale && !headerDecisionPending && (state === 'waiting' || (model.sections.needs_you.length === 0 && model.sections.running.length === 0 && (model.sections.waiting.length > 0 || model.sections.ready.length > 0)))
           ? formatWaitSummary(panelHealth?.wait_summary, now)
@@ -2374,6 +2499,7 @@ export function Panel() {
   }
   const panelHealth = healthCache.get(scope) || null
   const panel = renderModel(model, {
+    operatorRoute: route,
     companion: null,
     panelHealth,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
@@ -2467,7 +2593,7 @@ export function Panel() {
           host.notify?.({ kind: 'success', message: `${verb} ${t.id}` })
           void feedReconcile(route)
         }).catch(e => {
-          host.notify?.({ kind: 'error', message: String(e?.message || e) })
+          host.notify?.({ kind: 'error', message: panelErrorMessage(e) })
         })
         return
       }

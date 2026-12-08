@@ -22,7 +22,7 @@ def test_current_aurora_card_detail_hydration_and_bounds(fake_cp, tmp_path):
     # Current core owns translation; exercise it without replacing its helpers.
     fake_cp.cards['t_cp_1'] = {
         'card': {'id': 't_cp_1', 'title': 'Hydrated Aurora card',
-                 'lane': 'example', 'status': 'blocked'},
+                 'lane': 'example', 'status': 'blocked', 'unacked_directive_count': 3},
         'dependencies': ['t_parent_1', 't_parent_2'],
         'runs': [{'id': 'run_1', 'status': 'completed'}],
         'comments': [{'id': 'c_1', 'body': 'note'}],
@@ -34,6 +34,7 @@ def test_current_aurora_card_detail_hydration_and_bounds(fake_cp, tmp_path):
     assert detail['source'] == 'aurora'
     assert detail['task']['id'] == 't_cp_1'
     assert detail['task']['board'] == 'example'
+    assert detail['task']['unacked_directive_count'] == 3
     assert [(r['id'], r['status'], r['task_id']) for r in detail['runs']] == [
         ('run_1', 'completed', 't_cp_1')]
     assert [(c['id'], c['body'], c['task_id']) for c in detail['comments']] == [
