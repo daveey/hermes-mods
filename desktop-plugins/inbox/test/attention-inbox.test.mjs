@@ -3211,7 +3211,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(store.$loopsData.get().loops.length, 2)
 
     const secTree = render(m.LanesSidebarSection({ store }))
-    assert.equal(text(slot(secTree, 'lanes-header-running')[0]), '9/7↻', 'header shows total running / total max slots')
+    assert.equal(text(slot(secTree, 'lanes-header-running')[0]), '6/7↻ +3', 'header separates capped running/slots from uncapped running')
     assert.equal(text(slot(secTree, 'lanes-header-blocked')[0]), '66 blk', 'header shows total blocked cards')
     assert.equal(text(slot(secTree, 'lanes-header-throttled')[0]), '1 throt', 'header flags throttled lanes')
     assert.equal(text(slot(secTree, 'lanes-header-needs-you')[0]), '2 asks', 'header flags lanes needing attention')
@@ -3294,6 +3294,42 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     await Promise.all([p1, p2, p3])
     assert.equal(coalesceStore.$loopsLoading.get(), false, 'clears loading once coalesced flight settles')
     assert.equal(coalesceStore.$loopsData.get().loops.length, 1)
+
+    // 4. Live retro regression guards:
+    // (a) Empty [data-sessions-project] folders collapse when all rendered rows are hidden inbox sessions
+    assert.equal(m.INBOX_SELECTION_CSS.includes('[data-sessions-project]:has([data-sidebar-session-id])'), true)
+    // (b) React Router pushState navigation off #/loops (without hashchange) clears $currentRoutePath on LoopsPage unmount
+    globalThis.window.location.hash = '#/loops'
+    coalesceStore.setOnLoopsRoute(true)
+    assert.equal(coalesceStore.$currentRoutePath.get(), '/loops')
+    globalThis.window.location.hash = '#/'
+    coalesceStore.setOnLoopsRoute(false)
+    assert.equal(coalesceStore.$currentRoutePath.get(), '/', 'clears stale /loops route path on unmount when pushState skipped hashchange')
+    // (c) Idle 7d-historical unlinked project_role_mixes rows (askeve 0/—/—/—) stay hidden while configured loops & uncapped running split cleanly
+    const filteredRows = m.buildSidebarLaneRows({
+      loopsData: {
+        loops: [
+          { lane: 'babybear', title: 'babybear', running: 8, max_concurrent_runs: 12, blocked: 5, tokens_per_min: 3200 },
+          { lane: 'repoptimizer', title: 'repoptimizer', status: 'missing_lane', running: 0, max_concurrent_runs: null, blocked: 0, tokens_per_min: 0 }
+        ],
+        lanes_without_loop: [
+          { lane: 'default', running: 10, max_concurrent_runs: null, blocked: 27, tokens_per_min: 380 },
+          { lane: 'askeve', running: 0, max_concurrent_runs: null, blocked: 0, tokens_per_min: 0 }
+        ],
+        project_role_mixes: [
+          { lane: 'askeve', running: 0, max_concurrent_runs: null, blocked: 0, tokens_per_min: 0, totals: { runs: 9, tokens: 0 } }
+        ]
+      }
+    })
+    assert.deepEqual(filteredRows.map(r => r.lane), ['default', 'babybear', 'repoptimizer'], 'omits idle unconfigured askeve row while keeping configured repoptimizer loop')
+    coalesceStore.$loopsData.set({
+      loops: [{ lane: 'babybear', title: 'babybear', running: 8, max_concurrent_runs: 12, blocked: 5, tokens_per_min: 3200 }],
+      lanes_without_loop: [{ lane: 'default', running: 10, max_concurrent_runs: null, blocked: 27, tokens_per_min: 380 }]
+    })
+    coalesceStore.$lanesOpen.set(true)
+    const splitHeaderTree = render(m.LanesSidebarSection({ store: coalesceStore }))
+    assert.equal(text(slot(splitHeaderTree, 'lanes-header-running')[0]), '8/12↻ +10', 'separates uncapped default running count from capped slot denominator')
+    assert.equal(slot(splitHeaderTree, 'lanes-section-header')[0].props['aria-pressed'], 'false', 'LANES header is not stuck aria-pressed after leaving #/loops')
     coalesceStore.dispose()
 
     store.dispose()

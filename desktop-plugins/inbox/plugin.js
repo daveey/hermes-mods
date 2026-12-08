@@ -112,13 +112,15 @@ export const CATEGORIES = [
 
 export const INBOX_STYLE_ATTR = 'data-hermes-inbox-style'
 export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
+const HIDDEN_SIDEBAR_ROW_NOT = ':not([data-sidebar-session-id="needs_you_inbox"]):not([data-sidebar-session-id$=":needs_you_inbox"]):not([data-sidebar-session-id^="project_inbox_"]):not([data-sidebar-session-id*=":project_inbox_"])'
+
 export const INBOX_SELECTION_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
   '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *{-webkit-user-select:text;user-select:text}',
   '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *{-webkit-user-select:none;user-select:none}',
   '[data-sidebar-session-id="needs_you_inbox"],[data-sidebar-session-id$=":needs_you_inbox"],[data-sidebar-session-id^="project_inbox_"],[data-sidebar-session-id*=":project_inbox_"]{display:none!important}',
-  '[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]:not([data-sidebar-session-id="needs_you_inbox"]):not([data-sidebar-session-id$=":needs_you_inbox"]):not([data-sidebar-session-id^="project_inbox_"]):not([data-sidebar-session-id*=":project_inbox_"]))){display:none!important}',
+  `[data-session-pin-drop]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})),[data-sessions-project]:has([data-sidebar-session-id]):not(:has([data-sidebar-session-id]${HIDDEN_SIDEBAR_ROW_NOT})){display:none!important}`,
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
@@ -1636,28 +1638,33 @@ export function createStore(ctx) {
   }
 
   const setOnLoopsRoute = v => {
-    $onLoopsRoute.set(Boolean(v))
+    const next = Boolean(v)
+    if ($onLoopsRoute.get() !== next) $onLoopsRoute.set(next)
+    if (next) {
+      if ($currentRoutePath.get() !== LOOPS_PATH) $currentRoutePath.set(LOOPS_PATH)
+    } else if (currentHashPath() !== LOOPS_PATH) {
+      syncRouteState()
+    }
   }
 
   const syncRouteState = () => {
-    const path = currentHashPath()
-    if (path) $currentRoutePath.set(path)
+    const rawPath = currentHashPath()
+    const path = rawPath || '/'
+    if ($currentRoutePath.get() !== path) $currentRoutePath.set(path)
     if (path === ATTENTION_PATH) {
-      setOnAttentionRoute(true)
-      setOnLoopsRoute(false)
+      if (!$onAttentionRoute.get()) $onAttentionRoute.set(true)
+      if ($onLoopsRoute.get()) $onLoopsRoute.set(false)
       return
     }
     if (path === LOOPS_PATH) {
-      setOnAttentionRoute(false)
-      setOnLoopsRoute(true)
+      if ($onAttentionRoute.get()) $onAttentionRoute.set(false)
+      if (!$onLoopsRoute.get()) $onLoopsRoute.set(true)
       return
     }
-    if (path) {
-      setOnAttentionRoute(false)
-      setOnLoopsRoute(false)
-      if (!OVERLAY_PATH_RE.test(path)) {
-        recordNonAttentionRoute(path)
-      }
+    if ($onAttentionRoute.get()) $onAttentionRoute.set(false)
+    if ($onLoopsRoute.get()) $onLoopsRoute.set(false)
+    if (rawPath && rawPath !== '/' && !OVERLAY_PATH_RE.test(rawPath)) {
+      recordNonAttentionRoute(rawPath)
     }
   }
 
@@ -2816,6 +2823,11 @@ export function createStore(ctx) {
   const setOnAttentionRoute = active => {
     const next = Boolean(active)
     if ($onAttentionRoute.get() !== next) $onAttentionRoute.set(next)
+    if (next) {
+      if ($currentRoutePath.get() !== ATTENTION_PATH) $currentRoutePath.set(ATTENTION_PATH)
+    } else if (currentHashPath() !== ATTENTION_PATH) {
+      syncRouteState()
+    }
   }
 
   const select = (sid, n) => {
@@ -6504,21 +6516,6 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     if (!ln || loopByLane.has(ln) || extraByLane.has(ln)) continue
     extraByLane.set(ln, l)
   }
-  const activeExtraNames = [...extraByLane.entries()]
-    .filter(([, l]) => (Number(l.running ?? l.active_runs ?? 0) || 0) > 0
-      || (Number(l.scheduled ?? 0) || 0) > 0
-      || (Number(l.blocked ?? 0) || 0) > 0
-      || (Number(l.needs_you ?? 0) || 0) > 0
-      || parseMaxCap(l.max_concurrent_runs) !== null
-      || Boolean(l.paused)
-      || l.status === 'paused')
-    .map(([ln]) => ln)
-
-  const laneOrder = [...new Set([
-    ...loops.map(l => str(l.lane)),
-    ...projectRoleMixes.map(p => str(p.lane)),
-    ...activeExtraNames
-  ].filter(Boolean))]
 
   const liveNeedsYouByLane = new Map()
   const gwKey = str(loopsGateway).trim()
@@ -6535,6 +6532,33 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       if (ln) liveNeedsYouByLane.set(ln, (liveNeedsYouByLane.get(ln) || 0) + 1)
     }
   }
+
+  const isActiveUnlinked = (ln, l) => Boolean(l) && (
+    (Number(l.running ?? l.active_runs ?? 0) || 0) > 0
+    || (Number(l.ready ?? 0) || 0) > 0
+    || (Number(l.scheduled ?? 0) || 0) > 0
+    || (Number(l.blocked ?? 0) || 0) > 0
+    || (Number(l.cb_tripped ?? 0) || 0) > 0
+    || (Number(l.needs_you ?? 0) || 0) > 0
+    || (liveNeedsYouByLane.get(ln.toLowerCase()) || 0) > 0
+    || (Number(l.tokens_per_min ?? l.tokens_per_sec ?? 0) || 0) > 0
+    || parseMaxCap(l.max_concurrent_runs) !== null
+    || Boolean(l.paused)
+    || l.status === 'paused'
+  )
+
+  const unlinkedCandidates = [...new Set([
+    ...projectRoleMixes.map(p => str(p.lane).trim()),
+    ...extraByLane.keys()
+  ].filter(ln => ln && !loopByLane.has(ln)))]
+  const activeUnlinkedNames = unlinkedCandidates.filter(
+    ln => isActiveUnlinked(ln, extraByLane.get(ln)) || isActiveUnlinked(ln, projMixByLane.get(ln))
+  )
+
+  const laneOrder = [...new Set([
+    ...loops.map(l => str(l.lane)),
+    ...activeUnlinkedNames
+  ].filter(Boolean))]
 
   const winHours = ld.window === '1h' ? 1 : ld.window === '1d' ? 24 : ld.window === '30d' ? 720 : 168
 
@@ -6702,8 +6726,18 @@ export function LanesSidebarSection({ store }) {
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const totalRunning = rows.reduce((s, r) => s + r.running, 0)
   const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
+  const cappedRunning = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.running : 0), 0)
+  const uncappedRunning = rowMaxSum > 0 ? Math.max(0, totalRunning - cappedRunning) : 0
   const fleetCap = Number(loopsData?.fleet_saturation?.total_cap ?? 0) || 0
   const totalMaxSlots = rowMaxSum > 0 ? rowMaxSum : fleetCap
+  const headerRunText = totalMaxSlots > 0
+    ? (uncappedRunning > 0 ? `${cappedRunning}/${totalMaxSlots}↻ +${uncappedRunning}` : `${totalRunning}/${totalMaxSlots}↻`)
+    : `${totalRunning}↻`
+  const headerRunTitle = totalMaxSlots > 0
+    ? (uncappedRunning > 0
+        ? `${cappedRunning} running of ${totalMaxSlots} capped slots + ${uncappedRunning} uncapped (${totalRunning} total)`
+        : `${totalRunning} running of ${totalMaxSlots} active max slots`)
+    : `${totalRunning} running`
   const totalBlocked = rows.reduce((s, r) => s + Math.max(r.blocked, r.cbTripped), 0)
   const totalCbTripped = rows.reduce((s, r) => s + r.cbTripped, 0)
   const throttledCount = rows.filter(r => r.isThrottled).length
@@ -6753,9 +6787,7 @@ export function LanesSidebarSection({ store }) {
               (totalRunning > 0 || totalMaxSlots > 0)
                 ? jsx('span', {
                     'data-slot': 'lanes-header-running',
-                    title: totalMaxSlots > 0
-                      ? `${totalRunning} running of ${totalMaxSlots} active max slots`
-                      : `${totalRunning} running`,
+                    title: headerRunTitle,
                     style: {
                       fontSize: '0.64rem',
                       fontWeight: 650,
@@ -6763,7 +6795,7 @@ export function LanesSidebarSection({ store }) {
                       fontVariantNumeric: 'tabular-nums',
                       whiteSpace: 'nowrap'
                     },
-                    children: totalMaxSlots > 0 ? `${totalRunning}/${totalMaxSlots}↻` : `${totalRunning}↻`
+                    children: headerRunText
                   })
                 : null,
               totalBlocked > 0
@@ -12293,23 +12325,32 @@ export default {
       LOOPS_POLL_MS,
       () => { void store.fetchLoops({ silent: true }) }
     )
-    // Focusing a message (from any door) marks it read.
-    const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
+    // Focusing a message (from any door) marks it read and syncs hash route state.
+    const unsub = host.state.focusedStoredSessionId?.listen?.(sid => {
+      store.syncRouteState()
+      store.markRead(itemFor(store.$items.get(), sid))
+    })
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // Sync route state on hash navigation.
+    // Sync route state on hash / history navigation.
     if (typeof window !== 'undefined') {
-      const onHashChange = () => store.syncRouteState()
+      const onRouteChange = () => store.syncRouteState()
       if (typeof ctx.addEventListener === 'function') {
-        ctx.addEventListener(window, 'hashchange', onHashChange)
+        ctx.addEventListener(window, 'hashchange', onRouteChange)
+        ctx.addEventListener(window, 'popstate', onRouteChange)
       } else if (window.location && typeof window.addEventListener === 'function') {
-        if (window.__inboxHashChange) window.removeEventListener('hashchange', window.__inboxHashChange)
-        window.__inboxHashChange = onHashChange
-        window.addEventListener('hashchange', onHashChange)
+        if (window.__inboxHashChange) {
+          window.removeEventListener('hashchange', window.__inboxHashChange)
+          window.removeEventListener('popstate', window.__inboxHashChange)
+        }
+        window.__inboxHashChange = onRouteChange
+        window.addEventListener('hashchange', onRouteChange)
+        window.addEventListener('popstate', onRouteChange)
         ctx.onDispose?.(() => {
-          window.removeEventListener('hashchange', onHashChange)
-          if (window.__inboxHashChange === onHashChange) window.__inboxHashChange = null
+          window.removeEventListener('hashchange', onRouteChange)
+          window.removeEventListener('popstate', onRouteChange)
+          if (window.__inboxHashChange === onRouteChange) window.__inboxHashChange = null
         })
       }
       store.syncRouteState()
