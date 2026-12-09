@@ -352,16 +352,19 @@ def build_main_incident(
     raw_sha = str(wm.get("sha") or header_main.get("sha") or "").strip()
     short_sha = raw_sha[:8] if raw_sha else None
 
-    # Collect fix-main cards from active + working_soon + queue buckets (next_up, waiting, gated)
-    # without N+1 CP calls so scheduled/waiting-on-CI fixers never vanish between runs.
+    # Collect fix-main cards from active + working_soon + queue buckets (next_up, parked.rows,
+    # waiting, gated) without N+1 CP calls so scheduled/waiting-on-CI fixers never vanish between runs.
     candidates: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     queue = view.get("queue") if isinstance(view.get("queue"), dict) else {}
+    parked = queue.get("parked") if isinstance(queue.get("parked"), dict) else {}
+    parked_rows = parked.get("rows") if isinstance(parked.get("rows"), list) else []
     bucket_sources: list[tuple[Optional[str], list[Any]]] = [
         (None, list(view.get("active") or [])),
         (None, list(view.get("working_soon") or [])),
         ("ready", list(queue.get("next_up") or [])),
-        ("scheduled", list(queue.get("waiting") or [])),
+        ("scheduled", list(parked_rows)),
+        ("blocked", list(queue.get("waiting") or [])),
         ("blocked", list(queue.get("gated") or [])),
     ]
     for default_status, rows in bucket_sources:

@@ -354,26 +354,40 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     assert inc["primary_fixer"]["wip_branch"] == "wip/t_fix_1"
     assert inc["primary_fixer"]["progress"] == "gh run 48216804873 completed (failure)"
 
-    # 3. Red main with fix-main card in queue.waiting (scheduled on CI) -> fix_state == "waiting"
+    # 3. Red main with fix-main card in queue.parked.rows (scheduled on CI) -> fix_state == "waiting",
+    # and dependency-blocked card in queue.waiting -> status == "blocked"
     waiting_view = {
         "header": {"main": {"state": "red"}},
         "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12},
         "active": [],
         "queue": {
+            "parked": {
+                "count": 1,
+                "by_reason": {"github_run": 1},
+                "rows": [
+                    {
+                        "card_id": "t_fix_wait",
+                        "title": "fix-main: restore green main CI on craftmax [repopt:saturate:fix_main]",
+                        "runs": 7,
+                        "info": "waiting on github_run",
+                    }
+                ],
+            },
             "waiting": [
                 {
-                    "card_id": "t_fix_wait",
-                    "title": "fix-main: restore green main CI on craftmax [repopt:saturate:fix_main]",
-                    "runs": 7,
-                    "info": "waiting on github_pr_checks",
+                    "card_id": "t_fix_dep_blocked",
+                    "title": "fix(main): blocked on dependency",
+                    "runs": 1,
                 }
-            ]
+            ],
         },
     }
     lane_controls.enrich_view(waiting_view, red_lane, wm_entry=wm)
     assert waiting_view["main_incident"]["fix_state"] == "waiting"
     assert waiting_view["main_incident"]["primary_fixer"]["card_id"] == "t_fix_wait"
     assert waiting_view["main_incident"]["primary_fixer"]["status"] == "scheduled"
+    dep_fixer = [f for f in waiting_view["main_incident"]["fixers"] if f["card_id"] == "t_fix_dep_blocked"][0]
+    assert dep_fixer["status"] == "blocked"
 
     # 4. Red main with no fix card -> unassigned
     unassigned_view = {"header": {"main": {"state": "red"}}, "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12}, "active": []}
