@@ -1075,12 +1075,14 @@ test('isHumanConcurrencyPin and LoopsPage render human pin badge for david and h
 
     const bbBadges = slot(byLane.babybear, 'human-concurrency-pin-badge')
     assert.equal(bbBadges.length, 1)
-    assert.equal(text(bbBadges[0]), 'Pinned: 12 by david · watch-main paused (no TTL)')
+    assert.equal(text(bbBadges[0]), 'pin 12 (no TTL)')
+    assert.match(bbBadges[0].props.title, /Pinned: 12 by david · watch-main paused \(no TTL\)/)
     assert.equal(bbBadges[0].props.style.color, '#f59e0b')
 
     const hermesBadges = slot(byLane.hermes, 'human-concurrency-pin-badge')
     assert.equal(hermesBadges.length, 1)
-    assert.match(text(hermesBadges[0]), /^Pinned: 8 by david · watch-main paused \(expires in \d+[mhd]\)$/)
+    assert.match(text(hermesBadges[0]), /^pin 8 \(\d+[mhd]\)$/)
+    assert.match(hermesBadges[0].props.title, /Pinned: 8 by david · watch-main paused \(expires in \d+[mhd]\)/)
 
     assert.equal(slot(byLane['watch-throttled'], 'human-concurrency-pin-badge').length, 0)
     assert.equal(slot(byLane.coglet, 'human-concurrency-pin-badge').length, 0)
@@ -1276,9 +1278,11 @@ test('LoopsPage renders loops-health-banner on stalled/failing health, hides whe
     const mgrPill = slot(pillsWrap[0], 'heartbeat-pill-manager')[0]
     const wmPill = slot(pillsWrap[0], 'heartbeat-pill-watch-main')[0]
     assert.equal(mgrPill.props['data-health-state'], 'ok')
-    assert.equal(text(mgrPill), 'Mgr: OK 18m ago')
+    assert.equal(text(mgrPill), 'mgr 18m')
+    assert.match(mgrPill.props.title, /Mgr: OK 18m ago/)
     assert.equal(wmPill.props['data-health-state'], 'ok')
-    assert.equal(text(wmPill), 'CI Guard: OK 2m ago')
+    assert.equal(text(wmPill), 'ci 2m')
+    assert.match(wmPill.props.title, /CI Guard: OK 2m ago/)
   } finally {
     healthyStore.dispose()
   }
@@ -1446,17 +1450,20 @@ test('LoopsPage renders loops-health-banner on stalled/failing health, hides whe
 
     const bbMgr = slot(byLane.babybear, 'heartbeat-pill-manager')[0]
     assert.equal(bbMgr.props['data-health-state'], 'error')
-    assert.equal(text(bbMgr), 'Mgr: FAIL x3 · 6h stale')
+    assert.equal(text(bbMgr), 'mgr FAIL x3 · 6h')
+    assert.match(bbMgr.props.title, /Mgr: FAIL x3 · 6h stale/)
     assert.match(bbMgr.props.title, /Subscription quota unavailable/)
 
     const bbWm = slot(byLane.babybear, 'heartbeat-pill-watch-main')[0]
     assert.equal(bbWm.props['data-health-state'], 'error')
-    assert.equal(text(bbWm), 'CI Guard: ERR')
+    assert.equal(text(bbWm), 'ci ERR')
+    assert.match(bbWm.props.title, /CI Guard: ERR/)
     assert.match(bbWm.props.title, /gh api rate limit exceeded/)
 
     const hermesWm = slot(byLane.hermes, 'heartbeat-pill-watch-main')[0]
     assert.equal(hermesWm.props['data-health-state'], 'warn')
-    assert.match(text(hermesWm), /CI Guard: STALE/)
+    assert.match(text(hermesWm), /ci stale/)
+    assert.match(hermesWm.props.title, /CI Guard: STALE/)
   } finally {
     globalThis.getSelection = prevGetSelection
     degradedStore.dispose()
@@ -2071,7 +2078,7 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     assert.equal(text(fixResearchPill), 'R:2')
     assert.equal(fixResearchPill.props['data-red-main'], 'true')
     assert.equal(fixResearchPill.props.style.color, '#14b8a6')
-    assert.equal(text(slot(byLane['fix-lane'], 'loop-backlog-pill')[0]), 'backlog 14 / 2 / 3')
+    assert.equal(text(slot(byLane['fix-lane'], 'loop-backlog-pill')[0]), 'backlog 14/2/3')
 
     const greenResearchPill = slot(byLane['ideate-lane'], 'loop-research-cap-pill')[0]
     assert.equal(text(greenResearchPill), 'R:3')
@@ -2100,7 +2107,8 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     assert.equal(sbByLane['ops-aurora'].props['data-burst'], 'true')
     assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-col-run')[0]), '3')
     assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-col-max')[0]), '6')
-    assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-row-burst')[0]), 'BURST 2→6')
+    assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-row-burst')[0]), '2→6')
+    assert.match(slot(sbByLane['ops-aurora'], 'lane-row-burst')[0].props.title, /Elastic burst.*cap=6.*\[restore_cap=2\]/)
     assert.match(sbByLane['ops-aurora'].props.title, /3\/6 running \(50%\).*floor 2 \(3\+2\).*repopt:saturate.*\[restore_cap=2\]/)
     assert.equal(sbByLane['fix-lane'].props['data-starved'], undefined)
     assert.equal(text(slot(sbByLane['fix-lane'], 'lane-col-run')[0]), '1')
@@ -2167,7 +2175,7 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     assert.equal(text(slot(detailSatStrip, 'detail-floor-pill')[0]), 'floor 2')
     assert.equal(text(slot(detailSatStrip, 'detail-research-cap-pill')[0]), 'R:2 · red-main active')
     assert.equal(slot(detailSatStrip, 'detail-research-cap-pill')[0].props['data-red-main'], 'true')
-    assert.equal(text(slot(detailSatStrip, 'detail-backlog-pill')[0]), 'backlog 9 / 1 / 2')
+    assert.equal(text(slot(detailSatStrip, 'detail-backlog-pill')[0]), 'backlog 9/1/2')
     assert.equal(slot(detailSatStrip, 'detail-refill-btn').length, 1)
 
     const prevViews = viewFetchCount
@@ -2448,10 +2456,12 @@ test('Lane Guardian renders glanceable pills on loops & lanes_without_loop and w
     const pills = all(portfolioTree, n => n.props && n.props['data-testid'] === 'lane-guardian-pill')
     assert.equal(pills.length, 2)
     const pillByLane = Object.fromEntries(pills.map(p => [p.props['data-lane'], p]))
-    assert.match(text(pillByLane.babybear), /2 drag signals/)
-    assert.match(text(pillByLane.babybear), /Advise/)
-    assert.match(text(pillByLane.hermes), /Guardian off/)
-    assert.match(text(pillByLane.hermes), /Off/)
+    assert.equal(text(pillByLane.babybear), '2 drag')
+    assert.match(pillByLane.babybear.props.title, /2 drag signals \(Advise\)/)
+    assert.equal(text(pillByLane.hermes), 'guardian off')
+    assert.match(pillByLane.hermes.props.title, /Guardian off \(Off\)/)
+    assert.equal(slot(portfolioTree, 'loop-guardian-pill-row').length, 0)
+    assert.equal(slot(portfolioTree, 'human-concurrency-pin-row').length, 0)
 
     // Open detail view for babybear and inspect LaneGuardianPanel
     store.openLoopDetail('babybear', 'progress')
