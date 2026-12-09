@@ -48,7 +48,7 @@ export const LANE_DECK_PANE_ID = 'inbox:lane-deck'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 export const SINGLE_LEFT_PANEL_KEY = 'hermes.inbox.singleLeftPanel.v1'
-export const THREE_COL_LAYOUT_HEALED_KEY = 'hermes.inbox.threeColLayoutHealed.v2'
+export const THREE_COL_LAYOUT_HEALED_KEY = 'hermes.inbox.threeColLayoutHealed.v3'
 export const LANE_DECK_CHANGED_EVENT = 'hermes-lane-deck-change'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
@@ -164,17 +164,22 @@ export function isPortalShellActive() {
   return typeof document !== 'undefined' && document.documentElement?.dataset?.shell === 'portal'
 }
 
+const getDesktopStorage = (win, { skipPortal = true } = {}) => {
+  if (!win || isAuxiliaryDesktopWindow() || (skipPortal && isPortalShellActive())) return null
+  try {
+    const s = win.localStorage || null
+    return s && typeof s.getItem === 'function' && typeof s.setItem === 'function' ? s : null
+  } catch {
+    return null
+  }
+}
+
 /** One-time migration: hide `hermes-bots:pane` from the left sidebar tab strip (keeping Bots reachable via ⌘K)
  *  and clear any forced `tabStrip` pin on the `sessions` zone so the left sidebar renders as a single tabless panel. */
 export function ensureSingleLeftSidebarPanel(win = typeof window !== 'undefined' ? window : null) {
   if (!win || isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
-  let storage = null
-  try {
-    storage = win.localStorage || null
-  } catch {
-    storage = null
-  }
-  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') {
+  const storage = getDesktopStorage(win)
+  if (!storage) {
     host.setStripTabHidden?.(BOTS_PANE_ID, true)
     return false
   }
@@ -195,30 +200,14 @@ export function ensureSingleLeftSidebarPanel(win = typeof window !== 'undefined'
     }
     try { storage.removeItem?.('hermes.desktop.cardStatusFilter') } catch {}
     try { storage.removeItem?.('hermes.desktop.cardNoCardsFilter') } catch {}
-    const clearSessionsTabStripPin = node => {
-      if (!node || typeof node !== 'object') return false
-      if (node.type === 'group' && Array.isArray(node.panes)) {
-        if (node.panes.includes(SESSIONS_PANE_ID) && node.tabStrip) {
-          delete node.tabStrip
-          return true
-        }
-        return false
-      }
-      if (Array.isArray(node.children)) {
-        let changed = false
-        for (const ch of node.children) {
-          if (clearSessionsTabStripPin(ch)) changed = true
-        }
-        return changed
-      }
-      return false
-    }
     for (const treeKey of ['hermes.desktop.layoutTree.v2', 'hermes.desktop.layoutTree.v2.simple']) {
       try {
         const raw = storage.getItem(treeKey)
         if (!raw) continue
         const tree = JSON.parse(raw)
-        if (clearSessionsTabStripPin(tree)) {
+        const sessGrp = findGroupWithPane(tree, SESSIONS_PANE_ID)
+        if (sessGrp && sessGrp.tabStrip) {
+          delete sessGrp.tabStrip
           storage.setItem(treeKey, JSON.stringify(tree))
           newlyHidBots = true
         }
@@ -242,23 +231,14 @@ const TRANSCRIPT_TAIL_V2_INDEX = 'hermes.transcript-tail.v2-index'
 const isCronSpamCachedMessage = msg => {
   if (!msg || typeof msg !== 'object' || msg.role !== 'user') return false
   if (typeof msg.content === 'string' && msg.content.trimStart().startsWith('Cronjob Response:')) return true
-  if (Array.isArray(msg.parts)) {
-    return msg.parts.some(p => p && typeof p.text === 'string' && p.text.trimStart().startsWith('Cronjob Response:'))
-  }
-  return false
+  return Array.isArray(msg.parts) && msg.parts.some(p => p && typeof p.text === 'string' && p.text.trimStart().startsWith('Cronjob Response:'))
 }
 
 /** Strip legacy `Cronjob Response:` user rows from Desktop's localStorage transcript-tail cache
  *  (`hermes.transcript-tail.v2:*`) so monotonic client tail hydration never re-appends purged cron spam. */
 export function purgeCronTranscriptTailCache(win = typeof window !== 'undefined' ? window : null) {
-  if (!win || isAuxiliaryDesktopWindow()) return false
-  let storage = null
-  try {
-    storage = win.localStorage || null
-  } catch {
-    storage = null
-  }
-  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return false
+  const storage = getDesktopStorage(win, { skipPortal: false })
+  if (!storage) return false
   const cleanedSessionIds = new Set()
   const removedSuffixes = new Set()
   try {
@@ -374,18 +354,24 @@ const treeHasBrokenThreeColLayout = rawJson => {
   }
 }
 
+const paneStatesHasBloatedWidths = rawJson => {
+  if (!rawJson || typeof rawJson !== 'string') return false
+  try {
+    const pObj = JSON.parse(rawJson)
+    if (!pObj || typeof pObj !== 'object') return false
+    if (typeof pObj[LANE_DECK_PANE_ID]?.widthOverride === 'number' && pObj[LANE_DECK_PANE_ID].widthOverride > 560) return true
+    return [SESSIONS_PANE_ID, BOTS_PANE_ID, 'chat-sidebar'].some(id => typeof pObj[id]?.widthOverride === 'number' && pObj[id].widthOverride > 350)
+  } catch {
+    return false
+  }
+}
+
 /** Repair corrupted 3-column layout trees where legacy `dock.enforce: true` + `placement: 'right'`
  *  decayed `workspace` flex weight to ~0.01, un-collapsed the right-side `TERMINAL` rail, or stacked
  *  `terminal` inside `grp-sessions` and minimized the left `SESSIONS` column. */
 export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? window : null) {
-  if (!win || isAuxiliaryDesktopWindow() || isPortalShellActive()) return false
-  let storage = null
-  try {
-    storage = win.localStorage || null
-  } catch {
-    storage = null
-  }
-  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return false
+  const storage = getDesktopStorage(win)
+  if (!storage) return false
   try {
     const alreadyMigrated = storage.getItem(THREE_COL_LAYOUT_HEALED_KEY) === '1'
     let healedPrimaryTree = false
@@ -497,7 +483,7 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
               if (pMutated) {
                 storage.setItem(paneStatesKey, JSON.stringify(pObj))
                 healedAny = true
-                if (suffix === '' && raw) healedPrimaryTree = true
+                if (suffix === '') healedPrimaryTree = true
               }
             }
           }
@@ -540,12 +526,14 @@ export function healThreeColumnLayoutTree(win = typeof window !== 'undefined' ? 
     }
 
     if (healedPrimaryTree && typeof win.location?.reload === 'function') {
-      // Prevent late plugin registrations on the unloading page from re-persisting the stale in-memory broken tree
+      // Prevent late plugin/pane registrations on the unloading page from re-persisting stale in-memory layout or widthOverrides
       try {
         const origSetItem = storage.setItem.bind(storage)
         storage.setItem = (k, v) => {
-          if (typeof k === 'string' && k.startsWith('hermes.desktop.layoutTree.v2') && treeHasBrokenThreeColLayout(v)) {
-            return
+          if (typeof k === 'string') {
+            if (k.startsWith('hermes.desktop.layoutTree.v2') && treeHasBrokenThreeColLayout(v)) return
+            if (k.startsWith('hermes.desktop.paneStates.v1') && paneStatesHasBloatedWidths(v)) return
+            if (k.startsWith('hermes.desktop.collapsedTreeSides.v1') && typeof v === 'string' && !v.includes('"right"')) return
           }
           return origSetItem(k, v)
         }
@@ -1685,7 +1673,6 @@ export function createStore(ctx) {
   const $laneDeckTab = atom('ops') // 'ops' | 'dag' | 'burndown'
   const $throttleDrawerOpen = atom(false)
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
-  const $expandedSidebarLanes = atom({})
   const $laneSessionsByLane = atom({})
   const $laneSessionsHydrated = atom(false)
   const $nonLaneSessionIds = atom({})
@@ -2886,6 +2873,31 @@ export function createStore(ctx) {
     return ''
   }
 
+  const classifyLaneSessionRow = (s, specs = null) => {
+    const sid = str(s?.id || s?.session_id).trim()
+    if (!sid || isSyntheticOrAutomatedSession(s)) return null
+    const title = str(s.title || '').trim()
+    const cwd = str(s.cwd || '').trim().replace(/\/+$/, '')
+    const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
+    const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
+    const matchedLane = matchLaneSpec({ repoptTarget, cwd, specs })
+    if (!matchedLane) return { sid, matchedLane: '' }
+    const outcomeKind = str(s.outcome?.kind || s.outcome?.status?.kind || '').toLowerCase()
+    return {
+      sid,
+      matchedLane,
+      isRepoptPrimary: Boolean(repoptMatch),
+      threadRow: {
+        id: sid,
+        title: title || `Chat · ${matchedLane}`,
+        isRepoptPrimary: Boolean(repoptMatch),
+        lastActive: Number(s.last_active ?? s.last_activity_at ?? s.started_at ?? 0) || 0,
+        unread: Boolean(s.unread),
+        running: outcomeKind === 'running' || Boolean(s.is_active)
+      }
+    }
+  }
+
   let laneSessionsInflight = null
   const probedUnknownSessions = new Map()
   const probedLaneThreads = new Map()
@@ -2932,33 +2944,17 @@ export function createStore(ctx) {
           byLane[sp.lane] = { primarySessionId: '', primaryTitle: '', threads: [] }
         }
         for (const s of list) {
-          if (isSyntheticOrAutomatedSession(s)) continue
-          const sid = str(s.id || s.session_id).trim()
-          const title = str(s.title || '').trim()
-          const cwd = str(s.cwd || '').trim().replace(/\/+$/, '')
-          const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
-          const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
-          const matchedLane = matchLaneSpec({ repoptTarget, cwd, specs })
-          if (!matchedLane) {
-            nonLane[sid] = true
+          const classified = classifyLaneSessionRow(s, specs)
+          if (!classified) continue
+          if (!classified.matchedLane) {
+            nonLane[classified.sid] = true
             continue
           }
-          const bucket = byLane[matchedLane] || (byLane[matchedLane] = { primarySessionId: '', primaryTitle: '', threads: [] })
-          const isRepoptPrimary = Boolean(repoptMatch)
-          const lastActive = Number(s.last_active ?? s.last_activity_at ?? s.started_at ?? 0) || 0
-          const outcomeKind = str(s.outcome?.kind || s.outcome?.status?.kind || '').toLowerCase()
-          const threadRow = {
-            id: sid,
-            title: title || `Chat · ${matchedLane}`,
-            isRepoptPrimary,
-            lastActive,
-            unread: Boolean(s.unread),
-            running: outcomeKind === 'running' || Boolean(s.is_active)
-          }
-          bucket.threads.push(threadRow)
-          if (isRepoptPrimary && !bucket.primarySessionId) {
-            bucket.primarySessionId = sid
-            bucket.primaryTitle = threadRow.title
+          const bucket = byLane[classified.matchedLane] || (byLane[classified.matchedLane] = { primarySessionId: '', primaryTitle: '', threads: [] })
+          bucket.threads.push(classified.threadRow)
+          if (classified.isRepoptPrimary && !bucket.primarySessionId) {
+            bucket.primarySessionId = classified.sid
+            bucket.primaryTitle = classified.threadRow.title
           }
         }
         for (const [probedId, entry] of probedLaneThreads.entries()) {
@@ -3047,59 +3043,37 @@ export function createStore(ctx) {
         const row = res?.session && typeof res.session === 'object' ? res.session : res
         const rowId = str(row?.id || row?.session_id || '').trim()
         if (!rowId) return ''
-        if (!isSyntheticOrAutomatedSession(row)) {
-          const title = str(row.title || '').trim()
-          const cwd = str(row.cwd || '').trim().replace(/\/+$/, '')
-          const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
-          const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
-          const matchedLane = matchLaneSpec({ repoptTarget, cwd })
-          if (matchedLane) {
-            const prevByLane = $laneSessionsByLane.get() || {}
-            const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
-            const isRepoptPrimary = Boolean(repoptMatch)
-            const lastActive = Number(row.last_active ?? row.last_activity_at ?? row.started_at ?? 0) || 0
-            const outcomeKind = str(row.outcome?.kind || row.outcome?.status?.kind || '').toLowerCase()
-            const threadRow = {
-              id: rowId,
-              title: title || `Chat · ${matchedLane}`,
-              isRepoptPrimary,
-              lastActive,
-              unread: Boolean(row.unread),
-              running: outcomeKind === 'running' || Boolean(row.is_active)
+        const classified = classifyLaneSessionRow(row)
+        if (classified && classified.matchedLane) {
+          const { matchedLane, isRepoptPrimary, threadRow } = classified
+          const prevByLane = $laneSessionsByLane.get() || {}
+          const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
+          probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
+          probedNonLaneIds.delete(plain)
+          probedNonLaneIds.delete(clean)
+          const nextThreads = [
+            threadRow,
+            ...(Array.isArray(prevBucket.threads) ? prevBucket.threads.filter(t => t.id !== rowId) : [])
+          ]
+          $laneSessionsByLane.set({
+            ...prevByLane,
+            [matchedLane]: {
+              primarySessionId: prevBucket.primarySessionId || (isRepoptPrimary ? rowId : (nextThreads[0]?.id || rowId)),
+              primaryTitle: prevBucket.primaryTitle || (isRepoptPrimary ? threadRow.title : (nextThreads[0]?.title || threadRow.title)),
+              threads: nextThreads
             }
-            probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
-            probedNonLaneIds.delete(plain)
-            probedNonLaneIds.delete(clean)
-            const nextThreads = [
-              threadRow,
-              ...(Array.isArray(prevBucket.threads) ? prevBucket.threads.filter(t => t.id !== rowId) : [])
-            ]
-            const nextPrimaryId = isRepoptPrimary
-              ? (prevBucket.primarySessionId || rowId)
-              : (prevBucket.primarySessionId || nextThreads[0]?.id || rowId)
-            const nextPrimaryTitle = isRepoptPrimary
-              ? (prevBucket.primaryTitle || threadRow.title)
-              : (prevBucket.primaryTitle || nextThreads[0]?.title || threadRow.title)
-            $laneSessionsByLane.set({
-              ...prevByLane,
-              [matchedLane]: {
-                primarySessionId: nextPrimaryId,
-                primaryTitle: nextPrimaryTitle,
-                threads: nextThreads
-              }
-            })
-            const nowFocused = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
-            const nowPlain = nowFocused.includes(':') ? nowFocused.split(':').pop() : nowFocused
-            if ((nowPlain === plain || nowFocused === clean) && focusedSessionMatchesLoopsGateway()) {
-              $laneDeckAutoHidden.set(false)
-              if ($selectedLoopLane.get() !== matchedLane) {
-                $selectedLoopLane.set(matchedLane)
-                void fetchLoopView(matchedLane, { silent: true })
-              }
+          })
+          const nowFocused = str(host.state?.focusedStoredSessionId?.get?.() || '').trim()
+          const nowPlain = nowFocused.includes(':') ? nowFocused.split(':').pop() : nowFocused
+          if ((nowPlain === plain || nowFocused === clean) && focusedSessionMatchesLoopsGateway()) {
+            $laneDeckAutoHidden.set(false)
+            if ($selectedLoopLane.get() !== matchedLane) {
+              $selectedLoopLane.set(matchedLane)
+              void fetchLoopView(matchedLane, { silent: true })
             }
-            emitLaneDeckChanged()
-            return matchedLane
           }
+          emitLaneDeckChanged()
+          return matchedLane
         }
         probedNonLaneIds.add(plain)
         probedNonLaneIds.add(clean)
@@ -3200,15 +3174,6 @@ export function createStore(ctx) {
   }
 
   const toggleLaneDeck = () => setLaneDeckOpen(!$laneDeckOpen.get() || $laneDeckAutoHidden.get())
-
-  const toggleSidebarLaneExpanded = lane => {
-    const key = str(lane).trim()
-    if (!key) return
-    const cur = $expandedSidebarLanes.get() || {}
-    const nextVal = !cur[key]
-    $expandedSidebarLanes.set({ ...cur, [key]: nextVal })
-    if (nextVal) void fetchLaneSessions({ silent: true })
-  }
 
   const toggleIdeaDetails = ideaKey => {
     const key = str(ideaKey).trim()
@@ -5289,7 +5254,6 @@ export function createStore(ctx) {
     $laneDeckTab,
     $throttleDrawerOpen,
     $laneDeckWaitingScope,
-    $expandedSidebarLanes,
     $laneSessionsByLane,
     $roleLogInspector,
     $localRoleOverrides,
@@ -5351,6 +5315,9 @@ export function createStore(ctx) {
     openLoopDetail,
     openLoopSetup,
     fetchLaneSessions,
+    knownLaneSpecs,
+    focusedSessionMatchesLoopsGateway,
+    emitLaneDeckChanged,
     matchLaneForSessionId,
     syncFocusedSessionLane,
     selectSidebarLane,
@@ -5358,7 +5325,6 @@ export function createStore(ctx) {
     openLaneHumanSession,
     setLaneDeckOpen,
     toggleLaneDeck,
-    toggleSidebarLaneExpanded,
     setLaneRoleFrequency,
     setLaneThrottle,
     triggerLaneRole,
@@ -8519,8 +8485,6 @@ export function LanesSidebarSection({ store }) {
   const laneDeckOpen = Boolean(useValue(store.$laneDeckOpen || FALLBACK_BOOL_ATOM))
   const laneDeckAutoHidden = Boolean(useValue(store.$laneDeckAutoHidden || FALLBACK_BOOL_ATOM))
   const laneDeckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM)
-  const expandedLanes = useValue(store.$expandedSidebarLanes || FALLBACK_BOOL_ATOM) || {}
-  const laneSessionsByLane = useValue(store.$laneSessionsByLane || FALLBACK_BOOL_ATOM) || {}
   const focusedSid = useValue(host.state?.focusedStoredSessionId || FALLBACK_BOOL_ATOM)
 
   const rows = buildSidebarLaneRows({
@@ -16416,23 +16380,14 @@ export default {
       if (!store.$laneDeckOpen.get() || store.$laneDeckAutoHidden.get()) return false
       const curPath = store.$currentRoutePath.get() || currentHashPath()
       if (store.$onLoopsRoute.get() || curPath === LOOPS_PATH) return false
-      const ld = store.$loopsData.get() || {}
-      const hasAnyLane = (Array.isArray(ld.loops) && ld.loops.length > 0)
-        || (Array.isArray(ld.project_role_mixes) && ld.project_role_mixes.length > 0)
-        || (Array.isArray(ld.lanes_without_loop) && ld.lanes_without_loop.length > 0)
-        || Boolean(store.$selectedLoopLane.get())
-      return hasAnyLane
+      return store.knownLaneSpecs().length > 0 || Boolean(store.$selectedLoopLane.get())
     }
 
     if (typeof window !== 'undefined') {
       window.__hermesLaneDeckCoversSession = (sessionId, connectionId = '') => {
-        if (!isLaneDeckVisible()) return false
-        if (store.$laneDeckMode.get() !== 'detail') return false
+        if (!isLaneDeckVisible() || store.$laneDeckMode.get() !== 'detail') return false
         const sid = str(sessionId).trim()
-        if (!sid) return false
-        const loopsGw = str(store.$loopsGateway.get() || routedGateway()).trim()
-        const conn = str(connectionId || host.state?.focusedSessionOwner?.get?.()?.connectionId || host.state?.connectionId?.get?.() || '').trim()
-        if (conn && loopsGw && conn !== loopsGw) return false
+        if (!sid || !store.focusedSessionMatchesLoopsGateway(connectionId)) return false
         const matchedLane = store.matchLaneForSessionId(sid)
         return Boolean(matchedLane && matchedLane === store.$selectedLoopLane.get())
       }
@@ -16520,7 +16475,7 @@ export default {
           tabTitle: () => 'Needs You',
           tabTitleText: () => 'Needs You',
           placement: 'main',
-          dock: { pane: 'workspace', pos: 'top', enforce: true },
+          dock: { pane: 'workspace', pos: 'top' },
           height: nextHeight,
           ...(collapsed ? { minHeight: '30px', maxHeight: '30px' } : {}),
           headerVeto: true,
@@ -16538,16 +16493,9 @@ export default {
     const syncAllPanes = () => {
       syncLaneDeckPane()
       syncDrawerPane()
-      const ld = store.$loopsData.get() || {}
-      const laneNames = [
-        ...(Array.isArray(ld.loops) ? ld.loops.flatMap(l => [l?.lane, l?.title, l?.repo_name]) : []),
-        ...(Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes.flatMap(p => [p?.lane, p?.name, p?.title]) : []),
-        ...(Array.isArray(ld.lanes_without_loop) ? ld.lanes_without_loop.flatMap(x => [x?.lane, x?.name, x?.title]) : [])
-      ].filter(Boolean)
+      const laneNames = store.knownLaneSpecs().flatMap(s => [s.lane, s.title]).filter(Boolean)
       syncLaneLinkedSidebarStyle(store.$laneSessionsByLane.get(), laneNames, true)
-      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
-        try { window.dispatchEvent(new Event(LANE_DECK_CHANGED_EVENT)) } catch {}
-      }
+      store.emitLaneDeckChanged()
     }
     syncAllPanes()
     const paneListeners = [

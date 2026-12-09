@@ -2593,7 +2593,7 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     // Registrations: horizontal top drawer auto-expanded when items arrived, /loops single-segment route, sessionRow.trailing marker
     const drawerReg = registrations.find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
     assert.ok(drawerReg, 'registers inbox:needs-you-drawer in panes area once items arrive')
-    assert.deepEqual(drawerReg.data.dock, { pane: 'workspace', pos: 'top', enforce: true })
+    assert.deepEqual(drawerReg.data.dock, { pane: 'workspace', pos: 'top' }, 'omits enforce: true so enforceDockedPanes never decays workspace vertical split weight')
     assert.equal(drawerReg.data.height, '178px')
     assert.equal(drawerReg.data.headerVeto, true, 'suppresses duplicate pane tab strip on Needs You right-pane section')
     assert.equal(drawerReg.data.collapsible, true)

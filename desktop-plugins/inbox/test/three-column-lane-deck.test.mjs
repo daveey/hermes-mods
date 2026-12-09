@@ -286,6 +286,8 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(bbRow.props['data-active'], 'true', 'marks focused babybear lane row active in LANES')
     assert.equal(slot(bbRow, 'lane-thread-toggle').length, 0, 'does not render separate sub-session expander inside LANES')
     assert.equal(slot(sidebarTree, 'lane-child-thread').length, 0, 'does not render separate child session rows under LANES')
+    assert.equal('$expandedSidebarLanes' in store, false, 'prunes dead $expandedSidebarLanes atom')
+    assert.equal('toggleSidebarLaneExpanded' in store, false, 'prunes dead toggleSidebarLaneExpanded action')
 
     const hideCss = m.buildLaneLinkedSidebarCss(store.$laneSessionsByLane.get())
     assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-babybear"\]/, 'hides repopt: Babybear from separate sidebar session lists')
@@ -662,13 +664,17 @@ test('healThreeColumnLayoutTree repairs crushed workspace weights, un-minimizes 
   assert.equal(healedPaneStates.sessions.widthOverride, 332, 'clamps bloated 428px sessions widthOverride to 332px')
   assert.deepEqual(JSON.parse(map.get('hermes.desktop.collapsedTreeSides.v1')), ['right'], 'un-collapses left side and collapses right chrome rail')
   assert.equal(JSON.parse(map.get('hermes.desktop.paneShare.v1'))['inbox:lane-deck'], undefined, 'purges stale crushed share for inbox:lane-deck')
-  assert.equal(map.get('hermes.inbox.threeColLayoutHealed.v2'), '1')
+  assert.equal(map.get('hermes.inbox.threeColLayoutHealed.v3'), '1')
 
-  // Simulate a late plugin registering on the dying page before reload completes and trying to write back a minimized grp-sessions tree
+  // Simulate late plugin/pane registrations on the dying page before reload completes trying to write back minimized grp-sessions OR bloated 720px widthOverride
   const minimizedSessionsOnly = { ...healed, children: [{ ...healed.children[0], minimized: true }, ...healed.children.slice(1)] }
   fakeStorage.setItem('hermes.desktop.layoutTree.v2', JSON.stringify(minimizedSessionsOnly))
+  fakeStorage.setItem('hermes.desktop.paneStates.v1', JSON.stringify({ 'inbox:lane-deck': { open: false, widthOverride: 720 }, sessions: { open: false, widthOverride: 428 } }))
+  fakeStorage.setItem('hermes.desktop.collapsedTreeSides.v1', JSON.stringify([]))
   const afterStaleWriteAttempt = JSON.parse(map.get('hermes.desktop.layoutTree.v2'))
   assert.equal(afterStaleWriteAttempt.children[0].minimized, false, 'blocks dying-page overwrite of minimized grp-sessions tree')
+  assert.equal(JSON.parse(map.get('hermes.desktop.paneStates.v1'))['inbox:lane-deck'].widthOverride, undefined, 'blocks dying-page overwrite of bloated 720px lane-deck widthOverride')
+  assert.deepEqual(JSON.parse(map.get('hermes.desktop.collapsedTreeSides.v1')), ['right'], 'blocks dying-page un-collapse of right side rail')
 
   // Subsequent launch on a fresh window with healed storage is a clean no-op
   let secondReloads = 0
