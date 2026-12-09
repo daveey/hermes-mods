@@ -8,7 +8,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def cp_session_fixture(monkeypatch):
+def cp_session_fixture(request, monkeypatch):
+    if request.node.name.startswith("test_real_cp_"):
+        return
+    monkeypatch.setitem(sys.modules, "persistence_assembly", SimpleNamespace(
+        profile_scope=lambda *, home: home, store_location=lambda scope: None))
+
     def get_session(session_id, *, profile_name):
         path = Path(profile_name)
         if not path.is_file():

@@ -1,10 +1,8 @@
 """Change-keyed inventory (design t_01a1d563324d7e8e card L): the decoded snapshot and the inventory result are
-reused while the state file's key, the config and the clock window are unchanged; any write, a rewound or deleted
+reused under the CP lease and ETag while config and clock windows are unchanged; a write, a rewound or deleted
 snapshot, a time-threshold crossing and the REUSE_MAX_S ceiling compute it again."""
 import json
-import shutil
-import sqlite3
-from plugins.runners.tests.cp_reference import reference_path
+from plugins.runners.tests.cp_reference import reference_database
 from copy import deepcopy
 
 import pytest
@@ -79,14 +77,17 @@ def test_a_collector_write_is_picked_up(env, runners_cp):
     assert len(builds) == 2 and after['meta']['observed_at'] != before['meta']['observed_at']
 
 
-def test_a_rewrite_with_the_same_snapshot_skips_the_decode(env):
+def test_a_rewrite_with_the_same_snapshot_skips_the_decode(env, runners_cp):
     cfg, path, builds, decodes = env
     svc(cfg, path, 1001).inventory()
     n = len(decodes)
-    with sqlite3.connect(reference_path(path)) as c:
-        c.execute("UPDATE collector_cache SET payload=payload WHERE key='snapshot'")
+    cp = Store(path).cp
+    etag = cp.get_cache('snapshot')['etag']
+    assert cp.put_cache('snapshot', cp.get_cache('snapshot')['payload']) == etag
+    runners_cp.expire_reads = True
     svc(cfg, path, 1001).inventory()
-    assert len(decodes) == n and len(builds) == 1  # the key moved, the text did not
+    assert runners_cp.calls[-1][3]['if_none_match'] == etag
+    assert len(decodes) == n and len(builds) == 1
 
 
 def test_a_threshold_crossing_recomputes(env):
@@ -109,21 +110,17 @@ def test_the_ceiling_recomputes_without_any_change(env, monkeypatch):
 
 
 @pytest.mark.parametrize('elapsed', [2.0, 2.1])
-def test_decoded_read_ceiling_finds_a_write_with_unchanged_file_key(env, monkeypatch, elapsed):
+def test_cp_read_lease_expiry_finds_a_new_generation(env, monkeypatch, elapsed):
     cfg, path, builds, decodes = env
     monkeypatch.setattr(S, 'REUSE_MAX_S', 5.0)
     monotonic = [100.0]
     monkeypatch.setattr(S.time, 'monotonic', lambda: monotonic[0])
-    # Model a write missed by the stat key, not the normal key-invalidation path.
-    key = S._file_key(str(path))
-    monkeypatch.setattr(S, '_file_key', lambda _: key)
     service = svc(cfg, path, 1001)
     before = service._read()
-    with sqlite3.connect(reference_path(path)) as db:
-        snapshot = json.loads(db.execute(
-            "SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()[0])
-        snapshot['at'] = 999
-        db.execute("UPDATE collector_cache SET payload=? WHERE key='snapshot'", (json.dumps(snapshot),))
+    cp = Store(path).cp
+    snapshot = json.loads(cp.get_cache('snapshot')['payload'])
+    snapshot['at'] = 999
+    cp.put_cache('snapshot', json.dumps(snapshot))
     n = len(decodes)
     monotonic[0] = 101.9
     assert service._read() is before
@@ -174,12 +171,12 @@ def test_a_deleted_snapshot_falls_back(env, runners_cp):
     runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
     svc(cfg, path, 1001).inventory()
-    with sqlite3.connect(reference_path(path)) as c:
+    with reference_database(path) as (_, c):
         c.execute("DELETE FROM collector_cache WHERE key='snapshot'")
     assert svc(cfg, path, 1001).inventory()['data']['state'] == 'loading'
 
 
-def test_a_rewound_state_file_falls_back(env, tmp_path, runners_cp):
+def test_a_rewound_cp_snapshot_is_used(env, runners_cp):
     runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
     cp = Store(path).cp
@@ -198,9 +195,15 @@ def test_a_maintenance_write_is_picked_up(env, runners_cp):
     host = cfg['hosts'][0]
     assert svc(cfg, path, 1001).inventory()['data']['hosts'][0]['maintenance']['state'] == host['maintenance']['state']
     active = dict(state='active', reason='test', expires_at='1970-01-01T00:20:00Z')
-    with sqlite3.connect(reference_path(path)) as c:
-        c.execute('CREATE TABLE IF NOT EXISTS repair_domain_maintenance (entity_id TEXT PRIMARY KEY, payload TEXT)')
-        c.execute('INSERT OR REPLACE INTO repair_domain_maintenance VALUES (?,?)', (host['resource_id'], json.dumps(active)))
+    cp = Store(path).cp
+    cp.request('POST', '/v1/stores/runners/repairs/init', payload={
+        'namespace': cp.namespace, 'config_revision': cfg['config_revision'],
+    })
+    cp.request('POST', '/v1/stores/runners/repairs/maintenance/set', payload={
+        'namespace': cp.namespace,
+        'entity_id': host['resource_id'], 'payload': json.dumps(active),
+        'min_revision': cfg['config_revision'], 'expected_revision': cfg['config_revision'],
+    })
     assert svc(cfg, path, 1001).inventory()['data']['hosts'][0]['maintenance']['state'] == 'active'
     # its expiry (1200) is a flip instant: inactive right after it, without any write
     assert svc(cfg, path, 1200.5).inventory()['data']['hosts'][0]['maintenance']['state'] == 'inactive'

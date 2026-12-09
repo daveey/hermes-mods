@@ -145,3 +145,22 @@ for status, error in [(409, bridge.storage.IntegrityError), (503, bridge.storage
             raise AssertionError('wrong transport error class')
 assert not any(name in sys.modules for name in ('sqlite3', '_sqlite3'))
 """
+
+
+@pytest.mark.parametrize("factory", ["_sessions", "_reader"])
+def test_named_profile_inbox_refuses_local_session_store(tmp_path, monkeypatch, factory):
+    import importlib.util
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("persistence:\n  provider: sqlite\n")
+    spec = importlib.util.spec_from_file_location("slack_inbox_optout", ROOT / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, plugin)
+    spec.loader.exec_module(plugin)
+    with pytest.raises(RuntimeError, match="Aurora primary is required"):
+        getattr(plugin._inbox_for(home), factory)()
+    assert not list(home.glob("state.db*"))

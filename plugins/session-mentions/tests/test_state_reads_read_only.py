@@ -1,5 +1,4 @@
 """Sender identity uses an owned read-only handle on the selected profile."""
-from contextlib import contextmanager
 import importlib.util
 import sys
 from pathlib import Path
@@ -12,62 +11,24 @@ sys.modules["session_mentions_ro"] = plugin
 _spec.loader.exec_module(plugin)
 
 
-@pytest.fixture
-def opens(tmp_path, monkeypatch):
+def test_sender_info_refuses_local_title_before_open(tmp_path, monkeypatch):
     assembly = pytest.importorskip("persistence_assembly")
-    from persistence.conversation.sessions import NewSession
-
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
-    scope = assembly.profile_scope(home=tmp_path)
-    with assembly.open_persistence(scope) as store:
-        store.sessions.create(NewSession(session_id="s1", source="slack"))
-        store.sessions.set_title("s1", "Weekly sync")
-    real = assembly.open_persistence_reader
-    seen = []
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
+    (tmp_path / "config.yaml").write_text("persistence:\n  provider: sqlite\n")
+    stale = tmp_path / "state.db"
+    stale.write_bytes(b"not a database; never open")
 
-    @contextmanager
-    def reader(target):
-        assert target == scope.profile_dir
-        with real(target) as store:
-            seen.append(store)
-            assert store.read_only
-            yield store
+    def reject_open(*args, **kwargs):
+        pytest.fail("sender title opened a non-CP persistence reader")
 
-    def no_writer(*args, **kwargs):
-        raise AssertionError("sender read attempted a writable open")
-
-    monkeypatch.setattr(assembly, "open_persistence_reader", reader)
-    monkeypatch.setattr(assembly, "open_persistence", no_writer)
-    return seen
-
-
-def assert_closed(opens):
-    assert len(opens) == 1
-    with pytest.raises(RuntimeError, match="after close"):
-        opens[0].sessions.get("s1")
-
-
-def test_sender_info_title_is_read_only(opens):
-    assert plugin._sender_info("s1")["title"] == "Weekly sync"
-    assert_closed(opens)
-
-
-def test_missing_sender_title_is_empty_and_reader_closes(opens):
-    assert plugin._sender_info("missing")["title"] == ""
-    assert_closed(opens)
-
-
-def test_sender_read_failure_closes_reader(opens, monkeypatch):
-    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
-
-    def fail(*args, **kwargs):
-        raise OSError("fixture read failure")
-
-    monkeypatch.setattr(SQLiteSessionRepository, "get", fail)
+    monkeypatch.setattr(assembly, "open_persistence_reader", reject_open)
+    aurora = pytest.importorskip("persistence.aurora")
+    monkeypatch.setattr(aurora, "AuroraBackend", reject_open)
     assert plugin._sender_info("s1")["title"] == ""
-    assert_closed(opens)
+    assert stale.read_bytes() == b"not a database; never open"
+    assert not list(tmp_path.glob("state.db-*"))
 
 
 @pytest.mark.parametrize("reply_id,reply_profile,expected", [

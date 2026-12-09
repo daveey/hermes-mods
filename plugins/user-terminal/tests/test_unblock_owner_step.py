@@ -1,13 +1,7 @@
-"""kanban_unblock of an owner-terminal (user_terminal) ask from the owner chat must say the step still has to run.
-
-Self-heal kanban-e23aa32ffd: a chat read "approved, unblock" as "call kanban_unblock", reported "ready and queued",
-and the host_only owner-terminal step never ran (no worker can run it). These tests drive the plugin's
-transform_tool_result hook against a minimal board (task_events + task_comments) and a jobs dir; no core needed.
-"""
+"""Owner-step evidence predicates and the retired SQL advisory hook."""
 import importlib.util
 import json
 import sqlite3
-import time
 from pathlib import Path
 
 import pytest
@@ -32,28 +26,24 @@ OK_RESULT = json.dumps({"ok": True, "task_id": TASK, "status": "ready", "priorit
 BLOCK_AT = 1_794_000_000
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_MANAGED_WORKER"):
+@pytest.fixture(autouse=True)
+def no_worker_identity(monkeypatch):
+    for key in os_mod.WORKER_ENV:
         monkeypatch.delenv(key, raising=False)
-    db = tmp_path / "kanban.db"
-    with sqlite3.connect(db) as con:
-        con.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, run_id INTEGER, "
-                    "kind TEXT, payload TEXT, created_at INTEGER)")
-        con.execute("CREATE TABLE task_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, author TEXT, "
-                    "body TEXT, created_at INTEGER)")
-    jobs = tmp_path / "jobs"
-    jobs.mkdir()
-    return db, jobs
 
 
-def block(db, request, when=BLOCK_AT, reason="waiting on the owner"):
-    with sqlite3.connect(db) as con:
-        con.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                    (TASK, 7, "blocked", json.dumps({"reason": reason, "kind": "needs_input",
-                                                     **({"human_request": request} if request else {})}), when))
-        con.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                    (TASK, None, "unblocked", "{}", when + 60))
+def test_user_terminal_request_is_recognized():
+    assert os_mod.owner_terminal_request({"human_request": OWNER_REQUEST}) == OWNER_REQUEST
+
+
+def test_host_only_reason_without_interaction_still_counts():
+    req = {**APPROVAL_REQUEST, "interaction": "reply"}
+    assert os_mod.owner_terminal_request({"human_request": req, "reason": "host_only"}) == req
+
+
+@pytest.mark.parametrize("request_payload", [APPROVAL_REQUEST, None])
+def test_non_owner_terminal_request_is_not_recognized(request_payload):
+    assert os_mod.owner_terminal_request({"human_request": request_payload}) is None
 
 
 def job(jobs, *, status="ran", ended=BLOCK_AT + 30, owner=None, reason=f"owner-terminal flow for {TASK}",
@@ -69,144 +59,49 @@ def job(jobs, *, status="ran", ended=BLOCK_AT + 30, owner=None, reason=f"owner-t
     return d
 
 
-def run(db, jobs, result=OK_RESULT, tool="kanban_unblock", args=None):
-    return os_mod.transform_unblock_result(tool, args if args is not None else {"task_id": TASK}, result,
-                                           db_path=lambda board: str(db), jobs_root=lambda: jobs)
+@pytest.mark.parametrize("source", ["reason", "card_owner"])
+def test_job_ran_after_block_counts(tmp_path, source):
+    kwargs = ({"owner": {"kind": "card", "task_id": TASK, "board": "default"},
+               "reason": "unrelated words"} if source == "card_owner" else {})
+    job(tmp_path, **kwargs)
+    assert os_mod._job_ran_for(TASK, tmp_path, BLOCK_AT)
 
 
-def test_user_terminal_block_without_job_adds_next_step(env):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    out = run(db, jobs)
-    assert isinstance(out, str)
-    res = json.loads(out)
-    assert res["status"] == "ready" and res["priority_raised"] == {"from": 0, "to": 210}  # nothing dropped
-    step = res["next_step"]
-    assert "run_in_user_terminal" in step and "did not run" in step and "queued" in step
-    assert res["owner_step"]["interaction"] == "user_terminal"
-    assert "./reconcile.sh --apply" in res["owner_step"]["scope"]
+@pytest.mark.parametrize("kwargs", [
+    {"ended": BLOCK_AT - 30}, {"ended": BLOCK_AT}, {"status": "declined"},
+    {"reason": "owner-terminal flow for t_ffffeeee"}, {"status": "running"},
+], ids=["before-block", "same-second", "declined", "other-task", "running"])
+def test_job_that_does_not_prove_the_step(tmp_path, kwargs):
+    job(tmp_path, **kwargs)
+    assert not os_mod._job_ran_for(TASK, tmp_path, BLOCK_AT)
 
 
-def test_host_only_reason_without_interaction_still_counts(env):
-    db, jobs = env
-    req = {**OWNER_REQUEST, "interaction": "reply"}
-    block(db, req)
-    assert "next_step" in json.loads(run(db, jobs))
+@pytest.mark.parametrize("body,has_job_id", [
+    ("Ran it: job 20261112-140501-a1b2c3, exit 0", True),
+    ("Approved. Unblocking.", False),
+])
+def test_comment_job_id_evidence_shape(body, has_job_id):
+    assert bool(os_mod.JOB_ID.search(body)) is has_job_id
 
 
-def test_job_ran_after_block_suppresses_next_step(env):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    job(jobs)
-    assert run(db, jobs) is None
-
-
-def test_job_owned_by_card_ran_after_block_suppresses(env):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    job(jobs, owner={"kind": "card", "task_id": TASK, "board": "default"}, reason="unrelated words")
-    assert run(db, jobs) is None
-
-
-@pytest.mark.parametrize("case", ["before_block", "declined", "other_task", "running"])
-def test_job_that_does_not_prove_the_step_keeps_next_step(env, case):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    if case == "before_block":
-        job(jobs, ended=BLOCK_AT - 30)
-    elif case == "declined":
-        job(jobs, status="declined")
-    elif case == "other_task":
-        job(jobs, reason="owner-terminal flow for t_ffffeeee")
-    else:
-        job(jobs, status="running")
-    assert "next_step" in json.loads(run(db, jobs))
-
-
-def test_comment_with_job_id_after_block_suppresses(env):
-    """On a screenless gateway the job lives on the Mac; the chat comments its job id on the card."""
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    with sqlite3.connect(db) as con:
-        con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
-                    (TASK, "chat", "Ran it: job 20261112-140501-a1b2c3, exit 0, log ~/x.log", BLOCK_AT + 40))
-    assert run(db, jobs) is None
-
-
-def test_job_id_comment_in_the_block_second_does_not_count(env):
-    """Comments and events are separate tables: a same-second comment may predate the block, so it never counts."""
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    with sqlite3.connect(db) as con:
-        con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
-                    (TASK, "chat", "Ran it: job 20261112-140501-a1b2c3, exit 0", BLOCK_AT))
-    assert "next_step" in json.loads(run(db, jobs))
-
-
-def test_approval_comment_without_job_id_keeps_next_step(env):
-    """The incident: the chat commented "David approved" and unblocked; that is not the step running."""
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    with sqlite3.connect(db) as con:
-        con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
-                    (TASK, "chat", "David approved. Unblocking.", BLOCK_AT + 40))
-    assert "next_step" in json.loads(run(db, jobs))
-
-
-def test_non_user_terminal_block_is_unchanged(env):
-    db, jobs = env
-    block(db, APPROVAL_REQUEST)
-    assert run(db, jobs) is None
-
-
-def test_block_without_human_request_is_unchanged(env):
-    db, jobs = env
-    block(db, None)
-    assert run(db, jobs) is None
-
-
-@pytest.mark.parametrize("key", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_MANAGED_WORKER"])
-def test_worker_context_is_unchanged(env, monkeypatch, key):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
+@pytest.mark.parametrize("key", os_mod.WORKER_ENV)
+def test_worker_context_never_resolves_a_board(monkeypatch, key):
     monkeypatch.setenv(key, "t_other")
-    assert run(db, jobs) is None
+    assert os_mod.transform_unblock_result("kanban_unblock", {"task_id": TASK}, OK_RESULT,
+        db_path=lambda _: pytest.fail("worker resolved board"),
+        jobs_root=lambda: pytest.fail("worker scanned jobs")) is None
 
 
-def test_db_read_error_returns_result_unchanged(env, tmp_path, caplog):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    broken = tmp_path / "not-a-db"
-    broken.write_text("garbage, not sqlite")
-    with caplog.at_level("WARNING"):
-        out = os_mod.transform_unblock_result("kanban_unblock", {"task_id": TASK}, OK_RESULT,
-                                              db_path=lambda board: str(broken), jobs_root=lambda: jobs)
-    assert out is None
-    assert any("owner_step" in r.getMessage() or "owner-step" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.parametrize("result", [json.dumps({"error": "could not unblock"}), "not json",
-                                    json.dumps({"ok": True, "task_id": TASK, "status": "blocked"})])
-def test_failed_or_odd_unblock_result_is_unchanged(env, result):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    assert run(db, jobs, result=result) is None
-
-
-def test_other_tools_are_unchanged(env):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    assert run(db, jobs, tool="kanban_comment") is None
-
-
-def test_board_argument_is_passed_through(env):
-    db, jobs = env
-    block(db, OWNER_REQUEST)
-    seen = []
-    out = os_mod.transform_unblock_result("kanban_unblock", {"task_id": TASK, "board": "ops"}, OK_RESULT,
-                                          db_path=lambda board: seen.append(board) or str(db),
-                                          jobs_root=lambda: jobs)
-    assert seen == ["ops"] and "next_step" in json.loads(out)
+@pytest.mark.parametrize("tool,result", [
+    ("kanban_unblock", json.dumps({"error": "could not unblock"})),
+    ("kanban_unblock", "not json"),
+    ("kanban_unblock", json.dumps({"ok": True, "task_id": TASK, "status": "blocked"})),
+    ("kanban_comment", OK_RESULT),
+])
+def test_unrelated_result_never_resolves_a_board(tool, result):
+    assert os_mod.transform_unblock_result(tool, {"task_id": TASK}, result,
+        db_path=lambda _: pytest.fail("unrelated result resolved board"),
+        jobs_root=lambda: pytest.fail("unrelated result scanned jobs")) is None
 
 
 def _plugin():
@@ -216,18 +111,28 @@ def _plugin():
     return ut
 
 
-def test_plugin_hook_reads_the_board_and_job_store(env, monkeypatch):
-    """The registered hook resolves the board db and the plugin's jobs dir itself."""
-    db, jobs = env
+@pytest.mark.parametrize("comment_at", [None, BLOCK_AT, BLOCK_AT + 40])
+def test_retired_plugin_hook_never_reads_local_board(tmp_path, monkeypatch, caplog, comment_at):
+    db = tmp_path / "kanban.db"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, "
+                    "payload TEXT, created_at INTEGER)")
+        con.execute("CREATE TABLE task_comments (task_id TEXT, body TEXT, created_at INTEGER)")
+        con.execute("INSERT INTO task_events VALUES (1, ?, 'blocked', ?, ?)",
+                    (TASK, json.dumps({"human_request": OWNER_REQUEST}), BLOCK_AT))
+        if comment_at is not None:
+            con.execute("INSERT INTO task_comments VALUES (?, ?, ?)",
+                        (TASK, "Ran it: job 20261112-140501-a1b2c3, exit 0", comment_at))
+    before = db.read_bytes()
     ut = _plugin()
-    monkeypatch.setattr(ut, "board_db_path", lambda board: str(db))
-    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(jobs))
-    block(db, OWNER_REQUEST)
-    assert "next_step" in json.loads(ut.transform_tool_result(tool_name="kanban_unblock", args={"task_id": TASK},
-                                                             result=OK_RESULT, session_id="s1", duration_ms=3))
-    job(jobs)
-    assert ut.transform_tool_result(tool_name="kanban_unblock", args={"task_id": TASK}, result=OK_RESULT) is None
-    assert ut.transform_tool_result(tool_name="terminal", args={}, result="x") is None
+    seen = []
+    monkeypatch.setattr(ut, "board_db_path", lambda board: seen.append(board) or str(db))
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("opened retired local board"))
+    monkeypatch.setattr(ut, "jobs_dir", lambda **_: pytest.fail("scanned jobs from retired advisory"))
+    assert ut.transform_tool_result(tool_name="kanban_unblock", args={"task_id": TASK, "board": "ops"},
+                                    result=OK_RESULT, session_id="s1", duration_ms=3) is None
+    assert seen == ["ops"] and "retired" in caplog.text
+    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
 
 
 def test_plugin_registers_the_hook_on_both_paths(monkeypatch):

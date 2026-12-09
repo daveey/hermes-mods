@@ -1,141 +1,83 @@
-"""Reload ownership tests use only fixture databases and a fake core registry."""
+"""The reconciler still unloads cleanly, but local SQL observers never start."""
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
-import sys
 import threading
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
 
-def load(monkeypatch, tmp_path, *, modern=True):
-    core = ModuleType('hermes_cli')
-    registry = ModuleType('hermes_cli.kanban_generation')
-    hooks = []
-    registry.register_reader_cache = lambda hook: hooks.append(hook) if hook not in hooks else None
-    if modern:
-        registry.unregister_reader_cache = lambda hook: hooks.remove(hook)
-    core.kanban_generation = registry
-    monkeypatch.setitem(sys.modules, 'hermes_cli', core)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_generation', registry)
+def load(index, monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location(f'sweep_unload_{index}', Path(__file__).parents[1] / '__init__.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, '_home', lambda: tmp_path)
     for key in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HERMES_MANAGED_WORKER'):
         monkeypatch.delenv(key, raising=False)
-    modules, callbacks, connections = [], [], []
-    for index in range(3):
-        spec = importlib.util.spec_from_file_location(f'sweep_unload_{index}', Path(__file__).parents[1] / '__init__.py')
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        monkeypatch.setattr(mod, '_home', lambda: tmp_path)
-        monkeypatch.setattr(mod, 'WATCH_INTERVAL_S', 3600)
-        def connect(path, **kwargs):
-            con = sqlite3.connect(path, check_same_thread=False)
-            connections.append(con)
-            return con
-        monkeypatch.setattr(mod, '_ro_connect', connect)
-        mod.start_reconciler(SimpleNamespace(on_unload=callbacks.append))
-        modules.append(mod)
+    return mod
+
+
+def test_multiple_scopes_refuse_retired_observers_before_and_after_unload(monkeypatch, tmp_path):
     db = tmp_path / 'fixture.db'
-    con = sqlite3.connect(db)
-    try:
+    with sqlite3.connect(db) as con:
         con.execute('create table fixture(value)')
-        con.commit()
-    finally:
-        con.close()
-    return modules, callbacks, connections, hooks, str(db)
+    before = db.read_bytes()
+    def forbidden(*args, **kwargs):
+        pytest.fail('retired observer attempted to register or open SQLite')
+    monkeypatch.setattr(sqlite3, 'connect', forbidden)
+    modules = [load(index, monkeypatch, tmp_path) for index in range(3)]
+    callbacks = []
+    for mod in modules:
+        monkeypatch.setattr(mod, '_sweep_register_hook', forbidden)
+        monkeypatch.setattr(mod, '_ro_connect', forbidden)
+        monkeypatch.setattr(mod, 'WATCH_INTERVAL_S', 3600)
+        mod.start_reconciler(SimpleNamespace(on_unload=callbacks.append))
 
+    def observe(mod, path):
+        with pytest.raises(RuntimeError, match='observers retired'):
+            mod._sweep_db_stamp(str(path))
 
-@pytest.mark.parametrize('modern', [True, False])
-def test_multiple_scopes_retire_observers(monkeypatch, tmp_path, modern):
-    modules, callbacks, connections, hooks, db = load(monkeypatch, tmp_path, modern=modern)
-    try:
-        for mod in modules:
-            first = mod._sweep_db_stamp(db)
-            assert mod._sweep_db_stamp(db) == first
-        assert len(connections) == 3
-    finally:
+    with ThreadPoolExecutor(max_workers=3) as readers:
+        in_flight = [readers.submit(observe, mod, db) for mod in modules]
         for callback in callbacks:
             callback()
-    assert all(not mod._SWEEP_DBS for mod in modules)
-    if modern:
-        assert hooks == []
-    for con in connections:
-        with pytest.raises(sqlite3.ProgrammingError):
-            con.execute('select 1')
+            callback()  # unload is idempotent
+        for pending in in_flight:
+            pending.result(timeout=5)
     for mod in modules:
-        with pytest.raises(mod._SweepBoardBusy):
-            mod._sweep_db_stamp(db)
-    for callback in callbacks:
-        callback()  # unload is idempotent
+        observe(mod, db)
+        observe(mod, tmp_path / 'missing.db')
+        assert not mod._SWEEP_DBS and not mod._SWEEP_GENERATION_HOOK
+    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
 
 
-def test_unload_fences_inflight_registration(monkeypatch, tmp_path):
-    modules, callbacks, connections, hooks, db = load(monkeypatch, tmp_path)
-    mod = modules[0]
+def test_unload_stops_reconciler_after_inflight_sweep(monkeypatch, tmp_path):
+    mod = load(0, monkeypatch, tmp_path)
     entered, release = threading.Event(), threading.Event()
-    original = mod._sweep_register_hook
-    errors = []
+    calls, callbacks, threads = [], [], []
+    thread = threading.Thread
 
-    def blocked():
+    def capture_thread(*args, **kwargs):
+        worker = thread(*args, **kwargs)
+        threads.append(worker)
+        return worker
+
+    def sweep():
+        calls.append('sweep')
         entered.set()
         assert release.wait(5)
-        return original()
 
-    monkeypatch.setattr(mod, '_sweep_register_hook', blocked)
-
-    def observe():
-        try:
-            mod._sweep_db_stamp(db)
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=observe)
-    thread.start()
+    monkeypatch.setattr(threading, 'Thread', capture_thread)
+    monkeypatch.setattr(mod, 'WATCH_INTERVAL_S', 0.01)
+    monkeypatch.setattr(mod, 'sweep_jobs', sweep)
+    mod.start_reconciler(SimpleNamespace(on_unload=callbacks.append))
     try:
         assert entered.wait(5)
     finally:
-        for callback in callbacks:
-            callback()
+        callbacks[0]()
         release.set()
-        thread.join(5)
-    assert not thread.is_alive()
-    assert len(errors) == 1 and isinstance(errors[0], mod._SweepBoardBusy)
-    # Check after the paused registration resumed, not merely at unload time.
-    assert hooks == []
-    assert all(not scope._SWEEP_DBS for scope in modules)
-    assert connections == []
-
-
-def test_unload_fences_inflight_open(monkeypatch, tmp_path):
-    modules, callbacks, connections, hooks, db = load(monkeypatch, tmp_path)
-    mod = modules[0]
-    opened, release = threading.Event(), threading.Event()
-    original = mod._ro_connect
-    errors = []
-    def blocked(*args, **kwargs):
-        con = original(*args, **kwargs)
-        opened.set()
-        assert release.wait(5)
-        return con
-    monkeypatch.setattr(mod, '_ro_connect', blocked)
-    def observe():
-        try:
-            mod._sweep_db_stamp(db)
-        except BaseException as exc:
-            errors.append(exc)
-    thread = threading.Thread(target=observe)
-    thread.start()
-    try:
-        assert opened.wait(5)
-        for callback in callbacks:
-            callback()
-        assert hooks == []
-    finally:
-        release.set()
-        thread.join(5)
-    assert not thread.is_alive()
-    assert len(errors) == 1 and isinstance(errors[0], mod._SweepBoardBusy)
-    assert not mod._SWEEP_DBS
-    for con in connections:
-        with pytest.raises(sqlite3.ProgrammingError):
-            con.execute('select 1')
+        threads[0].join(5)
+    assert not threads[0].is_alive()
+    assert calls == ['sweep'] and not mod._SWEEP_DBS

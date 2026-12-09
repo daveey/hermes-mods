@@ -71,7 +71,6 @@ def test_linux_idle_wait_has_no_inventory_deadline_and_stop_interrupts(tmp_path,
     f, r, _, _ = make()
     r.watch_paths = lambda: [tmp_path / 'state.db']
     r.watch_directories = lambda: [tmp_path]
-    monkeypatch.setattr(api, '_keyed_hints', lambda: None)
     entered = threading.Event()
     waits = []
     original = w.wait
@@ -163,7 +162,6 @@ def test_same_path_replacement_during_registration_admits_capture(tmp_path, monk
     db.parent.mkdir(parents=True)
     db.write_bytes(b'old captured state')
     r.watch_paths = lambda: [db]
-    monkeypatch.setattr(api, '_keyed_hints', lambda: None)
     libc = w._libc
     replaced = []
     class Libc:
@@ -227,7 +225,6 @@ def test_registration_rescan_captures_pre_watch_creation(tmp_path, monkeypatch):
     f, r, _, _ = make()
     r.watch_paths = lambda: sorted(tmp_path.glob('*.db'))
     r.watch_directories = lambda: [tmp_path]
-    monkeypatch.setattr(api, '_keyed_hints', lambda: None)
     original = w.set_paths
     calls = []
     def register(paths, **kw):
@@ -254,7 +251,6 @@ def test_disappearing_directory_at_registration_retries_without_idle_poll(tmp_pa
     directory = tmp_path / 'source'
     directory.mkdir()
     r.watch_paths = lambda: [directory / 'state.db']
-    monkeypatch.setattr(api, '_keyed_hints', lambda: None)
     original = w.set_paths
     calls = []
     def register(paths, **kw):
@@ -274,44 +270,10 @@ def test_disappearing_directory_at_registration_retries_without_idle_poll(tmp_pa
     assert len(calls) == 3
 
 
-def test_keyed_recovery_does_not_rescan_linux_inventory(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    api, w = linux_watch()
-    f, r, _, _ = make()
-    listings, recoveries = [], []
-    r.watch_paths = lambda: (listings.append(1), [tmp_path / 'state.db'])[1]
-    clock = [0.0]
-    class Hints:
-        reader = SimpleNamespace(source_dirty=False)
-        next_reconcile = 30
-        def due(self):
-            if clock[0] >= self.next_reconcile:
-                self.next_reconcile += 30
-                return True
-            return False
-    hints = Hints()
-    monkeypatch.setattr(api, '_keyed_hints', lambda: hints)
-    monkeypatch.setattr(api, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(f, 'queue_keyed', lambda keys: recoveries.append(clock[0]))
-    def wait(timeout):
-        assert timeout == 30
-        assert len(listings) == 2
-        clock[0] += timeout
-        if clock[0] == 90:
-            f.stopped.set()
-        return False
-    monkeypatch.setattr(w, 'wait', wait)
-    api._watch(f, w, r.watch_paths)
-    assert getattr(f, '_watching', True) is not False
-    assert recoveries[:2] == [30, 60]
-    assert len(listings) == 2
-
-
 def test_existing_profile_without_checkpoint_is_in_inventory(tmp_path):
     api = api_module()
     r = object.__new__(api.CoreReaders)
     r._state_db = tmp_path / 'state.db'
-    r.board_paths = lambda: []
     r.external_paths = lambda: []
     profile = tmp_path / 'profiles' / 'new'
     profile.mkdir(parents=True)

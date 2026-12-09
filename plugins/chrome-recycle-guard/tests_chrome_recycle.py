@@ -464,11 +464,85 @@ def test_dry_run_changes_nothing_and_failed_restart_does_not_record_cooldown(tmp
     assert not (tmp_path / "state" / "chrome-recycle.json").exists()
 
 
-def test_session_activity_falls_back_to_query_only_when_ro_open_fails(tmp_path, monkeypatch):
-    """A CP outage is unknown activity, never permission to reap or read a legacy file."""
+@pytest.mark.parametrize("missing", [True, False])
+def test_unknown_activity_never_reaps_from_stale_log(tmp_path, monkeypatch, missing):
     from hermes_cli import aurora_sessions
-    path = tmp_path / 'state.db'
-    path.write_bytes(b'not an authority')
-    monkeypatch.setattr(aurora_sessions, 'get_session', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('offline')))
-    assert cr.session_activity(path, 's1') is None
-    assert path.read_bytes() == b'not an authority'
+
+    state, log = tmp_path / "state.db", tmp_path / "daemon.log"
+    now = time.time()
+    make_state_db(tmp_path, [("owner", now - 40000, None, None)])
+    log.touch()
+    os.utime(log, (now - 40000, now - 40000))
+
+    def messages(*args, **kwargs):
+        if missing:
+            return None
+        raise ConnectionError("CP transcript unavailable")
+
+    monkeypatch.setattr(aurora_sessions, "get_messages", messages)
+    daemon = {"name": "owned", "session_id": "owner", "log": str(log)}
+    assert cr.daemon_stale(daemon, now=now, reap_hours=6, state_db=state) is None
+    assert cr.daemon_stale({**daemon, "session_id": None}, now=now, reap_hours=6, state_db=state) is None
+    assert cr.daemon_stale({**daemon, "name": "default"}, now=now, reap_hours=6, state_db=state) == "log_idle"
+
+
+@pytest.mark.parametrize("mode", ["optout", "offline", "missing", "outage", "empty"])
+def test_real_cp_daemon_reaping_requires_activity(tmp_path, monkeypatch, mode):
+    pytest.importorskip("persistence_assembly")
+    pytest.importorskip("hermes_cli.aurora_sessions")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0" if mode == "optout" else "1")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "fixture-token")
+    (tmp_path / "config.yaml").write_text("persistence:\n  provider: sqlite\n")
+    state = tmp_path / "state.db"
+    log = tmp_path / "daemon.log"
+    log.touch()
+    now = time.time()
+    os.utime(log, (now - 40000, now - 40000))
+    make_state_db(tmp_path, [("owner", now - 40000, now - 39000, None)])
+    before = state.read_bytes()
+    daemon = {"name": "owned", "session_id": "owner", "log": str(log)}
+    if mode in {"optout", "offline"}:
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+        assert cr.daemon_stale(daemon, now=now, reap_hours=6, state_db=state) is None
+        assert cr.daemon_stale({**daemon, "name": "default"}, now=now, reap_hours=6, state_db=state) == "log_idle"
+        assert state.read_bytes() == before
+        assert not list(tmp_path.glob("state.db-*"))
+        return
+    calls = []
+
+    class CP(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            calls.append(path)
+            if path == "/v1/sessions/owner":
+                status, payload = 200, {"session": {"id": "owner", "started_at": "2020-01-01T00:00:00Z"}}
+            else:
+                assert path == "/v1/sessions/owner/messages"
+                status = {"missing": 404, "outage": 503}.get(mode, 200)
+                payload = {"messages": []}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CP) as server:
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            why = cr.daemon_stale(daemon, now=now, reap_hours=6, state_db=state)
+            assert why == ("owner_session_idle" if mode == "empty" else None)
+            assert cr.daemon_stale({**daemon, "name": "default"}, now=now, reap_hours=6, state_db=state) == "log_idle"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert calls == ["/v1/sessions/owner", "/v1/sessions/owner/messages"]
+    assert state.read_bytes() == before
+    assert not list(tmp_path.glob("state.db-*"))

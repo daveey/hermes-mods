@@ -8,7 +8,7 @@ and sends ``relayed_human = {session, message_id, at}``; the receiving core stor
 budget counts it as a human answer. ``writer_kind`` stays ``agent``: no operator authority is gained.
 
 Verified here: an interactive chat (not a Kanban worker, not a delegate_task child), whose newest message a
-person typed is in this gateway's ``state.db``, and that message not already relayed to the same target (one
+person typed is in this gateway's Control Plane transcript, and that message not already relayed to the same target (one
 relay per user turn per card; ledger under the relay root). Only a plain or ``steer`` user row counts, with
 the same filter as core ``hermes_cli/kanban_relayed_human._latest_user_message`` (its synthetic openings and
 running ``/loop`` tick read from core when importable, else mirrored): never a synthetic ``role='user'`` row (the
@@ -31,6 +31,7 @@ import json
 import os
 
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -59,6 +60,11 @@ MODS_SYNTHETIC_MARKERS = ("\n---\n[coach] restarted clean from ", "\n---\n[coach
 PROBE_PREFIX = "[selfheal-probe]"
 # The receiving core's HTTP 400 detail for a relay it will not store.
 REFUSED_MARKER = "relayed_human refused:"
+UNAVAILABLE_REFUSAL = "relays_user_message refused: Control Plane relay provenance is unavailable"
+
+
+class ProvenanceUnavailable(RuntimeError):
+    """The transcript or loop state could not be authoritatively observed."""
 
 
 def requested(args: dict) -> bool:
@@ -107,33 +113,42 @@ def is_probe(content: object) -> bool:
     return str(content or "").lstrip().lower().startswith(PROBE_PREFIX)
 
 
+@contextmanager
+def cp_reader(scope, *, loop_provenance: bool = False):
+    """Bind the selected profile to explicit Aurora repositories, never a file reader."""
+    from persistence_assembly import store_location
 
+    if store_location(scope) is not None:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    from persistence.aurora import AuroraBackend
 
+    if loop_provenance:
+        from persistence.aurora._backend import _physical_owner_disabled
 
-
-
-
-
-
-
-
+        # In rollback mode, Aurora's ordinary state_meta repository is local.
+        if _physical_owner_disabled(scope):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    backend = AuroraBackend(read_only=True)
+    try:
+        yield backend.open_physical(scope) if loop_provenance else backend.open(scope)
+    finally:
+        backend.close()
 
 
 def _loop_state(state_db: Path, session_id: str) -> dict:
     """Read loop provenance from the canonical CP store, never local SQL."""
-    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    from persistence_assembly import profile_scope
+
     scope = profile_scope(home=state_db.parent.resolve())
-    if store_location(scope) is not None:
-        raise RuntimeError('human relay requires Aurora CP')
-    with open_persistence_reader(scope.profile_dir) as store:
+    with cp_reader(scope, loop_provenance=True) as store:
         value = store.state_meta.get(f'loop:{session_id}')
-    state = json.loads(value) if value else {}
+    state = json.loads(value) if value is not None else {}
     if not isinstance(state, dict):
         raise ValueError('malformed loop provenance')
     return state
 
 
-def latest_user_row(state_db: Path, session_id: str, *, mods: bool = True) -> Optional[tuple[int, float, str]]:
+def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tuple[Optional[tuple[int, float, str]], bool]:
     """Classify canonical CP rows; core's legacy SQL helper is never called.
 
     Keep synthetic/coach filtering and slash-loop custody independent of the
@@ -142,22 +157,27 @@ def latest_user_row(state_db: Path, session_id: str, *, mods: bool = True) -> Op
     try:
         from hermes_cli import aurora_sessions as sessions
         if not sessions.is_aurora_primary_enabled():
-            return None
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
         state = _loop_state(state_db, session_id)
         prefixes = core_synthetic_prefixes()
         # Load the full session: a long synthetic tail must not hide the last
         # human message or the slash tick's original row.
         rows = []
         offset = 0
+        profile = sessions.profile_name_for_state_path(state_db)
         while True:
             page = sessions.get_messages(session_id,
-                profile_name=sessions.profile_name_for_state_path(state_db),
-                limit=1000, offset=offset, order='oldest', include_ancestors=False) or {}
-            batch = page.get('messages', [])
+                profile_name=profile, limit=1000, offset=offset, order='oldest', include_ancestors=False)
+            if (not isinstance(page, dict) or not isinstance(page.get("messages"), list)
+                    or page.get("session_id", session_id) != session_id):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            batch = page["messages"]
             rows.extend(batch)
             if len(batch) < 1000:
                 break
             offset += len(batch)
+        first_user = next((r for r in rows if r.get("role") == "user"), None)
+        probe = first_user is not None and is_probe(first_user.get("content"))
         candidates = [r for r in rows if r.get('role') == 'user'
             and not r.get('_compressed_summary')
             and r.get('display_kind') in (None, '', *_TYPED_KINDS)]
@@ -178,40 +198,22 @@ def latest_user_row(state_db: Path, session_id: str, *, mods: bool = True) -> Op
                 continue
             if mods and is_mods_synthetic(text):
                 continue
-            return int(row['id']), float(row['timestamp']), text
-    except Exception:
-        return None
-    return None
+            return (int(row['id']), float(row['timestamp']), text), probe or is_probe(text)
+        return None, probe
+    except ProvenanceUnavailable:
+        raise
+    except Exception as exc:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL) from exc
 
 
 def latest_user_message(state_db: Path, session_id: str) -> Optional[tuple[int, float]]:
-    row = latest_user_row(state_db, session_id)
+    row, _ = _user_evidence(state_db, session_id)
     return (row[0], row[1]) if row else None
 
 
-def probe_session(state_db: Path, session_id: str) -> bool:
-    try:
-        from hermes_cli import aurora_sessions as sessions
-        page = sessions.get_messages(session_id,
-            profile_name=sessions.profile_name_for_state_path(state_db),
-            limit=1000, order='oldest', include_ancestors=False) or {}
-        for row in page.get('messages', []):
-            if row.get('role') == 'user':
-                return is_probe(row.get('content'))
-    except Exception:
-        return True  # Unknown provenance cannot authorize a claimed human relay.
-    return False
-
-
-def _probe_refusal(sid: str, row: Optional[tuple[int, float, str]], state_db: Path) -> Optional[str]:
-    if (row and is_probe(row[2])) or probe_session(state_db, sid):
-        return (f"relays_user_message refused: session {sid} is a [selfheal-probe] session; its prompts are "
-                "scripted, not a person's reply")
-    return None
-
-
-def core_pick(state_db: Path, session_id: str) -> Optional[tuple[int, float, str]]:
-    return latest_user_row(state_db, session_id, mods=False)
+def _probe_refusal(sid: str) -> str:
+    return (f"relays_user_message refused: session {sid} is a [selfheal-probe] session; its prompts are "
+            "scripted, not a person's reply")
 
 
 def core_relay_refusal(state_db: Path, session_id: Optional[str]) -> Optional[str]:
@@ -222,12 +224,14 @@ def core_relay_refusal(state_db: Path, session_id: Optional[str]) -> Optional[st
     sid = str(session_id or "").strip()
     if not sid or os.environ.get("HERMES_KANBAN_TASK", "").strip():
         return None  # core refuses these itself
-    picked = core_pick(state_db, sid)
+    try:
+        picked, probe = _user_evidence(state_db, sid, mods=False)
+    except ProvenanceUnavailable:
+        return UNAVAILABLE_REFUSAL
+    if probe:
+        return _probe_refusal(sid)
     if picked is None:
         return None  # core finds no user message and refuses
-    probe = _probe_refusal(sid, picked, state_db)
-    if probe:
-        return probe
     if is_mods_synthetic(picked[2]):
         return (f"relays_user_message refused: the newest user row in session {sid} (message {picked[0]}) is a "
                 "coach nudge or brief, not the user's words. Post the comment without the flag; relay with it "
@@ -263,10 +267,12 @@ def stamp(target: str, session_id: Optional[str], *, base: Path, state_db: Path,
     sid = str(session_id or "").strip()
     if not sid:
         return None, "relays_user_message needs an interactive chat session (no session id here)"
-    msg = latest_user_row(state_db, sid)
-    probe = _probe_refusal(sid, msg, state_db)
+    try:
+        msg, probe = _user_evidence(state_db, sid)
+    except ProvenanceUnavailable:
+        return None, UNAVAILABLE_REFUSAL
     if probe:
-        return None, probe
+        return None, _probe_refusal(sid)
     if msg is None:
         return None, f"relays_user_message refused: session {sid} has no user message to relay"
     message_id, at, _text = msg

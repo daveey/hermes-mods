@@ -37,17 +37,11 @@ def install(module, monkeypatch):
     path = Path(filename).resolve()
     if path.parent != Path(__file__).resolve().parents[1]:
         return
-    if path.name == 'migrate_to_pg.py':
-        install(module.store, monkeypatch)
-        monkeypatch.setattr(module.store, '_ro_connect', ro_connect)
-    elif path.name == 'store.py' and hasattr(module, 'Inbox'):
+    if path.name == 'store.py' and hasattr(module, 'Inbox'):
         cls = module.Inbox
         if getattr(cls, '_sqlite_fixture_installed', False):
             return
         monkeypatch.setattr(cls, '_sqlite_fixture_installed', True, raising=False)
-        # Functions execute with the real module globals so normal test patches
-        # to session facades and SQL helpers remain effective.
-        monkeypatch.setattr(module, 'sqlite3', sqlite3, raising=False)
         monkeypatch.setattr(module.storage, 'Row', sqlite3.Row)
         side_local, atomic_local = legacy_methods(module)
         side_remote, atomic_remote = cls._side, cls._atomic
@@ -59,7 +53,7 @@ def install(module, monkeypatch):
         monkeypatch.setattr(cls, '_atomic', atomic)
         exists = cls.exists
         monkeypatch.setattr(cls, 'exists', lambda self: self.path.exists() if local_allowed(self._pg_bridge(), self.home) else exists(self))
-        monkeypatch.setattr(module, '_ro_connect', ro_connect)
+        install_sessions(module, monkeypatch)
     elif path.name == 'pg_bridge.py':
         if getattr(module, '_sqlite_fixture_installed', False):
             return
@@ -132,21 +126,21 @@ def legacy_methods(module):
             holder = None
             orig_exec = None
             try:
-                db_path = None if module._aurora(db) else module._state_db_path(db)
+                db_path = None if module._aurora(db) else _state_db_path(db)
                 conn = sqlite3.connect(":memory:" if db_path is None else str(db_path),
                                        timeout=30, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("ATTACH DATABASE ? AS inbox", (str(self.path),))
                 conn.execute("BEGIN IMMEDIATE")
-                if db_path is not None and module._uses_store_api(db) and callable(getattr(db, "_enter", None)):
+                if db_path is not None and callable(getattr(db, "_enter", None)):
                     db._enter()
                     entered = True
-                    holder = module._sqlite_holder(db)
+                    holder = _sqlite_holder(db)
                     if holder is not None and hasattr(holder, "_execute_write"):
                         orig_exec = holder._execute_write
                         holder._execute_write = lambda fn, **kwargs: fn(conn)
-                yield conn, db
+                yield conn, db if db_path is None else _transaction_view(db, conn)
                 conn.commit()
             except BaseException:
                 if conn is not None:
@@ -162,3 +156,119 @@ def legacy_methods(module):
                 self._close(db)
 
     return _side, _atomic
+
+
+def install_sessions(module, monkeypatch):
+    cls = module.Inbox
+    monkeypatch.setattr(module, '_state_db_path', _state_db_path, raising=False)
+    monkeypatch.setattr(module, '_sqlite_holder', _sqlite_holder, raising=False)
+    open_cp = module._open_cp_sessions
+    def open_sessions(home, *, read_only=False):
+        if not local_allowed(cls._pg_bridge(), home):
+            return open_cp(home, read_only=read_only)
+        from hermes_state import SessionDB
+        # A new core read-only facade accepts the profile's explicit DB file.
+        if Path(home) == module._home():
+            return SessionDB(read_only=True) if read_only else SessionDB()
+        return SessionDB(db_path=Path(home) / 'state.db', read_only=read_only)
+    monkeypatch.setattr(module, '_open_cp_sessions', open_sessions)
+    cp_selected = cls._can_read_sessions
+    monkeypatch.setattr(cls, '_can_read_sessions', lambda self: cp_selected(self) or (
+        local_allowed(self._pg_bridge(), self.home) and (self.home / 'state.db').is_file()
+    ))
+
+
+def _state_db_path(db):
+    """Return the filesystem path of *db*'s SQLite state.db when SQLite-backed, else None."""
+    db_path = getattr(db, "db_path", None)
+    if db_path:
+        return Path(db_path)
+    if getattr(db, "_aurora_primary", False):
+        return None
+    target = getattr(db, "_target", None)
+    if target is not None:
+        try:
+            from persistence_assembly import store_location
+
+            loc = store_location(target)
+            if loc is not None:
+                return Path(loc)
+        except Exception:
+            pass
+        profile_dir = getattr(target, "profile_dir", None)
+        if profile_dir is not None:
+            return Path(profile_dir) / "state.db"
+        if isinstance(target, (str, Path)):
+            p = Path(target)
+            return p if p.suffix == ".db" else (p / "state.db")
+    return None
+
+
+def _sqlite_holder(db):
+    """Return upstream v2 SQLiteStore ``holder`` when *db* wraps a local Persistence store, else None."""
+    store = getattr(db, "_store", None)
+    bound_fn = getattr(store, "_bound_store", None)
+    if not callable(bound_fn):
+        return None
+    try:
+        holder_attr = getattr(bound_fn(), "holder", None)
+        return holder_attr() if callable(holder_attr) else holder_attr
+    except Exception:
+        return None
+
+
+def _transaction_view(db, conn):
+    """Keep legacy test writes on their SQLite transaction while exercising real Inbox logic."""
+    import time
+
+    def get_session(self, sid):
+        row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        if row is None:
+            return None
+        session = dict(row)
+        try:
+            lease = conn.execute(
+                "SELECT 1 FROM session_turn_leases WHERE conversation_id=? AND expires_at>?",
+                (sid, time.time()),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            lease = None
+        session["active_turn_state"] = "leased" if lease is not None else "idle"
+        return session
+
+    def get_messages(self, sid):
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM messages WHERE session_id=? AND COALESCE(active,1)<>0 ORDER BY id", (sid,)
+        )]
+
+    # Subclass for old SessionDB mixins that use super(). New core repositories
+    # already write on conn via the holder installed by _atomic.
+    return type("_FixtureTransaction", (type(db),), {
+        "__init__": lambda self: None,
+        "__del__": lambda self: None,
+        "__getattr__": lambda self, name: getattr(db, name),
+        "_execute_write": lambda self, fn, **kwargs: fn(conn),
+        "get_session": get_session,
+        "get_messages": get_messages,
+    })()
+
+
+@contextmanager
+def install_in_child(module):
+    """Explicitly enable disposable fixture stores in core-backed CLI subprocess tests."""
+    import importlib.machinery
+    import sys
+    from pytest import MonkeyPatch
+
+    with MonkeyPatch.context() as patch:
+        install(module, patch)
+        for loaded in list(sys.modules.values()):
+            install(loaded, patch)
+        original = importlib.machinery.SourceFileLoader.exec_module
+        def load(loader, child):
+            original(loader, child)
+            install(child, patch)
+        patch.setattr(importlib.machinery.SourceFileLoader, "exec_module", load)
+        yield

@@ -25,6 +25,10 @@ def remote_reference_execution(monkeypatch, runners_cp):
     inline would mix retired SQLite server work into the client CPU contract.
     No production path or budget is replaced or relaxed.
     """
+    # The replay advances monotonic time by five seconds per read. Preserve
+    # production's two-second CP read lease inside each inventory/snapshot pair;
+    # the generic logical-clock fixture deliberately expires it for domain tests.
+    runners_cp.expire_reads = False
     from concurrent.futures import ThreadPoolExecutor
     from plugins.runners.tests.cp_reference import ReferenceClient
     with ThreadPoolExecutor(max_workers=1) as pool:

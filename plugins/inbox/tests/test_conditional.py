@@ -129,8 +129,11 @@ def test_exception_rolls_back_both_databases(env, monkeypatch, refresh):
 CLI = '''import argparse, importlib.util, sys
 spec = importlib.util.spec_from_file_location("inbox_cli", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-p = argparse.ArgumentParser(); m._setup_cli(p)
-sys.exit(m._run_cli(p.parse_args(sys.argv[2:])))
+sys.path.insert(0, str(__import__("pathlib").Path(sys.argv[1]).parent / "tests"))
+from sqlite_fixture import install_in_child
+with install_in_child(m):
+    p = argparse.ArgumentParser(); m._setup_cli(p)
+    sys.exit(m._run_cli(p.parse_args(sys.argv[2:])))
 '''
 
 
@@ -166,9 +169,9 @@ def test_transaction_blocks_independent_process_writer(env, target):
     path = db_path_of(db) if target == "state" else inbox.path
     sql = "UPDATE sessions SET archived=1" if target == "state" else "UPDATE items SET state='accepted'"
     code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=0.1); c.execute(sys.argv[2]); c.commit()"
-    with inbox._atomic() as (conn, _):
+    with inbox._atomic() as (conn, tx_db):
         # This is the critical interval: snapshot checked, transaction not yet committed.
-        assert inbox._snapshot(conn, "draft:example") == first["snapshot"]
+        assert inbox._snapshot(conn, "draft:example", tx_db) == first["snapshot"]
         result = subprocess.run([sys.executable, "-c", code, str(path), sql], capture_output=True, text=True)
         assert result.returncode != 0 and "database is locked" in result.stderr
     result = subprocess.run([sys.executable, "-c", code, str(path), sql], capture_output=True, text=True)

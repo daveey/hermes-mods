@@ -169,111 +169,51 @@ def test_diagnosis_flag_allowed_but_mutation_refused():
         _readonly(cfg)
 
 
-def test_status_adapter_uses_canonical_owner_db(monkeypatch, tmp_path, core_path):
-    from plugins.runners.repair_status import repair_reconciler
-    from plugins.runners.service import Service
-    from hermes_cli import profiles
-    from hermes_state import SessionDB
-    from tui_gateway import session_start_requests as core
-    home = tmp_path / 'owner'
-    home.mkdir()
-    db = SessionDB(db_path=home / 'state.db')
-    db.close()
-    requested = []
-    monkeypatch.setattr(profiles, 'get_profile_dir', lambda profile: requested.append(profile) or home)
-    monkeypatch.setattr(core, 'get_service', lambda *_: pytest.fail('runtime lookup'))
-    cfg = config()
-    cfg['features']['repair_sessions'] = True
-    service = Service(tmp_path / 'state.sqlite', cfg)
-    with repair_reconciler(service) as repairs:
-        owner = repairs.register('example-principal')
-        adapter = repairs._core('example-principal')[1]
-        assert not hasattr(adapter, 'start')
-        assert adapter.store.db.db_path == home / 'state.db'
-        # Registered resolver still authorizes the repair identity.
-        with pytest.raises(KeyError):
-            adapter.status(owner, 'runners', 'missing')
-    assert requested == ['example']
-
-
-def test_missing_canonical_db_never_created(monkeypatch, tmp_path, core_path):
-    from plugins.runners.repair_status import repair_reconciler
-    from hermes_cli import profiles
-    monkeypatch.setattr(profiles, 'get_profile_dir', lambda _: tmp_path / 'absent')
-    from plugins.runners.service import Service
-    service = Service(tmp_path / 'state.sqlite', config())
-    with pytest.raises(RuntimeError, match='repair_session_store_unavailable'):
-        with repair_reconciler(service) as repairs:
-            repairs.core_factory(service.config['owner_profile'])
-    assert not (tmp_path / 'absent').exists()
-
-
-@pytest.mark.parametrize('receipt,expected,released', [
-    (None, 'unknown_outcome', False),
-    ('completed', 'paused', False),
-    ('failed', 'failed', True),
-    ('cancelled', 'closed', True),
-    ('archived', 'closed', True),
+@pytest.mark.parametrize('session_state,attempted', [
+    ('reserved', 0), ('queued', 1), ('running', 1), ('unknown', 1), ('cancelled', 1),
 ])
-def test_real_core_receipts_and_restart_locks(monkeypatch, tmp_path, core_path,
-                                               receipt, expected, released):
+def test_collector_restart_preserves_cp_reservation_without_legacy_receipts(
+        monkeypatch, tmp_path, caplog, session_state, attempted):
+    import builtins
+    import json
+    from plugins.runners import repairs as module
     from plugins.runners.repair_status import repair_reconciler
+    from plugins.runners.service import Service
     from plugins.runners.tests.test_collector import F
-    from hermes_cli import profiles
-    from hermes_state import SessionDB
-    from tui_gateway import session_start_requests as core
-    home = tmp_path / 'owner'
-    home.mkdir()
-    db = SessionDB(db_path=home / 'state.db')
-    db.close()
-    monkeypatch.setattr(profiles, 'get_profile_dir', lambda _: home)
-    monkeypatch.setattr(core, 'get_service', lambda *_: pytest.fail('runtime lookup'))
+
+    monkeypatch.setattr(module, 'core_gateway_id', lambda: 'example-gateway')
+    original = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        if name in ('tui_gateway', 'tui_gateway.session_start_requests', 'hermes_state', 'hermes_cli.profiles'):
+            pytest.fail('collector consulted legacy repair session authority')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', guarded)
     cfg = config()
     cfg['features']['repair_sessions'] = True
-    owner = dict(gateway_id=cfg['owner_gateway_id'], profile=cfg['owner_profile'],
-                 owner_epoch=cfg['owner_epoch'], config_revision=cfg['config_revision'])
-    runner = dict(F['Runner'], host_id=None)
-    service = SimpleNamespace(path=tmp_path / 'state.sqlite', config=cfg,
-        clock=lambda: 1000, inventory=lambda: dict(meta={'owner': owner},
-        data={'runners': [runner], 'hosts': []}),
-        inspect=lambda rid, limit=100: {'data': {'incidents': [dict(id='incident_0000000000000001', entity_id=rid, resolved_at=None)]}})
-    request = dict(entity_id=runner['id'], incident_id='incident_0000000000000001',
-        idempotency_key='request_0000000000000001', mode='diagnose', expected_owner=owner)
-    principal = 'example-principal'
-    with repair_reconciler(service) as repairs:
-        repair = repairs.reserve(request, F['Requester'], principal=principal)
-        start_owner, adapter = repairs._core(principal)
-        ledger = adapter.store
-        # Seed a claimed durable receipt, not a runtime turn or agent import.
-        row = dict(stored_session_id='fixture-session', first_turn_id='fixture-turn')
-        def seed(conn):
-            conn.execute('INSERT INTO sessions(id,source,started_at) VALUES (?,?,?)',
-                         (row['stored_session_id'], 'desktop', 1000))
-            conn.execute('INSERT INTO session_start_requests '
-                '(gateway_id,profile,principal,namespace,request_id,intent_digest,stored_session_id,'
-                'first_turn_id,user_row_id,state,runtime_token,created_at,updated_at) '
-                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (start_owner.gateway_id, start_owner.profile, principal, 'runners',
-                 repair['session']['start_request_id'], 'fixture-digest',
-                 row['stored_session_id'], row['first_turn_id'], 1, 'running',
-                 'fixture-token', 1000, 1000))
-        ledger.db._execute_write(seed)
-        if receipt == 'archived':
-            ledger.db._execute_write(lambda conn: conn.execute(
-                'UPDATE sessions SET archived=1 WHERE id=?', (row['stored_session_id'],)))
-        elif receipt:
-            assert ledger.finish(row['first_turn_id'], 'fixture-token', receipt)
-    # A fresh collector process has no runtime, but still sees canonical receipts.
-    with repair_reconciler(service) as repairs:
-        with Store(service.path) as store:
-            Collector(store, cfg, Adapter(), repair_service=repairs).tick()
-        result = repairs.get(repair['id'], principal=principal)
-        assert result['state'] == expected
-        assert result['session']['stored_session_id'] == row['stored_session_id']
-        again = repairs.reserve(dict(request, idempotency_key='request_0000000000000002'),
-                                F['Requester'], principal=principal)
-        assert (again['id'] != repair['id']) is released
-        assert repairs._core(principal)[1].store.lookup(start_owner, 'runners', 'never-dispatched') is None
+    service = Service(tmp_path / 'state.sqlite', cfg, clock=lambda: 1000)
+    with Store(service.path) as store:
+        Collector(store, cfg, Adapter(), clock=lambda: 1000).tick()
+        runner_id = F['Runner']['id']
+        request = dict(entity_id=runner_id,
+                       incident_id=service.inspect(runner_id)['data']['incidents'][0]['id'],
+                       idempotency_key='request_0000000000000001', mode='diagnose',
+                       expected_owner=service.inventory()['meta']['owner'])
+        principal = 'example-principal'
+        with repair_reconciler(service) as repairs:
+            repair = repairs.reserve(request, F['Requester'], principal=principal)
+            repair['session']['state'] = session_state
+            repairs._update_record(None, repair['id'], payload=json.dumps(repair), attempted=attempted)
+
+        with repair_reconciler(service) as repairs:
+            assert Collector(store, cfg, Adapter(), clock=lambda: 1000, repair_service=repairs).tick()['at'] == 1000
+            assert repairs.get(repair['id'], principal=principal) == repair
+            again = repairs.reserve(dict(request, idempotency_key='request_0000000000000002'),
+                                    F['Requester'], principal=principal)
+            assert again == repair
+    assert 'repair_reconciliation_unavailable:repair_core_unavailable' in caplog.text
+    assert not (tmp_path / 'state.db').exists()
 
 
 def test_supervisor_wires_status_lane_and_closes(monkeypatch, tmp_path):

@@ -118,24 +118,19 @@ def test_legacy_agent_fixable_rule_also_routes_to_kanban(tmp_path):
     assert len(cards) == 1
 
 
-@pytest.mark.needs_core
-def test_refusal_repeats_become_comments_on_the_same_kanban_card(tmp_path, monkeypatch):
-    import sqlite3
-    from agent import delegation_context
-    original = delegation_context.kanban_path_is_fenced
-    target = (tmp_path / "kanban.db").resolve()
-    monkeypatch.setattr(delegation_context, "kanban_path_is_fenced",
-                        lambda path: False if Path(path).resolve() == target else original(path))
+def test_refusal_repeats_become_comments_on_the_same_kanban_card(monkeypatch):
+    from test_aurora_task_creator import FakeCP
+
+    cp = FakeCP()
     st = load("_ask_repeat_writer", "store.py")
+    monkeypatch.setattr(st, "_aurora_client", lambda: cp)
     args = {"title": "Inbox refused: nightly", "body": "First evidence", "assignee": "default",
             "idempotency_key": "inbox-refused:cron:nightly"}
     first = st.kanban_task_creator(**args)
     second = st.kanban_task_creator(**{**args, "body": "Second evidence"})
     assert first == second
-    with sqlite3.connect(tmp_path / "kanban.db") as db:
-        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
-        comments = db.execute("SELECT body FROM task_comments WHERE task_id=?", (first,)).fetchall()
-        assert any("Second evidence" in body for (body,) in comments)
+    assert list(cp.cards) == [first]
+    assert cp.comments == [(first, "inbox", "Second evidence")]
 
 
 @pytest.mark.parametrize("title", ["X DM sent to Buck (@b), Thu Oct 22 11:40 PM PT", "X posted: Q-7", "X reply sent to @a"])
@@ -165,31 +160,21 @@ def test_keyed_post_without_poster_gets_poster_missing_keyed_and_a_hint(tmp_path
     assert cards and "poster_missing_keyed" in cards[0]["body"]
 
 
-@pytest.mark.needs_core
-def test_refusal_after_done_fallback_card_files_a_fresh_card(tmp_path, monkeypatch):
-    """A refusal must not become a silent comment on a finished card: a done card gets a fresh successor."""
-    import sqlite3
-    from agent import delegation_context
-    original = delegation_context.kanban_path_is_fenced
-    target = (tmp_path / "kanban.db").resolve()
-    monkeypatch.setattr(delegation_context, "kanban_path_is_fenced",
-                        lambda path: False if Path(path).resolve() == target else original(path))
+def test_refusal_after_done_fallback_card_files_a_fresh_card(monkeypatch):
+    """A refusal after a finished card gets a fresh successor."""
+    from test_aurora_task_creator import FakeCP
+
+    cp = FakeCP()
     st = load("_ask_done_writer", "store.py")
+    monkeypatch.setattr(st, "_aurora_client", lambda: cp)
     args = {"title": "Inbox refused: x reply", "body": "First", "assignee": "default",
             "idempotency_key": "inbox-refused:key:x-reply-draft:1"}
     first = st.kanban_task_creator(**args)
-    from contextlib import closing
-    from hermes_cli.kanban_db_connect import connect
-    with closing(connect(tmp_path / "kanban.db")) as db, db:
-        db.execute("UPDATE tasks SET status='done' WHERE id=?", (first,))
+    cp.finish(first)
     second = st.kanban_task_creator(**{**args, "body": "Second"})
     assert second != first
     third = st.kanban_task_creator(**{**args, "body": "Third"})
-    assert third == second  # the open successor collects later repeats
-    with sqlite3.connect(tmp_path / "kanban.db") as db:
-        rows = dict(db.execute("SELECT id, status FROM tasks").fetchall())
-        assert len(rows) == 2 and rows[second] != "done"
-        old = [b for (b,) in db.execute("SELECT body FROM task_comments WHERE task_id=?", (first,))]
-        assert any(second in b for b in old), "the done card must point at its successor"
-        new = [b for (b,) in db.execute("SELECT body FROM task_comments WHERE task_id=?", (second,))]
-        assert any("Third" in b for b in new)
+    assert third == second
+    assert list(cp.cards) == [first, second]
+    assert any(card == first and second in body for card, _, body in cp.comments)
+    assert (second, "inbox", "Third") in cp.comments

@@ -3,10 +3,11 @@ import os
 import time
 
 import pytest
+from cp_lifecycle_fixture import run_id, stamp
 
 from test_reattach_grace import (
-    GRACE_S, _isolated, _board, _owned_job, _block, _unblock, _claim,
-    _sql, _resume, _status, _spawn_runner, _pump, _finish, _screen,
+    GRACE_S, _isolated, _board, _runner_job, _block, _unblock, _claim,
+    _resume, _status, _spawn_runner, _pump, _finish, _screen,
     _kill_group, _reap, _gone, ut, needs_bsd_script,
 )
 
@@ -15,40 +16,35 @@ GRACE_OUTCOMES = ["crashed", "reclaimed", "released", "rate_limited", "lease_los
                   "changes_requested", "future_outcome"]
 
 
-def end(db, outcome, run=8):
-    # Core status is NOT NULL; outcome is nullable independently of status.
-    _sql(db, "UPDATE task_runs SET status='ended', outcome=?, ended_at=? WHERE id=?",
-         outcome, int(time.time()), run)
-    _sql(db, "UPDATE tasks SET status='ready', current_run_id=NULL WHERE id='t_card'")
-
-
 @pytest.mark.parametrize("outcome", GRACE_OUTCOMES)
 @pytest.mark.parametrize("unblock", [True, False])
-def test_infra_end_retains_earliest_grace_across_retries(tmp_path, monkeypatch, outcome, unblock):
+def test_infra_end_retains_earliest_grace_across_retries(tmp_path, outcome, unblock):
     # Lifetime policy is transport-independent; exercise the actual CP reducer
     # on a complete canonical observation, not the removed local-board reader.
-    from datetime import datetime, timezone
     from pathlib import Path
-    from types import SimpleNamespace
     lifecycle = ut._load_helper_module(Path(ut.__file__).with_name('card_lifecycle.py'))
-    now = time.time()
-    stamp = lambda value: datetime.fromtimestamp(value, timezone.utc).isoformat()
-    owner = {'task_id': 't_card', 'run_id': '7', 'event_cursor': 1}
-    snap = SimpleNamespace(card={'status': 'ready'}, runs=[
-        {'id': '7', 'started_at': stamp(now-1200), 'ended_at': stamp(now-600), 'outcome': 'blocked'},
-        {'id': '8', 'started_at': stamp(now-GRACE_S+90), 'ended_at': stamp(now), 'outcome': outcome},
-    ], events=[])
+    board = _board(tmp_path)
+    board.end(7, 'blocked')
+    board.claim(8, ago=GRACE_S-90)
+    board.end(8, outcome)
     if unblock:
-        snap.events.append({'id': 2, 'kind': 'card.human_unblock', 'created_at': stamp(now-GRACE_S+120)})
-    check = lambda: lifecycle.reason(snap, owner, now-1200, None, GRACE_S/60, now)
+        board.unblock(ago=GRACE_S-120)
+    owner = {'task_id': 't_card', 'run_id': run_id(7), 'event_cursor': 1}
+    now = time.time()
+
+    def check():
+        snap = board.card_snapshot(card_id='t_card', store_id=board.store_id, session_id=board.session)
+        return lifecycle.reason(snap, owner, now-1200, None, GRACE_S/60, now)
+
     assert check() is None
-    snap.runs.append({'id': '9', 'started_at': stamp(now), 'ended_at': stamp(now), 'outcome': outcome})
+    board.claim(9)
+    board.end(9, outcome)
     assert check() is None
     # Expire only the earliest observation; a later fresh retry cannot reset it.
     if unblock:
-        snap.events[0]['created_at'] = stamp(now-GRACE_S-5)
+        next(e for e in board.events if e['kind'] == 'card.human_unblock')['created_at'] = stamp(now-GRACE_S-5)
     else:
-        snap.runs[1]['started_at'] = stamp(now-GRACE_S-5)
+        board.runs[8]['started_at'] = stamp(now-GRACE_S-5)
     why = check()
     assert why and 'grace' in why
 
@@ -57,7 +53,7 @@ def test_infra_end_retains_earliest_grace_across_retries(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("outcome", GRACE_OUTCOMES[:7])
 def test_pty_infra_end_next_run_attaches_sleep30_result(tmp_path, monkeypatch, outcome):
     db = _board(tmp_path)
-    job = _owned_job(tmp_path, monkeypatch, db, "sleep 30; echo survived", confirm=False, opened=False)
+    job = _runner_job(tmp_path, monkeypatch, db, "sleep 30; echo survived", confirm=False)
     buf = []
     pid, fd = _spawn_runner(job)
     try:
@@ -66,7 +62,7 @@ def test_pty_infra_end_next_run_attaches_sleep30_result(tmp_path, monkeypatch, o
         _block(db)
         _unblock(db)
         _claim(db, 8)
-        end(db, outcome)
+        db.end(8, outcome)
         assert ut.watch_once(job, {}) is None
         assert _status(job) == "running" and not (job / "withdraw").exists()
         _claim(db, 9)
@@ -85,8 +81,8 @@ def test_pty_infra_end_next_run_attaches_sleep30_result(tmp_path, monkeypatch, o
 def test_pty_infra_end_expires_kills_group_and_shows_notice(tmp_path, monkeypatch):
     db = _board(tmp_path)
     child_file = tmp_path / "child"
-    job = _owned_job(tmp_path, monkeypatch, db,
-                     f"sleep 300 & echo $! > {child_file}; sleep 300", confirm=False, opened=False)
+    job = _runner_job(tmp_path, monkeypatch, db,
+                     f"sleep 300 & echo $! > {child_file}; sleep 300", confirm=False)
     buf = []
     pid, fd = _spawn_runner(job)
     child = None
@@ -96,9 +92,9 @@ def test_pty_infra_end_expires_kills_group_and_shows_notice(tmp_path, monkeypatc
         _block(db)
         _unblock(db)
         _claim(db, 8)
-        end(db, "crashed")
+        db.end(8, "crashed")
         assert ut.watch_once(job, {}) is None and not _gone(child)
-        _sql(db, "UPDATE task_events SET created_at=? WHERE kind='unblocked'", int(time.time()-GRACE_S-5))
+        next(e for e in db.events if e["kind"] == "card.human_unblock")["created_at"] = stamp(time.time()-GRACE_S-5)
         st = ut.watch_once(job, {})
         assert st["status"] == "withdrawn" and "grace" in st["reason"], st
         _pump(fd, buf, until=lambda: _gone(child) and b"Nothing else to do here." in _screen(buf))

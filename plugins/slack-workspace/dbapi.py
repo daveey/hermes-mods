@@ -14,8 +14,12 @@ if _storage_name not in _storage_sys.modules:
     if _storage_spec is None or _storage_spec.loader is None:
         raise ImportError("cannot load database error types")
     storage = _storage_importlib.module_from_spec(_storage_spec)
-    _storage_spec.loader.exec_module(storage)
-    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+    _storage_sys.modules[_storage_name] = storage
+    try:
+        _storage_spec.loader.exec_module(storage)
+    except BaseException:
+        _storage_sys.modules.pop(_storage_name, None)
+        raise
 else:
     storage = _storage_sys.modules[_storage_name]
 import urllib.error

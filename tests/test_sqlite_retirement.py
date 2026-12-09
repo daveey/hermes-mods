@@ -71,5 +71,50 @@ print(json.dumps({'imports': len(modules), 'refusals': len(operations)}))
         self.assertEqual(json.loads(result.stdout), {'imports': 7, 'refusals': 3})
 
 
+    def test_optional_core_readers_admit_cp_before_open(self):
+        script = r'''
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+root = Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as home:
+    assembly = ModuleType('persistence_assembly')
+    assembly.profile_scope = lambda **kw: SimpleNamespace(profile_dir=Path(home), name='default')
+    assembly.store_location = lambda scope: Path(home) / 'state.db'
+    def forbidden(*args, **kwargs):
+        raise AssertionError('local persistence opener reached')
+    assembly.open_persistence_reader = forbidden
+    sys.modules['persistence_assembly'] = assembly
+    loaded = []
+    for index, path in enumerate(('plugins/user-terminal/__init__.py', 'plugins/user-terminal/completion.py')):
+        name = 'optional_reader_probe_' + str(index)
+        spec = importlib.util.spec_from_file_location(name, root / path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        loaded.append(module)
+    try:
+        loaded[0]._cp_persistence_reader(home)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('local reader was admitted')
+    try:
+        loaded[1].admit_producer({'identity': json.dumps(['user-terminal', 'job1', 'final']),
+            'session_id': 'session1', 'text': 'done'}, home)
+    except loaded[1].Blocked:
+        pass
+    else:
+        raise AssertionError('local completion was admitted')
+    assert not list(Path(home).iterdir())
+'''
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

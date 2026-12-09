@@ -203,9 +203,12 @@ def admit_producer(payload, home):
         ensure = globals().get("_ensure_core")
         if ensure is not None:
             ensure()
-        from persistence_assembly import open_persistence_reader
+        from persistence_assembly import open_persistence_reader, profile_scope, store_location
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
+    scope = profile_scope(home=Path(home).resolve())
+    if store_location(scope) is not None:
+        raise Blocked('producer_ingress_unavailable', 'Aurora persistence is required; local completion readers retired')
     observed = _routed_api().read_routed_completion(home=Path(home),
         session_id=payload['session_id'], producer_id=payload['identity'], text=payload['text'])
     if observed is not None:

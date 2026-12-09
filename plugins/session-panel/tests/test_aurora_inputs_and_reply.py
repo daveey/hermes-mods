@@ -208,5 +208,4 @@ def test_aurora_primary_session_tasks_card_fail_closed_and_done_skips_run_stats(
         r._card('t_1', 'default')
 
     monkeypatch.setattr(r, '_session_tasks', lambda ids, st: [{'id': 't_1', 'status': 'done', 'board': 'default'}])
-    monkeypatch.setattr(r, '_with_run_stats', lambda tasks: pytest.fail('must not open SQLite run stats under Aurora kanban'))
     assert r.done(['s1']) == [{'id': 't_1', 'status': 'done', 'board': 'default'}]

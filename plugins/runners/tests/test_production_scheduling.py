@@ -86,12 +86,12 @@ def test_shared_credential_bounds_discovery_and_active_refresh(
             row = deepcopy(F['Runner'])
             row.update(id='runner_' + scope['id'].split('_')[1], scope_id=scope['id'])
             store.put('Runner', row, at=now[0])
-        c = Collector(store, cfg, adapter(), clock=lambda: now[0], max_scopes=max_scopes)
+        c = Collector(store, cfg, adapter(), budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
         ticks = 2 * ceil((count - active_count) / slots) + 2
         for tick in range(ticks):
             # Fairness must survive process restarts, not reset to active first.
             if tick % 7 == 0:
-                c = Collector(store, cfg, adapter(), clock=lambda: now[0], max_scopes=max_scopes)
+                c = Collector(store, cfg, adapter(), budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
             c.tick()
             now[0] += 31
         assert {sid for sid, _ in calls} == {s['id'] for s in cfg['scopes']}

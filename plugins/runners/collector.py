@@ -171,13 +171,8 @@ def readiness_evidence(config, row, host_results, now, checks, *, snapshot_curre
 
 
 def initialize(store):
-    # Additive extension, independent of the foundation's schema version.
-    if getattr(store, 'is_aurora', False):
-        return
-    with store.transaction():
-        store.connection.execute('CREATE TABLE IF NOT EXISTS collector_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-        store.connection.execute('CREATE TABLE IF NOT EXISTS collector_refresh (id TEXT PRIMARY KEY, targets TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL)')
-        store.connection.execute('CREATE TABLE IF NOT EXISTS collector_request_keys (key TEXT PRIMARY KEY, targets TEXT NOT NULL, collection_id TEXT NOT NULL, created REAL NOT NULL)')
+    """Collector state is provisioned by the Control Plane."""
+    return
 
 
 AURORA_BUDGET_FLUSH_INTERVAL_S = 30.0
@@ -221,9 +216,7 @@ class Collector:
         self._repair_checked_at = None
         self._pruned_at = None
         if budget_flush_interval_s is None:
-            self.budget_flush_interval_s = (
-                AURORA_BUDGET_FLUSH_INTERVAL_S if getattr(store, 'is_aurora', False) else 0.0
-            )
+            self.budget_flush_interval_s = AURORA_BUDGET_FLUSH_INTERVAL_S
         else:
             self.budget_flush_interval_s = max(0.0, float(budget_flush_interval_s))
         self._last_budget_payload = None
@@ -244,22 +237,16 @@ class Collector:
         self.refresh_progress = {}
         self.next_scope_lane = 'active'
         initialize(store)
-        if getattr(store, 'is_aurora', False):
-            budget_payload = store.cp.get_cache('provider_budget').get('payload')
-            if budget_payload:
-                parsed_budget = json.loads(budget_payload)
-                self._last_budget_state = deepcopy(parsed_budget)
-                self._last_budget_payload = json.dumps(parsed_budget, sort_keys=True)
-                self._last_budget_flush_at = self.monotonic()
-                if hasattr(adapter, 'restore_state'):
-                    adapter.restore_state(parsed_budget)
-            cached_payload = store.cp.get_cache('snapshot').get('payload')
-            cached = (cached_payload,) if cached_payload else None
-        else:
-            budget = store.connection.execute("SELECT payload FROM collector_cache WHERE key='provider_budget'").fetchone()
-            if budget and hasattr(adapter, 'restore_state'):
-                adapter.restore_state(json.loads(budget[0]))
-            cached = store.connection.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
+        budget_payload = store.cp.get_cache('provider_budget').get('payload')
+        if budget_payload:
+            parsed_budget = json.loads(budget_payload)
+            self._last_budget_state = deepcopy(parsed_budget)
+            self._last_budget_payload = json.dumps(parsed_budget, sort_keys=True)
+            self._last_budget_flush_at = self.monotonic()
+            if hasattr(adapter, 'restore_state'):
+                adapter.restore_state(parsed_budget)
+        cached_payload = store.cp.get_cache('snapshot').get('payload')
+        cached = (cached_payload,) if cached_payload else None
         if cached:
             cached = json.loads(cached[0])
             prior, owner = cached.get('owner'), self.owner()
@@ -281,7 +268,7 @@ class Collector:
             adapter.state_sink = self._save_budget
 
     def _flush_pending_budget(self, *, force=False):
-        if not getattr(self.store, 'is_aurora', False) or self._pending_budget_payload is None:
+        if self._pending_budget_payload is None:
             return
         if self._pending_budget_payload == self._last_budget_payload:
             self._pending_budget_payload = None
@@ -299,43 +286,37 @@ class Collector:
         self._pending_budget_state = None
 
     def _save_budget(self, state):
-        if getattr(self.store, 'is_aurora', False):
-            payload = json.dumps(state, sort_keys=True)
-            if self.store._depth > 0:
-                if payload != self._last_budget_payload:
-                    self.store._tx_cache['provider_budget'] = payload
-                    self._last_budget_payload = payload
-                    self._last_budget_state = deepcopy(state)
-                    self._last_budget_flush_at = self.monotonic()
-                self._pending_budget_payload = None
-                self._pending_budget_state = None
-                return
-            if payload == self._last_budget_payload:
-                self._pending_budget_payload = None
-                self._pending_budget_state = None
-                return
-            now_m = self.monotonic()
-            interval = self.budget_flush_interval_s
-            due = (
-                self._last_budget_flush_at is None
-                or interval <= 0
-                or (now_m - self._last_budget_flush_at) >= interval
-            )
-            if due or _budget_needs_immediate_flush(self._last_budget_state, state):
-                self.store.cp.put_cache('provider_budget', payload)
+        payload = json.dumps(state, sort_keys=True)
+        if self.store._depth > 0:
+            if payload != self._last_budget_payload:
+                self.store._tx_cache['provider_budget'] = payload
                 self._last_budget_payload = payload
                 self._last_budget_state = deepcopy(state)
-                self._last_budget_flush_at = now_m
-                self._pending_budget_payload = None
-                self._pending_budget_state = None
-            else:
-                self._pending_budget_payload = payload
-                self._pending_budget_state = deepcopy(state)
+                self._last_budget_flush_at = self.monotonic()
+            self._pending_budget_payload = None
+            self._pending_budget_state = None
             return
-        with self.store.transaction():
-            self.store.connection.execute(
-                'INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',
-                ('provider_budget', json.dumps(state)))
+        if payload == self._last_budget_payload:
+            self._pending_budget_payload = None
+            self._pending_budget_state = None
+            return
+        now_m = self.monotonic()
+        interval = self.budget_flush_interval_s
+        due = (
+            self._last_budget_flush_at is None
+            or interval <= 0
+            or (now_m - self._last_budget_flush_at) >= interval
+        )
+        if due or _budget_needs_immediate_flush(self._last_budget_state, state):
+            self.store.cp.put_cache('provider_budget', payload)
+            self._last_budget_payload = payload
+            self._last_budget_state = deepcopy(state)
+            self._last_budget_flush_at = now_m
+            self._pending_budget_payload = None
+            self._pending_budget_state = None
+        else:
+            self._pending_budget_payload = payload
+            self._pending_budget_state = deepcopy(state)
 
     def _runners(self):
         # Unbounded and key-ordered: list() caps at 1000 rows and would hide
@@ -351,9 +332,8 @@ class Collector:
 
     def _retire(self, ids, now, listed_at=None):
         from .store import StoreError
-        remote = getattr(self.store, 'is_aurora', False)
         protected = set()
-        if remote and ids:
+        if ids:
             # Read once; CP rechecks reservations/work under its write lock.
             protected.update(self.store.cp.request('GET', '/v1/stores/runners/retirement-protected',
                 params={'namespace': self.store.cp.namespace})['runner_ids'])
@@ -363,13 +343,10 @@ class Collector:
         for rid in ids:
             if rid in protected:
                 continue
-            if remote and len(retired) >= 64:
+            if len(retired) >= 64:
                 break  # Work bound, not an inventory cap; overflow stays active.
             try:
-                if remote:
-                    self.store.retire_runner(rid, at=now, expected_updated_at=(listed_at or {}).get(rid))
-                else:
-                    self.store.retire_runner(rid, at=now)
+                self.store.retire_runner(rid, at=now, expected_updated_at=(listed_at or {}).get(rid))
             except StoreError as error:
                 if error.args == ('active_work',):
                     continue  # active Job/Repair keeps the registration
@@ -470,15 +447,10 @@ class Collector:
         scopes = self.config['scopes']
         # Claim the current batch before I/O. Requests arriving during collection
         # remain pending for the NEXT tick rather than falsely completing.
-        if getattr(self.store, 'is_aurora', False):
-            # Refresh completion is unsupported by the atomic batch. Do not claim
-            # legacy pending requests and then wedge every observation tick; leave
-            # their state untouched until the server supports atomic completion.
-            claimed = []
-        else:
-            with self.store.transaction():
-                claimed = list(self.store.connection.execute("SELECT id,targets,created,state FROM collector_refresh WHERE state IN ('pending','running') ORDER BY created"))
-                self.store.connection.executemany("UPDATE collector_refresh SET state='running' WHERE id=?", ((r[0],) for r in claimed))
+        # Refresh completion is unsupported by the atomic batch. Do not claim
+        # legacy pending requests and then wedge every observation tick; leave
+        # their state untouched until the server supports atomic completion.
+        claimed = []
         wanted, forced_hosts = set(), set()
         if self.repair_service is not None:
             targets = self.repair_service.verification_targets()
@@ -593,8 +565,7 @@ class Collector:
                     error_class=None if evidence['management']=='reachable' else 'network'), at=now)
                 evidence['observation_ids'] = [oid]
             old = self._runners()
-            if getattr(self.store, 'is_aurora', False):
-                self.store.preload_health([r['id'] for r in old])
+            self.store.preload_health([r['id'] for r in old])
             identities = {(r['scope_id'], r['provider_runner_id']): r for r in old}
             listed_at = self.store.put_times('Runner')
             retire = []
@@ -698,29 +669,18 @@ class Collector:
                 if not attempted:
                     # A missing probe implementation is a failed refresh, not an endless queue.
                     if hh and self.host_probe is None:
-                        if getattr(self.store, 'is_aurora', False):
-                            refresh_updates[key] = 'partial'
-                        else:
-                            self.store.connection.execute("UPDATE collector_refresh SET state='partial' WHERE id=?",(key,))
+                        refresh_updates[key] = 'partial'
                         self.refresh_progress.pop(key,None)
                     continue
                 ok=all(self.scope_results[s]['complete'] for s in ss)
                 ok &= all(self.host_results[h]['management']=='reachable' for h in hh)
                 state_val = 'complete' if ok else 'partial'
-                if getattr(self.store, 'is_aurora', False):
-                    refresh_updates[key] = state_val
-                else:
-                    self.store.connection.execute('UPDATE collector_refresh SET state=? WHERE id=?',(state_val,key))
+                refresh_updates[key] = state_val
                 self.refresh_progress.pop(key,None)
             snapshot['refresh_progress']=deepcopy(self.refresh_progress)
-            if getattr(self.store, 'is_aurora', False):
-                # The supported batch contract includes cache, but not refresh
-                # state transitions. Never partially commit a requested refresh.
-                if refresh_updates:
-                    raise RuntimeError('aurora_transaction_refresh_unsupported')
-                self.store._tx_cache['snapshot'] = json.dumps(snapshot)
-            else:
-                self.store.connection.execute('INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload', ('snapshot',json.dumps(snapshot)))
-                self.store.connection.execute('DELETE FROM collector_request_keys WHERE created < ?', (now-86400,))
-                self.store.connection.execute("DELETE FROM collector_refresh WHERE created < ? AND state NOT IN ('pending','running')",(now-86400,))
+            # The supported batch contract includes cache, but not refresh
+            # state transitions. Never partially commit a requested refresh.
+            if refresh_updates:
+                raise RuntimeError('aurora_transaction_refresh_unsupported')
+            self.store._tx_cache['snapshot'] = json.dumps(snapshot)
         return snapshot

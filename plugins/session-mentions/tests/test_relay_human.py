@@ -62,7 +62,6 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', sessions)
     assembly = types.ModuleType('persistence_assembly')
     assembly.profile_scope = lambda home: types.SimpleNamespace(profile_dir=home)
-    assembly.store_location = lambda scope: None
     def meta(key):
         path = home / 'state.db'
         if not path.exists():
@@ -73,9 +72,10 @@ def relay(tmp_path, monkeypatch):
             row = con.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
             return row[0] if row else None
     @contextmanager
-    def reader(home):
+    def reader(scope, *, loop_provenance):
+        assert loop_provenance and scope.profile_dir == home
         yield types.SimpleNamespace(state_meta=types.SimpleNamespace(get=meta))
-    assembly.open_persistence_reader = reader
+    monkeypatch.setattr(sm.rh, "cp_reader", reader)
     monkeypatch.setitem(sys.modules, 'persistence_assembly', assembly)
     monkeypatch.setattr(sm.rh, '_core', lambda: None)
     stop = threading.Event()
@@ -137,8 +137,8 @@ def test_cp_outage_never_reopens_local_human_history(relay, monkeypatch):
     def veto(*a, **kw):
         raise AssertionError('local history engine was opened')
     monkeypatch.setattr(sqlite3, 'connect', veto)
-    assert sm.rh.latest_user_row(home / 'state.db', 'chat-1') is None
-    assert 'refused' in _comment()
+    assert _guard()['message'] == sm.rh.UNAVAILABLE_REFUSAL
+    assert 'provenance is unavailable' in _comment()
     assert _sent == []
 
 
@@ -148,8 +148,17 @@ def test_cp_loop_provenance_outage_cannot_guess_human_reply(relay, monkeypatch):
     def unavailable(*a):
         raise ConnectionError('loop provenance unavailable')
     monkeypatch.setattr(sm.rh, '_loop_state', unavailable)
-    assert sm.rh.latest_user_row(home / 'state.db', 'chat-1') is None
-    assert 'refused' in _comment() and _sent == []
+    assert _guard()['message'] == sm.rh.UNAVAILABLE_REFUSAL
+    assert 'provenance is unavailable' in _comment() and _sent == []
+
+
+@pytest.mark.parametrize("page", [None, {}, {"messages": None}, {"session_id": "foreign", "messages": []}])
+def test_guard_blocks_incomplete_transcript_but_accepts_authoritative_empty(relay, monkeypatch, page):
+    from hermes_cli import aurora_sessions
+
+    assert _guard() is None  # a successful empty transcript, so core may decide
+    monkeypatch.setattr(aurora_sessions, "get_messages", lambda *args, **kwargs: page)
+    assert _guard()["message"] == sm.rh.UNAVAILABLE_REFUSAL
 
 
 def test_worker_and_sessionless_relays_are_refused(relay, monkeypatch):
@@ -461,3 +470,68 @@ def test_real_core_verify_is_guarded(relay, monkeypatch):
         assert named["message_id"] > 0  # core alone would mark this relay ...
         assert _guard(session=session)["action"] == "block"  # ... the guard refuses it first
         assert "refused" in _comment(session=session)  # and the mods cross_task path refuses it too
+
+
+@pytest.mark.parametrize("mode", ["optout", "physical-optout", "offline", "loop-outage", "transcript-outage", "empty"])
+def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
+    pytest.importorskip("persistence_assembly")
+    pytest.importorskip("persistence.aurora.coordination_cp.metadata")
+    pytest.importorskip("hermes_cli.aurora_sessions")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0" if mode == "optout" else "1")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0" if mode == "physical-optout" else "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "fixture-token")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "fixture-token")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    _user_message(tmp_path, "chat-1", 1700.0, "[coach] scripted nudge")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    if mode in {"optout", "physical-optout", "offline"}:
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:1")
+        assert _guard() == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+        return
+    calls = []
+
+    class CP(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            calls.append(path)
+            if path == "/v1/coordination/state-meta":
+                status, payload = (503, {}) if mode == "loop-outage" else (200, {"value": None})
+            elif path == "/v1/sessions/chat-1/messages":
+                status, payload = (503, {}) if mode == "transcript-outage" else (200, {"messages": []})
+            else:
+                status, payload = 404, {}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CP) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", url)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = _guard()
+        finally:
+            server.shutdown()
+            thread.join()
+    if mode == "empty":
+        assert result is None
+    else:
+        assert result == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
+    if mode == "loop-outage":
+        assert calls and set(calls) == {"/v1/coordination/state-meta"}
+    else:
+        assert calls == ["/v1/coordination/state-meta", "/v1/sessions/chat-1/messages"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before

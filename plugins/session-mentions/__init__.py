@@ -111,10 +111,9 @@ def _sender_info(session_id: str | None) -> dict:
     if not session_id:
         return info
     try:
-        from persistence_assembly import open_persistence_reader, profile_scope
-        # Bind the active profile, not a state.db filename: Aurora must never
-        # fall back to a stale local replica for sender identity.
-        with open_persistence_reader(profile_scope().profile_dir) as store:
+        from persistence_assembly import profile_scope
+
+        with rh.cp_reader(profile_scope()) as store:
             row = store.sessions.get(session_id)
             info["title"] = (row.title if row is not None else None) or ""
     except Exception:
@@ -587,13 +586,13 @@ def _pre_llm_call(user_message=None, **_kw):
 def _relay_guard(tool_name="", args=None, session_id="", **_kw):
     """pre_tool_call: refuse core's own ``kanban_comment relays_user_message`` when core's verify() would name a
     user row hermes-mods wrote (a ``[coach]`` nudge or brief) or a ``[selfheal-probe]`` prompt as the user's reply
-    (core does not know those openings). Fail-open: any error lets core decide."""
+    (core does not know those openings). Unavailable provenance also blocks a claimed relay."""
     if tool_name != "kanban_comment" or not isinstance(args, dict) or not rh.requested(args):
         return None
     try:
         reason = rh.core_relay_refusal(rf._hermes_home() / "state.db", session_id)
     except Exception:
-        return None
+        reason = rh.UNAVAILABLE_REFUSAL
     return {"action": "block", "message": reason} if reason else None
 
 

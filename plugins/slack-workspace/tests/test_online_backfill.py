@@ -1,90 +1,16 @@
-"""Online retries may add keys, never silently overwrite mutable histories."""
-import importlib.util
-from pathlib import Path
-import sqlite3
-import sys
+"""Online migration is retired independently of live Slack store routing."""
 import pytest
 
-spec = importlib.util.spec_from_file_location('_online_snapshot_fixtures', Path(__file__).with_name('test_backfill_snapshot.py'))
-fixtures = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixtures)
-stores = fixtures.stores
-migration = fixtures.migration
+from test_backfill_snapshot import load, populated_source
 
 
-def test_online_additive_catchup(stores):
-    home, source, target, remotes = stores
-    with sqlite3.connect(source) as db:
-        db.execute("INSERT INTO kv VALUES ('new', 'payload')")
-    report = migration.backfill(home, apply=True, online=True, quiet_seconds=0)
-    assert report['tables']['kv']['inserted'] == 1
-    assert report['data_fence']['stable'] is True
-    assert migration.backfill(home, apply=True, online=True, quiet_seconds=0)['tables']['kv']['inserted'] == 0
-
-
-def test_online_mutable_overlap_refuses_before_dml(stores):
-    home, source, target, remotes = stores
-    with sqlite3.connect(source) as db:
-        db.execute("INSERT INTO eng_bot_turns VALUES ('new', 'thread', 'payload')")
-        db.execute("UPDATE kv SET value='changed'")
-    with pytest.raises(RuntimeError, match='overlapping key differs'):
-        migration.backfill(home, apply=True, online=True, quiet_seconds=0)
-    assert remotes[-1].writes == 0
-
-
-def test_source_write_during_copy_rolls_back(stores, monkeypatch):
-    home, source, target, remotes = stores
-    with sqlite3.connect(source) as db:
-        db.execute("INSERT INTO kv VALUES ('new', 'payload')")
-    original = fixtures.Remote.executemany
-    def racing_copy(remote, *args):
-        result = original(remote, *args)
-        # A write in WAL mode succeeds while the migration holds a read snapshot.
-        with sqlite3.connect(source) as db:
-            db.execute("INSERT OR REPLACE INTO kv VALUES ('racing', 'write')")
-        return result
-    # WAL is established before the fingerprint to avoid a fixture-only timeout.
-    with sqlite3.connect(source) as db:
-        db.execute('PRAGMA journal_mode=WAL')
-    monkeypatch.setattr(fixtures.Remote, 'executemany', racing_copy)
-    with pytest.raises(RuntimeError, match='source changed'):
-        migration.backfill(home, apply=True, online=True, quiet_seconds=0)
-    with sqlite3.connect(target) as db:
-        assert db.execute("SELECT COUNT(*) FROM kv WHERE key='new'").fetchone()[0] == 0
-
-
-@pytest.mark.parametrize('stage', ['source_open', 'remote_open', 'remote_begin'])
-def test_source_replacement_during_setup_refuses_before_dml(stores, monkeypatch, stage):
-    import shutil
-    home, source, target, remotes = stores
-    replacement = source.with_suffix('.replacement')
-    shutil.copyfile(source, replacement)
-    with sqlite3.connect(replacement) as db:
-        db.execute("UPDATE kv SET value='replacement'")
-    if stage == 'source_open':
-        original = migration.source_connection
-        def racing_open(path):
-            db = original(path)
-            replacement.replace(source)
-            return db
-        monkeypatch.setattr(migration, 'source_connection', racing_open)
-    elif stage == 'remote_open':
-        original = migration.bridge.open_connection
-        def racing_remote_open(home):
-            replacement.replace(source)
-            return original(home)
-        monkeypatch.setattr(migration.bridge, 'open_connection', racing_remote_open)
-    else:
-        original = fixtures.Remote.begin
-        def racing_begin(remote):
-            replacement.replace(source)
-            return original(remote)
-        monkeypatch.setattr(fixtures.Remote, 'begin', racing_begin)
-    with pytest.raises(RuntimeError, match='source changed'):
-        migration.backfill(home, apply=True, online=True, quiet_seconds=0)
-    assert remotes[-1].writes == 0
-    with sqlite3.connect(target) as db:
-        assert db.execute("SELECT value FROM kv").fetchone()[0] == 'value'
+@pytest.mark.parametrize('apply', [False, True])
+def test_online_backfill_refuses_populated_source(populated_source, apply):
+    migration = load('migrate_to_pg')
+    with pytest.raises(RuntimeError, match='SQLite backfill is retired'):
+        migration.online_backfill(populated_source, apply=apply, quiet_seconds=0)
+    with pytest.raises(RuntimeError, match='SQLite backfill is retired'):
+        migration.backfill(populated_source, apply=apply, online=True, quiet_seconds=0)
 
 
 def test_missing_primary_is_not_live_sqlite_fallback(tmp_path, monkeypatch):
@@ -92,6 +18,7 @@ def test_missing_primary_is_not_live_sqlite_fallback(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
-    with pytest.raises(migration.bridge.storage.OperationalError, match='Aurora primary is required'):
-        migration.bridge.open_connection(home)
+    bridge = load('pg_bridge')
+    with pytest.raises(bridge.storage.OperationalError, match='Aurora primary is required'):
+        bridge.open_connection(home)
     assert not (home / 'slack-workspace/observed.sqlite').exists()

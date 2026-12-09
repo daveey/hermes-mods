@@ -194,7 +194,6 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
         sys.modules["_test_tp_pkg"] = tp_pkg
         tp_store = self._load_tracked("_test_tp_pkg.store", "throughput/store.py")
         self._load_tracked("_test_tp_pkg.overhead", "throughput/overhead.py")
-        tp_sampler = self._load_tracked("_test_tp_pkg.sampler", "throughput/sampler.py")
         tp_cards = self._load_tracked("_test_tp_pkg.cards", "throughput/cards.py")
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(
@@ -250,31 +249,34 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     with self.assertRaisesRegex(pg_client.CPHTTPError, "CP token; SQLite fallback refused"):
                         pg_client.aurora_runners_config(fake_default / "runners" / "state.sqlite")
 
-                    # throughput.cards._aurora_cards_config fallback path (when _aurora_throughput_config is None)
+                    # An alias outside an admitted home cannot configure the store or cards.
                     os.environ.pop("HERMES_HOME", None)
                     os.environ["HERMES_AURORA_KANBAN"] = "1"
-                    self.assertIsNone(tp_store._aurora_throughput_config(alias_home / "cache" / "throughput" / "series.sqlite"))
-                    cfg = tp_cards._aurora_cards_config(alias_home)
-                    self.assertIsNotNone(cfg)
-                    self.assertEqual(cfg[1], "")
+                    with self.assertRaisesRegex(RuntimeError, "requires an exact default/profile path"):
+                        tp_store._aurora_throughput_config(alias_home / "cache" / "throughput" / "series.sqlite")
+                    with self.assertRaisesRegex(RuntimeError, "requires an exact default/profile path"):
+                        tp_cards._aurora_cards_config(alias_home)
 
-                    # Ephemeral worker HERMES_HOME with force=1 never reads protected ~/.hermes/aurora-cp.env
+                    # The same alias is admitted when explicitly selected, but the symlinked
+                    # production token is still refused by the pytest guard.
+                    os.environ["HERMES_HOME"] = str(alias_home)
+                    with self.assertRaisesRegex(RuntimeError, "CP token is missing"):
+                        tp_cards._aurora_cards_config(alias_home)
+
+                    # Force does not enroll arbitrary paths or read the protected default token.
                     eph_home = tmp_path / "hermes-work" / "run-1" / "hermes_home"
                     eph_home.mkdir(parents=True)
                     os.environ["HERMES_HOME"] = str(eph_home)
                     os.environ["HERMES_AURORA_STORES_FORCE"] = "1"
-                    self.assertIsNone(tp_store._aurora_throughput_config(tmp_path / "isolated.sqlite"))
-                    eph_cfg = tp_store._aurora_throughput_config(eph_home / "cache" / "throughput" / "series.sqlite")
-                    self.assertIsNotNone(eph_cfg)
-                    self.assertEqual(eph_cfg[1], "")
+                    with self.assertRaisesRegex(RuntimeError, "requires an exact default/profile path"):
+                        tp_store._aurora_throughput_config(tmp_path / "isolated.sqlite")
+                    with self.assertRaisesRegex(RuntimeError, "CP token is missing"):
+                        tp_store._aurora_throughput_config(eph_home / "cache" / "throughput" / "series.sqlite")
 
-                    # sampler._aurora_primary_enabled_for blocks protected ~/.hermes env files under pytest
-                    os.environ.pop("HERMES_AURORA_PRIMARY", None)
-                    (fake_default / "aurora-cp.env").write_text(
-                        "HERMES_AURORA_PRIMARY=1\nHERMES_CP_API_TOKEN=prod-tok\n",
-                        encoding="utf-8",
-                    )
-                    self.assertFalse(tp_sampler._aurora_primary_enabled_for(fake_default))
+                    # The canonical default is permanently Aurora-backed, but its
+                    # protected production token is unavailable under pytest.
+                    with self.assertRaisesRegex(RuntimeError, "CP token is missing"):
+                        tp_store._aurora_throughput_config(fake_default / "cache" / "throughput" / "series.sqlite")
             finally:
                 tp_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
 

@@ -15,9 +15,6 @@ def install(module, monkeypatch):
     if not isinstance(filename, str):
         return
     path = Path(filename).resolve()
-    if path == Path(__file__).with_name('migrate_to_pg.py').resolve():
-        monkeypatch.setattr(module, 'source_connection', lambda source: sqlite3.connect(source))
-        return
     if path != Path(__file__).with_name('core.py').resolve() or not hasattr(module, 'Store'):
         return
     cls = module.Store

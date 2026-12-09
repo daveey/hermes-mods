@@ -262,7 +262,7 @@ class GitleaksHistoryScope(unittest.TestCase):
         assert version and digest, scan
         runners = {path.name for pattern in ("*.yml", "*.yaml") for path in WORKFLOWS.glob(pattern)
                    if _tests_dir_runs(_workflow_code(path.read_text()))}
-        self.assertLessEqual({"plugin-suites.yml", "repo-guards.yml", "skill-tests.yml"}, runners)
+        self.assertLessEqual({"no-production-sqlite.yml", "plugin-suites.yml", "repo-guards.yml", "skill-tests.yml"}, runners)
         for name in sorted(runners):
             with self.subTest(workflow=name):
                 code = _workflow_code((WORKFLOWS / name).read_text())
@@ -510,7 +510,7 @@ class GitleaksProvisionTripwireMutants(unittest.TestCase):
         self.assertEqual(
             {path.name for pattern in ('*.yml', '*.yaml') for path in WORKFLOWS.glob(pattern)
              if _tests_dir_runs(_workflow_code(path.read_text()))},
-            {'plugin-suites.yml', 'repo-guards.yml', 'skill-tests.yml'})
+            {'no-production-sqlite.yml', 'plugin-suites.yml', 'repo-guards.yml', 'skill-tests.yml'})
 
     def test_plugin_local_spellings_stay_masked(self):
         for cwd in ('plugins/example', './plugins/example', 'plugins/example/../example',

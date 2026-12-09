@@ -33,8 +33,12 @@ if _storage_name not in _storage_sys.modules:
     if _storage_spec is None or _storage_spec.loader is None:
         raise ImportError("cannot load database error types")
     storage = _storage_importlib.module_from_spec(_storage_spec)
-    _storage_spec.loader.exec_module(storage)
-    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+    _storage_sys.modules[_storage_name] = storage
+    try:
+        _storage_spec.loader.exec_module(storage)
+    except BaseException:
+        _storage_sys.modules.pop(_storage_name, None)
+        raise
 else:
     storage = _storage_sys.modules[_storage_name]
 import re
@@ -99,20 +103,6 @@ def _aurora_cp() -> dict[str, Any]:
     if _AURORA_CP_CACHE is None:
         _AURORA_CP_CACHE = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
     return _AURORA_CP_CACHE
-
-
-def _ro_connect(path: Path, timeout: float = 2):
-    raise storage.OperationalError("Local session database reads are retired; Aurora is required")
-
-
-def is_aurora_primary(home: Optional[Path] = None) -> bool:
-    """Return True when sessions for *home* live in Aurora rather than local ``state.db``."""
-    return bool(
-        _aurora_cp()["is_flag_enabled"](
-            home,
-            ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"),
-        )
-    )
 
 
 @contextmanager
@@ -341,8 +331,7 @@ class _AuroraCPCardClient:
 
 
 def _aurora_client():
-    """Aurora Control Plane card client when Aurora Kanban is active here, else None.
-    With Aurora on, a ``kb.create_task`` lands on a local SQLite board nobody reads: an invisible card."""
+    """Aurora Control Plane card client when Aurora Kanban is active here, else None."""
     if not _aurora_kanban_selected():
         return None
     cp = _aurora_guard()
@@ -369,6 +358,8 @@ def _aurora_client():
                 base_url = (env_url or cp["DEFAULT_CP_URL"]).rstrip("/")
             if not token:
                 token = next((str(merged.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(merged.get(k) or "").strip()), "")
+        if not token:
+            raise ValueError("Aurora CP token is required")
         return _AuroraCPCardClient(cp, base_url, token)
     except Exception as exc:
         raise TaskError(f"Aurora Kanban client setup failed: {exc}") from exc
@@ -423,41 +414,13 @@ def _aurora_task_creator(cli, *, title, body, assignee, board, skills, idempoten
 
 def kanban_task_creator(*, title: str, body: str, assignee: str, board=None, skills=None,
                         idempotency_key=None) -> str:
-    """Create a Kanban card through the core API (the one ``kanban_create`` uses); returns its id.
-    The kanban home is shared by every profile, so a card posted on another profile's inbox lands
-    on the same board; ``assignee`` names the profile that runs it. On an Aurora-enabled host the card is
-    created through the control plane instead (``_aurora_task_creator``)."""
+    """Create or comment on a card through the selected control plane only."""
     cli = _aurora_client()
-    if cli is not None:
-        return _aurora_task_creator(cli, title=title, body=body, assignee=assignee, board=board, skills=skills,
-                                    idempotency_key=idempotency_key)
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    if board and not kb.board_exists(board):
-        raise TaskError(f"kanban board {board!r} does not exist")
-    with kbc.connect_closing(board=board) as conn:
-        # Repeats of one refusal collect on one card. Its successors carry "<key>#after:<done id>", so the newest
-        # card in that chain is the one to use (cron-3299286b9a).
-        existing = (conn.execute("SELECT id, status FROM tasks WHERE status!='archived' AND (idempotency_key=? OR "
-                                 "substr(idempotency_key, 1, length(?) + 7) = ? || '#after:') "
-                                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                                 (idempotency_key, idempotency_key, idempotency_key)).fetchone()
-                    if idempotency_key and idempotency_key.startswith(("inbox-refused:", "inbox-junk:")) else None)
-        if existing and existing["status"] != "done":
-            kb.add_comment(conn, existing["id"], "inbox", body)
-            return existing["id"]
-        if existing:
-            # A comment on a finished card is read by no one: the refusals kept coming after a worker closed it.
-            # File a fresh card (the done one points at it) so a recurring refusal is worked again.
-            fresh = kb.create_task(conn, title=title, body=f"The earlier card {existing['id']} is done, yet this "
-                                   f"refusal recurred.\n\n{body}", assignee=assignee, board=board,
-                                   skills=list(skills or []) or None,
-                                   idempotency_key=f"{idempotency_key}#after:{existing['id']}", created_by="inbox")
-            kb.add_comment(conn, existing["id"], "inbox", f"Refused again after this card was done; follow-up: {fresh}")
-            return fresh
-        return kb.create_task(conn, title=title, body=body, assignee=assignee, board=board,
-                              skills=list(skills or []) or None, idempotency_key=idempotency_key,
-                              created_by="inbox")
+    if cli is None:
+        raise TaskError("Aurora Kanban must be selected for Inbox card creation")
+    return _aurora_task_creator(cli, title=title, body=body, assignee=assignee, board=board, skills=skills,
+                                idempotency_key=idempotency_key)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -615,75 +578,16 @@ _AURORA_MESSAGE_KEYS = ("id", "role", "content", "active")
 
 
 def _aurora(db) -> bool:
-    """True when *db* is an Aurora-primary SessionDB: no local sessions/messages tables exist, so
-    every session read/write must use the SessionDB API instead of raw SQL on state.db."""
-    if db is None:
-        return False
-    if getattr(db, "_aurora_primary", False) is True:
-        return True
-    store = getattr(db, "_store", None)
-    if store is not None and type(store).__name__.startswith("Aurora"):
-        return True
-    target = getattr(db, "_target", None)
-    if store is not None and target is not None and getattr(db, "db_path", None) is None:
-        try:
-            from persistence_assembly import store_location
-
-            return store_location(target) is None
-        except Exception:
-            pass
-    return False
+    return getattr(db, "_aurora_primary", False) is True
 
 
-def _state_db_path(db) -> Optional[Path]:
-    """Return the filesystem path of *db*'s SQLite state.db when SQLite-backed, else None."""
-    db_path = getattr(db, "db_path", None)
-    if db_path:
-        return Path(db_path)
-    if _aurora(db):
-        return None
-    target = getattr(db, "_target", None)
-    if target is not None:
-        try:
-            from persistence_assembly import store_location
-
-            loc = store_location(target)
-            if loc is not None:
-                return Path(loc)
-        except Exception:
-            pass
-        profile_dir = getattr(target, "profile_dir", None)
-        if profile_dir is not None:
-            return Path(profile_dir) / "state.db"
-        if isinstance(target, (str, Path)):
-            p = Path(target)
-            return p if p.suffix == ".db" else (p / "state.db")
-    return None
-
-
-def _sqlite_holder(db):
-    """Return upstream v2 SQLiteStore ``holder`` when *db* wraps a local Persistence store, else None."""
-    store = getattr(db, "_store", None)
-    bound_fn = getattr(store, "_bound_store", None)
-    if not callable(bound_fn):
-        return None
-    try:
-        holder_attr = getattr(bound_fn(), "holder", None)
-        return holder_attr() if callable(holder_attr) else holder_attr
-    except Exception:
-        return None
-
-
-def _uses_store_api(db) -> bool:
-    """True when *db* is Aurora-primary OR upstream's PersistenceStore-backed SessionDB shim."""
-    if _aurora(db):
-        return True
-    return bool(
-        db is not None
-        and getattr(db, "_store", None) is not None
-        and callable(getattr(db, "_enter", None))
-        and callable(getattr(db, "_leave", None))
-    )
+def _open_cp_sessions(home: Path, *, read_only: bool = False):
+    # Admission precedes even importing core. A file path passed to SessionDB
+    # would force SQLite on its reader, and a shared default handle could reuse
+    # an already-bound local provider. Bind only the explicit CP repositories.
+    url, token = Inbox._pg_bridge().config(home)
+    adapter = _load_mtime_module(Path(__file__).with_name("cp_sessions.py"), "_hermes_inbox_cp_sessions")
+    return adapter.CPSessions(Path(home).resolve(), url, token, read_only=read_only)
 
 
 def _call_sessions_repo(db, method: str, *args, **kwargs):
@@ -730,34 +634,6 @@ def _aurora_refuse_active_turn(db, sid: str, session: Optional[dict] = None) -> 
         raise ActiveTurn(f"session {sid} has an active turn lease ({state}); not appending")
 
 
-def _refuse_active_turn(conn, db, sid: str, session: Optional[dict] = None) -> None:
-    """Reject appending while an active turn lease (or upstream SQLite write guard) protects *sid*."""
-    if _aurora(db):
-        _aurora_refuse_active_turn(db, sid, session)
-        return
-    if hasattr(db, "_check_transcript_write_guards"):
-        db._check_transcript_write_guards(conn, sid, None, reject_active_turn_lease=True)
-        return
-    holder = _sqlite_holder(db)
-    if holder is not None:
-        try:
-            from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards
-
-            _check_transcript_write_guards(holder, conn, sid, None, reject_active_turn_lease=True)
-            return
-        except ImportError:
-            pass
-    try:
-        row = conn.execute(
-            "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id = ? AND expires_at > ?",
-            (sid, time.time()),
-        ).fetchone()
-    except storage.OperationalError:
-        row = None
-    if row is not None:
-        raise ActiveTurn(f"session {sid} has an active turn lease; not appending")
-
-
 def _aurora_move_cwd(db, sid: str, seen: dict, target: str, include_archived: bool) -> int:
     """backfill_social's conditional cwd move without SQL: re-read and compare, then write."""
     now = db.get_session(sid) or {}
@@ -765,24 +641,6 @@ def _aurora_move_cwd(db, sid: str, seen: dict, target: str, include_archived: bo
             or (now.get("archived") and not include_archived)):
         return 0
     return 1 if _update_session_cwd(db, sid, target) else 0
-
-
-def _txn_writer(db, conn, *, read_sessions: bool = False):
-    """*db* with every write (and optionally session reads) bound to the caller's open transaction
-    *conn*, so core's encoding, counters and guards run inside the Inbox's ``_atomic`` block.
-
-    An instance of a subclass of ``type(db)``, not a plain proxy: core's mixin overrides call
-    ``super().append_message(...)``, which needs a real instance. Instance state is delegated to *db*."""
-    def get_session(self, sid):
-        r = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-        return dict(r) if r else None
-
-    ns = {"__init__": lambda self: None, "__del__": lambda self: None,  # db owns close(), never the view
-          "__getattr__": lambda self, name: getattr(db, name),
-          "_execute_write": lambda self, fn, **kwargs: fn(conn)}
-    if read_sessions:
-        ns["get_session"] = get_session
-    return type("_InboxTxnWriter", (type(db),), ns)()
 
 
 class Inbox:
@@ -809,20 +667,8 @@ class Inbox:
 
     @classmethod
     def for_home(cls, home: Path, **kw) -> "Inbox":
-        """An inbox bound to *home*'s own sidecar AND state.db (another profile's home)."""
-        home = Path(home)
-
-        def factory():
-            cls._pg_bridge().config(home)
-            from hermes_state import SessionDB
-            return SessionDB(db_path=home / "state.db")
-
-        def reader():
-            cls._pg_bridge().config(home)
-            from hermes_state import SessionDB
-            return SessionDB(db_path=home / "state.db", read_only=True)
-        kw.setdefault("read_factory", reader)
-        return cls(home=home, db_factory=factory, **kw)
+        """An Inbox bound to the given profile's CP stores."""
+        return cls(home=home, **kw)
 
     # ── plumbing ────────────────────────────────────────────────────────────
     @staticmethod
@@ -833,31 +679,14 @@ class Inbox:
         return self._pg_bridge().open_connection(self.home)
 
     def _sessions(self):
-        if self._db_factory:
-            return self._db_factory()
-        self._pg_bridge().config(self.home)
-        from hermes_state import SessionDB
-        db = SessionDB()
-        if not _aurora(db):
-            self._close(db)
-            raise storage.OperationalError("Aurora Inbox requires Aurora SessionDB")
-        return db
-
-    def _reader(self):
-        """state.db for list(), which Desktop polls once per profile: read-only, because a writable SessionDB()
-        runs schema init plus a system-wide open-file scan (core/backend-writable-open-guard.md). An injected
-        db_factory without a read_factory (tests, custom stores) is used as given."""
-        if self._read_factory is not None:
-            return self._read_factory()
         if self._db_factory is not None:
             return self._db_factory()
-        self._pg_bridge().config(self.home)
-        from hermes_state import SessionDB
-        db = SessionDB(read_only=True)
-        if not _aurora(db):
-            self._close(db)
-            raise storage.OperationalError("Aurora Inbox requires Aurora SessionDB")
-        return db
+        return _open_cp_sessions(self.home)
+
+    def _reader(self):
+        """Use a read-only CP session handle unless a test supplied a factory."""
+        factory = self._read_factory or self._db_factory
+        return factory() if factory is not None else _open_cp_sessions(self.home, read_only=True)
 
     @staticmethod
     def _close(db) -> None:
@@ -907,27 +736,7 @@ class Inbox:
                 else:
                     rec["action"] = "moved" if apply else "would-move"
                     if apply:
-                        # Recheck lifecycle + cwd in the write transaction: a concurrent resume
-                        # or cwd change must not be overwritten after the eligibility read.
-                        if _aurora(db):
-                            changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived)
-                        else:
-                            def _upd(c, sid=r["session_id"], ended_at=s["ended_at"], cur_cwd=s.get("cwd")):
-                                return c.execute(
-                                    "UPDATE sessions SET cwd=? WHERE id=? AND ended_at=? AND cwd IS ? "
-                                    "AND (? OR COALESCE(archived, 0)=0)",
-                                    (target, sid, ended_at, cur_cwd, include_archived),
-                                ).rowcount
-                            if hasattr(db, "_execute_write"):
-                                changed = db._execute_write(_upd)
-                            else:
-                                db._enter()
-                                try:
-                                    holder = _sqlite_holder(db)
-                                    changed = (holder._execute_write(_upd) if holder is not None
-                                               else _aurora_move_cwd(db, r["session_id"], s, target, include_archived))
-                                finally:
-                                    db._leave()
+                        changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived)
                         if not changed:
                             rec["action"] = "skip:changed"
                 out.append(rec)
@@ -1148,12 +957,7 @@ class Inbox:
 
     @staticmethod
     def _session_row(conn, db, sid) -> Optional[dict[str, Any]]:
-        """The session row inside an ``_atomic`` block: the attached state.db, or the SessionDB API
-        when Aurora is primary (no local sessions table)."""
-        if _aurora(db):
-            return db.get_session(sid)
-        row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-        return dict(row) if row else None
+        return db.get_session(sid)
 
     @classmethod
     def _snapshot(cls, conn, key, db=None, *, outcome_read=False):
@@ -1168,30 +972,25 @@ class Inbox:
             return None
         item = dict(row)
         session_refused = False
-        if _aurora(db):
+        try:
+            raw = db.get_session(item["session_id"])
+            # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
+            session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
+            messages = [{k: m.get(k) for k in _AURORA_MESSAGE_KEYS}
+                        for m in (db.get_messages(item["session_id"]) if raw else [])]
+        except Exception as exc:
+            if not outcome_read:
+                raise
+            # Import lazily: public/core-free installs need no persistence package on success.
             try:
-                raw = db.get_session(item["session_id"])
-                # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
-                session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
-                messages = [{k: m.get(k) for k in _AURORA_MESSAGE_KEYS}
-                            for m in (db.get_messages(item["session_id"]) if raw else [])]
-            except Exception as exc:
-                if not outcome_read:
-                    raise
-                # Import lazily: public/core-free installs need no persistence package on success.
-                try:
-                    from persistence.core.errors import AuthorityRefusal
-                except ImportError:
-                    raise exc
-                if not isinstance(exc, AuthorityRefusal):
-                    raise
-                # Inbox owns its decisions. Do not retry with another owner or inspect projections.
-                session_refused = True
-                session, messages = None, []
-        else:
-            session = cls._session_row(conn, db, item["session_id"])
-            messages = [dict(r) for r in conn.execute(
-                "SELECT * FROM messages WHERE session_id=? ORDER BY id", (item["session_id"],))]
+                from persistence.core.errors import AuthorityRefusal
+            except ImportError:
+                raise exc
+            if not isinstance(exc, AuthorityRefusal):
+                raise
+            # Inbox owns its decisions. Do not retry with another owner or inspect projections.
+            session_refused = True
+            session, messages = None, []
         # Full content, not merely a count/timestamp: edits and deletes also invalidate the token.
         revision = hashlib.sha256(json.dumps([item, session, messages], sort_keys=True,
                                              default=repr).encode()).hexdigest()
@@ -1233,64 +1032,11 @@ class Inbox:
             if conflict:
                 return {"applied": False, "reason": "exists" if if_absent else "changed",
                         "snapshot": current}
-            if _uses_store_api(db):
-                return self._conditional_apply_aurora(
-                    conn, db, current, title=title, body=body, accept_prompt=accept_prompt, key=key,
-                    poster=poster, named=named, cwd=cwd, inherited_cwd=inherited_cwd, model=model,
-                    prompt_label=prompt_label, snap=snap, fvals=fvals, legacy=legacy, now=now, ask=ask,
-                    origin=origin)
-            # Reuse core message encoding/counters/guards on THIS transaction, never a nested
-            # SessionDB commit. All helper calls receive conn explicitly.
-            writer: Any = _txn_writer(db, conn, read_sessions=True)
-            if current is None:
-                self._check_mute(conn, writer, poster, named, title, body, now)
-                sid = _new_session_id()
-                rt = routing_module()
-                routed = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd,
-                                      social=rt.is_social(key=key, type=snap["name"], title=title,
-                                                          body=body, poster=named),
-                                      poster=named)
-                type(db)._insert_session_row(writer, sid, "desktop", model=model,
-                                             cwd=routed or str(Path.home()))
-                conn.execute("UPDATE sessions SET hidden=1 WHERE id=?", (sid,))
-                conn.execute("INSERT INTO inbox.items(session_id,key,title,poster,accept_prompt,"
-                             "created_at,updated_at,state,type,fields_json,actions_json,cwd_explicit,ask_json,"
-                             "origin_session) VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
-                             (sid, key, title, poster, accept_prompt, now, now, snap["name"],
-                              json.dumps(fvals), json.dumps(snap), int(cwd is not None),
-                              json.dumps(ask) if ask else None, origin))
-                text = (_post_text(title, body, accept_prompt, poster, prompt_label) if legacy else
-                        _typed_post_text(title, body, poster, snap, fvals, sid))
-            else:
-                sid = current["session_id"]
-                conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
-                             "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
-                             "origin_session=COALESCE(origin_session,?) WHERE session_id=?",
-                             (title, poster, accept_prompt, now, snap["name"], json.dumps(fvals),
-                              json.dumps(snap), json.dumps(ask) if ask else None, origin, sid))
-                text = (_update_text(body, accept_prompt, now, prompt_label) if legacy else
-                        _typed_update_text(body, snap, fvals, now, sid))
-            db._check_transcript_write_guards(conn, sid, None, reject_active_turn_lease=True)
-            type(db).append_message(writer, sid, "assistant", text)
-            # Match the legacy title collision fallback without reading outside the transaction.
-            for n in range(1, 50):
-                candidate = title if n == 1 else f"{title} ({n})"
-                if not conn.execute("SELECT 1 FROM sessions WHERE title=? AND id<>?",
-                                    (candidate, sid)).fetchone():
-                    conn.execute("UPDATE sessions SET title=?,title_source='user' WHERE id=?",
-                                 (candidate, sid))
-                    break
-            conn.execute("UPDATE sessions SET last_read_at=0 WHERE id=?", (sid,))
-            if current is None:
-                items = self._open_items(conn, writer)
-                extra = max(0, len(items) - MAX_OPEN)
-                read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
-                for item in read[:extra]:
-                    conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (item["session_id"],))
-                    conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
-                                 "WHERE session_id=?", (item["session_id"],))
-            return {"applied": True, "session_id": sid, "updated": current is not None,
-                    "snapshot": self._snapshot(conn, key, db)}
+            return self._conditional_apply_aurora(
+                conn, db, current, title=title, body=body, accept_prompt=accept_prompt, key=key,
+                poster=poster, named=named, cwd=cwd, inherited_cwd=inherited_cwd, model=model,
+                prompt_label=prompt_label, snap=snap, fvals=fvals, legacy=legacy, now=now, ask=ask,
+                origin=origin)
 
     def _conditional_apply_aurora(self, conn, db, current, *, title, body, accept_prompt, key, poster,
                                   named, cwd, inherited_cwd, model, prompt_label, snap, fvals, legacy,
@@ -1317,7 +1063,7 @@ class Inbox:
                     _typed_post_text(title, body, poster, snap, fvals, sid))
         else:
             sid = current["session_id"]
-            _refuse_active_turn(conn, db, sid)
+            _aurora_refuse_active_turn(db, sid)
             conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
                          "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
                          "origin_session=COALESCE(origin_session,?) WHERE session_id=?",
@@ -1329,14 +1075,11 @@ class Inbox:
         _set_title(db, sid, title)
         _set_session_read(db, sid, False)
         if current is None:
-            items = self._open_items(conn, db, use_conn_sessions=not _aurora(db))
+            items = self._open_items(conn, db)
             extra = max(0, len(items) - MAX_OPEN)
             read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
             for item in read[:extra]:
-                if _aurora(db):
-                    _set_session_archived(db, item["session_id"], True)
-                else:
-                    conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (item["session_id"],))
+                _set_session_archived(db, item["session_id"], True)
                 conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
                              "WHERE session_id=?", (item["session_id"],))
         return {"applied": True, "session_id": sid, "updated": current is not None,
@@ -1566,156 +1309,14 @@ class Inbox:
         side.commit()
 
     # ── reading ─────────────────────────────────────────────────────────────
-    def _active_turn_lease_ids(self, side, db, *, use_conn_sessions: bool = False) -> set[str]:
-        if _aurora(db):
-            return set()
-        now = self.clock()
-        if use_conn_sessions and side is not None:
-            try:
-                return {
-                    str(r[0])
-                    for r in side.execute(
-                        "SELECT conversation_id FROM session_turn_leases WHERE expires_at > ?",
-                        (now,),
-                    )
-                    if r and r[0]
-                }
-            except Exception:
-                return set()
-        sp = _state_db_path(db)
-        if sp is None or not sp.is_file():
-            return set()
-        con = None
-        try:
-            con = _ro_connect(sp, timeout=2)
-            return {
-                str(r[0])
-                for r in con.execute(
-                    "SELECT conversation_id FROM session_turn_leases WHERE expires_at > ?",
-                    (now,),
-                )
-                if r and r[0]
-            }
-        except Exception:
-            return set()
-        finally:
-            if con is not None:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-
-    @staticmethod
-    def _batch_session_previews(
-        side,
-        db,
-        session_ids: list[str],
-        *,
-        use_conn_sessions: bool = False,
-        for_card: bool = True,
-        body_session_ids: Optional[set[str]] = None,
-    ) -> dict[str, tuple[list[dict[str, str]], Optional[str], Optional[str]]]:
-        """Batch-fetch bounded transcript tails in ONE SQLite query (zero N+1 / unbounded reads).
-
-        On Aurora-primary stores without a local SQLite ``messages`` table, returns ``{}`` and defers
-        transcript loading until the on-demand ``GET /peek`` drawer is opened.
-        """
-        sids = [str(s) for s in dict.fromkeys(session_ids) if s]
-        if not sids or _aurora(db):
-            return {}
-        body_sids = body_session_ids or set()
-        con = None
-        close_con = False
-        try:
-            if use_conn_sessions and side is not None:
-                con = side
-            else:
-                sp = _state_db_path(db)
-                if sp is None or not sp.is_file():
-                    return {}
-                con = _ro_connect(sp, timeout=2)
-                con.row_factory = storage.Row
-                close_con = True
-            cols = {str(r[1]) for r in con.execute("PRAGMA table_info(messages)").fetchall()}
-            if "session_id" not in cols or "content" not in cols:
-                return {}
-            active_clause = "AND COALESCE(active, 1) != 0" if "active" in cols else ""
-            placeholders = ",".join("?" for _ in sids)
-            max_sql_chars = 16000 if (for_card and body_sids) else 2000
-            rows = con.execute(
-                f"""
-                WITH ranked AS (
-                    SELECT session_id,
-                           role,
-                           substr(COALESCE(content, ''), 1, {max_sql_chars}) AS content,
-                           id,
-                           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn
-                    FROM messages
-                    WHERE session_id IN ({placeholders})
-                      {active_clause}
-                      AND role IN ('user', 'assistant')
-                )
-                SELECT session_id, role, content
-                FROM ranked
-                WHERE rn <= 6
-                ORDER BY session_id ASC, id ASC
-                """,
-                tuple(sids),
-            ).fetchall()
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for r in rows:
-                grouped.setdefault(str(r["session_id"]), []).append(dict(r))
-            out: dict[str, tuple[list[dict[str, str]], Optional[str], Optional[str]]] = {}
-            min_len = 2 if for_card else 1
-            for sid, msgs in grouped.items():
-                peek = [
-                    {
-                        "role": str(m["role"]),
-                        "content": plain_message_text(m.get("content") or "")[:600],
-                    }
-                    for m in msgs[-6:]
-                ]
-                latest_assistant: Optional[str] = None
-                if len(msgs) >= min_len and msgs[-1].get("role") == "assistant":
-                    txt = plain_message_text(msgs[-1].get("content") or "").strip()
-                    latest_assistant = txt[:600] if txt else None
-                card_body: Optional[str] = None
-                if for_card and sid in body_sids:
-                    for m in reversed(msgs):
-                        if m.get("role") == "assistant":
-                            full_txt = plain_message_text(m.get("content") or "").strip()
-                            if full_txt:
-                                card_body = full_txt[:12000]
-                                break
-                out[sid] = (peek, latest_assistant, card_body)
-            return out
-        except Exception:
-            return {}
-        finally:
-            if close_con and con is not None:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-
-    def _open_items(self, side, db, *, use_conn_sessions: bool = False) -> list[dict[str, Any]]:
+    def _open_items(self, side, db) -> list[dict[str, Any]]:
         out = []
         rows = side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall()
         if not rows:
             return out
-        active_leases = self._active_turn_lease_ids(side, db, use_conn_sessions=use_conn_sessions)
-        body_sids = {str(r["session_id"]) for r in rows if (r["type"] or "").strip() == "x-weekly-drafts"}
-        previews_by_sid = self._batch_session_previews(
-            side,
-            db,
-            [str(r["session_id"]) for r in rows],
-            use_conn_sessions=use_conn_sessions,
-            for_card=True,
-            body_session_ids=body_sids,
-        )
         for row in rows:
             sid = row["session_id"]
-            s = self._session_row(side, db, sid) if use_conn_sessions else db.get_session(sid)
+            s = db.get_session(sid)
             if not s:
                 continue
             if s.get("archived") or not s.get("hidden"):
@@ -1726,15 +1327,10 @@ class Inbox:
             item["unread"] = float(last_read or 0) < float(row["updated_at"])
             item["session_title"] = s.get("title") or row["title"]
             ats = s.get("active_turn_state")
-            item["drafting"] = bool(
-                (ats is not None and str(ats).strip() not in ("", "idle"))
-                or (sid in active_leases)
-            )
-            peek_msgs, latest_asst, card_body = previews_by_sid.get(str(sid), ([], None, None))
-            item["peek_messages"] = peek_msgs
-            item["latest_assistant_text"] = latest_asst
-            if card_body:
-                item["body"] = card_body
+            item["drafting"] = bool(ats is not None and str(ats).strip() not in ("", "idle"))
+            # Transcript content can be loaded on demand via GET /peek.
+            item["peek_messages"] = []
+            item["latest_assistant_text"] = None
             out.append(item)
         return out
 
@@ -1744,10 +1340,8 @@ class Inbox:
         pr_dir = rt.project_path(self.home, "pr")
         if not pr_dir:
             return []
-        if self._read_factory is None and self._db_factory is None:
-            aurora_env = is_aurora_primary(self.home)
-            if not aurora_env and not (self.home / "state.db").is_file():
-                return []
+        if not self._can_read_sessions():
+            return []
         tracked_ids: set[str] = set()
         if self.exists():
             con = None
@@ -1785,24 +1379,7 @@ class Inbox:
             elif isinstance(getattr(db, "sessions", None), dict):
                 cand = list(db.sessions.values())
             else:
-                sp = None if _aurora(db) else _state_db_path(db)
-                cand = []
-                if sp is not None and sp.is_file():
-                    scon = None
-                    try:
-                        scon = _ro_connect(sp, timeout=2)
-                        scon.row_factory = storage.Row
-                        cand = [
-                            dict(r)
-                            for r in scon.execute(
-                                "SELECT * FROM sessions WHERE COALESCE(archived, 0)=0 AND COALESCE(hidden, 0)=0"
-                            )
-                        ]
-                    except Exception:
-                        cand = []
-                    finally:
-                        if scon is not None:
-                            scon.close()
+                return []
 
             matched: list[tuple[float, dict[str, Any]]] = []
             now_ts = time.time()
@@ -1858,27 +1435,18 @@ class Inbox:
                 return []
             matched.sort(key=lambda pair: pair[0], reverse=True)
             top = matched[:15]
-            active_leases = self._active_turn_lease_ids(None, db, use_conn_sessions=False)
-            top_sids = [str(s.get("id") or s.get("session_id") or "").strip() for _, s in top]
-            previews_by_sid = self._batch_session_previews(
-                None, db, top_sids, use_conn_sessions=False, for_card=False
-            )
             out: list[dict[str, Any]] = []
             for updated_at, s in top:
                 sid = str(s.get("id") or s.get("session_id") or "").strip()
                 title = str(s.get("title") or "").strip()
                 ats = s.get("active_turn_state")
-                drafting = bool(
-                    (ats is not None and str(ats).strip() not in ("", "idle"))
-                    or (sid in active_leases)
-                )
+                drafting = bool(ats is not None and str(ats).strip() not in ("", "idle"))
                 if isinstance(s.get("unread"), bool):
                     unread = s["unread"]
                 elif s.get("last_read_at") is not None:
                     unread = float(s.get("last_read_at") or 0.0) < updated_at
                 else:
                     unread = False
-                peek_msgs, latest_asst, _ = previews_by_sid.get(sid, ([], None, None))
                 out.append({
                     "session_id": sid,
                     "source": "social_session",
@@ -1886,8 +1454,8 @@ class Inbox:
                     "updated_at": updated_at,
                     "unread": bool(unread),
                     "drafting": drafting,
-                    "latest_assistant_text": latest_asst,
-                    "peek_messages": peek_msgs,
+                    "latest_assistant_text": None,
+                    "peek_messages": [],
                     "recommended": {
                         "id": "open_or_riff",
                         "label": "Review latest draft in session",
@@ -2278,23 +1846,13 @@ class Inbox:
                 return result("skipped", "archived" if session["archived"] and
                               item["state"] in ("open", "accepted") else None)
 
-            # Core transcript encoding, counters and mutation guards must run on our
-            # transaction, not a separately committed SessionDB connection.
-            _refuse_active_turn(conn, db, session_id, session)
+            _aurora_refuse_active_turn(db, session_id, session)
             now = self.clock()
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
-            text = f"**Update {stamp}**\n\n{body}"
-            if _uses_store_api(db):
-                db.append_message(session_id, "assistant", text)
-            else:
-                type(db).append_message(_txn_writer(db, conn), session_id, "assistant", text)
-            # Preserve accepted/visible conversations. A hidden open decision can
-            # retire its session; producer corrections preserve its current visibility.
+            db.append_message(session_id, "assistant", f"**Update {stamp}**\n\n{body}")
+            # Producer corrections preserve existing session visibility.
             if not producer_resolved and item["state"] == "open" and session["hidden"]:
-                if _aurora(db):
-                    _set_session_archived(db, session_id, True)
-                else:
-                    conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (session_id,))
+                _set_session_archived(db, session_id, True)
             conn.execute("UPDATE inbox.items SET state='resolved',outcome=?,resolved_by=?,"
                          "resolved_at=?,updated_at=?,outcome_value=NULL,outcome_task=NULL WHERE session_id=?",
                          (outcome, actor, now, now, session_id))
@@ -2405,13 +1963,14 @@ class Inbox:
                 except Exception:
                     pass
 
-    def _can_open_local_sessions(self) -> bool:
-        return bool(
-            self._read_factory is not None
-            or self._db_factory is not None
-            or is_aurora_primary(self.home)
-            or (self.home / "state.db").is_file()
-        )
+    def _can_read_sessions(self) -> bool:
+        if self._read_factory is not None or self._db_factory is not None:
+            return True
+        try:
+            self._pg_bridge().config(self.home)
+        except storage.OperationalError:
+            return False
+        return True
 
     def _format_discussion_messages_with_stats(
         self, raw_msgs: Any, limit: int = 40
@@ -2573,7 +2132,7 @@ class Inbox:
         running = False
         messages: list[dict[str, Any]] = []
         stats: dict[str, Any] = {"total_messages": 0, "assistant_count": 0, "last_assistant_id": None}
-        if self._can_open_local_sessions():
+        if self._can_read_sessions():
             db = None
             try:
                 db = self._reader()

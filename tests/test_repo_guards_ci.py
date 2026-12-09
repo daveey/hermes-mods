@@ -51,7 +51,7 @@ class RepoGuardsWorkflow(unittest.TestCase):
 
     def test_plugin_only_diff_selects_guard(self):
         """Dry run of GitHub's push filter for a plugin-only diff: no paths filter => the job runs,
-        and its discover over tests/ collects the sqlite mode=ro guard."""
+        and its discover over tests/ collects the SQLite engine and retirement guards."""
         on = _section(self.text, "on")
         filtered = any(re.match(r"\s*paths:", ln) for ln in on)
         changed = ["plugins/live-checkout-guard/__init__.py"]
@@ -59,7 +59,11 @@ class RepoGuardsWorkflow(unittest.TestCase):
         loader = unittest.TestLoader()
         names = {t.id() for s in loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT / "tests"))
                  for c in s for t in (c if isinstance(c, unittest.TestSuite) else [c])}
-        self.assertIn("test_sqlite_ro_guard.SqliteRoGuard.test_no_bare_ro_open", names)
+        self.assertIn("test_sqlite_guard.SQLiteGuardTests.test_committed_repository_is_guarded_from_another_cwd", names)
+        self.assertIn(
+            "test_sqlite_retirement.RetirementTests.test_fresh_runtime_imports_and_legacy_openers_refuse_without_sqlite",
+            names,
+        )
 
 
 if __name__ == "__main__":

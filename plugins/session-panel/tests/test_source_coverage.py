@@ -92,23 +92,15 @@ def test_inotify_above_select_limit(tmp_path):
 
 
 def test_missing_sources_remain_in_watch_inventory(tmp_path):
-    from types import SimpleNamespace
-    import threading
     api = api_module()
-    # No core dependency: exercise the real inventory method against a supplied
-    # filesystem-only local board discovery adapter. Retired replicas are not inputs.
-    r = object.__new__(api.CoreReaders)
-    r._state_db = tmp_path / 'state.db'
-    r._boards_lock = threading.Lock()
-    r._boards = []
-    r._boards_at = 0
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
     board = tmp_path / 'boards' / 'late' / 'kanban.db'
     shadow = tmp_path / 'replicas' / 'late.db'
-    r.boards = lambda: [('late', board)]
     paths = r.watch_paths()
-    assert board in paths and shadow not in paths
+    assert board not in paths and shadow not in paths
     assert tmp_path / 'origin-ledger.db' not in paths
-    assert r.state_db() in paths
+    assert r.state_db() not in paths
+    assert tmp_path / 'processes.json' in paths
     assert tmp_path / 'user-steps' / 'actions.sqlite3' not in paths
 
 
@@ -192,55 +184,6 @@ def test_inventory_noise_cannot_wake_producers_each_idle_minute(tmp_path, monkey
     assert wakes.count('_wake') == expected
     assert wakes.count('_decide') == expected
     assert wakes.count('_board') == expected
-
-
-@pytest.mark.parametrize('keyed', [False, True])
-def test_derived_publications_sleep_until_recovery_without_losing_legacy_fallback(tmp_path, monkeypatch, keyed):
-    import threading
-    from types import SimpleNamespace
-    api = api_module()
-    f, r, _, _ = make()
-    f.watch(['S1'])
-    f.stopped = threading.Event()
-    cache = tmp_path / 'origin-work.db'
-    cache.write_bytes(b'published cache')
-    r.watch_paths = lambda: [cache]
-    r.publication_paths = lambda: {cache}
-    r.watch_directories = lambda: [tmp_path]
-    seconds = [0.0]
-    class Hints:
-        reader = SimpleNamespace(source_dirty=False)
-        next_reconcile = 30
-        path = tmp_path / 'hub.db'
-        def due(self):
-            if seconds[0] < self.next_reconcile:
-                return False
-            self.next_reconcile += 30
-            return True
-    monkeypatch.setattr(api, '_keyed_hints', lambda: Hints() if keyed else None)
-    monkeypatch.setattr(api, 'time', SimpleNamespace(monotonic=lambda: seconds[0]))
-    monkeypatch.setattr(f.stopped, 'wait', lambda *_: False)
-    legacy, recovery = [], []
-    monkeypatch.setattr(f._wake, 'set', lambda: legacy.append(seconds[0]))
-    monkeypatch.setattr(f, 'queue_keyed', lambda keys: recovery.append((seconds[0], keys)))
-    native = api.FileWatch()
-    if not native.ok or native._libc is None:
-        native.close()
-        pytest.skip('inotify only')
-    wait = native.wait
-    def next_event(timeout):
-        seconds[0] += 1
-        if seconds[0] > 60:
-            f.stopped.set()
-            return False
-        temp = tmp_path / 'publication.tmp'
-        temp.write_bytes(b'newly saved cache')
-        temp.replace(cache)
-        return wait(.1)
-    monkeypatch.setattr(native, 'wait', next_event)
-    api._watch(f, native, r.watch_paths)
-    assert len(legacy) == (0 if keyed else 60)
-    assert recovery == ([(30, {'S1'}), (60, {'S1'})] if keyed else [])
 
 
 def test_watch_loss_withholds_heartbeat_freshness():

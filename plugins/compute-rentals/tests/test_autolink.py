@@ -1,6 +1,9 @@
 import importlib.util
 import json
 import sqlite3
+import urllib.request
+
+import pytest
 from test_ownership import ROOT, load
 from test_inventory import machine as _machine, result
 
@@ -36,50 +39,62 @@ def service_with(tmp_path, machines):
     return service
 
 
-def test_only_machines_referenced_by_session_tool_calls_are_linked(tmp_path):
-    mine = machine(provider_id='55327483', display_name='bb-oww-forge-baby-bear', status='running')
-    theirs = machine(provider_id='55999999', display_name='someone-else-student', status='running')
-    make_state_db(tmp_path, [
-        ('s1', None, 'terminal', {'command': 'vastai create instance ... --label bb-oww-forge-baby-bear'}),
-        ('s2', None, 'terminal', {'command': 'ls'}),
-    ])
-    service = service_with(tmp_path, [mine, theirs])
+def call(name, arguments):
+    return dict(function=dict(name=name, arguments=arguments))
+
+
+def test_matches_only_machines_named_in_tool_arguments():
     al = autolink()
-    assert [json.loads(k)[3] for k in al.auto_link(service, 's1', 'default', home=tmp_path)] == ['55327483']
-    assert al.auto_link(service, 's2', 'default', home=tmp_path) == []
-    owned = {m['provider_id']: m['ownership'] for m in service.inventory()['machines']}
-    assert [o['session_id'] for o in owned['55327483']] == ['s1']
-    assert owned['55999999'] == []
+    machines = [
+        dict(machine('55327483', 'fixture-machine', 'running'), key='mine'),
+        dict(machine('55999999', 'another-machine', 'running'), key='theirs'),
+        dict(machine('55123456', 'ssh-machine', 'running'), key='ssh', ssh='ssh -p 42 user@fixture'),
+    ]
+    text = al._call_text(json.dumps([
+        call('terminal', {'command': 'vastai create instance --label fixture-machine'}),
+        call('terminal', r'{"command": "ssh -p 42 user\u0040fixture"}'),
+        call('compute_rentals_list', {'machine_key': '55999999'}),
+        call('compute_rentals_attach', {'machine_key': '55999999'}),
+        call('write_file', {'content': "pid='55999999'"}),
+    ]))
+    assert al.evidenced_machines(machines, text) == ['mine', 'ssh']
+    assert al._call_text('not JSON') == ''
+    assert al._call_text('{}') == ''
 
 
-def test_subagent_evidence_links_to_parent_and_inventory_calls_are_ignored(tmp_path):
-    box = machine(provider_id='55284656', display_name='ptu-campaign-v1-attempt2', status='running')
-    make_state_db(tmp_path, [
-        ('parent', None, 'compute_rentals_list', {'session_id': 'parent 55284656'}),
-        ('child', 'parent', 'terminal', {'command': 'vastai destroy instance 55284656'}),
-        ('lister', None, 'compute_rentals_attach', {'machine_key': '55284656'}),
-    ])
-    service = service_with(tmp_path, [box])
+def test_only_whole_tokens_match_and_shared_nodes_never_match():
     al = autolink()
-    assert len(al.auto_link(service, 'parent', 'default', home=tmp_path)) == 1
-    assert al.auto_link(service, 'lister', 'default', home=tmp_path) == []
+    machines = [
+        dict(machine('123456', 'x', 'running'), key='substring'),
+        dict(machine('654321', 'y', 'stopped'), key='stopped'),
+        dict(machine('111111', 'shared-machine', 'running'), key='physical', resource_kind='physical_node'),
+        dict(machine('222222', 'shared-prepaid', 'running'), key='prepaid', billing_class='internal_prepaid'),
+    ]
+    assert al.evidenced_machines(machines, 'echo 91234567 654321 111111 222222') == ['stopped']
+    assert al.machine_tokens(machine('12345', 'short', 'running')) == []
 
 
-def test_id_must_match_as_whole_token_stopped_links_and_shared_nodes_skip(tmp_path):
-    running = machine(provider_id='123456', display_name='x', status='running')
-    stopped = machine(provider_id='654321', display_name='y', status='stopped')
-    make_state_db(tmp_path, [('s', None, 'terminal', {'command': 'echo 91234567 654321'})])
-    service = service_with(tmp_path, [running, stopped])
-    assert [json.loads(k)[3] for k in autolink().auto_link(service, 's', 'default', home=tmp_path)] == ['654321']
-    al = autolink()
-    assert al.machine_tokens(dict(status='running', resource_kind='physical_node', provider_id='lab-fabric-b300-1')) == []
+def test_auto_link_refuses_populated_transcript_without_opening_or_attaching(tmp_path, monkeypatch):
+    make_state_db(tmp_path, [('s', None, 'terminal', {'command': 'vastai show instance 55327483'})])
+    source = tmp_path / 'state.db'
+    before = source.read_bytes()
+    svc = service_with(tmp_path, [machine('55327483', 'fixture-machine', 'running')])
+    assert svc.inventory()['machines'][0]['ownership'] == []
 
+    def unexpected_io(*args, **kwargs):
+        pytest.fail('retired auto-link attempted I/O or ownership mutation')
 
-def test_file_edit_mentions_are_not_evidence(tmp_path):
-    box = machine(provider_id='55327483', display_name='bb-oww-forge-baby-bear', status='running')
-    make_state_db(tmp_path, [('s', None, 'write_file', {'path': 'x.py', 'content': "pid='55327483'"})])
-    service = service_with(tmp_path, [box])
-    assert autolink().auto_link(service, 's', 'default', home=tmp_path) == []
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', unexpected_io)
+        patch.setattr(urllib.request, 'urlopen', unexpected_io)
+        patch.setattr(svc.ownership, 'attach', unexpected_io)
+        for home in (tmp_path, None):
+            with pytest.raises(RuntimeError, match='backfill is retired'):
+                autolink().auto_link(svc, 's', 'default', home=home)
+
+    assert source.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.glob('state.db*')) == ['state.db']
+    assert svc.inventory()['machines'][0]['ownership'] == []
 
 
 def plugin_init():
@@ -107,7 +122,6 @@ def test_attach_by_provider_id_refreshes_until_new_rental_appears(tmp_path):
 
 
 def test_attach_unknown_provider_id_raises_lookup(tmp_path):
-    import pytest
     service = service_with(tmp_path, [])
     with pytest.raises(LookupError):
         plugin_init().resolve_machine_key(service, 'vast', '123', attempts=2, sleep=lambda s: None)

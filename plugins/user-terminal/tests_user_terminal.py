@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+from cp_lifecycle_fixture import Board, run_id
 
 _spec = importlib.util.spec_from_file_location("user_terminal", Path(__file__).with_name("__init__.py"))
 ut = importlib.util.module_from_spec(_spec)
@@ -58,7 +59,8 @@ def _confirm_env(monkeypatch):
     # Runner-started watchdogs are covered by test_runner_starts_one_watchdog_before_the_command.
     monkeypatch.setenv("HERMES_USER_TERMINAL_RUNNER_WATCHDOG", "0")
     for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_BOARD",
-              "HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_USER_TERMINAL_MAX_WAIT_MINUTES"):
+              "HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_USER_TERMINAL_MAX_WAIT_MINUTES",
+              "HERMES_CONTROL_PLANE_CARD_ID", "HERMES_CONTROL_PLANE_RUN_ID", "HERMES_CONTROL_PLANE_LEASE_TOKEN"):
         monkeypatch.delenv(k, raising=False)  # this suite may itself run inside a Kanban worker
 
 
@@ -648,7 +650,10 @@ def test_dashboard_routes_start_and_status(remote, monkeypatch, tmp_path):
     """The Mac-side REST routes the courier calls (dashboard/plugin_api.py), end to end over HTTP."""
     pytest.importorskip("fastapi")
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
 
     spec = importlib.util.spec_from_file_location("ut_api", Path(__file__).with_name("dashboard") / "plugin_api.py")
     api = importlib.util.module_from_spec(spec)
@@ -658,21 +663,33 @@ def test_dashboard_routes_start_and_status(remote, monkeypatch, tmp_path):
     if importlib.util.find_spec('hermes_cli') is None:
         monkeypatch.setattr(mod, 'launch_env', lambda: dict(os.environ))
     monkeypatch.setattr(mod, "open_window", lambda job: "fake")
+    monkeypatch.setattr(mod, "spawn_watchdog", lambda job: None)
+
+    async def inline_call(fn, *args):
+        return fn(*args)
+
+    # Keep HTTP routing, payload validation and real backend handlers. The
+    # sandbox does not reliably wake an event loop from a worker thread.
+    monkeypatch.setattr(api, "asyncio", SimpleNamespace(to_thread=inline_call))
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/user-terminal")
-    c = TestClient(app)
-    assert c.get("/api/plugins/user-terminal/ping").json()["relay"] is True
-    r = c.post("/api/plugins/user-terminal/start", json={"command": "echo hi", "reason": "r", "cwd": str(tmp_path),
-                                                       "origin": ORIGIN}).json()
-    assert r["ok"] and r["status"] == "waiting_for_user" and r["terminal"] == "fake"
-    st = c.get(f"/api/plugins/user-terminal/status/{r['job_id']}?gateway=nous-1&wait_s=0").json()
-    assert st["status"] == "pending"
-    assert c.get(f"/api/plugins/user-terminal/status/{r['job_id']}?gateway=other").json()["ok"] is False
-    assert c.post("/api/plugins/user-terminal/start", json={"command": "x"}).json()["ok"] is False  # no origin
-    # withdrawal rides the same route (origin.withdraw), so a backend mounted before it existed serves it
-    w = c.post("/api/plugins/user-terminal/start", json={"command": "", "origin": {
-        "gateway": "nous-1", "request_id": "ab" * 16, "job_id": r["job_id"], "withdraw": "superseded"}}).json()
-    assert w["ok"] and w["status"] == "withdrawn" and w["job_id"] == r["job_id"]
+
+    async def request_roundtrip():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as c:
+            assert (await c.get("/api/plugins/user-terminal/ping")).json()["relay"] is True
+            r = (await c.post("/api/plugins/user-terminal/start", json={"command": "echo hi", "reason": "r", "cwd": str(tmp_path),
+                                                               "origin": ORIGIN})).json()
+            assert r["ok"] and r["status"] == "waiting_for_user" and r["terminal"] == "fake"
+            st = (await c.get(f"/api/plugins/user-terminal/status/{r['job_id']}?gateway=nous-1&wait_s=0")).json()
+            assert st["status"] == "pending"
+            assert (await c.get(f"/api/plugins/user-terminal/status/{r['job_id']}?gateway=other")).json()["ok"] is False
+            assert (await c.post("/api/plugins/user-terminal/start", json={"command": "x"})).json()["ok"] is False  # no origin
+            # withdrawal rides the same route (origin.withdraw), so a backend mounted before it existed serves it
+            w = (await c.post("/api/plugins/user-terminal/start", json={"command": "", "origin": {
+                "gateway": "nous-1", "request_id": "ab" * 16, "job_id": r["job_id"], "withdraw": "superseded"}})).json()
+            assert w["ok"] and w["status"] == "withdrawn" and w["job_id"] == r["job_id"]
+
+    asyncio.run(request_roundtrip())
 
 
 @pytest.mark.parametrize("out", [
@@ -1198,61 +1215,30 @@ def _watch(job: Path, secs: float = 3.0, env: dict | None = None) -> None:
                    timeout=secs + 20, capture_output=True)
 
 
-def _board(tmp_path: Path, status="blocked", run=None, run_started_ago=None) -> Path:
+def _board(tmp_path: Path, status="blocked") -> Path:
     import sqlite3
     db = tmp_path / "kanban.db"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, current_run_id INTEGER)")
-    con.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, kind TEXT, "
-                "payload TEXT, created_at INTEGER)")
-    con.execute("INSERT INTO tasks VALUES ('t_card', ?, ?)", (status, run))
-    if run_started_ago is not None:  # the card's current run, as core's task_runs records it
-        con.execute("CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, "
-                    "started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT)")
-        con.execute("INSERT INTO task_runs (id, task_id, status, started_at) VALUES (?, 't_card', 'running', ?)",
-                    (run, int(time.time() - run_started_ago)))
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'blocked', ?)",
-                (int(time.time()) - 600,))
-    con.commit()
-    con.close()
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT)")
+        con.execute("INSERT INTO tasks VALUES ('t_card', ?)", (status,))
     return db
 
 
-def _owned_job(tmp_path, monkeypatch, db: Path, run_id="7") -> Path:
-    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run_id)
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
-    monkeypatch.setattr(ut, "open_window", lambda job: "Terminal")
-    monkeypatch.setattr(ut, "spawn_watchdog", lambda job: None, raising=False)
-    res = json.loads(ut.handle({"command": "echo hi", "reason": "r", "cwd": str(tmp_path), "wait_s": 1}))
-    return Path(tmp_path / "jobs" / res["job_id"])
-
-
 @pytest.mark.parametrize("key", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK"])
-def test_owner_is_the_worker_card_and_run(tmp_path, monkeypatch, key):
-    for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path))
+def test_integer_worker_identity_is_recognized_but_cannot_publish(tmp_path, monkeypatch, key):
+    jobs = tmp_path / "jobs"
+    monkeypatch.setitem(sys.modules, "persistence_assembly", None)  # explicitly local profile
+    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(jobs))
     monkeypatch.setenv(key, "t_card")
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
-    seen = {}
-    monkeypatch.setattr(ut, "open_window", lambda job: seen.setdefault("env", ut.launch_env()) and "Terminal")
-    monkeypatch.setattr(ut, "spawn_watchdog", lambda job: None, raising=False)
-    res = json.loads(ut.handle({"command": "echo hi", "cwd": str(tmp_path), "wait_s": 1}, session_id="s1"))
-    owner_file = tmp_path / res["job_id"] / "owner.json"
-    assert owner_file.exists(), "job records no owner"
-    owner = json.loads(owner_file.read_text())
-    assert owner == {"kind": "kanban", "task": "t_card", "run_id": 42, "board": "default",
-                     "db": str(tmp_path / "kanban.db")}
-    if importlib.util.find_spec('hermes_cli') is not None:
-        assert key not in seen["env"]  # actual public runtime scrubs the window
-    else:
-        # The no-core collaborator is explicitly identity-only. Owner projection
-        # above still runs; this lane cannot qualify runtime scrubbing.
-        assert seen['env'] == dict(os.environ) and seen['env'][key] == 't_card'
+    assert ut.job_owner("s1") == {"kind": "card", "board": "default", "task_id": "t_card", "run_id": 42}
+    calls = []
+    monkeypatch.setattr(ut, "open_window", calls.append)
+    monkeypatch.setattr(ut, "spawn_watchdog", calls.append)
+    res = json.loads(ut.handle({"command": "echo hi", "cwd": str(tmp_path)}, session_id="s1"))
+    assert res["ok"] is False and "retired" in res["error"]
+    assert "job_id" not in res and not calls and not list(jobs.glob("*"))
 
 
 def test_owner_is_the_chat_session_without_a_card(tmp_path, monkeypatch):
@@ -1325,45 +1311,39 @@ def test_runner_refuses_when_withdraw_marker_preexists(tmp_path, monkeypatch):
 
 
 def test_watchdog_keeps_same_blocked_run_then_withdraws_on_unblock(tmp_path, monkeypatch):
-    import sqlite3
-    db = _board(tmp_path, "blocked", None)
-    job = _owned_job(tmp_path, monkeypatch, db)
-    _watch(job, 1.5)
-    assert ut.read_status(job)["status"] == "waiting_for_user"  # still blocked, same run: kept
-    con = sqlite3.connect(db)
-    # Contract amended (reattach grace): an unblock starts a re-attach grace (default 10 min); only once it has
-    # passed with no run re-attaching is the prompt withdrawn (tests/test_reattach_grace.py covers the grace).
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'unblocked', ?)",
-                (int(time.time()) - 11 * 60,))
-    con.execute("UPDATE tasks SET status='ready'")
-    con.commit()
-    con.close()
-    _watch(job, 3)
-    st = ut.wait_for(job, 0)
+    board = Board(tmp_path)
+    job = board.job(ut, monkeypatch)
+    board.end(7, "blocked")
+    board.status = "blocked"
+    assert ut.watch_once(job, {}) is None
+    assert ut.read_status(job)["status"] == "waiting_for_user"
+    board.unblock(ago=11 * 60)
+    st = ut.watch_once(job, {})
     assert st["status"] == "withdrawn" and "unblocked" in st["reason"]
 
 
 @pytest.mark.parametrize("status,run", [("done", None), ("archived", None), ("running", 9)])
 def test_watchdog_withdraws_when_card_finished_or_newer_run(tmp_path, monkeypatch, status, run):
-    # Contract amended (reattach grace): a newer run withdraws once it has run past the 10 min re-attach grace
-    # without re-attaching; done/archived stay immediate.
-    db = _board(tmp_path, status, run, run_started_ago=11 * 60 if run else None)
-    job = _owned_job(tmp_path, monkeypatch, db)
-    _watch(job, 3)
-    assert ut.wait_for(job, 0)["status"] == "withdrawn"
+    board = Board(tmp_path)
+    job = board.job(ut, monkeypatch)
+    if run:
+        board.claim(run, ago=11 * 60)
+    board.status = status
+    st = ut.watch_once(job, {})
+    assert st["status"] == "withdrawn"
+    assert (f"newer run ({run_id(run)})" if run else f"is {status}") in st["reason"]
 
 
 def test_watchdog_max_age(tmp_path, monkeypatch):
-    # Max age is resolved when the job is created and persisted in meta.json: the detached watchdog may not be
-    # able to import Hermes config, so it gets no env here and must still expire the job.
+    # Keep the detached process regression. Session jobs need no CP transport.
+    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path))
     monkeypatch.setenv("HERMES_USER_TERMINAL_MAX_WAIT_MINUTES", "2")
-    db = _board(tmp_path, "blocked", None)
-    job = _owned_job(tmp_path, monkeypatch, db)
+    job = ut.create_job("echo hi", "r", str(tmp_path))
     meta = json.loads((job / "meta.json").read_text())
     assert meta["max_wait_minutes"] == 2
     meta["created"] = time.time() - 3 * 60
     (job / "meta.json").write_text(json.dumps(meta))
-    (job / "opened").write_text("")  # a window announced itself (no launch-grace failure)
+    (job / "opened").write_text("")
     _watch(job, 3, {"HERMES_USER_TERMINAL_MAX_WAIT_MINUTES": ""})
     st = ut.wait_for(job, 0)
     assert st["status"] == "withdrawn" and st["reason"] == "expired after 2 min; ask again if still needed"
@@ -1727,17 +1707,17 @@ def test_withdraw_through_an_old_mac_says_nothing_was_withdrawn(remote, monkeypa
 # ---------------------------------------------------------------- owned prompts: contract corrections
 
 def test_create_job_records_card_owner_in_meta_by_default(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "5")
-    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
-    job = ut.create_job("echo hi", "r", str(tmp_path))  # no owner= : create_job resolves it itself
+    board = Board(tmp_path)
+    board.install(ut, monkeypatch)
+    board.caller(monkeypatch)
+    job = ut.create_job("echo hi", "r", str(tmp_path))
     meta = json.loads((job / "meta.json").read_text())
-    assert meta["owner"] == {"kind": "card", "board": "default", "task_id": "t_card", "run_id": 5}
-    assert meta["board_db"] == str(tmp_path / "kanban.db")
-    legacy = json.loads((job / "owner.json").read_text())  # sidecar kept for compatibility
-    assert legacy["kind"] == "kanban" and legacy["task"] == "t_card"
+    assert meta["owner"] == {"kind": "card", "board": "default", "task_id": "t_card",
+                             "run_id": run_id(7), "session_id": board.session, "board_backend": "cp",
+                             "profile_name": "default", "profile_home": str(tmp_path),
+                             "store_id": board.store_id, "event_cursor": 1}
+    assert meta["board_db"] is None and meta["board_event_cursor"] == 1
+    assert (job / "runner.sh").read_text() == ut.CP_REFUSAL_RUNNER
 
 
 def test_create_job_without_card_owns_by_session(tmp_path, monkeypatch):
@@ -1748,15 +1728,17 @@ def test_create_job_without_card_owns_by_session(tmp_path, monkeypatch):
 
 
 def test_non_default_board_db_resolves_under_kanban_home(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", None)  # no core: the fallback resolver
+    monkeypatch.setitem(sys.modules, "persistence_assembly", None)  # explicitly local profile
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", None)  # compatibility path resolver
     monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "ops")
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "root"))
-    job = ut.create_job("echo hi", "r", str(tmp_path))
-    meta = json.loads((job / "meta.json").read_text())
-    assert meta["owner"]["board"] == "ops"
-    assert meta["board_db"] == str(tmp_path / "root" / "kanban" / "boards" / "ops" / "kanban.db")
+    db = tmp_path / "root" / "kanban" / "boards" / "ops" / "kanban.db"
+    assert ut.job_owner()["board"] == "ops" and ut.board_db_path("ops") == str(db)
+    with pytest.raises(RuntimeError, match="retired"):
+        ut.create_job("echo hi", "r", str(tmp_path))
+    assert not db.exists() and not (tmp_path / "jobs").exists()
 
 
 def test_board_db_prefers_core_resolver(tmp_path, monkeypatch):
@@ -1931,12 +1913,13 @@ def test_spawned_watchdog_logs_to_job(tmp_path, monkeypatch):
     assert "Traceback" in (job / "watchdog.log").read_text()
 
 
-def test_board_check_logs_unreadable_board(tmp_path, caplog):
+def test_board_check_refuses_unreadable_local_board(tmp_path):
     db = tmp_path / "kanban.db"
-    db.write_bytes(b"not a sqlite file at all" * 100)
-    with caplog.at_level("WARNING"):
-        assert ut._board_check({"task": "t_card", "db": str(db)}, time.time()) is None
-    assert "board" in caplog.text.lower()
+    before = b"not a sqlite file"
+    db.write_bytes(before)
+    with pytest.raises(RuntimeError, match="retired"):
+        ut._board_check({"task_id": "t_card", "db": str(db)}, time.time())
+    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
 
 
 @needs_bsd_script
@@ -2024,8 +2007,9 @@ def test_legacy_stale_2e0275_shape_becomes_abandoned(tmp_path, monkeypatch):
 
 
 def test_dead_runner_is_abandoned_before_owner_or_expiry(tmp_path, monkeypatch):
-    db = _board(tmp_path, "done", None)  # the card is finished AND the job is past max age
-    job = _owned_job(tmp_path, monkeypatch, db)
+    board = Board(tmp_path)
+    job = board.job(ut, monkeypatch)
+    board.status = "done"  # the card is finished AND the job is past max age
     _age(job, 7 * 3600)
     p = subprocess.Popen(["true"])
     p.wait()
@@ -2066,43 +2050,27 @@ def test_runner_and_python_identities_match_across_locale_and_tz(tmp_path, monke
             subprocess.run(["pkill", "-9", "-g", str(ident[0])], check=False)
 
 
-def test_board_check_quotes_uri_path(tmp_path):
-    d = tmp_path / "we?ird#dir %41"
-    d.mkdir()
-    db = _board(d, "done", None)
-    assert ut._board_check({"task_id": "t_card", "db": str(db)}, time.time()) == "card t_card is done"
-
-
-def test_board_check_falls_back_to_rw_query_only_when_ro_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["plain.db", "we?ird#file %41.db"])
+def test_local_board_check_never_opens_sqlite(tmp_path, monkeypatch, name):
     import sqlite3
-    db = _board(tmp_path, "done", None)
+    db = _board(tmp_path, "done").rename(tmp_path / name)
     before = db.read_bytes()
-    real, uris = sqlite3.connect, []
-
-    def connect(database, *a, **k):
-        uris.append(str(database))
-        if "mode=ro" in str(database):  # what a WAL db does while its -wal/-shm sidecars are gone
-            raise sqlite3.OperationalError("unable to open database file")
-        return real(database, *a, **k)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    assert ut._board_check({"task_id": "t_card", "db": str(db)}, time.time()) == "card t_card is done"
-    assert any(u.endswith("mode=rw") for u in uris) and not any("rwc" in u for u in uris)
-    assert db.read_bytes() == before
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("attempted a SQLite open"))
+    with pytest.raises(RuntimeError, match="retired"):
+        ut._board_check({"task_id": "t_card", "db": str(db)}, time.time())
+    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
 
 
-def test_ro_connect_is_query_only_and_never_creates(tmp_path):
+def test_retired_ro_connect_never_opens_or_creates(tmp_path, monkeypatch):
     import sqlite3
-    db = _board(tmp_path, "done", None)
-    c = ut._ro_connect(db)
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            c.execute("INSERT INTO tasks VALUES ('x', 'ready', NULL)")
-    finally:
-        c.close()
+    db = _board(tmp_path, "done")
+    before = db.read_bytes()
     missing = tmp_path / "nope.db"
-    with pytest.raises(sqlite3.Error):
-        ut._ro_connect(missing)
-    assert not missing.exists()
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("attempted a SQLite open"))
+    for path in (db, missing):
+        with pytest.raises(RuntimeError, match="retired"):
+            ut._ro_connect(path)
+    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
 
 
 def test_withdraw_without_command_does_not_wait(tmp_path, monkeypatch):
@@ -2279,47 +2247,51 @@ def test_withdraw_live_legacy_runner_is_unsupported_not_withdrawn(tmp_path, monk
     assert st and st["status"] == "abandoned", st
 
 
-def test_unblock_in_same_second_before_request_keeps_prompt(tmp_path, monkeypatch):
-    import sqlite3
-    db = _board(tmp_path, "blocked", None)
-    con = sqlite3.connect(db)
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'unblocked', ?)",
-                (int(time.time()) + 1,))  # same (or a later) second as the request, but written BEFORE it
-    con.commit()
-    con.close()
-    job = _owned_job(tmp_path, monkeypatch, db)
-    meta = json.loads((job / "meta.json").read_text())
-    assert isinstance(meta.get("board_event_cursor"), int)
+def test_unblock_before_request_is_excluded_by_cp_cursor(tmp_path, monkeypatch):
+    board = Board(tmp_path)
+    board.unblock(ago=-1)  # timestamp later than the request, but in its acknowledged cut
+    job = board.job(ut, monkeypatch)
+    assert ut.read_attachment(job)["event_cursor"] == 2
     assert ut.watch_once(job, {}) is None
-    con = sqlite3.connect(db)
-    # Contract amended (reattach grace): the unblock written after the request withdraws once the 10 min grace
-    # has passed. Its timestamp is older than the one above, so only the event cursor tells them apart.
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'unblocked', ?)",
-                (int(time.time()) - 11 * 60,))
-    con.commit()
-    con.close()
+    board.unblock(ago=11 * 60)  # older timestamp, but a new event ID
     st = ut.watch_once(job, {})
-    assert st and st["status"] == "withdrawn" and "unblocked" in st["reason"]
+    assert st["status"] == "withdrawn" and "unblocked" in st["reason"]
 
 
-def test_legacy_owner_without_cursor_keeps_timestamp_fallback(tmp_path):
+def test_legacy_card_attachment_and_watch_refuse_without_mutation(tmp_path, monkeypatch):
     import sqlite3
-    db = _board(tmp_path, "blocked", None)
-    created = time.time() - 20 * 60
+    db = _board(tmp_path, "done")
+    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setitem(sys.modules, "persistence_assembly", None)  # explicitly local profile
+    job = ut.create_job("true", "", str(tmp_path))
+    meta = json.loads((job / "meta.json").read_text())
+    meta.update(owner={"kind": "card", "task_id": "t_card", "run_id": 7, "board": "default"},
+                board_db=str(db), board_event_cursor=1)
+    (job / "meta.json").write_text(json.dumps(meta))
+    (job / "opened").write_text(f"{os.getpid()}\n")
+    # A prior watchdog created the serialization inode, not a policy decision.
+    (job / "attachment.guard").touch()
+    before = {p.name: p.read_bytes() for p in job.iterdir()}
+    db_before = db.read_bytes()
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("opened retired local board"))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "8")
+    result = ut.attach_job(job)
+    assert result["attached"] is False and "retired" in result["why"]
+    assert {p.name: p.read_bytes() for p in job.iterdir()} == before
+    with pytest.raises(RuntimeError, match="retired"):
+        ut.watch_once(job, {})
+    assert {p.name: p.read_bytes() for p in job.iterdir()} == before
+    assert db.read_bytes() == db_before
+
+
+def test_legacy_owner_without_cursor_cannot_use_timestamp_fallback(tmp_path):
+    db = _board(tmp_path)
+    before = db.read_bytes()
     owner = {"kind": "card", "task_id": "t_card", "db": str(db)}
-    assert ut._board_check(owner, created) is None
-    con = sqlite3.connect(db)
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'unblocked', ?)",
-                (int(created) - 5,))  # before the request: never counts
-    con.commit()
-    assert ut._board_check(owner, created) is None
-    # Contract amended (reattach grace): an unblock after the request withdraws once the 10 min grace has passed.
-    con.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_card', 'unblocked', ?)",
-                (int(time.time()) - 11 * 60,))
-    con.commit()
-    con.close()
-    why = ut._board_check(owner, created)
-    assert why and why.startswith("card t_card was unblocked") and "grace" in why
+    with pytest.raises(RuntimeError, match="retired"):
+        ut._board_check(owner, time.time() - 1200)
+    assert db.read_bytes() == before
 
 
 def test_identity_recorded_by_pre_fix_runner_still_verifies(tmp_path, monkeypatch, victim):

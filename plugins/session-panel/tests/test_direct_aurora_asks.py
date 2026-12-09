@@ -281,7 +281,6 @@ def test_aurora_primary_never_imports_user_steps_and_reconcile_is_noop(fake_cp, 
     assert not hasattr(api.CoreReaders, 'panel_reconcile')
 
     readers = _make_reader(api, tmp_path)
-    assert readers._use_direct_aurora_asks() is True
     assert readers.reconcile_sources(['local-sess-1']) == set()
     assert readers.reconcile_unreached == []
     assert readers.panel_files_stamp() is None

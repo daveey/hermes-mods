@@ -3123,15 +3123,22 @@ def _session_env(name: str) -> str:
         return os.environ.get(name, "")
 
 
+def _cp_persistence_reader(home):
+    """Admit the canonical backend before any core persistence object opens."""
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    scope = profile_scope(home=Path(home).resolve())
+    if store_location(scope) is not None:
+        raise RuntimeError('Aurora persistence is required; local session readers retired')
+    return open_persistence_reader(scope.profile_dir)
+
+
 def caller_surfaces(session_id: str | None) -> list[str]:
     """Every identity this turn has: process platform, session platform/source, the session row's source."""
     ids = [os.environ.get("HERMES_PLATFORM", ""), _session_env("HERMES_SESSION_PLATFORM"),
            _session_env("HERMES_SESSION_SOURCE")]
     if session_id:
         try:
-            from persistence_assembly import open_persistence_reader
-
-            with open_persistence_reader(_home()) as store:
+            with _cp_persistence_reader(_home()) as store:
                 row = store.sessions.get(session_id)
                 if row is not None:
                     ids.append(str(row.source or ""))
@@ -3243,9 +3250,7 @@ def _sender(session_id: str | None) -> dict:
     info: dict[str, Any] = {"session_id": session_id or "", "title": ""}
     if session_id:
         try:
-            from persistence_assembly import open_persistence_reader
-
-            with open_persistence_reader(_home()) as store:
+            with _cp_persistence_reader(_home()) as store:
                 info["title"] = store.sessions.get_title(session_id) or ""
         except Exception:
             pass

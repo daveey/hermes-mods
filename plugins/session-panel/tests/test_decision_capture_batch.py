@@ -1,29 +1,11 @@
 """Decision lane captures only admitted chats, with bounded source reads."""
-import sqlite3
-from types import SimpleNamespace
-
-import pytest
 from test_request_capture_batch import reader
 from test_event_recovery import decision_feed
 
 
-def test_batch_failure_closes_state_reader(tmp_path):
-    r = reader(tmp_path)
-    r._aurora_session_rows = lambda ids: None
-    with sqlite3.connect(r.state_db()) as db:
-        db.execute('CREATE TABLE unrelated(id TEXT)')
-    pytest.importorskip('hermes_cli.kanban_db')
-    from persistence import PermanentStoreError
-    with pytest.raises(PermanentStoreError):
-        r.decision_inputs_many({'left': ['left']})
-    assert not getattr(r._local, 'conns', {})
-
-
 def test_aurora_capture_errors_stay_per_chat(tmp_path):
     r = reader(tmp_path)
-    r._aurora_session_rows = lambda ids: None
-    from test_core_readers import seed_sessions
-    seed_sessions(tmp_path, {'left': None, 'right': None})
+    r._aurora_session_rows = lambda ids: {s: {} for s in ids if s in ('left', 'right')}
     calls = []
     error = RuntimeError('unavailable')
     def capture(groups):
@@ -67,15 +49,12 @@ def test_only_changed_chat_enters_capture():
     assert calls == [{'S2': ['S2']}]
 
 
-def test_decision_capture_batches_requests_and_closes_state(tmp_path):
+def test_decision_capture_batches_requests_for_cp_members(tmp_path):
     r = reader(tmp_path)
-    r._aurora_session_rows = lambda ids: None
-    from test_core_readers import seed_sessions
-    seed_sessions(tmp_path, {'left': None, 'right': None})
+    r._aurora_session_rows = lambda ids: {s: {} for s in ids if s in ('left', 'right')}
     calls = []
 
     def capture(scopes):
-        assert not getattr(r._local, 'conns', {}), 'state reader must close before other sources open'
         calls.append(scopes)
         return {s: [{'title': 'request'}] for s in scopes}
 
@@ -86,7 +65,6 @@ def test_decision_capture_batches_requests_and_closes_state(tmp_path):
     assert result['right']['outcome_json'] is None
     assert result['deleted'] == {'outcome_json': None, 'requests': []}
     assert calls == [{s: groups[s] for s in ('left', 'right')}]
-    assert not getattr(r._local, 'conns', {})
     result['left']['requests'][0]['title'] = 'changed'
     assert result['right']['requests'][0]['title'] == 'request'
 

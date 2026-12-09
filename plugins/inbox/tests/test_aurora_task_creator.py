@@ -164,10 +164,11 @@ def test_comment_failure_raises_without_a_local_comment(cp):
     assert cp.local == [] and list(cp.cards) == [first]
 
 
-def test_without_aurora_the_legacy_sqlite_route_is_unchanged(cp, monkeypatch):
+def test_without_aurora_task_creation_is_refused(cp, monkeypatch):
     monkeypatch.setattr(store, "_aurora_client", lambda: None)
-    assert make(idempotency_key="k1") == "t_local"
-    assert [k for k, _ in cp.local] == ["connect_closing", "create_task"] and cp.cards == {}
+    with pytest.raises(store.TaskError, match="Aurora Kanban must be selected"):
+        make(idempotency_key="k1")
+    assert cp.local == [] and cp.cards == {}
 
 
 def test_aurora_client_is_off_when_the_flag_is_off(monkeypatch):
@@ -230,6 +231,7 @@ def test_aurora_enabled_in_home_env_file_fails_closed_when_cp_unavailable(tmp_pa
     monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     (tmp_path / filename).write_text(content, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CP_API_TOKEN", "tok-fixture")
     assert store._aurora_kanban_selected() is True
     cp = store._aurora_guard()
     monkeypatch.setitem(cp, "create_card", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cp down")))
@@ -244,8 +246,9 @@ def test_explicit_kanban_zero_overrides_primary_or_env_file(tmp_path, monkeypatc
     (tmp_path / "aurora-cp.env").write_text("HERMES_AURORA_PRIMARY=1\nHERMES_CP_API_TOKEN=tok-fixture\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    assert make(idempotency_key="k1") == "t_local"
-    assert [k for k, _ in local] == ["connect_closing", "create_task"]
+    with pytest.raises(store.TaskError, match="Aurora Kanban must be selected"):
+        make(idempotency_key="k1")
+    assert local == []
 
 
 def test_cp_config_failure_fails_closed_without_sqlite(tmp_path, monkeypatch):

@@ -8,7 +8,6 @@ def test_current_aurora_card_detail_hydration_and_bounds(fake_cp, tmp_path):
     pytest.importorskip('hermes_cli.aurora_kanban_panel', reason='current-core helper contract')
     api = _load('_sp_supported_card_api', 'dashboard/plugin_api.py')
     reader = _make_reader(api, tmp_path)
-    assert reader._aurora_primary() is True
     assert reader._aurora_kanban_active() is True
     assert reader.boards() == []
     fake_cp.cards['t_listed'] = {

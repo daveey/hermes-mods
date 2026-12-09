@@ -118,7 +118,7 @@ class FakeSessionDB:
         with self._conn() as c:
             return [dict(r) for r in c.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id ASC", (sid,))]
 
-    def search_sessions(self, limit: int = 50, include_archived: bool = False):
+    def list_sessions_rich(self, *, limit=50, include_archived=False, **kwargs):
         with self._conn() as c:
             q = "SELECT * FROM sessions" + ("" if include_archived else " WHERE archived=0") + " ORDER BY updated_at DESC LIMIT ?"
             return [dict(r) for r in c.execute(q, (limit,))]
@@ -161,7 +161,7 @@ def inbox_env(tmp_path, monkeypatch, no_inbox_watcher_leaks):
             assert not watcher.thread.is_alive()
 
 
-def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env):
+def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env, monkeypatch):
     tmp_path, fake_db, _ = inbox_env
     ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
     ib.types.define("x-reply-draft", SOCIAL_REPLY_SPEC)
@@ -209,7 +209,12 @@ def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env):
 
     refreshed = store_mod.public_item(ib.list()[0])
     assert refreshed["riff_count"] == 2
-    assert "Push feeds cut idle CPU" in (refreshed.get("latest_assistant_text") or "")
+    monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    peek = TestClient(app).get("/peek", params={"session": sid})
+    assert peek.status_code == 200
+    assert any("Push feeds cut idle CPU" in row["content"] for row in peek.json()["messages"])
 
     # 4. Riff #2 ALSO stays protected (multi-round riffing), while a subsequent manual user reply un-hides & accepts!
     res_riff2 = ib.riff(sid, "Add concrete latency numbers")
@@ -357,7 +362,7 @@ def test_social_sessions_excludes_cron_automation_subagents_and_stale_idle(inbox
     assert got == ["chat-tweet-real"]
 
 
-def test_weekly_drafts_exposes_full_body_on_single_message_card_and_peek(inbox_env, monkeypatch):
+def test_weekly_drafts_exposes_full_body_on_demand_in_peek(inbox_env, monkeypatch):
     tmp_path, fake_db, _ = inbox_env
     types_dir = tmp_path / "inbox" / "types"
     types_dir.mkdir(parents=True, exist_ok=True)
@@ -415,13 +420,13 @@ actions:
     assert res.status_code == 200
     items = [it for it in res.json()["items"] if it["session_id"] == sid]
     assert len(items) == 1
-    assert "Q-37" in (items[0].get("body") or "")
-    assert "Q-T6" in (items[0].get("body") or "")
-    assert "Third thread part testing coordination beyond formation." in (items[0].get("body") or "")
+    assert "body" not in items[0]
 
     peek = client.get("/peek", params={"session": sid})
     assert peek.status_code == 200
     peek_text = "\n".join(m["content"] for m in peek.json()["messages"])
+    assert "Q-37" in peek_text
+    assert "Q-T6" in peek_text
     assert "Third thread part testing coordination beyond formation." in peek_text
 
     # Non-weekly cards must NOT have raw assistant body injected into GET /items

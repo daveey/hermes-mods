@@ -16,8 +16,8 @@ Each run prints one JSON line and takes these steps (all skipped when <home>/chr
    `browser_harness.daemon` is a daemon. Anything else is a foreign client.
 2. Reap stale daemons (unless --no-reap): send {"meta": "shutdown"} over the daemon's IPC socket (the daemon then
    closes its own dedicated tab), SIGTERM if that fails. A named daemon is stale when its owner session
-   (HERMES_SESSION_ID in its environment, looked up in <home>/state.db) has ended or has had no message for
-   --reap-hours. The shared `default` daemon has no single owner, so it is stale only when its log has not been
+   (HERMES_SESSION_ID in its environment) is confirmed ended or idle for --reap-hours by the Control Plane.
+   Missing owner or activity evidence leaves the daemon in use. The shared `default` daemon has no single owner, so it is stale only when its log has not been
    written for --reap-hours.
 3. Prune tabs (unless --no-prune): Target.getTargets, then Target.closeTarget on page targets that are not protected
    and are either a blank tab (about:blank, chrome://newtab) or a duplicate of another page's exact URL. One copy of
@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import signal
 import socket
@@ -223,16 +224,28 @@ def session_activity(state_db: Path, session_id: str) -> Optional[tuple[Optional
     """Read authoritative session activity from CP; unknown/outage never licenses reaping."""
     try:
         from hermes_cli import aurora_sessions as sessions
+        from persistence_assembly import profile_scope, store_location
+
+        if store_location(profile_scope(home=state_db.parent.resolve())) is not None:
+            return None
         profile = sessions.profile_name_for_state_path(state_db)
         row = sessions.get_session(session_id, profile_name=profile)
-        if not row:
+        if not row or row.get("id", session_id) != session_id:
             return None
         messages = sessions.get_messages(session_id, profile_name=profile, limit=1,
-                                         order='latest', include_ancestors=False) or {}
-        activity = [row.get('started_at'), row.get('ended_at')]
-        activity += [m.get('timestamp') for m in messages.get('messages', [])]
+                                         order='latest', include_ancestors=False)
+        if (not isinstance(messages, dict) or not isinstance(messages.get("messages"), list)
+                or messages.get("session_id", session_id) != session_id):
+            return None
+        if any(m.get("timestamp") is None for m in messages["messages"]):
+            return None
+        activity = [row.get("started_at"), row.get("ended_at"), row.get("last_activity_at")]
+        activity.extend(m["timestamp"] for m in messages["messages"])
         times = [float(x) for x in activity if x is not None]
-        return (row.get('ended_at'), max(times)) if times else None
+        if not times or any(not math.isfinite(t) for t in times) or max(times) <= 0:
+            return None
+        ended = row.get("ended_at")
+        return (float(ended) if ended is not None else None, max(times))
     except Exception:
         return None
 
@@ -240,14 +253,15 @@ def session_activity(state_db: Path, session_id: str) -> Optional[tuple[Optional
 def daemon_stale(d: dict, *, now: float, reap_hours: float, state_db: Path) -> Optional[str]:
     """Why daemon `d` is stale, or None when it may still be in use."""
     cutoff = now - reap_hours * 3600
-    if d["name"] != "default" and d["session_id"]:
-        act = session_activity(state_db, d["session_id"])
-        if act is not None:
-            ended, last = act
-            if ended is not None:
-                return "owner_session_ended"
-            return "owner_session_idle" if last < cutoff else None
-    try:  # unknown owner, or the shared default daemon: fall back to its log
+    if d["name"] != "default":
+        act = session_activity(state_db, d["session_id"]) if d["session_id"] else None
+        if act is None:
+            return None
+        ended, last = act
+        if ended is not None:
+            return "owner_session_ended"
+        return "owner_session_idle" if last < cutoff else None
+    try:  # Only the shared daemon has no single owner by design.
         return "log_idle" if os.stat(d["log"]).st_mtime < cutoff else None
     except OSError:
         return None

@@ -145,3 +145,129 @@ for status, error in [(409, bridge.storage.IntegrityError), (503, bridge.storage
             raise AssertionError('wrong transport error class')
 assert not any(name in sys.modules for name in ('sqlite3', '_sqlite3'))
 """
+
+
+@pytest.mark.parametrize("mode", ["missing-primary", "disabled-primary", "missing-token"])
+def test_stale_files_never_authorize_sessions_boards_or_migration(tmp_path, mode):
+    home = tmp_path / "home"
+    home.mkdir()
+    code = PROBE[:PROBE.index("bridge = load('pg_bridge')")] + STALE_FILES_PROBE
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(ROOT), str(home), mode],
+                            env=dict(os.environ, HOME=str(tmp_path)), text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+STALE_FILES_PROBE = r"""
+profile = home / 'profiles' / 'review'
+files = [home / 'state.db', home / 'kanban.db', profile / 'state.db', home / 'inbox' / 'inbox.db']
+for path in files:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'stale file must not be opened')
+before = {path: path.stat() for path in files}
+module_import = builtins.__import__
+forbidden = []
+def watch_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name.split('.')[0] in {'hermes_state', 'persistence', 'persistence_assembly'} or (
+        name.startswith('hermes_cli') and ('kanban_db' in name or any('kanban_db' in x for x in fromlist or ()))
+    ):
+        forbidden.append(name)
+        raise AssertionError('core opener imported: ' + name)
+    return module_import(name, globals, locals, fromlist, level)
+builtins.__import__ = watch_import
+store = load('store')
+plugin = load('__init__')
+for inbox in (store.Inbox(), store.Inbox.for_home(profile)):
+    assert not inbox._can_read_sessions()
+    for attempt in (inbox._reader, inbox._sessions):
+        try:
+            attempt()
+        except store.storage.OperationalError:
+            pass
+        else:
+            raise AssertionError('inbox did not refuse unconfigured session storage')
+assert plugin._poster_for('stale-session') == (None, None)
+os.environ['HERMES_AURORA_KANBAN'] = '1' if mode == 'missing-token' else '0'
+# In the disabled case the explicit Kanban override wins even when primary is enabled.
+os.environ['HERMES_AURORA_PRIMARY'] = '1'
+try:
+    store.kanban_task_creator(title='test', body='test', assignee='default', board='ops')
+except store.TaskError:
+    pass
+else:
+    raise AssertionError('inbox did not refuse unconfigured Kanban')
+migrate = load('migrate_to_pg')
+for online in (False, True):
+    try:
+        migrate.backfill(home, apply=True, online=online)
+    except RuntimeError as exc:
+        assert 'migration is retired' in str(exc)
+    else:
+        raise AssertionError('retired migration accepted a stale file')
+assert not forbidden and not calls, (forbidden, calls)
+assert set(home.rglob('*.db*')) == set(files)
+for path, original in before.items():
+    observed = path.stat()
+    assert (observed.st_ino, observed.st_mtime_ns, observed.st_atime_ns, observed.st_size) == (
+        original.st_ino, original.st_mtime_ns, original.st_atime_ns, original.st_size)
+"""
+
+
+def test_configured_profile_uses_explicit_aurora_backend(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    code = PROBE[:PROBE.index("bridge = load('pg_bridge')")] + CONFIGURED_SESSIONS_PROBE
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(ROOT), str(home), "configured"],
+                            env=dict(os.environ, HOME=str(tmp_path)), text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+CONFIGURED_SESSIONS_PROBE = r"""
+from types import ModuleType, SimpleNamespace
+profile = home / 'profiles' / 'review'
+profile.mkdir(parents=True)
+for here in (home, profile):
+    (here / 'state.db').write_bytes(b'stale')
+events = []
+def module(name, **attrs):
+    mod = ModuleType(name)
+    vars(mod).update(attrs)
+    sys.modules[name] = mod
+
+class Backend:
+    def __init__(self, *, read_only, transport):
+        self.read_only = read_only
+        assert transport.base_url == 'http://127.0.0.1:1' and transport.token == 'fixture-token'
+    def open(self, scope):
+        events.append(('open', scope, self.read_only))
+        self.scope = scope
+        def get(sid):
+            assert sid == 'session'
+            return SimpleNamespace(as_session_row=lambda: {
+                'source': 'cron', 'title': self.scope.name, 'cwd': str(self.scope.profile_dir),
+            })
+        return SimpleNamespace(ready=lambda: events.append(('ready', scope)), sessions=SimpleNamespace(get=get))
+    def close(self):
+        events.append(('close', self.scope))
+
+def scope_for(*, home):
+    return SimpleNamespace(profile_dir=home, name=home.name if home == profile else 'default')
+
+module('persistence.aurora', AuroraBackend=Backend, AuroraTransport=lambda client: client)
+module('persistence_assembly', profile_scope=scope_for)
+module('hermes_cli.control_plane', ControlPlaneClient=lambda url, token: SimpleNamespace(base_url=url, token=token))
+# Any generic/default opener is forbidden, even if it would happen to choose Aurora on this host.
+sys.modules['hermes_state'] = None
+store = load('store')
+inbox = store.Inbox.for_home(profile)
+for read_only, open_sessions in ((True, inbox._reader), (False, inbox._sessions)):
+    with_session = open_sessions()
+    assert with_session.get_session('session')['title'] == 'review'
+    with_session.close()
+    assert events[-3:] == [('open', scope_for(home=profile), read_only),
+                           ('ready', scope_for(home=profile)), ('close', scope_for(home=profile))]
+plugin = load('__init__')
+assert plugin._poster_for('session') == ('cron · default', str(home))
+assert events[-3:] == [('open', scope_for(home=home), True),
+                       ('ready', scope_for(home=home)), ('close', scope_for(home=home))]
+assert not calls and len(list(home.rglob('*.db*'))) == 2
+"""
