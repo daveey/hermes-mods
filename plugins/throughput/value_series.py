@@ -301,6 +301,79 @@ def chip_summary(
     }
 
 
+def _calibration_tokens(value_store: ValueStore) -> dict[str, int]:
+    """One bounded CP read for recent card token totals; never read legacy replicas.
+
+    Token metadata is advisory: an unavailable CP still permits human calibration,
+    but unknown totals remain unknown (not fabricated zero-token measurements).
+    """
+    from . import value_scorer
+
+    root = value_store.path.parent.parent.parent
+    if value_store.path != root / "cache" / "throughput" / "value.sqlite":
+        return {}
+    try:
+        cfg = value_scorer.aurora_config(root)
+        if cfg is None:
+            return {}
+        payload = value_scorer.aurora_get(
+            cfg[0], cfg[1], "/v1/cards",
+            params={"include_terminal": "true", "order": "updated_desc", "view": "summary", "limit": 200},
+            timeout=3.0,
+        )
+        return {
+            make_item_id("card", card["id"]): int(card["spent_tokens"])
+            for card in (payload or {}).get("cards", [])
+            if isinstance(card, dict) and card.get("id")
+            and isinstance(card.get("spent_tokens"), (int, float)) and card["spent_tokens"] >= 0
+        }
+    except Exception:
+        return {}
+
+
+def calibration_candidates(value_store: ValueStore, limit: int = 12) -> list[dict[str, Any]]:
+    """Round-robin recent, unanchored card settlements across five score strata.
+
+    Each stratum reads at most 200 recent items from the active ValueStore backend.
+    Zero-score cards with known token totals are ranked by spend first. Remaining
+    strata use recency; overlaps (notably regressions) appear only once. If a
+    stratum is sparse, the others fill its slots. No scoring/model calls or writes.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+        raise ValueError("limit must be an integer from 1 to 50")
+    strata = [
+        ("zero", "v.settled_value = 0"),
+        ("regression", "v.is_self_regression = 1"),
+        ("low", "v.settled_value BETWEEN 1 AND 2"),
+        ("mid", "v.settled_value BETWEEN 5 AND 6"),
+        ("high", "v.settled_value BETWEEN 7 AND 8"),
+    ]
+    pools = []
+    with value_store._conn(read_only=True) as c:
+        for stratum, predicate in strata:
+            rows = c.execute(
+                "SELECT v.item_id, v.kind, v.title, v.gateway, v.settled_value, "
+                "v.rationale, v.is_self_regression, COALESCE(v.completed_at, v.updated_at) AS settled_at "
+                "FROM value_items v WHERE v.kind='card' AND v.status='settled' AND " + predicate +
+                " AND NOT EXISTS (SELECT 1 FROM calibration_examples a WHERE a.item_id=v.item_id) "
+                "ORDER BY COALESCE(v.completed_at, v.updated_at) DESC, v.item_id LIMIT 200"
+            ).fetchall()
+            pools.append([dict(row, stratum=stratum) for row in rows])
+    tokens = _calibration_tokens(value_store) if pools[0] else {}
+    pools[0].sort(key=lambda row: (-(tokens.get(row["item_id"], -1)), -row["settled_at"], row["item_id"]))
+    picked, seen = [], set()
+    while len(picked) < limit and any(pools):
+        for pool in pools:
+            while pool and pool[0]["item_id"] in seen:
+                pool.pop(0)
+            if pool and len(picked) < limit:
+                row = pool.pop(0)
+                seen.add(row["item_id"])
+                row["tokens"] = tokens.get(row["item_id"])
+                picked.append(row)
+    return picked
+
+
 def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir: Optional[Path] = None) -> list[dict[str, Any]]:
     """Return Kanban cards created by ``session_id`` across Aurora Control Plane and SQLite replicas."""
     import sqlite3

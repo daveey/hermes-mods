@@ -180,6 +180,91 @@ test('Throughput chip shows val/m when value_summary has data and renders ValueC
   }
 })
 
+const candidate = (id, score = 6) => ({ item_id: `card:${id}`, kind: 'card', title: `Ship ${id}`, gateway: 'hub', settled_value: score, rationale: 'Working feature' })
+
+test('Overview calibration fetches only on demand, posts zero + reason, advances and completes at 12', async () => {
+  localStorage.clear()
+  const calls = [], posts = []
+  const vp = valuePayload()
+  vp.summary.calibration_count = 10
+  const ctx = { rest: async (path, opts) => {
+    calls.push(path)
+    if (path.startsWith('/v1/value/calibration-candidates')) return { calibration_count: 10, candidates: [candidate('t_a'), candidate('t_b')] }
+    if (path === '/v1/value/override') { posts.push(opts.body); return { ok: true } }
+    const range = /range=([^&]+)/.exec(path)?.[1] || '6h'
+    if (path.startsWith('/v1/value')) return { ...vp, range }
+    if (path.startsWith('/v1/series')) return { ...seriesPayload(), range }
+    if (path.startsWith('/v1/throttle')) return { percent: 0, mode: 'manual', pools: [] }
+    return {}
+  } }
+  const ui = await mount(React.createElement(P.Throughput, { ctx }))
+  try {
+    await ui.click(ui.container.querySelector('[data-slot="throughput-chip"]'))
+    assert.ok(document.querySelector('#hermes-tp-panel-overview [data-calibrate-pill]'))
+    assert.equal(calls.filter(p => p.includes('calibration-candidates')).length, 0)
+    await ui.click(button('Calibrate (10/12)'))
+    assert.equal(calls.filter(p => p.includes('calibration-candidates')).length, 1)
+    assert.equal(document.querySelectorAll('[aria-label="Rate value 0 to 10"] button').length, 11)
+    const reason = document.querySelector('[aria-label="Calibration reason"]')
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(reason, '  Useful anchor  ')
+      reason.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    await ui.click(button('Rate 0'))
+    assert.deepEqual(posts[0], { item_id: 'card:t_a', score: 0, reason: 'Useful anchor', title: 'Ship t_a', gateway: 'hub' })
+    assert.equal(document.querySelector('[data-calibration-item]').getAttribute('data-calibration-item'), 'card:t_b')
+    assert.equal(document.querySelector('[aria-label="Calibration reason"]').value, '')
+    assert.ok(button('Calibrate (11/12)'))
+    await ui.click(button('Rate 10'))
+    assert.equal(posts[1].score, 10)
+    assert.equal(document.querySelector('[data-calibrate-pill]'), null)
+    assert.match(document.querySelector('[data-calibration-strip]').textContent, /Calibration complete/)
+    await ui.click(button('Close calibration'))
+    assert.equal(document.querySelector('[data-calibration]'), null)
+  } finally { await ui.close() }
+})
+
+test('calibration handles load failure, empty queue, save failure and duplicate clicks without advancing', async () => {
+  let loads = 0, posts = 0, finish
+  const ui = await mount(React.createElement(P.CalibrationQueue, {
+    count: 0,
+    loadCandidates: async () => {
+      loads++
+      if (loads === 1) throw Error('offline')
+      return { calibration_count: 0, candidates: loads === 2 ? [] : [candidate('t_retry')] }
+    },
+    onOverride: () => { posts++; return new Promise(resolve => { finish = resolve }) }
+  }))
+  try {
+    await ui.click(button('Calibrate (0/12)'))
+    assert.match(document.querySelector('[role="alert"]').textContent, /offline/)
+    await ui.click(button('Reload candidates'))
+    assert.match(document.querySelector('[data-calibration-strip]').textContent, /No more unrated candidates/)
+    await ui.click(button('Reload candidates'))
+    const rate = button('Rate 5')
+    await React.act(async () => {
+      rate.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      rate.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    assert.equal(posts, 1)
+    assert.ok(button('Rate 0').disabled)
+    await React.act(async () => finish(false))
+    assert.match(document.querySelector('[role="alert"]').textContent, /not saved/)
+    assert.equal(document.querySelector('[data-calibration-item]').getAttribute('data-calibration-item'), 'card:t_retry')
+    assert.ok(button('Calibrate (0/12)'))
+    await ui.click(button('Rate 5'))
+    await React.act(async () => finish(true))
+    assert.equal(posts, 2)
+    assert.ok(button('Calibrate (1/12)'))
+  } finally { await ui.close() }
+})
+
+test('calibration is absent at 12 anchors and never fetches', async () => {
+  const ui = await mount(React.createElement(P.CalibrationQueue, { count: 12, loadCandidates: () => { throw Error('must not fetch') }, onOverride: async () => true }))
+  try { assert.equal(document.querySelector('[data-calibration]'), null) }
+  finally { await ui.close() }
+})
+
 test('sessionValueSummary formats settled, estimated, negative, delegated, and unscored states', () => {
   assert.equal(P.sessionValueSummary(null).text, 'val \u2013')
   assert.equal(P.sessionValueSummary({ item: { status: 'settled', settled_value: 7 }, net_delta: 7, linked_cards: [] }).text, 'val 7.0/10')

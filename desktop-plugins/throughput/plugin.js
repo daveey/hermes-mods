@@ -1260,7 +1260,82 @@ const VALUE_AMBER = '#f59e0b'
 const VALUE_MODES = [['flow', 'Flow'], ['cum', 'Cumul']]
 const VH = 132
 
-export function ValueChart({ value, view, gws, colors, onOverride = null, overrideBusy = false, overrideError = null, syncIdx = null, onSyncIdx = null }) {
+export function CalibrationQueue({ count = 0, loadCandidates, onOverride }) {
+  const [open, setOpen] = useState(false)
+  const [queue, setQueue] = useState([])
+  const [savedCount, setSavedCount] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const [reason, setReason] = useState('')
+  const pending = useRef(false)
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  const total = Math.max(count, savedCount)
+  const load = async () => {
+    if (pending.current) return
+    pending.current = true
+    setOpen(true); setBusy(true); setError(null)
+    try {
+      const body = await loadCandidates()
+      if (!Array.isArray(body?.candidates) || !Number.isInteger(body.calibration_count)) throw Error('Invalid calibration response')
+      if (alive.current) {
+        setQueue(body.candidates)
+        setSavedCount(body.calibration_count)
+      }
+    } catch (e) {
+      if (alive.current) setError(String(e?.message || e).slice(0, 200))
+    } finally {
+      pending.current = false
+      if (alive.current) setBusy(false)
+    }
+  }
+  const rate = async (score) => {
+    if (pending.current || !queue.length) return
+    pending.current = true
+    setBusy(true); setError(null)
+    const item = queue[0]
+    try {
+      const ok = await onOverride({ item_id: item.item_id, score, reason: reason.trim(), title: item.title, gateway: item.gateway })
+      if (!ok) throw Error('Rating was not saved. Try again.')
+      if (alive.current) {
+        setQueue((items) => items.slice(1))
+        setSavedCount(total + 1)
+        setReason('')
+      }
+    } catch (e) {
+      if (alive.current) setError(String(e?.message || e).slice(0, 200))
+    } finally {
+      pending.current = false
+      if (alive.current) setBusy(false)
+    }
+  }
+  if (!loadCandidates || !onOverride || (total >= 12 && !open)) return null
+  const item = queue[0]
+  return h('div', { 'data-calibration': '', style: { marginTop: 6 } },
+    total < 12 ? h('button', {
+      type: 'button', className: 'hermes-tp-btn', 'data-calibrate-pill': '',
+      'aria-expanded': open, disabled: busy,
+      onClick: () => open ? setOpen(false) : void load()
+    }, `Calibrate (${total}/12)`) : null,
+    open ? h('div', { className: 'hermes-tp-vover', 'data-calibration-strip': '', 'aria-busy': busy },
+      h('div', { className: 'hermes-tp-vover-row' },
+        h('strong', { role: 'status' }, total >= 12 ? 'Calibration complete — 12 anchors saved.' : `Calibration ${total}/12`),
+        h('button', { type: 'button', className: 'hermes-tp-btn is-quiet', disabled: busy, 'aria-label': 'Close calibration', onClick: () => setOpen(false) }, '\u00d7')),
+      total < 12 && item ? [
+        h('strong', { key: 'title', 'data-calibration-item': item.item_id }, item.title || item.item_id),
+        h('div', { key: 'context', className: 'hermes-tp-vwhy' },
+          `${item.kind} · score ${item.settled_value}/10` + (item.is_self_regression ? ' · self-regression' : '') + (item.tokens != null ? ` · ${fmt(item.tokens)} tokens` : '') + (item.rationale ? ` — ${item.rationale}` : '')),
+        h('input', { key: 'reason', type: 'text', maxLength: 300, value: reason, disabled: busy,
+          className: 'hermes-tp-vreason', placeholder: 'Optional short reason', 'aria-label': 'Calibration reason', onChange: (e) => setReason(e.target.value) }),
+        h('div', { key: 'scores', className: 'hermes-tp-svquick', role: 'group', 'aria-label': 'Rate value 0 to 10' },
+          Array.from({ length: 11 }, (_, score) => h('button', { key: score, type: 'button', disabled: busy,
+            'aria-label': `Rate ${score}`, onClick: () => void rate(score) }, String(score))))
+      ] : total < 12 ? h('div', { role: 'status' }, busy ? 'Loading candidates…' : 'No more unrated candidates available.') : null,
+      error ? h('div', { role: 'alert', className: 'hermes-tp-warn' }, error) : null,
+      total < 12 && !item && !busy ? h('button', { type: 'button', className: 'hermes-tp-btn', onClick: () => void load() }, 'Reload candidates') : null) : null)
+}
+
+export function ValueChart({ value, view, gws, colors, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, syncIdx = null, onSyncIdx = null }) {
   const [mode, setMode] = useState('flow')
   const [hover, setHover] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -1453,6 +1528,7 @@ export function ValueChart({ value, view, gws, colors, onOverride = null, overri
         : null,
       h('span', { className: 'hermes-tp-vmode' },
         h(Seg, { label: 'Value view', value: mode, options: VALUE_MODES.map(([k]) => k), onPick: setMode, render: (k) => VALUE_MODES.find(([id]) => id === k)?.[1] || k }))),
+    h(CalibrationQueue, { count: s.calibration_count ?? 0, loadCandidates: onCalibrationCandidates, onOverride }),
     h('div', { className: 'hermes-tp-plot', onMouseMove: onMove, onMouseLeave: onLeave, onClick: onPlotClick },
       h('svg', { viewBox: `0 0 ${W} ${VH}`, preserveAspectRatio: 'none', height: VH, width: '100%', role: 'img', 'aria-label': 'Value throughput' },
         h('line', { x1: 0, x2: W, y1: topPad + (mid - topPad) * 0.5, y2: topPad + (mid - topPad) * 0.5, className: 'hermes-tp-grid' }),
@@ -2127,7 +2203,7 @@ export function SweeperChart({ sweeper, view, source = 'hermes', syncIdx = null,
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sweeperPayload = null, onOverride = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
+export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
   const [localTab, setLocalTab] = useState('overview')
   const rawTab = activeTab ?? localTab
   const pickTab = setActiveTab ?? setLocalTab
@@ -2196,7 +2272,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
         h('span', { className: 'hermes-tp-hint' }, 'click = only \u00b7 \u21e7click = hide')),
       ...(payload ? [
         eff ? h(EfficiencyChart, { key: 'efficiency', eff, view, syncIdx, onSyncIdx: setSyncIdx }) : null,
-        valuePayload ? h(ValueChart, { key: 'value', value: valuePayload, view, gws, colors, onOverride, overrideBusy, overrideError, syncIdx, onSyncIdx: setSyncIdx }) : null,
+        valuePayload ? h(ValueChart, { key: 'value', value: valuePayload, view, gws, colors, onOverride, onCalibrationCandidates, overrideBusy, overrideError, syncIdx, onSyncIdx: setSyncIdx }) : null,
         ...(view.by === 'model' ? [
           modelPayload ? h(Chart, {
             key: 'tokens-model', id: 'tokens', title: 'Tokens by model', up: 'tokens',
@@ -2415,6 +2491,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     staleTime: 10000,
     placeholderData: (prev) => prev
   })
+  const onCalibrationCandidates = () => fleetRest(ctx, '/v1/value/calibration-candidates?limit=12', { timeoutMs: REQUEST_TIMEOUT_MS })
   const [overrideBusy, setOverrideBusy] = useState(false)
   const [overrideError, setOverrideError] = useState(null)
   const onOverride = async (body) => {
@@ -2630,7 +2707,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
     }, frame
-      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sweeperPayload, onOverride, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
+      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
 }
 
