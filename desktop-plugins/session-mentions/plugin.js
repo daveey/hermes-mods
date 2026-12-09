@@ -634,13 +634,15 @@ async function routeFor(connectionId, profile) {
 async function readTranscript({ connectionId, profile, sessionId }, limit = 40, timeoutMs = undefined) {
   const q = `limit=${Math.max(1, Math.min(200, limit))}&order=latest${profile ? `&profile=${enc(profile)}` : ''}`
   const [meta, page] = await Promise.all([
-    api(connectionId, `/api/sessions/${enc(sessionId)}${profile ? `?profile=${enc(profile)}` : ''}`, { timeoutMs }).catch(() => null),
+    api(connectionId, `/api/sessions/${enc(sessionId)}${profile ? `?profile=${enc(profile)}` : ''}`, { timeoutMs }),
     api(connectionId, `/api/sessions/${enc(sessionId)}/messages?${q}`, { timeoutMs })
   ])
   const messages = (Array.isArray(page?.messages) ? page.messages : [])
     .filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
     .map(m => ({ id: m.id, role: m.role, at: m.timestamp, content: m.content.length > 4000 ? `${m.content.slice(0, 4000)}…[truncated]` : m.content }))
-  return { title: meta?.title || '', profile: page?.profile || profile || 'default', session_id: page?.session_id || sessionId, messages }
+  // Preserve the canonical report (including its message); an observer never marks it seen.
+  const agent_state = Object.hasOwn(page || {}, 'agent_state') ? page.agent_state : meta?.agent_state
+  return { title: meta?.title || '', profile: page?.profile || profile || 'default', session_id: page?.session_id || sessionId, messages, agent_state: agent_state ?? null }
 }
 
 /** The text a transcript row carries ('' for a non-text row). */
@@ -1498,7 +1500,8 @@ export async function performRequest(req, origin, conns) {
         gateway: r._gwKey,
         profile: r.profile || 'default',
         last_active: r.last_active ? new Date(r.last_active * 1000).toISOString() : null,
-        message_count: r.message_count || 0
+        message_count: r.message_count || 0,
+        agent_state: r.agent_state ?? null
       }))
     }
   }
