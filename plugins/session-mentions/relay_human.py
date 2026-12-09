@@ -145,14 +145,15 @@ def _loop_state(state_db: Path, session_id: str) -> dict:
     with cp_reader(scope, loop_provenance=True) as store:
         value = store.state_meta.get(f'loop:{session_id}')
     state = json.loads(value) if value is not None else {}
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) or (value is not None and type(state.get('awaiting_response')) is not bool):
         raise ValueError('malformed loop provenance')
     return state
 
 
 def _checked_loop_state(state_db: Path, session_id: str) -> dict:
     state = _loop_state(state_db, session_id)
-    if not isinstance(state, dict) or type(state.get('awaiting_response', False)) is not bool:
+    if (not isinstance(state, dict) or (state and 'awaiting_response' not in state)
+            or type(state.get('awaiting_response', False)) is not bool):
         raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
     if state.get('awaiting_response'):
         if not isinstance(state.get('prompt'), str) or not state['prompt'].strip():

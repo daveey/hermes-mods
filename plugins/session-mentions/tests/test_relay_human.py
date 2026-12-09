@@ -626,6 +626,7 @@ def test_raw_cp_provenance_cannot_be_repaired_by_display_defaults(tmp_path, monk
 
 
 @pytest.mark.parametrize('state', [
+    {'prompt': '/recap', 'last_fired_at': 1800},
     {'awaiting_response': True, 'prompt': None, 'last_fired_at': 1800},
     {'awaiting_response': True, 'last_fired_at': 1800},
     {'awaiting_response': True, 'prompt': '', 'last_fired_at': 1800},
@@ -636,6 +637,19 @@ def test_malformed_loop_state_cannot_certify_scripted_tick(relay, monkeypatch, s
     sent, home = relay
     _user_message(home, 'chat-1', 1800.0, '/recap')
     monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: state)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+        state_db=home / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+    assert _guard() == {'action': 'block', 'message': sm.rh.UNAVAILABLE_REFUSAL}
+    assert sent == []
+
+
+@pytest.mark.parametrize('stored', [{}, {'prompt': '/recap', 'last_fired_at': 1800}])
+def test_stored_loop_object_is_not_absent_loop_provenance(relay, stored):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800, '/recap')
+    _loop_meta(home, 'chat-1', 1800)
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute('UPDATE state_meta SET value=?', (json.dumps(stored),))
     assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
         state_db=home / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
     assert _guard() == {'action': 'block', 'message': sm.rh.UNAVAILABLE_REFUSAL}
