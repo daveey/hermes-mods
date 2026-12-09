@@ -375,11 +375,13 @@ function metricsAgeSeconds(m, now) {
   return null
 }
 
+const HEALTHY_SENTINEL = /^(ok|healthy|pass|passed|clear|none|false)$/i
+
 function claimBlockedReason(m) {
   const direct = m?.claim_blocked_reason ?? m?.metadata?.claim_blocked_reason
-  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  if (typeof direct === 'string' && direct.trim() && !HEALTHY_SENTINEL.test(direct.trim())) return direct.trim()
   const hg = m?.health_guard ?? m?.metadata?.health_guard
-  if (typeof hg === 'string' && hg.trim()) return hg.trim()
+  if (typeof hg === 'string' && hg.trim() && !HEALTHY_SENTINEL.test(hg.trim())) return hg.trim()
   if (hg === false) return 'health guard failed'
   if (hg && typeof hg === 'object') {
     const badStatus = typeof hg.status === 'string' && /^(blocked|tripped|failed|unhealthy|error)$/i.test(hg.status.trim())
@@ -392,12 +394,17 @@ function claimBlockedReason(m) {
 
 function claimHoldInfo(m) {
   const reason = m?.claim_hold_reason ?? m?.metadata?.claim_hold_reason
-  if (typeof reason === 'string' && reason.trim()) return reason.trim()
+  if (typeof reason === 'string' && reason.trim() && !HEALTHY_SENTINEL.test(reason.trim())) return reason.trim()
   const amb = m?.ambiguous_claim_hold ?? m?.metadata?.ambiguous_claim_hold
   if (amb === true) return 'ambiguous claim hold'
-  if (typeof amb === 'string' && amb.trim()) return amb.trim()
-  if (amb && typeof amb === 'object' && amb.active !== false) {
-    return String(amb.reason || amb.message || 'ambiguous claim hold').trim()
+  if (typeof amb === 'string' && amb.trim() && !HEALTHY_SENTINEL.test(amb.trim())) return amb.trim()
+  if (amb && typeof amb === 'object') {
+    if (amb.active === false || amb.held === false) return null
+    const msg = String(amb.reason || amb.message || '').trim()
+    const hasReason = Boolean(msg && !HEALTHY_SENTINEL.test(msg))
+    if (amb.active === true || amb.held === true || hasReason) {
+      return hasReason ? msg : 'ambiguous claim hold'
+    }
   }
   return null
 }
@@ -425,7 +432,7 @@ function claimErrorsInfo(m) {
 }
 
 export function workerTroubles(m, now = Date.now()) {
-  if (!m || m.state === 'stopped' || isLaunching(m)) return []
+  if (!m || m.state === 'stopped' || m.state === 'asleep' || m.state === 'unknown' || isLaunching(m)) return []
   const troubles = []
   const blocked = claimBlockedReason(m)
   if (blocked) troubles.push({ kind: 'claim_blocked', severity: 'bad', badge: 'CLAIM BLOCKED', detail: `claim blocked: ${text(blocked)}` })
@@ -434,7 +441,8 @@ export function workerTroubles(m, now = Date.now()) {
   const errs = claimErrorsInfo(m)
   if (errs) troubles.push({ kind: 'claim_errors', severity: 'bad', badge: `CLAIM ERR ×${errs.count}`, detail: text(errs.reason) })
   const ageS = metricsAgeSeconds(m, now)
-  const severelyStale = m.state === 'active' && ageS != null && ageS > STALE_METRICS_WARN_S
+  const metricsStale = ageS != null && ageS > STALE_METRICS_WARN_S
+  const severelyStale = m.state === 'active' && metricsStale
   if (severelyStale) {
     const dur = shortDuration(ageS)
     troubles.push({
@@ -447,7 +455,7 @@ export function workerTroubles(m, now = Date.now()) {
   const diskFree = typeof m.load?.disk_free_gb === 'number'
     ? m.load.disk_free_gb
     : (typeof m.metrics?.disk_free_gb === 'number' ? m.metrics.disk_free_gb : null)
-  if (!severelyStale && diskFree != null && Number.isFinite(diskFree) && diskFree < DISK_FREE_WARN_GB) {
+  if (!metricsStale && diskFree != null && Number.isFinite(diskFree) && diskFree < DISK_FREE_WARN_GB) {
     const sev = diskFree < DISK_FREE_BAD_GB ? 'bad' : 'warn'
     const gb = Math.round(diskFree)
     const fmt = diskFree.toFixed(1).replace(/\.0$/, '')

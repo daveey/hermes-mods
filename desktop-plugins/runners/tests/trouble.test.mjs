@@ -51,8 +51,37 @@ test('workerTroubles: stale metrics (>30m warn, >1h bad, <=30m healthy, asleep i
   const viaAge = baseMachine('w-age', { load: null, metrics_age_s: 7200 })
   assert.equal(P.workerTroubleSummary(viaAge, NOW)?.badge, 'STALE 2h')
 
-  const asleep = baseMachine('mini', { state: 'asleep', load: { cpu_load1: 1, cpus: 8, at: NOW - 5 * 3600_000, stale: true } })
+  const asleep = baseMachine('mini', {
+    state: 'asleep',
+    claim_blocked_reason: 'disk_free_gb < 15',
+    load: { cpu_load1: 1, cpus: 8, disk_free_gb: 10, at: NOW - 5 * 3600_000, stale: true }
+  })
   assert.deepEqual(P.workerTroubles(asleep, NOW), [])
+
+  const unknown = baseMachine('ghost', {
+    state: 'unknown',
+    claim_blocked_reason: 'disk_free_gb < 15',
+    load: { cpu_load1: 1, cpus: 8, disk_free_gb: 10, at: NOW - 5_000, stale: false }
+  })
+  assert.deepEqual(P.workerTroubles(unknown, NOW), [])
+
+  const drainingStale = baseMachine('drain-stale', {
+    state: 'draining',
+    load: { cpu_load1: 1, cpus: 8, disk_free_gb: 10, at: NOW - 45 * 60_000, stale: true }
+  })
+  assert.deepEqual(P.workerTroubles(drainingStale, NOW), [], 'stale disk reading on draining worker does not alert')
+})
+
+test('workerTroubles: healthy sentinels and empty/inactive hold objects do not false-alert', () => {
+  for (const val of ['ok', 'OK', 'healthy', 'pass', 'passed', 'clear', 'none', 'false']) {
+    assert.equal(P.workerTroubleSummary(baseMachine('w-hg', { health_guard: val }), NOW), null, `health_guard=${val}`)
+    assert.equal(P.workerTroubleSummary(baseMachine('w-cb', { claim_blocked_reason: val }), NOW), null, `claim_blocked_reason=${val}`)
+    assert.equal(P.workerTroubleSummary(baseMachine('w-ch', { claim_hold_reason: val }), NOW), null, `claim_hold_reason=${val}`)
+    assert.equal(P.workerTroubleSummary(baseMachine('w-ah', { ambiguous_claim_hold: val }), NOW), null, `ambiguous_claim_hold=${val}`)
+  }
+  assert.equal(P.workerTroubleSummary(baseMachine('w-empty', { ambiguous_claim_hold: {} }), NOW), null)
+  assert.equal(P.workerTroubleSummary(baseMachine('w-held-false', { ambiguous_claim_hold: { held: false } }), NOW), null)
+  assert.equal(P.workerTroubleSummary(baseMachine('w-active-false', { ambiguous_claim_hold: { active: false, reason: 'old' } }), NOW), null)
 })
 
 test('workerTroubles: claim-blocked health guard, low disk, and claim errors/holds', () => {
