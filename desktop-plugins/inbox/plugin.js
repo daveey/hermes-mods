@@ -8508,22 +8508,20 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
     const wm = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
-    const setBy = str(lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? pm?.max_concurrent_runs_set_by).trim()
     const throttleReason = str(lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? pm?.max_concurrent_runs_reason).trim()
-    const isThrottled = !missingLane && !isPaused && (
-      Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
-      || lp?.limiter?.kind === 'concurrency'
-      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
-      || str(wm?.main_state).toLowerCase() === 'red'
-      || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
-    )
-    const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const concAttr = describeConcurrencyAttribution({
       max_concurrent_runs: pm?.max_concurrent_runs ?? lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? maxSlots,
       max_concurrent_runs_set_by: pm?.max_concurrent_runs_set_by ?? lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? null,
       max_concurrent_runs_reason: pm?.max_concurrent_runs_reason ?? lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? null,
       max_concurrent_runs_expires_at: pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
     }, saturation)
+    const isThrottled = !missingLane && !isPaused && (
+      Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
+      || lp?.limiter?.kind === 'concurrency'
+      || concAttr.kind === 'throttle'
+      || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
+    )
+    const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const isStarved = Boolean(saturation?.starved)
     const isBurstActive = concAttr.kind === 'burst'
     const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, saturation, concAttr })
@@ -14534,6 +14532,105 @@ function fmtRelShort(ts) {
   return `${Math.round(hr / 24)}d ago`
 }
 
+function fmtDurationCompact(ts, nowMs = Date.now()) {
+  if (ts == null || ts === '') return null
+  const ms = typeof ts === 'number'
+    ? (ts > 1e12 ? ts : ts * 1000)
+    : Date.parse(str(ts))
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000))
+  if (sec < 60) return '<1m'
+  const totalMin = Math.floor(sec / 60)
+  if (totalMin < 60) return `${totalMin}m`
+  const totalHr = Math.floor(totalMin / 60)
+  const remMin = totalMin % 60
+  if (totalHr < 24) return remMin > 0 ? `${totalHr}h ${remMin}m` : `${totalHr}h`
+  const days = Math.floor(totalHr / 24)
+  const remHr = totalHr % 24
+  return remHr > 0 ? `${days}d ${remHr}h` : `${days}d`
+}
+
+const FIX_MAIN_CARD_RE = /(?:\[repopt:saturate:fix_main\]|\bfix[-_ ]main\b|\bfix\s*\(\s*main\s*\)|\brepair[-_ ]main\b|\brestore\s+green\s+main\b|\bgreen\s+main\b)/i
+
+function resolveLaneMainIncident({ view, loop, wm, concAttr, activeNowCards, workingSoonCards, isCiRed, effectiveCap }) {
+  if (!isCiRed) return null
+  const srv = view?.main_incident
+  if (srv && typeof srv === 'object' && srv.broken) return srv
+
+  const reason = str(view?.throttle_attribution?.reason || concAttr?.reason || loop?.max_concurrent_runs_reason || '').trim()
+  const setBy = str(view?.throttle_attribution?.set_by || concAttr?.setBy || loop?.max_concurrent_runs_set_by || '').trim()
+  const triggerReason = reason
+    .replace(/^red_main_cap\s*[:=]?\s*/i, '')
+    .replace(/\s*\[restore_cap=\d+\]\s*/gi, ' ')
+    .replace(/^[\s:-]+|[\s:-]+$/g, '') || null
+  const rawSha = str(wm?.sha || view?.header?.main?.sha || '').trim()
+  const sha = rawSha ? rawSha.slice(0, 8) : null
+
+  const seen = new Set()
+  const candidates = []
+  const sources = [
+    ...(Array.isArray(activeNowCards) ? activeNowCards : []),
+    ...(Array.isArray(workingSoonCards) ? workingSoonCards : [])
+  ]
+  for (const c of sources) {
+    if (!c || typeof c !== 'object') continue
+    const role = str(c.role || c.tier || c.metadata?.role || c.metadata?.tier).toLowerCase()
+    const title = str(c.title).trim()
+    if (!(role === 'fix_main' || role === 'fix-main' || c.metadata?.fix_main || FIX_MAIN_CARD_RE.test(title))) continue
+    const cid = str(c.card_id || c.id).trim()
+    if (cid && seen.has(cid)) continue
+    if (cid) seen.add(cid)
+    const rawSt = str(c.status || c.state || c.group).toLowerCase()
+    const status = (rawSt === 'in_progress' || rawSt === 'claimed')
+      ? 'running'
+      : (['running', 'ready', 'blocked', 'scheduled'].includes(rawSt) ? rawSt : (c.lease?.owner ? 'running' : 'ready'))
+    const progress = str(c.info || c.ask?.summary || c.ask?.question || (c.pr?.number != null ? `PR #${c.pr.number}` : '')).trim() || null
+    candidates.push({
+      card_id: cid,
+      title,
+      status,
+      phase: str(c.phase).trim() || null,
+      worker: str(c.lease?.owner || c.worker_id).trim() || null,
+      lease_health: str(c.lease?.health).trim() || null,
+      last_heartbeat_at: c.lease?.last_heartbeat_at || null,
+      started_at: c.claimed_at || c.phase_since || c.created_at || null,
+      runs: Math.max(0, Number(c.runs ?? c.run_count ?? 0) || 0),
+      consecutive_failures: Math.max(0, Number(c.consecutive_failures ?? 0) || 0),
+      high_pressure: Boolean(c.high_pressure),
+      pr: c.pr && typeof c.pr === 'object' ? c.pr : null,
+      wip_branch: str(c.wip?.branch).trim() || null,
+      working_session_id: str(c.working_session_id).trim() || null,
+      progress
+    })
+  }
+  const rank = { running: 0, blocked: 1, scheduled: 2, ready: 3 }
+  candidates.sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || b.runs - a.runs)
+  const primary = candidates[0] || null
+  const fixState = !primary
+    ? 'unassigned'
+    : (primary.status === 'running' ? 'fixing' : (primary.status === 'blocked' ? 'blocked' : 'queued'))
+  const brokenSince = wm?.red_since
+    || ((/red_main_cap/i.test(reason) || setBy === 'repopt:watch-main')
+      ? (view?.throttle_attribution?.set_at || loop?.max_concurrent_runs_set_at || null)
+      : null)
+    || primary?.started_at
+    || null
+
+  return {
+    broken: true,
+    main_state: 'red',
+    broken_since: brokenSince,
+    trigger_reason: triggerReason,
+    sha,
+    cap: effectiveCap ?? null,
+    restore_cap: concAttr?.restoreCap ?? view?.saturation?.restore_cap ?? null,
+    fix_state: fixState,
+    primary_fixer: primary,
+    fixers: candidates,
+    queued_count: primary ? candidates.slice(1).filter(c => c.status === 'ready' || c.status === 'scheduled').length : 0
+  }
+}
+
 function RoleTranscriptView({ store, inspector, compact = true }) {
   if (!inspector) return null
   const runs = Array.isArray(inspector.runs) ? inspector.runs : []
@@ -15002,6 +15099,16 @@ export function LaneDeckRightPane({ store }) {
   const workingSoonCards = Array.isArray(view?.working_soon) && view.working_soon.length > 0
     ? view.working_soon
     : (Array.isArray(view?.telemetry?.working_soon) ? view.telemetry.working_soon : [])
+  const mainIncident = resolveLaneMainIncident({
+    view,
+    loop,
+    wm,
+    concAttr,
+    activeNowCards,
+    workingSoonCards,
+    isCiRed,
+    effectiveCap
+  })
 
   const burnSeries = Array.isArray(view?.telemetry?.burnSeries)
     ? view.telemetry.burnSeries
@@ -15423,6 +15530,232 @@ export function LaneDeckRightPane({ store }) {
       jsxs('div', {
         style: { display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 12px 18px' },
         children: [
+          // ── 2b. Red Main CI Incident Spotlight (Broken duration, Fixer, Progress) ──
+          mainIncident
+            ? (() => {
+                const brokenDur = fmtDurationCompact(mainIncident.broken_since)
+                const fixer = mainIncident.primary_fixer || null
+                const fixState = str(mainIncident.fix_state || (fixer ? 'fixing' : 'unassigned')).toLowerCase()
+                const fixStateMeta = fixState === 'fixing'
+                  ? { label: 'FIXING', color: '#3b82f6' }
+                  : fixState === 'queued'
+                    ? { label: 'QUEUED', color: '#f59e0b' }
+                    : fixState === 'blocked'
+                      ? { label: 'BLOCKED', color: '#ef4444' }
+                      : { label: 'NO FIXER', color: '#ef4444' }
+                const runDur = fixer?.started_at ? fmtDurationCompact(fixer.started_at) : null
+                const capSummary = mainIncident.cap != null && mainIncident.restore_cap != null
+                  ? `Cap ${mainIncident.cap}→${mainIncident.restore_cap}`
+                  : (mainIncident.cap != null ? `Cap ${mainIncident.cap}` : null)
+                const causeParts = [
+                  mainIncident.trigger_reason ? str(mainIncident.trigger_reason) : '',
+                  mainIncident.sha ? `HEAD ${str(mainIncident.sha).slice(0, 8)}` : ''
+                ].filter(Boolean)
+                const extraFixers = Array.isArray(mainIncident.fixers) ? mainIncident.fixers.slice(1) : []
+                return jsxs('div', {
+                  'data-slot': 'lane-deck-ci-incident',
+                  'data-fix-state': fixState,
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 7,
+                    padding: 10,
+                    borderRadius: 9,
+                    border: '1px solid color-mix(in srgb, #ef4444 55%, var(--border))',
+                    background: 'color-mix(in srgb, #ef4444 8%, transparent)'
+                  },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                          children: [
+                            jsx('span', { style: { width: 7, height: 7, borderRadius: 999, background: '#ef4444', flexShrink: 0 } }),
+                            jsx('strong', { style: { fontSize: '0.76rem', color: '#ef4444' }, children: 'Main CI Broken' }),
+                            brokenDur
+                              ? jsx('span', {
+                                  'data-slot': 'lane-ci-incident-duration',
+                                  title: mainIncident.broken_since ? `Broken since ${str(mainIncident.broken_since)}` : undefined,
+                                  style: {
+                                    padding: '1px 6px',
+                                    borderRadius: 999,
+                                    background: 'color-mix(in srgb, #ef4444 18%, transparent)',
+                                    color: '#ef4444',
+                                    fontSize: '0.61rem',
+                                    fontWeight: 700,
+                                    fontVariantNumeric: 'tabular-nums'
+                                  },
+                                  children: `for ${brokenDur}`
+                                })
+                              : null
+                          ]
+                        }),
+                        capSummary
+                          ? jsx('span', {
+                              style: { fontSize: '0.62rem', color: C.muted, fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
+                              children: capSummary
+                            })
+                          : null
+                      ]
+                    }),
+                    causeParts.length > 0
+                      ? jsx('div', {
+                          'data-slot': 'lane-ci-incident-cause',
+                          style: { fontSize: '0.66rem', color: C.muted, lineHeight: 1.35, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                          title: causeParts.join(' · '),
+                          children: causeParts.join(' · ')
+                        })
+                      : null,
+                    fixer
+                      ? jsxs('div', {
+                          'data-slot': 'lane-ci-incident-fixer',
+                          'data-card-id': str(fixer.card_id),
+                          style: {
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                            padding: '7px 8px',
+                            borderRadius: 7,
+                            border: `1px solid color-mix(in srgb, ${fixStateMeta.color} 40%, var(--border))`,
+                            background: 'var(--background)'
+                          },
+                          children: [
+                            jsxs('div', {
+                              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                              children: [
+                                jsxs('div', {
+                                  style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 },
+                                  children: [
+                                    jsx('span', {
+                                      'data-slot': 'lane-ci-incident-fix-state',
+                                      style: {
+                                        padding: '0 5px',
+                                        borderRadius: 4,
+                                        background: `color-mix(in srgb, ${fixStateMeta.color} 16%, transparent)`,
+                                        color: fixStateMeta.color,
+                                        fontSize: '0.58rem',
+                                        fontWeight: 700,
+                                        letterSpacing: '0.03em'
+                                      },
+                                      children: fixStateMeta.label
+                                    }),
+                                    fixer.worker
+                                      ? jsx('strong', {
+                                          'data-slot': 'lane-ci-incident-worker',
+                                          style: { fontSize: '0.7rem', color: 'var(--foreground)' },
+                                          children: str(fixer.worker)
+                                        })
+                                      : jsx('span', {
+                                          style: { fontSize: '0.67rem', color: C.muted },
+                                          children: fixState === 'queued' ? 'Waiting for worker' : 'Unassigned'
+                                        }),
+                                    fixer.runs > 0
+                                      ? jsx('span', {
+                                          style: { fontSize: '0.63rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                                          children: `Run #${fixer.runs}`
+                                        })
+                                      : null,
+                                    runDur && fixState === 'fixing'
+                                      ? jsx('span', {
+                                          style: { fontSize: '0.63rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                                          children: `· ${runDur}`
+                                        })
+                                      : null,
+                                    fixer.consecutive_failures > 0
+                                      ? jsx('span', {
+                                          style: { fontSize: '0.61rem', color: '#ef4444', fontWeight: 650, fontVariantNumeric: 'tabular-nums' },
+                                          children: `${fixer.consecutive_failures} fail${fixer.consecutive_failures === 1 ? '' : 's'}`
+                                        })
+                                      : null,
+                                    fixer.lease_health && fixer.lease_health !== 'ok'
+                                      ? jsx('span', {
+                                          style: { fontSize: '0.61rem', color: '#f59e0b', fontWeight: 650 },
+                                          children: `lease ${str(fixer.lease_health)}`
+                                        })
+                                      : null
+                                  ]
+                                }),
+                                fixer.card_id
+                                  ? jsx('button', {
+                                      type: 'button',
+                                      className: BTN,
+                                      'data-action': 'open-ci-fixer-session',
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: str(fixer.card_id), workerSessionId: str(fixer.working_session_id || '') }),
+                                      style: { height: 20, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
+                                      children: 'Session ↗'
+                                    })
+                                  : null
+                              ]
+                            }),
+                            jsx('div', {
+                              'data-slot': 'lane-ci-incident-title',
+                              style: { fontSize: '0.71rem', fontWeight: 600, color: 'var(--foreground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                              title: str(fixer.title || fixer.card_id),
+                              children: str(fixer.title || fixer.card_id)
+                            }),
+                            (fixer.progress || fixer.wip_branch || fixer.pr?.number != null)
+                              ? jsxs('div', {
+                                  'data-slot': 'lane-ci-incident-progress',
+                                  style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.65rem', color: C.muted, lineHeight: 1.35 },
+                                  children: [
+                                    fixer.pr?.number != null
+                                      ? jsx('span', {
+                                          style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, color: 'var(--foreground)', fontSize: '0.6rem', fontWeight: 600 },
+                                          children: `PR #${fixer.pr.number}`
+                                        })
+                                      : (fixer.wip_branch
+                                          ? jsx('span', {
+                                              style: { padding: '0 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontFamily: 'ui-monospace, SFMono-Regular, monospace', fontSize: '0.59rem' },
+                                              children: str(fixer.wip_branch)
+                                            })
+                                          : null),
+                                    fixer.progress
+                                      ? jsx('span', {
+                                          style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 },
+                                          title: str(fixer.progress),
+                                          children: str(fixer.progress)
+                                        })
+                                      : null
+                                  ]
+                                })
+                              : null
+                          ]
+                        })
+                      : jsxs('div', {
+                          'data-slot': 'lane-ci-incident-fixer',
+                          style: {
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '6px 8px',
+                            borderRadius: 7,
+                            border: '1px solid color-mix(in srgb, #ef4444 40%, var(--border))',
+                            background: 'var(--background)',
+                            fontSize: '0.68rem'
+                          },
+                          children: [
+                            jsx('span', {
+                              'data-slot': 'lane-ci-incident-fix-state',
+                              style: { padding: '0 5px', borderRadius: 4, background: 'color-mix(in srgb, #ef4444 16%, transparent)', color: '#ef4444', fontSize: '0.58rem', fontWeight: 700 },
+                              children: 'NO FIXER'
+                            }),
+                            jsx('span', { style: { color: C.muted }, children: 'No active fix-main card assigned in this lane.' })
+                          ]
+                        }),
+                    extraFixers.length > 0
+                      ? jsx('div', {
+                          'data-slot': 'lane-ci-incident-extra',
+                          style: { fontSize: '0.63rem', color: C.muted },
+                          title: extraFixers.map(f => `${f.status}: ${f.title}`).join('\n'),
+                          children: `+${extraFixers.length} more fix card${extraFixers.length === 1 ? '' : 's'} (${extraFixers.map(f => f.status).join(', ')})`
+                        })
+                      : null
+                  ]
+                })
+              })()
+            : null,
+
           // ── 3. Active Meta-Operations Spotlight (Accelerate Graph & Retro) ──
           jsxs('div', {
             'data-slot': 'lane-deck-meta-ops',

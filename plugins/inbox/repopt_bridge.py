@@ -1214,6 +1214,8 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
             "ok": ok,
             "action": str(entry["action"]).strip() if entry.get("action") else None,
             "main_state": str(entry["main_state"]).strip() if entry.get("main_state") else None,
+            "sha": str(entry["sha"]).strip() if entry.get("sha") else None,
+            "red_since": str(entry["red_since"]).strip() if entry.get("red_since") else None,
             "error": err_str,
             "consecutive_errors": max(0, consec),
             "last_run_at": last_run_at,
@@ -2674,7 +2676,7 @@ def _compute_loop_view(
 
     if isinstance(view, dict):
         _enrich_pending_idea_approvals(view, matched_path)
-        _lane_controls().enrich_view(view, captured_lane.get("lane") or {})
+        _lane_controls().enrich_view(view, captured_lane.get("lane") or {}, wm_entry=wm_entry)
     with _CACHE_LOCK:
         if _CACHE_GEN == start_gen:
             _VIEW_CACHE[cache_key] = (time.monotonic(), view)

@@ -320,3 +320,79 @@ def test_ensure_lane_session_reuses_display_title_and_peer_refreshed_desktop(env
     assert result['created'] is False
     assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
 
+
+def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
+    bridge, _ = env
+    lane_controls = bridge._lane_controls()
+
+    # 1. Healthy lane -> main_incident is None
+    healthy_view = {"header": {"main": {"state": "green"}}, "saturation": {"main_state": "green"}, "active": []}
+    lane_controls.enrich_view(healthy_view, {"max_concurrent_runs": 12}, wm_entry={"main_state": "green", "sha": "abcdef123456"})
+    assert healthy_view["main_incident"] is None
+
+    # 2. Red main with active fixer on worker-a1 + queued secondary fix card
+    red_view = {
+        "header": {"main": {"state": "unknown"}, "concurrency": {"running": 2, "max": 3}},
+        "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12},
+        "active": [
+            {
+                "card_id": "t_fix_1",
+                "title": "fix-main: restore green main CI on craftmax [repopt:saturate:fix_main]",
+                "status": "running",
+                "phase": "working",
+                "claimed_at": "2026-12-09T03:38:23+00:00",
+                "lease": {"owner": "worker-a1", "health": "ok", "last_heartbeat_at": "2026-12-09T04:14:37+00:00"},
+                "runs": 7,
+                "consecutive_failures": 0,
+                "wip": {"branch": "wip/t_fix_1"},
+                "working_session_id": "card_sess_t_fix_1",
+                "info": "gh run 48216804873 completed (failure)",
+            },
+            {
+                "card_id": "t_other",
+                "title": "feat: unrelated feature work",
+                "status": "running",
+                "lease": {"owner": "worker-a2", "health": "ok"},
+            },
+        ],
+        "working_soon": [
+            {
+                "card_id": "t_fix_2",
+                "title": "fix(main): d1b-product-evidence test fails after #103",
+                "state": "READY",
+                "runs": 1,
+            }
+        ],
+    }
+    red_lane = {
+        "max_concurrent_runs": 3,
+        "max_concurrent_runs_set_by": "repopt:watch-main",
+        "max_concurrent_runs_set_at": "2026-12-09T01:10:13+00:00",
+        "max_concurrent_runs_reason": "red_main_cap: fabric-26-3-smoke on c43376f9 [restore_cap=12]",
+    }
+    wm = {"main_state": "red", "sha": "43e323806700fddbcd65b9736828efeb3017c478"}
+    lane_controls.enrich_view(red_view, red_lane, wm_entry=wm)
+
+    assert red_view["header"]["main"]["state"] == "red"
+    assert red_view["header"]["main"]["sha"] == "43e32380"
+    inc = red_view["main_incident"]
+    assert inc is not None
+    assert inc["broken"] is True
+    assert inc["broken_since"] == "2026-12-09T01:10:13+00:00"
+    assert inc["trigger_reason"] == "fabric-26-3-smoke on c43376f9"
+    assert inc["sha"] == "43e32380"
+    assert inc["cap"] == 3
+    assert inc["restore_cap"] == 12
+    assert inc["fix_state"] == "fixing"
+    assert inc["queued_count"] == 1
+    assert inc["primary_fixer"]["card_id"] == "t_fix_1"
+    assert inc["primary_fixer"]["worker"] == "worker-a1"
+    assert inc["primary_fixer"]["runs"] == 7
+    assert inc["primary_fixer"]["wip_branch"] == "wip/t_fix_1"
+    assert inc["primary_fixer"]["progress"] == "gh run 48216804873 completed (failure)"
+
+    # 3. Red main with no fix card -> unassigned
+    unassigned_view = {"header": {"main": {"state": "red"}}, "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12}, "active": []}
+    lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
+    assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
+    assert unassigned_view["main_incident"]["primary_fixer"] is None
