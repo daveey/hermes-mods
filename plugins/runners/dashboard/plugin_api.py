@@ -244,94 +244,19 @@ def _fleet():
 
 
 def _waiting_cards(fleet, shadow_dir, boards=None):
-    """Use the machine-wide dispatcher's profile policy, not the polled UI profile."""
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from hermes_cli.kanban_db import kanban_home
-    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
-    token = set_hermes_home_override(kanban_home())
-    try:
-        return fleet.waiting_cards(shadow_dir, _profile_exists_fn(), boards=boards)
-    finally:
-        reset_hermes_home_override(token)
+    raise RuntimeError('Local board replicas retired; use Aurora CP queue')
 
 
 def _queue_context(boards=None):
-    """Best-effort per-card governor holds from core kanban_governors."""
-    holds = {}
-    try:
-        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-        from hermes_cli.kanban_db import kanban_home
-        token = set_hermes_home_override(kanban_home())
-    except Exception:
-        return holds
-    try:
-        try:
-            from hermes_cli import kanban_governors, kanban_sync_client as ksc
-            for slug, db_path in ksc.board_paths():
-                if boards is not None and slug not in boards:
-                    continue
-                snap_path = Path(str(db_path) + getattr(kanban_governors, 'SUFFIX', '.governors.json'))
-                doc = kanban_governors._read(snap_path) if hasattr(kanban_governors, '_read') else None
-                if not isinstance(doc, dict):
-                    continue
-                try:
-                    age = time.time() - float(doc.get('tick_at') or 0)
-                    if not 0 <= age <= kanban_governors.freshness_bound(doc):
-                        continue
-                except (ValueError, TypeError):
-                    continue
-                cards = doc.get('cards')
-                if isinstance(cards, dict):
-                    for tid, entry in cards.items():
-                        if isinstance(entry, dict):
-                            holds[(slug, tid)] = entry
-        except Exception:
-            pass
-    finally:
-        reset_hermes_home_override(token)
-    return holds
+    raise RuntimeError('Local governor snapshots retired; use Aurora CP holds')
 
 
 def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None):
-    """Classify claimable waiting, parked (scheduled/deps), and held (paced/refusal) cards."""
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from hermes_cli.kanban_db import kanban_home
-    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
-    holds = _queue_context(boards)
-    token = set_hermes_home_override(kanban_home())
-    try:
-        return fleet.classify_queue(
-            shadow_dir,
-            _profile_exists_fn(),
-            boards=boards,
-            now_ms=now_ms,
-            leases=leases,
-            holds=holds,
-        )
-    finally:
-        reset_hermes_home_override(token)
+    raise RuntimeError('Local board replicas retired; use Aurora CP queue')
 
 
 def _synced_boards():
-    """Slugs this gateway syncs (core ``board_paths``, under the Kanban home), or None when unknown.
-
-    The sync loop refreshes only these replicas (when it runs here); any other file in the shadow dir
-    is a frozen copy of a board dropped from ``kanban.sync.boards``. None makes the scan fall back to
-    every replica. The home override is defensive: current core resolves ``kanban_home()`` from the
-    environment, not the per-request profile.
-    """
-    try:
-        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-        from hermes_cli import kanban_sync_client as ksc
-        from hermes_cli.kanban_db import kanban_home
-        token = set_hermes_home_override(kanban_home())
-        try:
-            return {slug for slug, _ in ksc.board_paths()}
-        finally:
-            reset_hermes_home_override(token)
-    except Exception as exc:  # older core without board_paths, or a refused override: every-replica scan
-        logging.getLogger(__name__).warning('runners fleet: synced board list unavailable, scanning every replica: %s', exc)
-        return None
+    raise RuntimeError('Local board sync retired; use Aurora CP lanes')
 
 
 def _load_helper_vars(path):
@@ -555,47 +480,12 @@ def _gateway_section(*, queue_classifier=None):
     import time
     fleet = _fleet()
     now_ms = int(time.time() * 1000)
-    aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
-    use_aurora = aurora_primary or os.environ.get('HERMES_AURORA_KANBAN') == '1'
-    if use_aurora:
-        try:
-            section = _aurora_cp_gateway_section(fleet, now_ms)
-            if section is not None:
-                # Launch intentions remain timeline events until CP registers the worker;
-                # the ledger cannot supply authoritative slots or fresh host metrics.
-                return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time(),
-                                                include_launching=False)
-        except Exception as exc:
-            logging.getLogger(__name__).warning('runners fleet: aurora_cp fallback failed: %s', exc)
-            if aurora_primary:
-                raise
-    try:
-        from hermes_cli import kanban_sync_client as ksc, kanban_worker_node as node
-    except ImportError:
-        section = fleet.gateway_workers(None, [], now_ms, local_cap=_local_cap())
-        return fleet.with_worker_events(section, fleet.scaler_ledger_path(), now_ms / 1000)
-    boards = _synced_boards()
-    shadow_dir = ksc.shadow_path('x').parent
-    leases = fleet.live_leases(shadow_dir, now_ms, boards=boards)
-    registry = node.registry()  # core caches it for REGISTRY_TTL_S; a failed read keeps the last value
-    read_at = node._REGISTRY.get('at')
-    age = time.monotonic() - read_at if registry is not None and read_at is not None else None
-    parked = None
-    held = None
-    classify = queue_classifier or _classify_queue
-    classified = classify(fleet, shadow_dir, boards, now_ms=now_ms, leases=leases)
-    if classified is None:
-        waiting = None
-    else:
-        waiting = classified['waiting']
-        parked = classified['parked']
-        held = classified['held']
-    section = fleet.gateway_workers(registry, leases, now_ms, registry_age_s=age,
-                                    local_cap=_local_cap(), eligible=node.eligible,
-                                    waiting=waiting, parked=parked, held=held)
-    # Worker lifecycle events for the panel's timeline: a read-only look at the autoscaler's ledger,
-    # [] on every host that has none.
-    return fleet.with_worker_events(section, fleet.scaler_ledger_path(), now_ms / 1000)
+    section = _aurora_cp_gateway_section(fleet, now_ms)
+    if section is None:
+        raise RuntimeError('Aurora CP fleet is required; local board replicas retired')
+    # Launch intentions remain timeline events, never authoritative membership.
+    return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time(),
+                                    include_launching=False)
 
 
 # (path, signature) -> parsed ``kanban.max_in_progress``. The cap is machine-wide, so one entry

@@ -35,6 +35,19 @@ def install(module, monkeypatch):
     if not isinstance(filename, str):
         return
     path = Path(filename).resolve()
+    if path == Path(__file__).resolve().parents[1] / 'dashboard/plugin_api.py':
+        def signature(paths, *, cached=False):
+            out = []
+            for path in paths:
+                for f in (Path(path), Path(str(path) + '-wal'), Path(str(path) + '-journal')):
+                    try:
+                        stat = f.stat()
+                        out.append((str(f), stat.st_mtime_ns, stat.st_size))
+                    except OSError:
+                        out.append((str(f), None))
+            return tuple(out)
+        monkeypatch.setattr(module, '_signature', signature)
+        return
     if path.parent != Path(__file__).resolve().parents[1]:
         return
     if path.name == 'store.py' and hasattr(module, 'Inbox'):

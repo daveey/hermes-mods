@@ -75,11 +75,9 @@ def test_governor_snapshot_freshness_and_status(queue_context, age, status, boun
     if bound is not None:
         doc['freshness_bound_s'] = bound
     Path(str(live / 'b.db') + kg.SUFFIX).write_text(json.dumps(doc))
-    out = api._classify_queue(fleet, shadow, {'b'}, now_ms=NOW, leases=[])
-    assert bool(out['held']) is expected
-    assert bool(out['waiting']) is (not expected)
-    if expected:
-        assert out['held'][0]['hold_reason'] == 'llm_paced'
+    # No freshness/status combination revives the retired local authority.
+    with pytest.raises(RuntimeError, match='retired'):
+        api._classify_queue(fleet, shadow, {'b'}, now_ms=NOW, leases=[])
 
 
 def test_governor_status_matches_authoritative_not_replica(tmp_path):

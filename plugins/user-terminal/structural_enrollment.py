@@ -76,7 +76,9 @@ def preflight(owner, home):
     """Observe all downstream capabilities before publishing a structural intent."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
-    if (store_location(scope) is not None or owner['profile_home'] != str(scope.profile_dir)
+    target = scope.profile_dir
+    if (target.name == 'state.db' or target.is_file() or store_location(scope) is not None
+            or owner['profile_home'] != str(scope.profile_dir)
             or owner['profile_name'] != scope.name):
         raise PermissionError('terminal structural preflight profile/backend mismatch')
     with open_persistence_reader(scope.profile_dir) as store:
@@ -267,6 +269,7 @@ def enroll_when_settled(job, home, *, save, capture, enroll):
     meta = json.loads((job / 'meta.json').read_text())
     if any(request_record.get(k) != v for k, v in _intent(meta, identity).items()):
         raise PermissionError('terminal structural request identity/payload changed')
+    preflight(owner, home)
     with open_persistence_reader(Path(home).resolve()) as store:
         historical = store.completions.structural_ask(**_request_fields(identity, request_record))
         if (historical.compensated or historical.witness is None

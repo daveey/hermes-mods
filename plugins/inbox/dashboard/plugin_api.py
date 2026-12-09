@@ -292,12 +292,7 @@ def _signature(paths, *, cached=False) -> tuple:
                     conn.close()
             out.append((str(path), 'postgres', remote_versions[cfg]))
             continue
-        for f in (Path(path), Path(f"{path}-wal"), Path(f"{path}-journal")):
-            try:
-                st = f.stat()
-                out.append((str(f), st.st_mtime_ns, st.st_size))
-            except OSError:
-                out.append((str(f), None))
+        raise RuntimeError('Aurora CP Inbox watermark required; local sidecars retired')
     return tuple(out)
 
 

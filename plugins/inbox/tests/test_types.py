@@ -589,7 +589,7 @@ def test_task_claim_is_invisible_until_the_card_exists_and_survives_a_failed_rec
     def flaky_side():
         calls["n"] += 1
         if calls["n"] > 2:  # claim (1) ok; creation; record (2, 3...) fails
-            raise sqlite3.OperationalError("database is locked")
+            raise store.storage.OperationalError("fixture write unavailable")
         return real_side()
     inbox._task_creator = kb
     inbox._side = flaky_side
@@ -613,13 +613,21 @@ def test_task_card_is_a_decision_card(tenv):
     assert again["session_id"] != sid and again["updated"] is False  # new card, not a follow-up note
 
 
-def test_task_creates_a_real_kanban_card_on_a_temp_board(tmp_path, monkeypatch):
+@pytest.mark.needs_core
+def test_task_creates_a_canonical_cp_card_without_a_local_board(tmp_path, monkeypatch):
     kh = tmp_path / "kanban-home"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(kh))
     for v in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
         monkeypatch.delenv(v, raising=False)
-    kb = pytest.importorskip("hermes_cli.kanban_db")
+    calls = []
+    class CP:
+        def create_card(self, payload):
+            calls.append(payload)
+            if payload['lane'] == 'nope':
+                raise RuntimeError('lane does not exist')
+            return {'created': True, 'card': {'id': 't_cp_created', 'status': 'ready'}}
+    monkeypatch.setattr(store, '_aurora_client', lambda: CP())
     from hermes_state import SessionDB
     db = SessionDB(db_path=tmp_path / "state.db")
     db._inbox_keep_open = True
@@ -631,14 +639,11 @@ def test_task_creates_a_real_kanban_card_on_a_temp_board(tmp_path, monkeypatch):
     sid = _post_chore(inbox, "C5")
     item = inbox.act(sid, "skip", "real")
     tid = item["outcome_task"]
-    from hermes_cli import kanban_db_connect as kbc
-    with kbc.connect_closing() as conn:
-        rows = conn.execute("SELECT id, title, body, assignee, status FROM tasks").fetchall()
-    assert [r["id"] for r in rows] == [tid]  # exactly one, on the temp board
-    r = rows[0]
+    assert tid == 't_cp_created' and len(calls) == 1
+    r = calls[0]
     assert r["body"] == "Mark C5 skipped (chore:C5): real" and r["assignee"] == "helper"
     assert r["title"] == "Chore: Skip \u2014 Chore C5" and r["status"] in ("ready", "running")
-    assert (kh / "kanban.db").exists()
+    assert not (kh / "kanban.db").exists()
     # a card naming a board that does not exist fails and stays open
     reg.define("chore2", {"fields": {"id": {}}, "actions": [{"id": "go", "kind": "task", "prompt": "p",
                                                              "board": "nope"}]})

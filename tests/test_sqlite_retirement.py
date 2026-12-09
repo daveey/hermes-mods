@@ -135,8 +135,15 @@ builtins.__import__ = veto
 spec = importlib.util.spec_from_file_location('terminal_file_probe', root / 'plugins/user-terminal/__init__.py')
 ut = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ut)
+siblings = {}
+for filename in ('card_lifecycle.py', 'structural_enrollment.py'):
+    sibling_spec = importlib.util.spec_from_file_location('probe_' + filename[:-3], root / 'plugins/user-terminal' / filename)
+    sibling = importlib.util.module_from_spec(sibling_spec)
+    sys.modules[sibling_spec.name] = sibling
+    sibling_spec.loader.exec_module(sibling)
+    siblings[filename] = sibling
 assembly = ModuleType('persistence_assembly')
-assembly.profile_scope = lambda **kw: SimpleNamespace(profile_dir=kw['home'])
+assembly.profile_scope = lambda **kw: SimpleNamespace(profile_dir=kw['home'], name='default')
 assembly.store_location = lambda scope: None  # Aurora configured, but file target still selects SQLite in core
 opens = []
 def forbidden(*args, **kwargs):
@@ -158,6 +165,18 @@ with tempfile.TemporaryDirectory() as home:
             raise AssertionError('file target admitted')
         assert 'canonical_source_unavailable' in ut.caller_surfaces('s1')
         assert ut._sender('s1')['title'] == ''
+        owner = dict(profile_home=str(target), profile_name='default', store_id='store',
+                     session_id='s1', task_id='t_one', run_id='run')
+        for operation in (
+                lambda: siblings['card_lifecycle.py'].capture(owner, target),
+                lambda: siblings['card_lifecycle.py'].prepare(owner, target),
+                lambda: siblings['structural_enrollment.py'].preflight(owner, target)):
+            try:
+                operation()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError('sibling reader admitted a file target')
         assert not opens
     assert existing.read_bytes() == b'unchanged'
     assert not (Path(home) / 'state.db').exists()

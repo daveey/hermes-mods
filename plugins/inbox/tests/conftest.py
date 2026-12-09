@@ -136,6 +136,11 @@ def sqlite_unit_fixtures(request, monkeypatch):
         return
     # Some test loaders don't register their store modules in sys.modules.
     modules = list(sys.modules.values()) + list(vars(request.module).values())
+    # Collection helpers may keep an unregistered store in another test module.
+    for owner in list(sys.modules.values()):
+        filename = getattr(owner, '__file__', None)
+        if isinstance(filename, str) and '/inbox/tests/' in filename.replace('\\', '/'):
+            modules.extend(vars(owner).values())
     for module in modules:
         if isinstance(module, types.ModuleType):
             install(module, monkeypatch)

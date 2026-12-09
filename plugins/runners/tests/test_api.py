@@ -1188,31 +1188,10 @@ def test_fleet_gateway_section_failure_is_shared_for_the_window_not_retried_per_
     assert all(v == {'state': 'unavailable', 'reason': 'ImportError', 'machines': []} for v in out.values())
 
 
-def test_waiting_policy_uses_kanban_home_and_restores_context(api, monkeypatch, tmp_path):
+def test_retired_waiting_policy_never_imports_core_board(api, monkeypatch, tmp_path):
     module, _, _ = api
-    hc = pytest.importorskip('hermes_constants')
-    dispatch = pytest.importorskip('hermes_cli.kanban_db_dispatch')
-    kdb = pytest.importorskip('hermes_cli.kanban_db')
-    monkeypatch.setattr(kdb, 'kanban_home', lambda: tmp_path)
-    def predicate():
-        assert hc.get_hermes_home() == tmp_path
-        return lambda name: hc.get_hermes_home() == tmp_path and name == 'default'
-    monkeypatch.setattr(dispatch, '_profile_exists_fn', predicate)
-    def collect(path, allowed, boards=None):
-        assert path == tmp_path / 'replicas' and boards == {'default'}
-        assert allowed('default') and not allowed('queue')
-        return ['fixture']
-    token = hc.set_hermes_home_override(tmp_path / 'profiles' / 'other')
-    try:
-        assert module._waiting_cards(types.SimpleNamespace(waiting_cards=collect), tmp_path / 'replicas', {'default'}) == ['fixture']
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-        def broken(*args, **kwargs):
-            raise RuntimeError('probe')
-        with pytest.raises(RuntimeError, match='probe'):
-            module._waiting_cards(types.SimpleNamespace(waiting_cards=broken), tmp_path / 'replicas')
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-    finally:
-        hc.reset_hermes_home_override(token)
+    with pytest.raises(RuntimeError, match='retired'):
+        module._waiting_cards(types.SimpleNamespace(), tmp_path / 'replicas', {'default'})
 
 
 def test_local_cap_parses_config_once_until_it_changes(api, monkeypatch, tmp_path):
@@ -1263,27 +1242,10 @@ def test_fleet_route_carries_feed_and_the_push_hash(disk_api, monkeypatch):
     assert 'feed' not in module._fleet_cache[body['profile']]['value'], 'the cached build is never mutated'
 
 
-def test_synced_boards_reads_core_board_paths_under_kanban_home(api, monkeypatch, tmp_path):
+def test_retired_synced_boards_never_scans_local_files(api, monkeypatch, tmp_path):
     module, _, _ = api
-    hc = pytest.importorskip('hermes_constants')
-    ksc = pytest.importorskip('hermes_cli.kanban_sync_client')
-    kdb = pytest.importorskip('hermes_cli.kanban_db')
-    monkeypatch.setattr(kdb, 'kanban_home', lambda: tmp_path)
-    def board_paths():
-        assert hc.get_hermes_home() == tmp_path
-        return [('default', tmp_path / 'kanban.db'), ('bb', tmp_path / 'kanban/boards/bb/kanban.db')]
-    monkeypatch.setattr(ksc, 'board_paths', board_paths)
-    token = hc.set_hermes_home_override(tmp_path / 'profiles' / 'other')
-    try:
-        assert module._synced_boards() == {'default', 'bb'}
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-        def broken():
-            raise RuntimeError('config')
-        monkeypatch.setattr(ksc, 'board_paths', broken)
-        assert module._synced_boards() is None  # unknown: fall back to every replica, never zero
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-    finally:
-        hc.reset_hermes_home_override(token)
+    with pytest.raises(RuntimeError, match='retired'):
+        module._synced_boards()
 
 
 def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(api, monkeypatch):

@@ -24,7 +24,8 @@ def _scope(job, home):
         raise PermissionError('terminal job belongs to another profile home')
     from persistence_assembly import profile_scope, store_location
     scope = profile_scope(home=Path(home))
-    if store_location(scope) is not None:
+    target = scope.profile_dir
+    if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise CapabilityUnsupported('completions.physical_owner_cp_required')
     # The provider selector alone misses Aurora's local coordination rollback.
     # Use the same read-only, scope-aware predicate as AuroraStore.

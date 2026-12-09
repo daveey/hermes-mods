@@ -708,9 +708,8 @@ async def post_value_override(body: Dict[str, Any] = Body(...)) -> Dict[str, Any
 
 
 def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[str, Any]:
-    """Level, cap and measured rate (tokens/s, in+out) the fleet obeys, plus each pool's runway. ``fleet`` is false
-    on a host without the hermes-hub link (the level then applies to ``scope``, this gateway, alone);
-    ``gateways`` lists this and every running gateway with whether it has acknowledged the current level."""
+    """Local enforced level/cap and pool runway. Legacy fleet propagation is retired;
+    a leftover hub database is never proof that peers receive or obey this cap."""
     sampler, _ = _services()
     import importlib
     throttle = importlib.import_module(pkg().__name__ + ".throttle")
@@ -722,7 +721,7 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
     scope = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
     out = throttle.status(root, sampler.series_path(root), now, hub_db, me=scope)
     out["scope"] = scope
-    out["fleet"] = hub_db.is_file()
+    out["fleet"] = False
     out["gateways"] = throttle.gateways(root, hub_db, now, out["scope"])
     out["pools"] = runway.pools(runway.pacing_path(root), now)
     try:  # advisory (the Runners panel crosses out slots a limit will not let run): never fail the route

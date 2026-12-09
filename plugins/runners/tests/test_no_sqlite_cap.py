@@ -27,6 +27,23 @@ spec.loader.exec_module(module)
 assert module._local_cap() == 10
 (home / 'config.yaml').write_text('kanban:\n  max_in_progress: 3\n')
 assert module._local_cap() == 3
+for operation in (lambda: module._waiting_cards(None, home),
+                  lambda: module._classify_queue(None, home),
+                  module._queue_context, module._synced_boards):
+    try:
+        operation()
+    except RuntimeError as exc:
+        assert 'retired' in str(exc)
+    else:
+        raise AssertionError('local board helper admitted')
+# No feature flag / missing CP config must fail before importing core replicas.
+module._aurora_cp_gateway_section = lambda *args: None
+try:
+    module._gateway_section()
+except RuntimeError as exc:
+    assert 'retired' in str(exc)
+else:
+    raise AssertionError('CP-less fleet admitted')
 assert not any(n in sys.modules for n in ('sqlite3', '_sqlite3', 'hermes_cli.kanban_db'))
 '''
     env = dict(os.environ)

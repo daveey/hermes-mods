@@ -222,24 +222,13 @@ and a body that is not a JSON object a 422, and neither changes anything.
 - **Level**: 0 = no cap, 100 = a cap of zero, between = `(1 - percent/100) x reference_per_s`, where the reference is
   the peak fleet in+out token rate over the last 24 hours in 15-minute buckets, measured on the gateway that takes
   the setting. The cap is stored in tokens/s with the level, so it stays where it was set while the peak moves, and
-  every gateway enforces the same number. Without any sampled minute there is no reference and a level between 1
+  this gateway enforces that number. Without any sampled minute there is no reference and a level between 1
   and 99 caps nothing.
-- **Scope: the fleet.** The level is written to `cache/throughput/throttle.json` on the gateway whose panel set it.
-  The hermes-hub link (client 1.9.51 or newer) publishes that file in the gateway's `gateway/info` record and every
-  gateway keeps a replica of the others' records (`~/.local/state/hermes-hub/hub.db`), so each gateway reads every
-  published level and obeys the newest `set_at` (`set_by` names the gateway that set it; `null` = this one). Stamps are stored and compared at millisecond precision, the precision the link publishes. A level
-  stamped more than 5 minutes ahead of this gateway's clock is ignored until that time comes (gateways are
-  expected to keep NTP time; a level set under a badly wrong clock can outrank later ones). It arrives within the
-  link's sync periods: the setter's next full collect (up to 3 minutes) plus the receiver's next pull (about a
-  minute). Each gateway acknowledges the level it obeys in `throttle-seen.json` (once a minute, from
-  the sampler) and the link publishes that too: `gateways` lists this gateway and every gateway whose link record
-  is under 30 minutes old, with `seen` true once it acknowledged the current `set_at`. `fleet` is false on a host
-  without the link's replica: the level then applies to `scope`, this gateway, alone. A gateway that does not run
-  this plugin is not throttled and shows `seen: false`. A gateway with the plugin but an older link client obeys
-  published levels, but cannot publish a level set on it or its acknowledgement (`seen: false`). Only a gateway
-  whose server process runs the sampler acknowledges. A gateway that cannot read its replica obeys its own
-  stored level until it can; the fleet's level is the setter's `cache/throughput/throttle.json`, so clearing that
-  file drops the setting.
+- **Scope: this gateway only.** The level is written to `cache/throughput/throttle.json` on the gateway whose
+  panel set it. SQLite hub-record propagation is retired; this path has no canonical replacement for peer
+  settings. `fleet` is always false, including on a host with a leftover `hub.db`. `gateways` reports only this
+  gateway's local acknowledgement. Fleet usage measurements remain available from CP, but are not proof of
+  fleet-wide enforcement. Clearing the local file drops the local setting.
 - **Enforcement** (`throttle.py`): an `llm_execution` middleware that paces model calls. Each gateway takes a share
   of the cap: a quarter split evenly between the gateways that sampled tokens in the last 15 minutes, the rest in
   proportion to what each used (every gateway computes the same shares from the same series, so they sum to 1). It then spaces

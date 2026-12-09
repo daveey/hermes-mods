@@ -259,6 +259,11 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
     got = c.get("/p/v1/throttle").json()
     assert got["percent"] == 0 and got["cap_per_s"] is None and got["holding"] is False and got["scope"] == "hub"
     assert got["fleet"] is False and got["gateways"] == [{"name": "hub", "seen": False}]  # no hub link here
+    stale_hub = tmp_path / 'stale-hub.db'
+    stale_hub.write_bytes(b'not canonical propagation')
+    throttle = importlib.import_module(api.pkg().__name__ + '.throttle')
+    monkeypatch.setattr(throttle, 'hub_db_path', lambda: stale_hub)
+    assert c.get('/p/v1/throttle').json()['fleet'] is False
     assert got["set_at"] is None and got["set_by"] is None
     assert got["reference_per_s"] == pytest.approx(1000.0) and got["rate_per_s"] == pytest.approx(800.0)
     (pool,) = got["pools"]
