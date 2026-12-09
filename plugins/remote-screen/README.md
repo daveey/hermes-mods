@@ -14,6 +14,15 @@ untrusted screen content, not proof of a real system dialog.
 
 ## Why VNC
 
+With capture enabled (the default), coordinate clicks, double-clicks and right-clicks
+also return a 2× neighborhood crop and the before/after pixel difference, including
+`changed_pixels`, `diff_bbox`, and saved PNG paths. `suspected_noop: true` means
+the two captured frames were identical, not that the application definitely ignored
+the click. Animation elsewhere can change pixels without accomplishing the goal;
+delayed responses can leave identical frames. Always inspect the intended state.
+`capture_after: false` explicitly skips this evidence. Crop coordinates are local
+to the crop; continue using the full-screen screenshot for subsequent input.
+
 Synthetic local clicks (CGEvent, Accessibility, `cliclick`, cua-driver) are ignored by many macOS security
 prompts. Clicks sent through Screen Sharing arrive via `screensharingd` as a remote user's real input, which
 is how a human approves prompts from another Mac. Verified on macOS 26: both an Automation prompt (“X” wants

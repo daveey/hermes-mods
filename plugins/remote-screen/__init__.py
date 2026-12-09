@@ -481,6 +481,49 @@ def handle_screenshot(args: dict, **_kw) -> Any:
         return _err(f"{type(e).__name__}: {e}")
 
 
+def _click_result(h: dict, before, after, x: int, y: int, action: str) -> dict:
+    """Pixel evidence is a suspicion, not proof of application-level success."""
+    from PIL import ImageChops
+
+    old, new = before.to_image().convert("RGB"), after.to_image().convert("RGB")
+    result = _image_result(h, after, {"tag": action, "action": action, "screen_xy": [x, y]})
+    resized = old.size != new.size
+    diff = None if resized else ImageChops.difference(old, new)
+    changed = None
+    if diff is not None:
+        red, green, blue = diff.split()
+        mask = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+        changed = new.width * new.height - mask.histogram()[0]
+    # A click can resize the display; keep the evidence crop inside the new
+    # frame without changing the coordinates of the input actually sent.
+    crop_x, crop_y = min(x, new.width - 1), min(y, new.height - 1)
+    box = (max(0, crop_x - 100), max(0, crop_y - 100), min(new.width, crop_x + 101), min(new.height, crop_y + 101))
+    crop = new.crop(box)
+    crop = crop.resize((crop.width * 2, crop.height * 2))
+    crop_path = cache_dir(h["name"]) / f"{time.time_ns()}-click-crop.png"
+    crop.save(crop_path)
+    evidence = {"suspected_noop": changed == 0, "changed_pixels": changed,
+                "screen_resized": resized, "diff_bbox": list(diff.getbbox()) if diff is not None and diff.getbbox() else None,
+                "crop": str(crop_path), "crop_screen_box": list(box), "crop_zoom": 2,
+                "verification_note": "Pixel changes do not prove the intended action succeeded; no change may be a delayed response."}
+    if diff is not None:
+        diff_path = cache_dir(h["name"]) / f"{time.time_ns()}-click-diff.png"
+        diff.save(diff_path)
+        evidence["pixel_diff"] = str(diff_path)
+    payload = json.loads(result["text_summary"])
+    payload.update(evidence)
+    result["text_summary"] = result["content"][0]["text"] = json.dumps(payload)
+    for label, image in (("Click neighborhood (2x zoom; coordinates are not full-screen coordinates)", crop),
+                         ("Before/after pixel difference", diff)):
+        if image is not None:
+            buf = io.BytesIO()
+            image.thumbnail((MAX_IMAGE_WIDTH, MAX_IMAGE_WIDTH))
+            image.save(buf, "PNG")
+            result["content"].extend([{"type": "text", "text": label},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}}])
+    return result
+
+
 def handle_input(args: dict, **_kw) -> Any:
     try:
         if args.get("target_text"):
@@ -499,6 +542,9 @@ def handle_input(args: dict, **_kw) -> Any:
                 x, y = round(float(args["x"]) / scale), round(float(args["y"]) / scale)
             if action in ("click", "double_click", "right_click", "move", "scroll") and x is None:
                 return _err("give x/y (from the last remote_screenshot image)")
+            before = c.screenshot(settle_s=0.2) if action in ("click", "double_click", "right_click") and args.get("capture_after", True) else None
+            if before is not None and not (0 <= x < before.width and 0 <= y < before.height):
+                return _err("click coordinates are outside the screen")
             if action == "click":
                 c.click(x, y)
             elif action == "double_click":
@@ -519,6 +565,8 @@ def handle_input(args: dict, **_kw) -> Any:
                 return _err(f"unknown action {action!r}")
             if args.get("capture_after", True):
                 frame = c.screenshot(settle_s=float(args.get("settle_s") or 0.8))
+                if before is not None:
+                    return _click_result(h, before, frame, x, y, action)
                 return _image_result(h, frame, {"tag": action, "action": action,
                                                 "screen_xy": [x, y] if x is not None else None})
         return json.dumps({"ok": True, "host": h["name"], "action": action, "screen_xy": [x, y]})
