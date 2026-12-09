@@ -127,6 +127,40 @@ def _merge_card_counts(
             "ceremony_ratio_pct": ratio, "overhead_ratio_pct": ratio}
 
 
+EFFICIENCY_FIELDS = ("waste_token_share_pct", "merged_prs_per_mtok", "by_lane", "top_token_sinks")
+
+
+def efficiency_summary(value_store: ValueStore, since: float, until: float) -> dict[str, Any]:
+    """Join current CP whole-run attribution to windowed signed value events."""
+    empty = dict(waste_token_share_pct=None, merged_prs_per_mtok=None, by_lane=[], top_token_sinks=[])
+    ledger = value_store.efficiency_ledger(int(until - since))
+    if ledger is None:
+        return empty
+    totals = ledger.get("totals") or {}
+    lane_values = value_store.lane_net_deltas(since, until)
+    lanes = []
+    for row in ledger.get("by_lane") or []:
+        tokens = int(row.get("total_tokens") or 0)
+        net = lane_values.get(str(row.get("lane") or ""), 0.0)
+        lanes.append(dict(lane=row.get("lane"), tokens=tokens,
+                          waste_token_share_pct=row.get("waste_token_share_pct"),
+                          merged_prs=int(row.get("merged_pr_count") or 0),
+                          net_value=round(net, 3), val_per_mtok=round(net * 1e6 / tokens, 2) if tokens else None))
+    # Batch join, not a request or DB lookup per sink.
+    sinks = [dict(row) for row in ledger.get("top_sinks") or []]
+    ids = [make_item_id("card", row["card_id"]) for row in sinks]
+    net_values = defaultdict(float)
+    for event in value_store.events_in(since, until):
+        net_values[event["item_id"]] += float(event["delta"])
+    for row, iid in zip(sinks, ids):
+        row["item_id"] = iid
+        row["net_value"] = round(net_values[iid], 3)
+    sinks.sort(key=lambda row: (row["net_value"] > 0, -int(row.get("total_tokens") or 0), row["card_id"]))
+    return dict(waste_token_share_pct=totals.get("waste_token_share_pct"),
+                merged_prs_per_mtok=totals.get("merged_prs_per_mtok"),
+                by_lane=lanes, top_token_sinks=sinks[:25])
+
+
 def build(
     value_store: ValueStore,
     range_key: str,
@@ -212,8 +246,10 @@ def build(
     val_per_mtok = round(net_total / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
     stats = value_store.stats(since)
     card_counts = _merge_card_counts(value_store, raw_window_events, since, until)
+    efficiency = efficiency_summary(value_store, since, until)
 
     return {
+        **efficiency,
         "now": until,
         "since": since,
         "bucket_s": bucket_s,
@@ -239,6 +275,7 @@ def build(
             "val_per_mtok": val_per_mtok,
             **card_counts,
             **stats,
+            **efficiency,
         },
     }
 

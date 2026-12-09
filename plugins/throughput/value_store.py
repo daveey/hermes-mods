@@ -12,6 +12,7 @@ Tracks:
 from __future__ import annotations
 
 import contextlib
+import copy
 import math
 import sqlite3
 import threading
@@ -125,6 +126,8 @@ class ValueStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._efficiency_lock = threading.Lock()
+        self._efficiency_cache: dict[int, tuple[float, Optional[dict[str, Any]]]] = {}
         with self._conn(single_shot=True) as c:
             c.execute("PRAGMA journal_mode=WAL").fetchone()
             c.executescript(SCHEMA)
@@ -581,6 +584,9 @@ class ValueStore:
             )
             iid = card.get("item_id") or make_item_id("card", str(card["id"]))
             rows.append(("card_category:" + iid, category))
+            lane = card.get("lane") or meta.get("lane")
+            if lane:
+                rows.append(("card_lane:" + iid, str(lane)))
         if not rows:
             return
         with self._lock, self._conn(single_shot=True) as c:
@@ -638,6 +644,47 @@ class ValueStore:
             "overhead_ratio_pct": ratio,
         }
 
+    def efficiency_ledger(self, since_seconds: int = 86400, *, fetcher=None, clock=time.monotonic) -> Optional[dict[str, Any]]:
+        """Bounded, single-flight 60s cache, including unavailable endpoints.
+
+        CP usage is whole-run attribution, not prorated token samples. Never fall
+        back to a different card source or label unavailable evidence as zero.
+        """
+        span = max(60, min(30 * 86400, int(since_seconds)))
+        with self._efficiency_lock:
+            now = clock()
+            cached = self._efficiency_cache.get(span)
+            if cached is not None and now - cached[0] < 60:
+                return copy.deepcopy(cached[1])
+            payload = None
+            try:
+                if fetcher is None:
+                    cp = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
+                    root = self.path.parent.parent.parent
+                    cfg = cp['config'](root, enable_keys=cp['THROUGHPUT_ENABLE_KEYS'], opt_out_env='HERMES_AURORA_VALUE')
+                    if cfg is not None:
+                        fetcher = lambda path, params: cp['get'](*cfg, path, params=params, timeout=3.0)
+                if fetcher is not None:
+                    result = fetcher('/v1/cards/efficiency-ledger', {'since_seconds': span, 'limit_sinks': 100})
+                    if isinstance(result, dict) and isinstance(result.get('cards_by_id'), dict):
+                        payload = result
+            except Exception:
+                pass  # Older CP, timeout, auth failure: additive fields remain unavailable.
+            if len(self._efficiency_cache) >= 8:
+                self._efficiency_cache.pop(min(self._efficiency_cache, key=lambda k: self._efficiency_cache[k][0]))
+            self._efficiency_cache[span] = (clock(), payload)
+            return copy.deepcopy(payload)
+
+    def lane_net_deltas(self, since: float, until: float) -> dict[str, float]:
+        with self._conn(read_only=True) as c:
+            rows = c.execute(
+                "SELECT m.value, SUM(e.delta) FROM value_events e JOIN value_meta m "
+                "ON m.key = 'card_lane:' || e.item_id "
+                "WHERE e.created_at >= ? AND e.created_at < ? GROUP BY m.value",
+                (float(since), float(until)),
+            ).fetchall()
+        return {str(row[0]): float(row[1]) for row in rows}
+
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._conn(read_only=True) as c:
             row = c.execute("SELECT value FROM value_meta WHERE key=?", (key,)).fetchone()
@@ -663,5 +710,11 @@ class ValueStore:
                 "(SELECT 1 FROM value_items WHERE value_meta.key = 'card_category:' || item_id "
                 "AND COALESCE(completed_at, created_at) >= ?)",
                 (len("card_category:"), "card_category:", item_cutoff),
+            )
+            c.execute(
+                "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                "(SELECT 1 FROM value_items WHERE value_meta.key = 'card_lane:' || item_id "
+                "AND COALESCE(completed_at, created_at) >= ?)",
+                (len("card_lane:"), "card_lane:", item_cutoff),
             )
             c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))

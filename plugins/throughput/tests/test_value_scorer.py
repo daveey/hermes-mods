@@ -1,0 +1,83 @@
+"""Objective settlement evidence, independent of the judge's prose."""
+import json
+
+import pytest
+
+from throughput_under_test import value_scorer as S, value_store as V
+
+NOW = 1_800_000_000.0
+
+
+@pytest.mark.parametrize('facts,expected', [
+    ({'status': 'archived'}, 0),
+    ({'status': 'cancelled'}, 0),
+    ({'completion_outcome': 'failed', 'merged_sha': 'abc123'}, 0),
+    ({'merged_pr': True, 'merged_sha': 'abc123'}, 1),
+    ({'merged_pr': 'https://github.com/example/project/pull/1'}, .25),
+    ({'pr_state': 'open'}, .25),
+    ({'draft': True}, .25),
+    ({'is_code': False, 'completion_outcome': 'passed'}, 1),
+    ({'work_type': 'research', 'completion_outcome': 'passed'}, 1),
+    ({'is_code': True, 'completion_outcome': 'passed'}, .8),
+    ({'status': 'archived', 'merged_sha': 'abc123'}, 1),
+])
+def test_objective_delivery(facts, expected):
+    assert S.objective_delivery({'kind': 'card', 'status': 'done', **facts}, .8) == expected
+
+
+@pytest.mark.parametrize('facts,expected', [
+    ({'is_self_regression': True}, False),
+    ({'reverted': 'true'}, False),
+    ({'reverted': True}, True),
+    ({'fixup_of_pr': 42}, False),
+    ({'fixup_of_pr': {'merged_at': NOW-100}}, False),
+    ({'main_red_incident': True}, False),
+    ({'fixup_of_pr': {'number': 42, 'merged_at': NOW - 100}}, True),
+    ({'fixup_of_pr': {'number': 42, 'merged_at': NOW - 48 * 3600}}, False),
+    ({'fixup_of_pr': {'number': 42, 'merged_at': NOW + 100}}, False),
+    ({'main_red_incident': 'incident-42'}, True),
+])
+def test_objective_regression(facts, expected):
+    assert bool(S.objective_regression(facts, NOW)) is expected
+
+
+def test_advisory_flag_never_claws_back_and_context_is_supplied(tmp_path):
+    prompts = []
+    def llm(system, user):
+        prompts.append((system, user))
+        return json.dumps(dict(score=5, delivery_factor=.5, is_self_regression=True,
+                               caused_by='PR42', rationale='A normal follow-up')), 'fake'
+    store = V.ValueStore(tmp_path / 'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, llm=llm)
+    item = dict(item_id='card:t_fix', kind='card', title='Fix a bug', status='done',
+                created_at=NOW-100, completed_at=NOW, gateway='hub', merged_sha='abc123',
+                total_tokens=1000, merged_pr_count=1, linked_sibling_count=3)
+    assert scorer._score_settle(item, [], NOW)
+    assert store.item_net_delta(item['item_id']) == 5
+    saved = store.get_item(item['item_id'])
+    assert saved['is_self_regression'] == 0
+    assert 'advisory' in saved['rationale'].lower()
+    for field in ('merged_pr_count', 'linked_sibling_count', 'total_tokens'):
+        assert field in prompts[0][0] and field in prompts[0][1]
+    assert scorer._score_settle({**item, 'reverted': True}, [], NOW)
+    assert store.item_net_delta(item['item_id']) == 0
+
+
+def test_aurora_card_evidence_reaches_settlement(tmp_path):
+    def fetch(path, params=None):
+        if path == '/v1/cards/efficiency-ledger':
+            return {'cards_by_id': {'t_ship': {'merged_pr': True, 'merged_sha': 'abc123', 'total_tokens': 123}}}
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_ship', title='Ship feature', status='done',
+                                   created_at=NOW-100, completed_at=NOW-1,
+                                   result='Done', lease_owner='hub', completion_outcome='passed',
+                                   metadata={'pr_state': 'open', 'linked_sibling_count': 2})]}
+        return {}
+    store = V.ValueStore(tmp_path / 'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, aurora_fetcher=fetch, clock=lambda: NOW,
+                          llm=lambda *_: (json.dumps({'score': 5, 'delivery_factor': .1}), 'fake'))
+    cards, *_ = scorer._read_cards_aurora(NOW-1000, NOW)
+    assert cards[0]['merged_sha'] == 'abc123'
+    assert cards[0]['total_tokens'] == 123
+    assert scorer._score_settle(cards[0], [], NOW)
+    assert store.get_item('card:t_ship')['delivery_factor'] == 1

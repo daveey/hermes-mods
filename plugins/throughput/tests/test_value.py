@@ -143,7 +143,7 @@ def test_is_human_message_strips_runtime_notices():
     assert value_scorer.is_human_message("[OOB steer] stop and pivot", None) == (True, "stop and pivot")
 
 
-def test_scorer_cards_sessions_penalties_and_regression_clawback(tmp_path):
+def test_scorer_cards_sessions_penalties_and_advisory_regression(tmp_path):
     now = 1_800_000_000.0
     rep_dir = tmp_path / "kanban" / "sync-shadow"
     c = _make_replica(rep_dir / "default.db")
@@ -165,7 +165,7 @@ def test_scorer_cards_sessions_penalties_and_regression_clawback(tmp_path):
         "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
         ("t_rev", "Independent exact-head review PR #42 @abcdef (core-wt ship review required)", "", "done", now - 900, now - 600, "hub", "", 0),
     )
-    # 3) Self-inflicted regression fix card -> negative clawback at created_at + fix credit at completed_at
+    # 3) Prose-only regression claim is advisory, not objective clawback evidence
     c.execute(
         "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
         ("t_reg", "Revert broken cache invalidation from t_feat", "Fixes regression introduced earlier", "done", now - 500, now - 120, "hub", "Reverted and added test", 0),
@@ -246,11 +246,12 @@ def test_scorer_cards_sessions_penalties_and_regression_clawback(tmp_path):
     assert vs.get_item("session:s_notice")["status"] == "skipped"
     assert vs.item_net_delta("session:s_deleg") == 0.0
 
-    # Regression card booked a clawback at created_at (-5.0) and settled (+5.0) at completed_at -> net 0!
-    assert vs.item_net_delta("card:t_reg") == pytest.approx(0.0)
+    # Legacy prose and the LLM flag alone never authorize a clawback.
+    assert vs.item_net_delta("card:t_reg") == pytest.approx(5.0)
     evs = vs.events_in(now - 3600, now + 60)
     kinds = {e["event_kind"] for e in evs}
-    assert {"settled", "failure", "rework", "regression_clawback"} <= kinds
+    assert {"settled", "failure", "rework"} <= kinds
+    assert "regression_clawback" not in kinds
 
     # Re-running tick is completely idempotent (0 new LLM calls, 0 new penalties).
     prompts_seen.clear()

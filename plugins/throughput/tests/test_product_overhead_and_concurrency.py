@@ -1095,4 +1095,60 @@ def test_aurora_unclassified_bare_rows_omit_false_product_split_while_metadata_r
     assert sum(payload_meta["overhead_cards_out"]["hub"]) == 1
 
 
+def test_efficiency_ledger_cache_window_failure_and_mutation_isolation(tmp_path):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    calls = []
+    def fetch(path, params):
+        calls.append((path, params))
+        return {"cards_by_id": {}, "totals": {"total_tokens": 100}}
+    assert vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 0)["totals"]["total_tokens"] == 100
+    hit = vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 59)
+    hit["totals"]["total_tokens"] = -1
+    assert vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 59)["totals"]["total_tokens"] == 100
+    assert len(calls) == 1
+    vs.efficiency_ledger(86400, fetcher=fetch, clock=lambda: 59)
+    vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 60)
+    assert len(calls) == 3
+    def failed(*args):
+        calls.append("failed")
+        raise OSError("older CP / unavailable")
+    assert vs.efficiency_ledger(3600, fetcher=failed, clock=lambda: 120) is None
+    assert vs.efficiency_ledger(3600, fetcher=failed, clock=lambda: 179) is None
+    assert calls.count("failed") == 1
+    assert vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 180) is not None
 
+
+def test_efficiency_value_joins_lane_totals_and_prioritizes_nonpositive_sinks(tmp_path, monkeypatch):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    cards = [dict(id="t_good", lane="hermes", title="Ship feature"),
+             dict(id="t_zero", lane="hermes", title="No result"),
+             dict(id="t_bad", lane="craftmax", title="Failed feature")]
+    vs.set_card_categories(cards)
+    for tid, delta in (("t_good", 5), ("t_bad", -2)):
+        vs.record_event(tid, item_id="card:" + tid, item_kind="card", event_kind="settled" if delta > 0 else "failure",
+                        delta=delta, raw_score=abs(delta), gateway="hub", title="Feature",
+                        rationale="", created_at=END-100)
+    # Historical credit must not leak into the selected window.
+    vs.record_event("old", item_id="card:t_bad", item_kind="card", event_kind="settled",
+                    delta=10, raw_score=10, gateway="hub", title="Feature", rationale="", created_at=END-90000)
+    ledger = dict(cards_by_id={}, totals=dict(waste_token_share_pct=40, merged_prs_per_mtok=.5),
+                  by_lane=[dict(lane="hermes", total_tokens=2_000_000, waste_token_share_pct=20, merged_pr_count=1),
+                           dict(lane="craftmax", total_tokens=1_000_000, waste_token_share_pct=80, merged_pr_count=0)],
+                  top_sinks=[dict(card_id="t_good", total_tokens=2_000_000),
+                             dict(card_id="t_zero", total_tokens=500_000),
+                             dict(card_id="t_bad", total_tokens=1_000_000)])
+    monkeypatch.setattr(vs, "efficiency_ledger", lambda *a, **k: ledger)
+    out = VSER.build(vs, "24h", now=NOW)
+    assert out["summary"]["waste_token_share_pct"] == out["waste_token_share_pct"] == 40
+    assert out["merged_prs_per_mtok"] == .5
+    assert out["by_lane"] == [dict(lane="hermes", tokens=2_000_000, waste_token_share_pct=20,
+                                    merged_prs=1, net_value=5, val_per_mtok=2.5),
+                               dict(lane="craftmax", tokens=1_000_000, waste_token_share_pct=80,
+                                    merged_prs=0, net_value=-2, val_per_mtok=-2)]
+    assert [r["card_id"] for r in out["top_token_sinks"]] == ["t_bad", "t_zero", "t_good"]
+    assert [r["net_value"] for r in out["top_token_sinks"]] == [-2, 0, 5]
+    monkeypatch.setattr(vs, "efficiency_ledger", lambda *a, **k: None)
+    unavailable = VSER.build(vs, "24h", now=NOW)
+    assert unavailable["net"] == out["net"]
+    assert unavailable["waste_token_share_pct"] is None
+    assert unavailable["by_lane"] == unavailable["top_token_sinks"] == []

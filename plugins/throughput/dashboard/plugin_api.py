@@ -377,6 +377,17 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
         out = series.build(_state["store"], card_events, machines, local, range_key, by=by, value_summary=value_summary)
     else:
         out = series.build(_state["store"], card_events, machines, local, range_key, value_summary=value_summary)
+    # Series and value expose the same efficiency window, not the chip's 1h window.
+    import importlib
+    try:
+        vs = _state.get("value_store")
+        if vs is not None:
+            vseries = importlib.import_module(pkg().__name__ + ".value_series")
+            efficiency = vseries.efficiency_summary(vs, out["since"], out["now"])
+            out.update(efficiency)
+            out["product_summary"].update(efficiency)
+    except Exception:
+        log.debug("throughput: efficiency summary unavailable", exc_info=True)
     out["storage_consistent"] = consistent
     if value_summary is not None:
         out["value_summary"] = value_summary

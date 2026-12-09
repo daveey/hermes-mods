@@ -173,6 +173,46 @@ def test_real_build_by_model_end_to_end(api, tmp_path, monkeypatch, advance_s):
     assert sum(v or 0 for v in g['series']['tokens_io']['hub']) == 8.0
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_efficiency_fields_on_real_value_and_series_routes(api, tmp_path, monkeypatch, available):
+    import importlib
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_registry", lambda: {"me": "hub", "machines": {"hub": {}}})
+    monkeypatch.setattr(api, "_known_machines", lambda: None)
+    monkeypatch.setattr(api, "_concurrency_guidance", lambda **kw: None)
+    sampler, _ = api._services()
+    monkeypatch.setattr(sampler, "start", lambda *a, **kw: False)
+    scorer = importlib.import_module(api.pkg().__name__ + ".value_scorer")
+    monkeypatch.setattr(scorer, "start", lambda *a, **kw: False)
+    monkeypatch.setattr(api._state["cards"], "events", lambda: {"created": [], "done": []})
+    vs = api._state["value_store"]
+    spans = []
+    def ledger(span, **kw):
+        spans.append(span)
+        if not available:
+            return None
+        return dict(cards_by_id={}, totals=dict(waste_token_share_pct=25, merged_prs_per_mtok=2),
+                    by_lane=[dict(lane="hermes", total_tokens=500000, waste_token_share_pct=25, merged_pr_count=1)],
+                    top_sinks=[dict(card_id="t_sink", lane="hermes", total_tokens=500000)])
+    monkeypatch.setattr(vs, "efficiency_ledger", ledger)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/p")
+    client = TestClient(app)
+    for route in ("value", "series"):
+        response = client.get(f"/p/v1/{route}?range=24h")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        summary = body["summary" if route == "value" else "product_summary"]
+        for obj in (body, summary):
+            assert obj["waste_token_share_pct"] == (25 if available else None)
+            assert obj["merged_prs_per_mtok"] == (2 if available else None)
+            assert bool(obj["by_lane"]) is available
+            assert bool(obj["top_token_sinks"]) is available
+    assert spans == [86400, 86400]
+
+
 def test_throttle_does_not_wait_for_real_cards_rebuild(api, tmp_path, monkeypatch):
     import concurrent.futures
     import importlib
