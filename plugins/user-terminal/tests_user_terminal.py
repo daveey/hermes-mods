@@ -1765,13 +1765,15 @@ def test_non_default_board_db_resolves_under_kanban_home(tmp_path, monkeypatch):
     assert not db.exists() and not (tmp_path / "jobs").exists()
 
 
-def test_board_db_prefers_core_resolver(tmp_path, monkeypatch):
+def test_board_db_label_never_imports_retired_core_engine(tmp_path, monkeypatch):
     import types
     core = types.ModuleType("hermes_cli.kanban_db")
     core.kanban_db_path = lambda board=None: tmp_path / f"core-{board}.db"
     monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
     monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", core)
-    assert ut.board_db_path("ops") == str(tmp_path / "core-ops.db")
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    assert ut.board_db_path("ops") == str(tmp_path / 'kanban' / 'boards' / 'ops' / 'kanban.db')
 
 
 def test_watch_interval_defaults_to_15s():

@@ -35,6 +35,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 LEDGER = "relayed-human.json"
 LEDGER_KEEP_SECONDS = 30 * 86400
@@ -149,6 +150,38 @@ def _loop_state(state_db: Path, session_id: str) -> dict:
     return state
 
 
+def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int,
+                  order: str, include_ancestors: bool, include_inactive: bool,
+                  include_compacted: bool) -> dict:
+    """Validate wire identity before core's display adapter coerces IDs with int().
+
+    Reuse the canonical authenticated CP client and row adapter, but not the
+    lossy get_messages wrapper: a display-compatible ID is not relay evidence.
+    """
+    from hermes_cli import aurora_sessions as sessions
+
+    params = dict(channel='all', limit=limit, offset=offset, order=order,
+        include_ancestors=str(include_ancestors).lower(),
+        include_inactive=str(include_inactive).lower(),
+        include_compacted=str(include_compacted).lower())
+    if profile_name and profile_name != 'all':
+        params['profile_name'] = profile_name
+    response = sessions._get_client().get(
+        f'/v1/sessions/{quote(session_id, safe="")}/messages', params=params)
+    response.raise_for_status()
+    data = response.json()
+    if (not isinstance(data, dict) or data.get('session_found') is False
+            or data.get('session_id', session_id) != session_id
+            or not isinstance(data.get('messages'), list) or len(data['messages']) > limit):
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    for row in data['messages']:
+        if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= 0
+                or row.get('session_id', session_id) != session_id):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    return dict(session_id=session_id, messages=[
+        sessions.aurora_message_to_desktop_row(row, session_id=session_id) for row in data['messages']])
+
+
 def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tuple[Optional[tuple[int, float, str]], bool]:
     """Classify canonical CP rows; core's legacy SQL helper is never called.
 
@@ -168,7 +201,7 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
         last_id = 0
         profile = sessions.profile_name_for_state_path(state_db)
         for _ in range(16):
-            page = sessions.get_messages(session_id,
+            page = _message_page(session_id,
                 profile_name=profile, limit=1000, offset=offset, order='oldest',
                 include_ancestors=False, include_inactive=True, include_compacted=True)
             if (not isinstance(page, dict) or not isinstance(page.get("messages"), list)
