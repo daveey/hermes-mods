@@ -14565,8 +14565,8 @@ export function LoopsPage({ store }) {
 
 // ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
 
-export const LANE_DECK_SECTION_IDS = ['meta', 'burndown', 'dag', 'ops']
-export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, dag: false, ops: false }
+export const LANE_DECK_SECTION_IDS = ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops']
+export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, milestones: false, inflight: false, dag: false, ops: false }
 
 /** Open/closed map for the Lane Deck's collapsible sections; unknown/missing ids fall back to defaults. */
 export function normalizeLaneDeckSections(raw) {
@@ -14716,12 +14716,22 @@ function fmtRelShort(ts) {
   return `${Math.round(hr / 24)}d ago`
 }
 
-function fmtDurationCompact(ts, nowMs = Date.now()) {
+function parseUtcTsMs(ts) {
   if (ts == null || ts === '') return null
-  const ms = typeof ts === 'number'
-    ? (ts > 1e12 ? ts : ts * 1000)
-    : Date.parse(str(ts))
-  if (!Number.isFinite(ms) || ms <= 0) return null
+  if (typeof ts === 'number') {
+    const ms = ts > 1e12 ? ts : ts * 1000
+    return Number.isFinite(ms) && ms > 0 ? ms : null
+  }
+  const raw = str(ts).trim()
+  if (!raw) return null
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(raw) ? `${raw}Z` : raw
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) && ms > 0 ? ms : null
+}
+
+function fmtDurationCompact(ts, nowMs = Date.now()) {
+  const ms = parseUtcTsMs(ts)
+  if (ms == null) return null
   const sec = Math.max(0, Math.floor((nowMs - ms) / 1000))
   if (sec < 60) return '<1m'
   const totalMin = Math.floor(sec / 60)
@@ -14732,6 +14742,144 @@ function fmtDurationCompact(ts, nowMs = Date.now()) {
   const days = Math.floor(totalHr / 24)
   const remHr = totalHr % 24
   return remHr > 0 ? `${days}d ${remHr}h` : `${days}d`
+}
+
+const CI_QUEUE_WAIT_KINDS = new Set(['github_pr_checks', 'merge_queue', 'github_pr_merged', 'github_run'])
+
+export function buildLaneMilestoneRows(view) {
+  const rawGroups = Array.isArray(view?.telemetry?.groups) ? view.telemetry.groups : []
+  const allCards = Array.isArray(view?.telemetry?.cards)
+    ? view.telemetry.cards
+    : (Array.isArray(view?.cards) ? view.cards : [])
+
+  let groups = rawGroups
+  if (groups.length === 0 && allCards.length > 0) {
+    const seen = new Set()
+    const synth = []
+    for (const c of allCards) {
+      const ms = str(c?.ms ?? c?.milestone ?? '').trim()
+      if (!ms || seen.has(ms)) continue
+      seen.add(ms)
+      synth.push({ id: ms, label: ms, sub: '' })
+    }
+    groups = synth
+  }
+
+  const rows = groups.map(g => {
+    const id = str(g?.id ?? g?.name ?? '').trim()
+    const label = str(g?.label || g?.name || id).trim() || id
+    const sub = str(g?.sub || g?.subtitle || '').trim()
+    const gCards = allCards.filter(c => {
+      const cms = str(c?.ms ?? c?.milestone ?? c?.group ?? '').trim()
+      return cms === id || (g?.name && cms === str(g.name).trim())
+    })
+
+    let done = 0
+    let running = 0
+    let ciQueue = 0
+    let depGated = 0
+    let total = 0
+
+    if (gCards.length > 0) {
+      total = gCards.length
+      for (const c of gCards) {
+        const st = str(c?.st ?? c?.status ?? '').toLowerCase()
+        const waitKind = str(c?.wait?.kind || '').toLowerCase()
+        const unmet = Number(c?.unmet || 0) || 0
+        if (st === 'done' || st === 'settled' || st === 'completed') {
+          done += 1
+        } else if (st === 'running' || st === 'in_progress') {
+          running += 1
+        } else if (
+          st === 'review'
+          || st === 'ci'
+          || st === 'ci_waiting'
+          || st === 'merge_queue'
+          || (st === 'scheduled' && (CI_QUEUE_WAIT_KINDS.has(waitKind) || c?.pr != null))
+        ) {
+          ciQueue += 1
+        } else if (st === 'blocked' || st === 'dep_gated' || st === 'waiting' || unmet > 0) {
+          depGated += 1
+        }
+      }
+    } else {
+      done = Number(g?.done ?? g?.settled ?? 0) || 0
+      running = Number(g?.running ?? 0) || 0
+      ciQueue = Number(g?.ci_queue ?? g?.ciQueue ?? 0) || 0
+      depGated = Number(g?.dep_gated ?? g?.depGated ?? 0) || 0
+      total = Math.max(done + running + ciQueue + depGated, Number(g?.total ?? 0) || 0)
+    }
+
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0
+    const donePct = total > 0 ? (done / total) * 100 : 0
+    const runningPct = total > 0 ? (running / total) * 100 : 0
+    const ciQueuePct = total > 0 ? (ciQueue / total) * 100 : 0
+    const depGatedPct = total > 0 ? (depGated / total) * 100 : 0
+
+    return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct }
+  })
+
+  const nonEmpty = rows.filter(r => r.total > 0)
+  return nonEmpty.length > 0 ? nonEmpty : rows
+}
+
+export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.now()) {
+  const allCards = Array.isArray(view?.telemetry?.cards)
+    ? view.telemetry.cards
+    : (Array.isArray(view?.cards) ? view.cards : [])
+  const telById = new Map()
+  for (const c of allCards) {
+    const cid = str(c?.id || c?.card_id || '').trim()
+    if (cid) telById.set(cid, c)
+  }
+
+  const seen = new Set()
+  const rows = []
+  const pushItem = (c, telCard) => {
+    const cardId = str(c?.card_id || c?.id || telCard?.id || '').trim()
+    if (!cardId || seen.has(cardId)) return
+    seen.add(cardId)
+    const title = str(c?.title || telCard?.title || cardId).trim()
+    const track = str(telCard?.ms || telCard?.milestone || c?.subsystem || c?.ms || c?.phase || '').trim()
+    const worker = str(c?.lease?.owner || c?.lease?.worker_id || c?.worker || telCard?.wk || telCard?.worker || '').trim()
+    const nowStartedMs = parseUtcTsMs(c?.claimed_at || c?.phase_since || telCard?.rs || c?.started_at)
+    const totalStartedMs = parseUtcTsMs(telCard?.sa || c?.first_started_at || c?.claimed_at || c?.phase_since || telCard?.rs)
+    const nowElapsedMs = nowStartedMs != null ? Math.max(0, nowMs - nowStartedMs) : 0
+    const nowLabel = nowStartedMs != null ? (fmtDurationCompact(nowStartedMs, nowMs) || '—') : '—'
+    const totalLabel = totalStartedMs != null ? (fmtDurationCompact(totalStartedMs, nowMs) || nowLabel) : nowLabel
+    const runs = Number(c?.runs ?? telCard?.rc ?? c?.run_count ?? 0) || 0
+    const maxRuns = Number(c?.max_runs ?? telCard?.mr ?? 0) || 0
+    const prNum = extractPrNum(c) || (telCard ? extractPrNum(telCard) : null)
+    const workingSessionId = str(c?.working_session_id || telCard?.working_session_id || telCard?.worker_session_id || '').trim()
+    rows.push({
+      cardId,
+      title,
+      track,
+      worker,
+      nowElapsedMs,
+      nowLabel,
+      totalLabel,
+      runs,
+      maxRuns,
+      prNum,
+      workingSessionId
+    })
+  }
+
+  for (const c of (Array.isArray(activeNowCards) ? activeNowCards : [])) {
+    if (!c) continue
+    const cid = str(c.card_id || c.id || '').trim()
+    pushItem(c, cid ? telById.get(cid) : null)
+  }
+  for (const tc of allCards) {
+    const st = str(tc?.st ?? tc?.status ?? '').toLowerCase()
+    if (st === 'running' || st === 'in_progress') {
+      pushItem(tc, tc)
+    }
+  }
+
+  rows.sort((a, b) => (b.nowElapsedMs - a.nowElapsedMs) || a.cardId.localeCompare(b.cardId))
+  return rows
 }
 
 function resolveLaneMainIncident({ view, loop, wm, concAttr, isCiRed, effectiveCap }) {
@@ -15262,6 +15410,34 @@ export function LaneDeckRightPane({ store }) {
     burnClosedToday > 0 ? `+${burnClosedToday} today` : '',
     burnEta ? `ETA ${burnEta}` : ''
   ].filter(Boolean).join(' · ')
+  const milestoneRows = buildLaneMilestoneRows(view)
+  const msTotalCards = milestoneRows.reduce((acc, m) => acc + m.total, 0)
+  const msDoneCards = milestoneRows.reduce((acc, m) => acc + m.done, 0)
+  const msRunningCards = milestoneRows.reduce((acc, m) => acc + m.running, 0)
+  const msPct = msTotalCards > 0 ? Math.round((msDoneCards / msTotalCards) * 100) : 0
+  const milestonesSummary = !view
+    ? 'loading…'
+    : (milestoneRows.length > 0
+        ? [
+            `${milestoneRows.length} track${milestoneRows.length === 1 ? '' : 's'}`,
+            msTotalCards > 0 ? `${msDoneCards}/${msTotalCards} done (${msPct}%)` : '',
+            msRunningCards > 0 ? `${msRunningCards} running` : ''
+          ].filter(Boolean).join(' · ')
+        : 'no milestones')
+
+  const inFlightRows = buildLaneInFlightRows(view, activeNowCards)
+  const inFlightWorkers = new Set(inFlightRows.map(r => r.worker).filter(Boolean)).size
+  const longestNowLabel = inFlightRows.length > 0 && inFlightRows[0].nowLabel !== '—' ? inFlightRows[0].nowLabel : ''
+  const inflightSummary = !view && inFlightRows.length === 0
+    ? 'loading…'
+    : (inFlightRows.length > 0
+        ? [
+            `${inFlightRows.length} active`,
+            inFlightWorkers > 0 ? `${inFlightWorkers} worker${inFlightWorkers === 1 ? '' : 's'}` : '',
+            longestNowLabel ? `longest ${longestNowLabel}` : ''
+          ].filter(Boolean).join(' · ')
+        : '0 active')
+
   const dagNodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
   const dagBlocked = dagNodes.filter(n => /block/i.test(str(n?.status))).length
   const dagSummary = !view
@@ -16521,8 +16697,8 @@ export function LaneDeckRightPane({ store }) {
                 ]
               }),
 
-          // ── 5. Collapsible Sections (Burndown | Blocker DAG | Ops & Roles) ──
-          // Independent panels, each collapsible to a one-line summary. Burndown open by default.
+          // ── 5. Collapsible Sections (Burndown | Milestone Progress | In Flight Right Now | Blocker DAG | Ops & Roles) ──
+          // Independent panels, each collapsible to a one-line summary. Burndown open by default; Milestones & In Flight default minimized.
           jsx(LaneDeckSection, {
             id: 'burndown',
             title: 'Burndown',
@@ -16535,6 +16711,205 @@ export function LaneDeckRightPane({ store }) {
               children: burnSeries.length > 0
                 ? jsx(LoopsBurnChart, { series: burnSeries, mode: 'burn', height: 110 })
                 : jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No burndown series recorded yet for this lane.' })
+            })
+          }),
+
+          jsx(LaneDeckSection, {
+            id: 'milestones',
+            title: 'Milestone Architecture Progress',
+            summary: milestonesSummary,
+            open: deckSections.milestones,
+            onToggle: toggleSection('milestones'),
+            children: jsxs('div', {
+              'data-slot': 'lane-deck-milestones',
+              style: { display: 'flex', flexDirection: 'column', gap: 6 },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', fontSize: '0.6rem', color: C.muted },
+                  children: [
+                    jsx('span', { children: 'Click any milestone row to inspect its cards' }),
+                    jsxs('div', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+                      children: [
+                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#22c55e' } }), 'Done'] }),
+                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#3b82f6' } }), 'Running'] }),
+                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#f59e0b' } }), 'CI / Queue'] }),
+                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#6b7280' } }), 'Dep-Gated'] })
+                      ]
+                    })
+                  ]
+                }),
+                !view
+                  ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'Loading milestones…' })
+                  : milestoneRows.length === 0
+                    ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No milestones or tracks recorded for this lane.' })
+                    : milestoneRows.map(ms => jsxs('button', {
+                        type: 'button',
+                        'data-slot': 'lane-deck-milestone-row',
+                        'data-milestone': ms.id,
+                        onClick: () => store.openLoopDetail?.(laneKey, 'explorer', { group: ms.id }),
+                        style: {
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                          padding: '7px 8px',
+                          borderRadius: 7,
+                          border: `1px solid ${C.border}`,
+                          background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+                          color: 'inherit',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          minWidth: 0
+                        },
+                        children: [
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 },
+                            children: [
+                              jsx('span', {
+                                style: { fontSize: '0.72rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+                                children: ms.label
+                              }),
+                              jsxs('span', {
+                                style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.64rem', fontVariantNumeric: 'tabular-nums', flexShrink: 0, whiteSpace: 'nowrap' },
+                                children: [
+                                  jsx('span', { style: { color: C.muted }, children: `${ms.done}/${ms.total} done` }),
+                                  ms.running > 0 ? jsx('span', { style: { color: '#3b82f6', fontWeight: 650 }, children: `· ${ms.running} running` }) : null,
+                                  ms.ciQueue > 0 ? jsx('span', { style: { color: '#f59e0b', fontWeight: 600 }, children: `· ${ms.ciQueue} CI/Q` }) : null
+                                ]
+                              })
+                            ]
+                          }),
+                          jsxs('div', {
+                            style: { width: '100%', height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                            children: [
+                              ms.donePct > 0 ? jsx('div', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
+                              ms.runningPct > 0 ? jsx('div', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                              ms.ciQueuePct > 0 ? jsx('div', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
+                              ms.depGatedPct > 0 ? jsx('div', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
+                            ]
+                          }),
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: '0.61rem', color: C.muted, minWidth: 0 },
+                            children: [
+                              jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }, children: ms.sub || ms.id }),
+                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', flexShrink: 0 }, children: `${ms.pct}%` })
+                            ]
+                          })
+                        ]
+                      }, ms.id))
+              ]
+            })
+          }),
+
+          jsx(LaneDeckSection, {
+            id: 'inflight',
+            title: 'In Flight Right Now',
+            summary: inflightSummary,
+            open: deckSections.inflight,
+            onToggle: toggleSection('inflight'),
+            children: jsxs('div', {
+              'data-slot': 'lane-deck-inflight',
+              style: { display: 'flex', flexDirection: 'column', gap: 4 },
+              children: !view && inFlightRows.length === 0
+                ? [jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'Loading in-flight tasks…' }, 'loading')]
+                : inFlightRows.length === 0
+                  ? [jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No cards actively running right now.' }, 'empty')]
+                  : [
+                      jsxs('div', {
+                        'data-slot': 'lane-deck-inflight-header',
+                        style: {
+                          display: 'grid',
+                          gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
+                          gap: 6,
+                          padding: '2px 6px',
+                          fontSize: '0.58rem',
+                          fontWeight: 700,
+                          letterSpacing: '0.04em',
+                          color: C.muted,
+                          textTransform: 'uppercase'
+                        },
+                        children: [
+                          jsx('span', { children: 'Task' }),
+                          jsx('span', { children: 'Resource' }),
+                          jsx('span', { style: { textAlign: 'right' }, children: 'Now' }),
+                          jsx('span', { style: { textAlign: 'right' }, children: 'Total' }),
+                          jsx('span', { style: { textAlign: 'right' }, children: 'Run' })
+                        ]
+                      }, 'hdr'),
+                      jsx('div', {
+                        style: { display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 340, overflowY: 'auto' },
+                        children: inFlightRows.map(item => jsxs('button', {
+                          type: 'button',
+                          'data-slot': 'lane-deck-inflight-row',
+                          'data-card-id': item.cardId,
+                          title: `${item.title}${item.worker ? ` · ${item.worker}` : ''}${item.runs ? ` · Run #${item.runs}` : ''}`,
+                          onClick: () => void store.openCardWorkingSession?.({ cardId: item.cardId, workerSessionId: item.workingSessionId }),
+                          style: {
+                            display: 'grid',
+                            gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '5px 6px',
+                            borderRadius: 6,
+                            border: `1px solid ${C.border}`,
+                            background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+                            color: 'inherit',
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                            fontSize: '0.67rem',
+                            minWidth: 0
+                          },
+                          children: [
+                            jsxs('span', {
+                              style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
+                              children: [
+                                item.track
+                                  ? jsx('span', {
+                                      style: {
+                                        padding: '0 4px',
+                                        borderRadius: 4,
+                                        border: `1px solid ${C.border}`,
+                                        fontSize: '0.56rem',
+                                        fontWeight: 700,
+                                        color: C.muted,
+                                        flexShrink: 0,
+                                        maxWidth: 68,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap'
+                                      },
+                                      children: item.track
+                                    })
+                                  : null,
+                                jsx('span', {
+                                  style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 },
+                                  children: item.title
+                                }),
+                                item.prNum
+                                  ? jsx('span', { style: { fontSize: '0.6rem', color: C.accent, flexShrink: 0 }, children: `#${item.prNum}` })
+                                  : null
+                              ]
+                            }),
+                            jsx('span', {
+                              style: { fontSize: '0.62rem', color: '#3b82f6', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                              children: item.worker || '—'
+                            }),
+                            jsx('span', {
+                              style: { fontSize: '0.62rem', color: 'var(--foreground)', fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
+                              children: item.nowLabel
+                            }),
+                            jsx('span', {
+                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
+                              children: item.totalLabel
+                            }),
+                            jsx('span', {
+                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
+                              children: item.runs > 0 ? `#${item.runs}` : '—'
+                            })
+                          ]
+                        }, item.cardId))
+                      }, 'rows')
+                    ]
             })
           }),
 

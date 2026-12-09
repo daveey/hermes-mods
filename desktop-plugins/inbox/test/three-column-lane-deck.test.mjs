@@ -263,7 +263,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
             }
           ],
           active: [
-            { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', lease: { worker_id: 'worker-a1' }, owning_session_id: 'direct-nonlane-chat', working_session_id: 'card_sess_t_run_1' }
+            { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', claimed_at: new Date(Date.now() - 26 * 60_000).toISOString(), runs: 3, lease: { worker_id: 'worker-a1' }, owning_session_id: 'direct-nonlane-chat', working_session_id: 'card_sess_t_run_1' }
           ],
           working_soon: [
             { card_id: 't_soon_1', title: 'BB native CI skip-baseline qualification', state: 'UNBLOCKING_SOON', downstream_fanout: 4 },
@@ -278,7 +278,19 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
             { role: 'retro_probes', level: 'med', frequency_options: ['Off', '40c·4h', '25c·2h', '15c·1h'], active_count: 0, ticks_12h: [], next_trigger_label: '25c·2h' },
             { role: 'vetter', level: 'med', frequency_options: ['Conservative', 'Standard', 'Autonomous'], active_count: 0, ticks_12h: [], next_trigger_label: 'Standard' }
           ],
-          telemetry: { burnSeries: [{ ts: '2026-12-07', remaining: 180, completed: 455 }] }
+          telemetry: {
+            burnSeries: [{ ts: '2026-12-07', remaining: 180, completed: 455 }],
+            groups: [
+              { id: 'SQLITE', label: 'SQLITE · SQLite -> Aurora Migration', sub: 'A2/A3, B3-B9, CI guard' },
+              { id: 'WORKERS', label: 'WORKERS · Pool, Scaler & Daemon Rollout', sub: 'ASG enroll, scaler hysteresis' }
+            ],
+            cards: [
+              { id: 't_done_1', title: 'Done SQLite card', ms: 'SQLITE', st: 'done' },
+              { id: 't_done_2', title: 'Done SQLite card 2', ms: 'SQLITE', st: 'done' },
+              { id: 't_run_1', title: 'Fixguarded quota authority on pool workers', ms: 'WORKERS', st: 'running', wk: 'worker-a1', rc: 3, mr: 10, sa: new Date(Date.now() - 50 * 60_000).toISOString().slice(0, 19) },
+              { id: 't_ci_1', title: 'CI queued card', ms: 'WORKERS', st: 'scheduled', wait: { kind: 'github_pr_checks' }, pr: 412 }
+            ]
+          }
         }
       }
       // Simulate 404 on Slice-3 endpoints to verify fallback to live /loops/* endpoints works seamlessly
@@ -370,21 +382,42 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(slot(deckTree, 'lane-ci-incident-extra')[0]), /\+1 more fix card/)
     assert.ok(all(ciIncident, n => n?.props?.['data-action'] === 'open-ci-fixer-session').length === 1, 'renders Session button for active fixer')
 
-    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, dag: false, ops: false })
-    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, bogus: true }), { meta: false, burndown: false, dag: false, ops: true })
-    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true }), { meta: true, burndown: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, bogus: true }), { meta: false, burndown: false, milestones: true, inflight: false, dag: false, ops: true })
+    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: true }), { meta: true, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
 
-    // Sections replace tabs: no tab strip; Burndown open by default, Blocker DAG + Ops & Roles collapsed to one summary line
+    // Sections replace tabs: no tab strip; Burndown open by default, Milestones + In Flight + Blocker DAG + Ops & Roles collapsed to one summary line
     assert.equal(slot(deckTree, 'lane-deck-tabs').length, 0, 'no tab strip')
     const sections = slot(deckTree, 'lane-deck-section')
-    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'burndown', 'dag', 'ops'])
-    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'false'])
+    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
+    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'false', 'false', 'false'])
     assert.equal(slot(deckTree, 'lane-deck-burndown').length, 1, 'burndown chart body shown by default')
+    assert.equal(slot(deckTree, 'lane-deck-milestones').length, 0, 'milestones body hidden while collapsed by default')
+    assert.equal(slot(deckTree, 'lane-deck-inflight').length, 0, 'in-flight body hidden while collapsed by default')
     assert.equal(slot(deckTree, 'lane-role-row').length, 0, 'roles hidden while Ops & Roles is collapsed')
     const summaries = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
     assert.match(summaries.burndown, /settled|no scope yet/)
+    assert.match(summaries.milestones, /2 tracks · 2\/4 done \(50%\) · 1 running/)
+    assert.match(summaries.inflight, /1 active · 1 worker · longest 26m/)
     assert.match(summaries.ops, /running · .* soon · \d+\/7 roles active/)
     assert.ok(summaries.dag.length > 0, 'dag summary line present')
+
+    // Expanding Milestone Architecture Progress & In Flight Right Now shows their rows independently
+    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
+    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'inflight').props.onClick()
+    assert.equal(store.$laneDeckSections.get().milestones, true)
+    assert.equal(store.$laneDeckSections.get().inflight, true)
+    const deckWithMilestonesInflight = render(m.LaneDeckRightPane({ store }))
+    const msRows = slot(deckWithMilestonesInflight, 'lane-deck-milestone-row')
+    assert.equal(msRows.length, 2, 'renders both milestone rows when expanded')
+    assert.match(text(msRows[0]), /SQLITE.*2\/2 done.*100%/)
+    assert.match(text(msRows[1]), /WORKERS.*0\/2 done.*1 running.*1 CI\/Q.*0%/)
+    const infRows = slot(deckWithMilestonesInflight, 'lane-deck-inflight-row')
+    assert.equal(infRows.length, 1, 'renders active in-flight row when expanded')
+    assert.match(text(infRows[0]), /WORKERS.*Fixguarded quota authority on pool workers.*worker-a1.*26m.*50m.*#3/)
+    // Collapse them back so subsequent assertions see clean state
+    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
+    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'inflight').props.onClick()
 
     // Meta-Ops starts collapsed to a one-line summary; expanding shows the Accelerate & Retro numerical cards
     assert.equal(slot(deckTree, 'meta-op-accelerate-metrics').length, 0, 'meta-ops details hidden while collapsed')
@@ -971,4 +1004,63 @@ test('Lane Deck and sidebar never flag starved lanes; idle lanes show no tasks c
     globalThis.window = prevWin
     globalThis.document = prevDoc
   }
+})
+
+test('buildLaneMilestoneRows & buildLaneInFlightRows: handles UTC naive timestamps, dep-gated/CI buckets, dedup, and fallback synthesis', () => {
+  const nowMs = Date.parse('2026-12-09T12:00:00Z')
+  const view = {
+    telemetry: {
+      groups: [
+        { id: 'M1', label: 'M1 · Core', sub: 'core/' },
+        { id: 'M2', label: 'M2 · Empty', sub: 'empty/' },
+        { id: 'M3', label: 'M3 · Precomputed', done: 3, running: 1, total: 5 }
+      ],
+      cards: [
+        { id: 'c1', ms: 'M1', st: 'done' },
+        { id: 'c2', ms: 'M1', st: 'running', title: 'Live card', wk: 'worker-a2', rc: 4, mr: 10, rs: '2026-12-09T11:30:00', sa: '2026-12-09T10:00:00' },
+        { id: 'c3', ms: 'M1', st: 'review', pr: 99 },
+        { id: 'c3b', ms: 'M1', st: 'ci_waiting' },
+        { id: 'c3c', ms: 'M1', st: 'merge_queue' },
+        { id: 'c4', ms: 'M1', st: 'blocked', unmet: 2 },
+        { id: 'c4b', ms: 'M1', st: 'dep_gated' },
+        { id: 'c5', ms: 'M1', st: 'running', title: 'Telemetry-only running', wk: 'worker-a4', rc: 1, rs: '2026-12-09T11:50:00', sa: '2026-12-09T11:50:00' }
+      ]
+    }
+  }
+
+  const msRows = m.buildLaneMilestoneRows(view)
+  assert.deepEqual(msRows.map(r => r.id), ['M1', 'M3'], 'filters out 0-card tracks when non-empty tracks exist')
+  assert.equal(msRows[0].done, 1)
+  assert.equal(msRows[0].running, 2)
+  assert.equal(msRows[0].ciQueue, 3)
+  assert.equal(msRows[0].depGated, 2)
+  assert.equal(msRows[0].total, 8)
+  assert.equal(msRows[0].pct, 13)
+  assert.equal(msRows[1].done, 3)
+  assert.equal(msRows[1].running, 1)
+  assert.equal(msRows[1].total, 5)
+  assert.equal(msRows[1].pct, 60)
+
+  // Synthesize groups from card.ms when telemetry.groups is absent
+  const synthRows = m.buildLaneMilestoneRows({ telemetry: { cards: [{ id: 's1', ms: 'OPS', st: 'done' }] } })
+  assert.equal(synthRows.length, 1)
+  assert.equal(synthRows[0].id, 'OPS')
+  assert.equal(synthRows[0].pct, 100)
+
+  // In-flight deduplicates activeNowCards + telemetry.cards, parses naive UTC timestamps, sorts longest-running first
+  const activeNow = [
+    { card_id: 'c2', title: 'Live card', claimed_at: '2026-12-09T11:30:00+00:00', lease: { owner: 'worker-a2' }, runs: 4, working_session_id: 'sess-c2' }
+  ]
+  const inf = m.buildLaneInFlightRows(view, activeNow, nowMs)
+  assert.equal(inf.length, 2, 'deduplicates c2 and includes telemetry-only running card c5')
+  assert.equal(inf[0].cardId, 'c2')
+  assert.equal(inf[0].track, 'M1')
+  assert.equal(inf[0].worker, 'worker-a2')
+  assert.equal(inf[0].nowLabel, '30m')
+  assert.equal(inf[0].totalLabel, '2h')
+  assert.equal(inf[0].runs, 4)
+  assert.equal(inf[0].workingSessionId, 'sess-c2')
+  assert.equal(inf[1].cardId, 'c5')
+  assert.equal(inf[1].nowLabel, '10m')
+  assert.equal(inf[1].totalLabel, '10m')
 })
