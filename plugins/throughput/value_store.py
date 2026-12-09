@@ -12,10 +12,12 @@ Tracks:
 from __future__ import annotations
 
 import contextlib
+import copy
 import math
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -125,6 +127,8 @@ class ValueStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._efficiency_lock = threading.Lock()
+        self._efficiency_cache: dict[int, tuple[float, Optional[dict[str, Any]]]] = {}
         with self._conn(single_shot=True) as c:
             c.execute("PRAGMA journal_mode=WAL").fetchone()
             c.executescript(SCHEMA)
@@ -251,6 +255,90 @@ class ValueStore:
                 ),
             )
 
+    def preserve_verified_merges(self, shipping: dict[str, dict[str, Any]], *, verify) -> None:
+        """Remember positive source verification; an outage/window miss is not an unmerge."""
+        ids = list(shipping)
+        if not ids:
+            return
+        with self._lock, self._conn() as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                keys = [f"verified_merge:card:{tid}" for tid in part]
+                marks = ','.join('?' for _ in keys)
+                known = {row[0] for row in c.execute(f"SELECT key FROM value_meta WHERE key IN ({marks})", keys)}
+                for tid, key in zip(part, keys):
+                    facts = shipping[tid]
+                    if verify(facts) and key not in known:
+                        c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (key,))
+                    if key in known:
+                        facts['_cp_verified_merge'] = True
+                        facts['merged_pr_count'] = max(1, int(facts.get('merged_pr_count') or 0))
+
+    def delivery_display_deltas(self, item_ids: Iterable[str]) -> dict[str, float]:
+        """Current reconciled item balances, not chart deltas over retained history.
+
+        Current intrinsic score/factor replaces partial retained settlement adjustments.
+        Retained quality losses still apply; pruned revert credit is never restored.
+        Human overrides keep the existing display path and are not reconstructed here.
+        """
+        ids = list(dict.fromkeys(item_ids))
+        out = {}
+        with self._conn(read_only=True) as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                marks = ','.join('?' for _ in part)
+                rows = c.execute(
+                    "SELECT i.item_id, i.settled_value, i.delivery_factor, i.is_self_regression, "
+                    "COALESCE(SUM(CASE WHEN e.event_kind IN ('failure','rework','regression_clawback') "
+                    "THEN e.delta ELSE 0 END), 0) AS losses, "
+                    "SUM(CASE WHEN e.event_kind='regression_clawback' THEN 1 ELSE 0 END) AS clawbacks "
+                    "FROM value_items i JOIN value_meta m ON m.key='delivery_reconciled:' || i.item_id "
+                    "LEFT JOIN value_events e ON e.item_id=i.item_id "
+                    f"WHERE i.item_id IN ({marks}) AND i.status='settled' "
+                    "AND COALESCE(i.scorer_model, '') != 'human' "
+                    "GROUP BY i.item_id, i.settled_value, i.delivery_factor, i.is_self_regression", part)
+                for row in rows:
+                    credit = float(row['settled_value'] or 0) * (1 if row['delivery_factor'] is None else float(row['delivery_factor']))
+                    if row['is_self_regression'] and not row['clawbacks']:
+                        credit = 0
+                    out[row['item_id']] = round(credit + float(row['losses']), 2)
+        return out
+
+    def reconcile_delivery(self, item_id: str, delivery: float, *, now: float) -> bool:
+        """Atomically adjust delivered credit, preserving intrinsic score and human authority.
+
+        CAS owns each transition even across independent stores. The appended delta
+        and updated factor commit together; repeated reads create no duplicate credit.
+        """
+        target = clamp_delivery(delivery)
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone()
+            if row is None or row['status'] != 'settled' or row['scorer_model'] == 'human':
+                return False
+            old = 1.0 if row['delivery_factor'] is None else float(row['delivery_factor'])
+            if old == target:
+                return False
+            cur = c.execute(
+                "UPDATE value_items SET delivery_factor=?, updated_at=? WHERE item_id=? "
+                "AND COALESCE(delivery_factor, 1.0)=? AND COALESCE(scorer_model, '') != 'human'",
+                (target, float(now), item_id, old),
+            )
+            if cur.rowcount != 1:
+                return False
+            c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')",
+                      (f"delivery_reconciled:{item_id}",))
+            # Factors, unlike 14-day event history, survive retention. Adjust only
+            # the incremental credit; never resurrect a pruned original settlement.
+            delta = round(float(row['settled_value'] or 0) * (target - old), 3)
+            c.execute(
+                "INSERT INTO value_events (event_id, item_id, item_kind, event_kind, delta, raw_score, "
+                "gateway, title, rationale, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (f"delivery:{item_id}:{uuid.uuid4().hex}", item_id, row['kind'], 'settled', delta,
+                 row['settled_value'], row['gateway'], row['title'],
+                 f"Objective delivery evidence updated factor {old} -> {target}", float(now)),
+            )
+            return True
+
     def mark_retry(self, item_id: str, *, kind: str, title: str, gateway: str, created_at: float,
                    completed_at: Optional[float], now: float, backoff_s: float = 120.0) -> None:
         existing = self.get_item(item_id)
@@ -315,6 +403,44 @@ class ValueStore:
                 ),
             )
             return cur.rowcount > 0
+
+    def record_clawback_once(self, event_id: str, **event: Any) -> bool:
+        """Keep penalty idempotency for the item's lifetime, not chart retention."""
+        if event.get('event_kind') != 'regression_clawback':
+            raise ValueError('objective clawback event required')
+        with self._lock, self._conn() as c:
+            # Persist objective state with its penalty, so item-detail retention
+            # cannot later restore credit for a reverted ship. Human overrides win.
+            item = c.execute(
+                "UPDATE value_items SET is_self_regression=1 WHERE item_id=? "
+                "AND COALESCE(scorer_model, '') != 'human'",
+                (event['item_id'],),
+            )
+            if item.rowcount != 1:
+                return False
+            marker = c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (event_id,))
+            if marker.rowcount != 1:
+                return False
+            cur = c.execute(
+                "INSERT OR IGNORE INTO value_events (event_id, item_id, item_kind, event_kind, delta, "
+                "raw_score, gateway, title, rationale, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (event_id, event['item_id'], event['item_kind'], event['event_kind'], event['delta'],
+                 event['raw_score'], event['gateway'], event['title'], event['rationale'], event['created_at']),
+            )
+            return cur.rowcount == 1
+
+    def existing_clawback_ids(self, event_ids: Iterable[str]) -> set[str]:
+        ids = list(dict.fromkeys(event_ids))
+        found: set[str] = set()
+        with self._conn(read_only=True) as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                marks = ','.join('?' for _ in part)
+                # Existing pre-v2 chart events are adopted by record_clawback_once;
+                # do not skip that one-time durable marker merely because an event exists.
+                rows = c.execute(f"SELECT key FROM value_meta WHERE key IN ({marks})", part)
+                found.update(row[0] for row in rows)
+        return found
 
     def existing_event_ids(self, event_ids: Iterable[str]) -> set[str]:
         ids = [str(e) for e in event_ids if e]
@@ -581,6 +707,9 @@ class ValueStore:
             )
             iid = card.get("item_id") or make_item_id("card", str(card["id"]))
             rows.append(("card_category:" + iid, category))
+            lane = card.get("lane") or meta.get("lane")
+            if lane:
+                rows.append(("card_lane:" + iid, str(lane)))
         if not rows:
             return
         with self._lock, self._conn(single_shot=True) as c:
@@ -638,6 +767,47 @@ class ValueStore:
             "overhead_ratio_pct": ratio,
         }
 
+    def efficiency_ledger(self, since_seconds: int = 86400, *, fetcher=None, clock=time.monotonic) -> Optional[dict[str, Any]]:
+        """Bounded, single-flight 60s cache, including unavailable endpoints.
+
+        CP usage is whole-run attribution, not prorated token samples. Never fall
+        back to a different card source or label unavailable evidence as zero.
+        """
+        span = max(60, min(30 * 86400, int(since_seconds)))
+        with self._efficiency_lock:
+            now = clock()
+            cached = self._efficiency_cache.get(span)
+            if cached is not None and now - cached[0] < 60:
+                return copy.deepcopy(cached[1])
+            payload = None
+            try:
+                if fetcher is None:
+                    cp = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
+                    root = self.path.parent.parent.parent
+                    cfg = cp['config'](root, enable_keys=cp['THROUGHPUT_ENABLE_KEYS'], opt_out_env='HERMES_AURORA_VALUE')
+                    if cfg is not None:
+                        fetcher = lambda path, params: cp['get'](*cfg, path, params=params, timeout=3.0)
+                if fetcher is not None:
+                    result = fetcher('/v1/cards/efficiency-ledger', {'since_seconds': span, 'limit_sinks': 100})
+                    if isinstance(result, dict) and isinstance(result.get('cards_by_id'), dict):
+                        payload = result
+            except Exception:
+                pass  # Older CP, timeout, auth failure: additive fields remain unavailable.
+            if len(self._efficiency_cache) >= 8:
+                self._efficiency_cache.pop(min(self._efficiency_cache, key=lambda k: self._efficiency_cache[k][0]))
+            self._efficiency_cache[span] = (clock(), payload)
+            return copy.deepcopy(payload)
+
+    def lane_net_deltas(self, since: float, until: float) -> dict[str, float]:
+        with self._conn(read_only=True) as c:
+            rows = c.execute(
+                "SELECT m.value, SUM(e.delta) FROM value_events e JOIN value_meta m "
+                "ON m.key = 'card_lane:' || e.item_id "
+                "WHERE e.created_at >= ? AND e.created_at < ? GROUP BY m.value",
+                (float(since), float(until)),
+            ).fetchall()
+        return {str(row[0]): float(row[1]) for row in rows}
+
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._conn(read_only=True) as c:
             row = c.execute("SELECT value FROM value_meta WHERE key=?", (key,)).fetchone()
@@ -664,4 +834,23 @@ class ValueStore:
                 "AND COALESCE(completed_at, created_at) >= ?)",
                 (len("card_category:"), "card_category:", item_cutoff),
             )
+            c.execute(
+                "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                "(SELECT 1 FROM value_items WHERE value_meta.key = 'card_lane:' || item_id "
+                "AND COALESCE(completed_at, created_at) >= ?)",
+                (len("card_lane:"), "card_lane:", item_cutoff),
+            )
+            c.execute(
+                "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                "(SELECT 1 FROM value_items WHERE value_meta.key = 'clawback:' || item_id "
+                "AND COALESCE(completed_at, created_at) >= ?)",
+                (len("clawback:"), "clawback:", item_cutoff),
+            )
+            for prefix in ('verified_merge:', 'delivery_reconciled:'):
+                c.execute(
+                    "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                    "(SELECT 1 FROM value_items WHERE value_meta.key = ? || item_id "
+                    "AND COALESCE(completed_at, created_at) >= ?)",
+                    (len(prefix), prefix, prefix, item_cutoff),
+                )
             c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))

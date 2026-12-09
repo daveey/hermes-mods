@@ -3,6 +3,62 @@
 Per-minute tokens, sessions and cards for each gateway, shown by the Desktop throughput chip and panel
 (`desktop-plugins/throughput`).
 
+## Objective value settlement and efficiency
+
+Required invariant: shipping credit and automatic regression penalties follow
+structured source evidence, never the wording of a completion or an LLM flag.
+The judge still sizes intrinsic impact. Objective delivery rules apply to Aurora
+cards; the frozen legacy replica path retains its previous judge-supplied delivery
+and regression accounting, as required by the spec's legacy-fallback non-goal.
+Archived/cancelled unmerged cards and
+failed completions get zero delivery; verified merge SHA (or a structured
+`merged_pr` with `merged: true` and `merged_at`) gets full delivery. Explicit
+non-code `is_code: false` / `work_type: research|non_code|analysis` plus a passed
+completion also gets full delivery. A done card with an unverified PR is capped
+at 0.25. CP ledger `merged_pr: true` is verified source evidence even without a
+SHA; a bare card-metadata boolean or PR URL is not. Existing human overrides
+and historical scores are not rewritten. New objective reverts on already-settled
+cards append one idempotent clawback at detection time without another judge call.
+Its atomic lifetime marker survives chart-event retention and expires with the item.
+Late merge/failed-completion evidence updates delivery through an atomic factor
+transition plus append-only credit adjustment, without rerunning impact scoring.
+Background and focused-session scoring share structured evidence hydration and
+late-evidence reconciliation for already-settled cards, without new judge calls.
+Positive CP merge verification persists for the item lifetime: an unavailable ledger
+or a merge outside its current window cannot reverse a previously verified ship.
+For delivery-reconciled item/session details, current stored score × factor plus
+retained quality losses provides the displayed balance; chart deltas remain strictly
+incremental even when older settlement events have expired.
+
+Automatic clawbacks require `reverted: true`, a `fixup_of_pr` reference with
+`merged_at` (inside that object or `fixup_of_pr_merged_at`) less than 48 hours
+before the evidence-observing scan (not card creation), or `main_red_incident` / `incident: {kind: main-red, id: ...}`
+linkage. Missing/future timestamps are not recent evidence. LLM self-regression
+claims without these facts are advisory rationale tags, not penalty authority.
+
+Suggested mechanism: the scorer joins CP's `cards_by_id` merge/token evidence to
+card metadata and passes `merged_pr_count`, `linked_sibling_count`, and
+`total_tokens` inside the judge's untrusted-data fence. Siblings sharing a merge
+SHA or parent are counted once per linked card within the fetched cohort.
+
+`GET /v1/value` and `GET /v1/series` add `waste_token_share_pct`,
+`merged_prs_per_mtok`, `by_lane`, and `top_token_sinks` at the top level and in
+`summary` / `product_summary`. CP's efficiency ledger is cached per requested
+window for 60 seconds, including failures; unavailable CP returns null scalar
+metrics and empty lists without replacing the authoritative value store. Usage
+is CP whole-run attribution, not prorated sample tokens. Lane net value and sink
+net value sum signed ValueStore deltas in the selected window. All token-bearing
+cards in CP's complete `cards_by_id` evidence are ranked with nonpositive-net
+sinks first, then token volume descending; up to 25 are returned. CP's top 100
+rows enrich descriptors only. Missing descriptors use stored titles or the card
+ID, with unknown lane/status left null. Source lane metadata is retained in
+existing `value_meta`, without a schema migration or historical value rewrite.
+
+Tests: `tests/test_value_scorer.py` covers objective evidence and its scorer path;
+`tests/test_product_overhead_and_concurrency.py` covers caching and signed joins;
+`tests/test_api.py` exercises both real REST build paths, available/unavailable.
+Run `./scripts/test-all --no-core -k throughput` from the repository root.
+
 ## Aurora auxiliary ledger
 
 If CP is already authoritative and value backfill refuses a divergent item, do

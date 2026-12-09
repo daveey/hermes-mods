@@ -127,6 +127,55 @@ def _merge_card_counts(
             "ceremony_ratio_pct": ratio, "overhead_ratio_pct": ratio}
 
 
+EFFICIENCY_FIELDS = ("waste_token_share_pct", "merged_prs_per_mtok", "by_lane", "top_token_sinks")
+
+
+def efficiency_summary(value_store: ValueStore, since: float, until: float) -> dict[str, Any]:
+    """Join current CP whole-run attribution to windowed signed value events."""
+    empty = dict(waste_token_share_pct=None, merged_prs_per_mtok=None, by_lane=[], top_token_sinks=[])
+    ledger = value_store.efficiency_ledger(int(until - since))
+    if ledger is None:
+        return empty
+    totals = ledger.get("totals") or {}
+    lane_values = value_store.lane_net_deltas(since, until)
+    lanes = []
+    for row in ledger.get("by_lane") or []:
+        tokens = int(row.get("total_tokens") or 0)
+        net = lane_values.get(str(row.get("lane") or ""), 0.0)
+        lanes.append(dict(lane=row.get("lane"), tokens=tokens,
+                          waste_token_share_pct=row.get("waste_token_share_pct"),
+                          merged_prs=int(row.get("merged_pr_count") or 0),
+                          net_value=round(net, 3), val_per_mtok=round(net * 1e6 / tokens, 2) if tokens else None))
+    # Rank the complete ledger population before truncation. CP's token-ranked
+    # top_sinks only enriches descriptors; it is not the candidate boundary.
+    candidates = {str(cid): {**facts, "card_id": str(cid)}
+                  for cid, facts in (ledger.get("cards_by_id") or {}).items()
+                  if int(facts.get("total_tokens") or 0) > 0}
+    for row in ledger.get("top_sinks") or []:
+        cid = str(row["card_id"])
+        candidates[cid] = {**candidates.get(cid, {}), **row}
+    sinks = list(candidates.values())
+    net_values = defaultdict(float)
+    for event in value_store.events_in(since, until):
+        net_values[event["item_id"]] += float(event["delta"])
+    for row in sinks:
+        iid = make_item_id("card", row["card_id"])
+        row["item_id"] = iid
+        row["net_value"] = round(net_values[iid], 3)
+    sinks.sort(key=lambda row: (row["net_value"] > 0, -int(row.get("total_tokens") or 0), row["card_id"]))
+    sinks = sinks[:25]
+    # Bounded descriptor lookup after global ranking. Unknown labels are explicit,
+    # never a reason to drop a high-priority sink from complete ledger evidence.
+    items = value_store.get_items(row["item_id"] for row in sinks)
+    for row in sinks:
+        row.setdefault("title", (items.get(row["item_id"]) or {}).get("title") or row["card_id"])
+        row.setdefault("lane", None)
+        row.setdefault("status", None)
+    return dict(waste_token_share_pct=totals.get("waste_token_share_pct"),
+                merged_prs_per_mtok=totals.get("merged_prs_per_mtok"),
+                by_lane=lanes, top_token_sinks=sinks)
+
+
 def build(
     value_store: ValueStore,
     range_key: str,
@@ -212,8 +261,10 @@ def build(
     val_per_mtok = round(net_total / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
     stats = value_store.stats(since)
     card_counts = _merge_card_counts(value_store, raw_window_events, since, until)
+    efficiency = efficiency_summary(value_store, since, until)
 
     return {
+        **efficiency,
         "now": until,
         "since": since,
         "bucket_s": bucket_s,
@@ -239,6 +290,7 @@ def build(
             "val_per_mtok": val_per_mtok,
             **card_counts,
             **stats,
+            **efficiency,
         },
     }
 
@@ -467,6 +519,8 @@ def item_detail(
     item = value_store.get_item(item_id)
     events = value_store.item_events(item_id, limit=20)
     net_delta = round(sum(float(e["delta"]) for e in events), 2) if events else 0.0
+    if kind == "card":
+        net_delta = value_store.delivery_display_deltas([item_id]).get(item_id, net_delta)
 
     linked_cards: list[dict[str, Any]] = []
     linked_net = 0.0
@@ -480,6 +534,7 @@ def item_detail(
         card_ids = [c["item_id"] for c in raw_cards]
         card_items = value_store.get_items(card_ids)
         card_deltas = value_store.items_net_deltas(card_ids)
+        card_deltas.update(value_store.delivery_display_deltas(card_ids))
         for rc in raw_cards:
             iid = rc["item_id"]
             ci = card_items.get(iid)
