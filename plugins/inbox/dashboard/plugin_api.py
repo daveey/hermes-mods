@@ -1357,6 +1357,19 @@ async def lane_role_logs(lane: str, role: str, session_id: Optional[str] = None,
     return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_role_logs(home, lane, role, session_id, limit))
 
 
+@router.post("/lanes/{lane}/ensure-session")
+async def lane_ensure_session(
+    lane: str,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    home = _inbox(profile).home
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().ensure_lane_session(home, lane, payload or {}),
+    )
+
+
 @router.put("/loops/{lane}/governor")
 async def loop_governor(
     lane: str,
