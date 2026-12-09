@@ -1557,7 +1557,7 @@ test('LoopsPage renders fleet-saturation-bar with utilization thresholds and per
     const fill = slot(bars[0], 'fleet-saturation-fill')[0]
     assert.equal(fill.props.style.background, '#f59e0b')
     assert.equal(fill.props.style.width, '35%')
-    assert.equal(text(slot(bars[0], 'fleet-saturation-starved-badge')[0]), '1 starved')
+    assert.equal(slot(bars[0], 'fleet-saturation-starved-badge').length, 0)
     assert.equal(text(slot(bars[0], 'fleet-saturation-throttled-badge')[0]), '1 red-main')
     assert.equal(slot(bars[0], 'fleet-saturate-btn').length, 1)
     assert.equal(text(slot(bars[0], 'fleet-saturate-btn')[0]), 'Saturate')
@@ -1565,10 +1565,7 @@ test('LoopsPage renders fleet-saturation-bar with utilization thresholds and per
     const rows = slot(tree, 'loop-portfolio-row')
     const byLane = Object.fromEntries(rows.map(r => [r.props['data-lane'], r]))
 
-    const alphaStarved = slot(byLane.alpha, 'loop-starved-pill')
-    assert.equal(alphaStarved.length, 1)
-    assert.equal(text(alphaStarved[0]), 'STARVED')
-    assert.equal(alphaStarved[0].props.style.color, '#f59e0b')
+    assert.equal(slot(byLane.alpha, 'loop-starved-pill').length, 0)
     assert.equal(slot(byLane.alpha, 'loop-burst-pill').length, 0)
 
     const betaBurst = slot(byLane.beta, 'loop-burst-pill')
@@ -2094,7 +2091,7 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     assert.equal(text(slot(byLane['ops-aurora'], 'loop-burst-pill')[0]), 'BURST 2→6')
     assert.equal(slot(byLane['ops-aurora'], 'loop-refill-btn').length, 0)
 
-    // LanesSidebarSection parity: running/cap utilization, STARVED, BURST [restore_cap=N], rich tooltip, and header Saturate button
+    // LanesSidebarSection parity: running/cap utilization, no STARVED badge, BURST [restore_cap=N], rich tooltip, and header Saturate button
     const lanesSec = render(m.LanesSidebarSection({ store }))
     assert.equal(slot(lanesSec, 'lanes-header-saturate').length, 1)
     assert.equal(text(slot(lanesSec, 'lanes-header-saturate')[0]), 'Saturate')
@@ -2105,10 +2102,12 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-col-max')[0]), '6')
     assert.equal(text(slot(sbByLane['ops-aurora'], 'lane-row-burst')[0]), 'BURST 2→6')
     assert.match(sbByLane['ops-aurora'].props.title, /3\/6 running \(50%\).*floor 2 \(3\+2\).*repopt:saturate.*\[restore_cap=2\]/)
-    assert.equal(sbByLane['fix-lane'].props['data-starved'], 'true')
+    assert.equal(sbByLane['fix-lane'].props['data-starved'], undefined)
     assert.equal(text(slot(sbByLane['fix-lane'], 'lane-col-run')[0]), '1')
     assert.equal(text(slot(sbByLane['fix-lane'], 'lane-col-max')[0]), '1')
-    assert.equal(text(slot(sbByLane['fix-lane'], 'lane-row-starved')[0]), 'STARVED')
+    assert.equal(slot(sbByLane['fix-lane'], 'lane-row-starved').length, 0)
+    assert.equal(slot(byLane['fix-lane'], 'loop-starved-pill').length, 0)
+    assert.equal(slot(tree, 'fleet-saturation-starved-badge').length, 0)
     assert.match(sbByLane['fix-lane'].props.title, /tier: fix_main.*R:2 \(red-main active\).*backlog 14\/2\/3/)
 
     // Per-row Refill button on starved lane: loading state + POST /loops/saturate { lane } + immediate refresh
@@ -2276,6 +2275,7 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     store.$loopsMode.set('detail')
     const auroraDetailTree = render(m.LoopsPage({ store }))
     const auroraSatStrip = slot(auroraDetailTree, 'loops-detail-saturation')[0]
+    assert.equal(slot(auroraSatStrip, 'detail-starved-pill').length, 0, 'detail view must not render STARVED pill')
     assert.equal(slot(auroraSatStrip, 'detail-refill-btn').length, 0, 'Aurora-only detail must not render clickable Refill CTA')
     assert.equal(slot(auroraSatStrip, 'detail-tier-pill').length, 0, 'Aurora-only detail omits .repopt tier pill')
     assert.equal(slot(auroraSatStrip, 'detail-research-cap-pill').length, 0, 'Aurora-only detail omits .repopt R:<cap> pill')

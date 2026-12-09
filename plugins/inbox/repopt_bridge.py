@@ -2412,22 +2412,6 @@ def _compute_loops_and_repos(
     starved_lanes.sort()
     throttled_lanes.sort()
 
-    if isinstance(system_health, dict) and isinstance(system_health.get("alerts"), list):
-        for lname in starved_lanes:
-            sat = saturation_by_lane.get(lname) or {}
-            s_run = int(sat.get("running") or 0)
-            s_ready = int(sat.get("ready") or 0)
-            s_floor = int(sat["min_active_runs"]) if sat.get("min_active_runs") is not None else 2
-            system_health["alerts"].append({
-                "id": f"saturation:{lname}",
-                "severity": "warn",
-                "source": "saturation",
-                "lane": lname,
-                "title": f"{lname} starved ({s_run}+{s_ready} < floor {s_floor})",
-                "detail": f"running={s_run}, ready={s_ready}, floor={s_floor}",
-            })
-        system_health["degraded_count"] = len(system_health["alerts"])
-
     fleet_saturation = {
         "active_runs": fleet_active_runs,
         "ready_cards": fleet_ready_cards,

@@ -907,3 +907,68 @@ test('approving ideas is instant, never grays out remaining ideas or lane contro
     globalThis.document = prevDoc
   }
 })
+
+test('Lane Deck and sidebar never flag starved lanes; idle lanes show no tasks currently running or scheduled', () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = {
+    location: { hash: '#/local-default', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: { api: async () => ({ sessions: [] }) }
+  }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  const store = m.createStore({ rest: async () => ({}) })
+  try {
+    store.$loopsData.set({
+      loops: [
+        {
+          lane: 'default',
+          title: 'default',
+          running: 1,
+          ready: 0,
+          scheduled: 0,
+          saturation: { starved: true, min_active_runs: 2, running: 1, ready: 0 }
+        },
+        {
+          lane: 'chromax',
+          title: 'chromax',
+          running: 0,
+          ready: 0,
+          scheduled: 0,
+          max_concurrent_runs: 6,
+          saturation: { starved: true, min_active_runs: 2, running: 0, ready: 0 }
+        }
+      ]
+    })
+    store.$loopViewByLane.set({
+      default: { lane: 'default', active: [], working_soon: [], waiting_on_you: [], specs: [] },
+      chromax: { lane: 'chromax', active: [], working_soon: [], waiting_on_you: [], specs: [] }
+    })
+
+    store.$selectedLoopLane.set('default')
+    const defaultDeck = render(m.LaneDeckRightPane({ store }))
+    assert.equal(text(slot(defaultDeck, 'lane-deck-status-badge')[0]), 'RUNNING')
+    assert.doesNotMatch(text(defaultDeck), /starved/i)
+    assert.match(text(slot(defaultDeck, 'lane-deck-health-strip')[0]), /Healthy/)
+
+    store.$selectedLoopLane.set('chromax')
+    const emptyDeck = render(m.LaneDeckRightPane({ store }))
+    assert.equal(text(slot(emptyDeck, 'lane-deck-status-badge')[0]), 'IDLE')
+    assert.doesNotMatch(text(emptyDeck), /starved/i)
+    assert.match(text(slot(emptyDeck, 'lane-deck-health-strip')[0]), /No tasks currently running or scheduled/)
+    assert.match(text(slot(emptyDeck, 'lane-kpi-running')[0]), /0 scheduled/)
+
+    const sbTree = render(m.LanesSidebarSection({ store }))
+    assert.equal(slot(sbTree, 'lane-row-starved').length, 0)
+    const chromaxRow = slot(sbTree, 'lane-table-row').find(r => r.props['data-lane'] === 'chromax')
+    assert.match(chromaxRow.props.title, /no tasks running or scheduled/)
+    assert.notEqual(slot(chromaxRow, 'lane-row-dot')[0].props.style.background, '#f59e0b')
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})
