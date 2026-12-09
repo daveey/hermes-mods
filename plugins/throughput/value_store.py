@@ -255,7 +255,7 @@ class ValueStore:
                 ),
             )
 
-    def preserve_verified_merges(self, shipping: dict[str, dict[str, Any]]) -> None:
+    def preserve_verified_merges(self, shipping: dict[str, dict[str, Any]], *, verify) -> None:
         """Remember positive source verification; an outage/window miss is not an unmerge."""
         ids = list(shipping)
         if not ids:
@@ -268,7 +268,7 @@ class ValueStore:
                 known = {row[0] for row in c.execute(f"SELECT key FROM value_meta WHERE key IN ({marks})", keys)}
                 for tid, key in zip(part, keys):
                     facts = shipping[tid]
-                    if facts.get('_cp_verified_merge') is True and key not in known:
+                    if verify(facts) and key not in known:
                         c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (key,))
                     if key in known:
                         facts['_cp_verified_merge'] = True

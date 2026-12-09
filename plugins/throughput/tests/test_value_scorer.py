@@ -248,8 +248,12 @@ def test_ondemand_settlement_uses_objective_evidence(tmp_path, facts, ledger, ex
         assert field in prompts[0]
 
 
-def test_verified_merge_survives_efficiency_outage_and_window_expiry(tmp_path):
-    state = {'ledger': {'cards_by_id': {'t_ship': {'merged_pr': True}}}}
+@pytest.mark.parametrize('merge_facts', [
+    {'merged_pr': True}, {'merged_sha': 'abc123'},
+    {'merged_pr': {'merged': True, 'merged_at': NOW-10}},
+])
+def test_verified_merge_survives_efficiency_outage_and_window_expiry(tmp_path, merge_facts):
+    state = {'ledger': {'cards_by_id': {'t_ship': dict(merge_facts)}}}
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':
             if state['ledger'] is None:
@@ -258,7 +262,7 @@ def test_verified_merge_survives_efficiency_outage_and_window_expiry(tmp_path):
         if path == '/v1/cards':
             return {'cards': [dict(id='t_ship', title='Ship feature', status='done',
                 created_at=NOW-100, completed_at=NOW-1, result='Done', lease_owner='hub',
-                merged_pr=True)]}
+                pr_url='https://github.com/example/project/pull/1')]}
         return {}
     path = tmp_path/'value.sqlite'
     store = V.ValueStore(path)

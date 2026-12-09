@@ -146,19 +146,34 @@ def efficiency_summary(value_store: ValueStore, since: float, until: float) -> d
                           waste_token_share_pct=row.get("waste_token_share_pct"),
                           merged_prs=int(row.get("merged_pr_count") or 0),
                           net_value=round(net, 3), val_per_mtok=round(net * 1e6 / tokens, 2) if tokens else None))
-    # Batch join, not a request or DB lookup per sink.
-    sinks = [dict(row) for row in ledger.get("top_sinks") or []]
-    ids = [make_item_id("card", row["card_id"]) for row in sinks]
+    # Rank the complete ledger population before truncation. CP's token-ranked
+    # top_sinks only enriches descriptors; it is not the candidate boundary.
+    candidates = {str(cid): {**facts, "card_id": str(cid)}
+                  for cid, facts in (ledger.get("cards_by_id") or {}).items()
+                  if int(facts.get("total_tokens") or 0) > 0}
+    for row in ledger.get("top_sinks") or []:
+        cid = str(row["card_id"])
+        candidates[cid] = {**candidates.get(cid, {}), **row}
+    sinks = list(candidates.values())
     net_values = defaultdict(float)
     for event in value_store.events_in(since, until):
         net_values[event["item_id"]] += float(event["delta"])
-    for row, iid in zip(sinks, ids):
+    for row in sinks:
+        iid = make_item_id("card", row["card_id"])
         row["item_id"] = iid
         row["net_value"] = round(net_values[iid], 3)
     sinks.sort(key=lambda row: (row["net_value"] > 0, -int(row.get("total_tokens") or 0), row["card_id"]))
+    sinks = sinks[:25]
+    # Bounded descriptor lookup after global ranking. Unknown labels are explicit,
+    # never a reason to drop a high-priority sink from complete ledger evidence.
+    items = value_store.get_items(row["item_id"] for row in sinks)
+    for row in sinks:
+        row.setdefault("title", (items.get(row["item_id"]) or {}).get("title") or row["card_id"])
+        row.setdefault("lane", None)
+        row.setdefault("status", None)
     return dict(waste_token_share_pct=totals.get("waste_token_share_pct"),
                 merged_prs_per_mtok=totals.get("merged_prs_per_mtok"),
-                by_lane=lanes, top_token_sinks=sinks[:25])
+                by_lane=lanes, top_token_sinks=sinks)
 
 
 def build(

@@ -1118,6 +1118,23 @@ def test_efficiency_ledger_cache_window_failure_and_mutation_isolation(tmp_path)
     assert vs.efficiency_ledger(3600, fetcher=fetch, clock=lambda: 180) is not None
 
 
+def test_sink_priority_is_global_before_token_candidate_cutoff(tmp_path, monkeypatch):
+    vs = VST.ValueStore(tmp_path/'value.sqlite')
+    candidates = [dict(card_id=f't_positive_{i}', total_tokens=10000-i) for i in range(100)]
+    for row in candidates:
+        vs.record_event(row['card_id'], item_id='card:'+row['card_id'], item_kind='card',
+            event_kind='settled', delta=1, raw_score=1, gateway='hub', title='Ship feature',
+            rationale='', created_at=END-100)
+    evidence = {row['card_id']: {'total_tokens': row['total_tokens']} for row in candidates}
+    evidence['t_hidden_waste'] = {'total_tokens': 100}
+    ledger = dict(cards_by_id=evidence, totals={}, by_lane=[], top_sinks=candidates)
+    monkeypatch.setattr(vs, 'efficiency_ledger', lambda *a, **k: ledger)
+    out = VSER.efficiency_summary(vs, END-1000, END)
+    assert len(out['top_token_sinks']) == 25
+    assert out['top_token_sinks'][0]['card_id'] == 't_hidden_waste'
+    assert out['top_token_sinks'][0]['net_value'] == 0
+
+
 def test_efficiency_value_joins_lane_totals_and_prioritizes_nonpositive_sinks(tmp_path, monkeypatch):
     vs = VST.ValueStore(tmp_path / "value.sqlite")
     cards = [dict(id="t_good", lane="hermes", title="Ship feature"),

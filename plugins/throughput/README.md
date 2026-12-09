@@ -47,9 +47,11 @@ SHA or parent are counted once per linked card within the fetched cohort.
 window for 60 seconds, including failures; unavailable CP returns null scalar
 metrics and empty lists without replacing the authoritative value store. Usage
 is CP whole-run attribution, not prorated sample tokens. Lane net value and sink
-net value sum signed ValueStore deltas in the selected window. The CP's top 100
-token candidates are reranked with nonpositive-net sinks first, then token
-volume descending; up to 25 are returned. Source lane metadata is retained in
+net value sum signed ValueStore deltas in the selected window. All token-bearing
+cards in CP's complete `cards_by_id` evidence are ranked with nonpositive-net
+sinks first, then token volume descending; up to 25 are returned. CP's top 100
+rows enrich descriptors only. Missing descriptors use stored titles or the card
+ID, with unknown lane/status left null. Source lane metadata is retained in
 existing `value_meta`, without a schema migration or historical value rewrite.
 
 Tests: `tests/test_value_scorer.py` covers objective evidence and its scorer path;
