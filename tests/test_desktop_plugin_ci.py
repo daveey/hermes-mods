@@ -118,7 +118,7 @@ class DesktopPluginCI(unittest.TestCase):
             bin_dir = t / 'bin'
             bin_dir.mkdir()
             log_file = t / 'hermes.log'
-            for cmd in ('hermes', 'gitleaks'):
+            for cmd in ('hermes', 'gitleaks', 'git'):
                 shim = bin_dir / cmd
                 shim.write_text(f'#!/usr/bin/env bash\necho "{cmd} $@" >> "{log_file}"\nexit 0\n')
                 shim.chmod(0o755)
@@ -133,7 +133,9 @@ class DesktopPluginCI(unittest.TestCase):
             (home / 'desktop-plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-bp')
             (home / 'desktop-plugins' / 'user-steps').symlink_to(t / 'nonexistent-us')
             (home / 'desktop-plugins' / 'dangling-old').symlink_to(t / 'nonexistent-dangling')
-            env = dict(os.environ, HERMES_HOME=str(home), PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            env = dict(os.environ, HOME=str(t), HERMES_HOME=str(home),
+                       CLAUDE_SETTINGS=str(t / 'nonexistent-settings.json'),
+                       PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
             res = subprocess.run(['bash', str(ROOT / 'install.sh')], env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertFalse((home / 'plugins' / 'blocked-panel').is_symlink())
@@ -151,6 +153,73 @@ class DesktopPluginCI(unittest.TestCase):
             self.assertIn('hermes plugins disable kanban-honest-done', calls)
             self.assertIn('hermes plugins disable session-repair', calls)
             self.assertIn('hermes plugins disable dangling-agent-plugin', calls)
+
+    def test_audited_retirements_stay_removed_and_are_pruned_on_reinstall(self):
+        # Valid historical links matter: dangling-link cleanup alone cannot retire
+        # a plugin still pointing at an old checkout. Never delete real copies.
+        retired = {
+            'plugins': ('prompt-coach', 'system-one', 'spin-out', 'owner-recommendation-guard'),
+            'desktop-plugins': ('prompt-coach', 'spin-out', 'owner-recommendation-guard'),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            home = t / 'oshome'
+            home.mkdir()
+            hermes_home = home / '.hermes'
+            bin_dir = t / 'bin'
+            bin_dir.mkdir()
+            log_file = t / 'calls.log'
+            for cmd in ('hermes', 'gitleaks', 'git'):
+                shim = bin_dir / cmd
+                shim.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "{cmd} $*" >> "{log_file}"\nexit 0\n')
+                shim.chmod(0o755)
+            old_checkout = t / 'old-checkout'
+            old_checkout.mkdir()
+            (old_checkout / 'plugin.js').write_text('export default {id: "retired"}\n')
+            for kind, names in retired.items():
+                (hermes_home / kind).mkdir(parents=True)
+                for name in names:
+                    self.assertFalse((ROOT / kind / name).exists())
+                    (hermes_home / kind / name).symlink_to(old_checkout, target_is_directory=True)
+            env = dict(os.environ, HOME=str(home), HERMES_HOME=str(hermes_home),
+                       CLAUDE_SETTINGS=str(home / 'nonexistent-settings.json'),
+                       PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            for _ in range(2):
+                result = subprocess.run(['bash', str(ROOT / 'install.sh')], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for kind, names in retired.items():
+                    for name in names:
+                        self.assertFalse((hermes_home / kind / name).is_symlink())
+                        self.assertFalse((hermes_home / kind / name).exists())
+                for kind, name in (('plugins', 'compute-rentals'),
+                                   ('desktop-plugins', 'compute-rentals'),
+                                   ('desktop-plugins', 'hide-date-dividers'),
+                                   ('desktop-plugins', 'hide-sidebar-nav')):
+                    self.assertEqual((hermes_home / kind / name).resolve(), ROOT / kind / name)
+            calls = log_file.read_text()
+            for name in retired['plugins']:
+                self.assertIn(f'hermes plugins disable {name}\n', calls)
+                self.assertNotIn(f'hermes plugins enable {name}\n', calls)
+            # --copy installs are user-owned: disable backend copies but leave
+            # their bytes intact, and never remove a real Desktop directory.
+            for kind, names in retired.items():
+                for name in names:
+                    copy = hermes_home / kind / name
+                    copy.mkdir()
+                    (copy / 'keep.txt').write_text('user-owned\n')
+            result = subprocess.run(['bash', str(ROOT / 'install.sh')], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for kind, names in retired.items():
+                for name in names:
+                    self.assertEqual((hermes_home / kind / name / 'keep.txt').read_text(), 'user-owned\n')
+            self.assertTrue((old_checkout / 'plugin.js').exists())
+
+    def test_plugin_catalog_only_advertises_existing_mods(self):
+        text = (ROOT / 'README.md').read_text()
+        for kind, name in re.findall(r'^\| \[[^\]]+\]\((plugins|desktop-plugins)/([^/]+)/\)', text, re.M):
+            self.assertTrue((ROOT / kind / name).is_dir(), f'stale catalog row: {kind}/{name}')
 
     def test_guard_globs_come_from_the_workflow(self):
         self.assertEqual(ci_node_globs(self.text), [
