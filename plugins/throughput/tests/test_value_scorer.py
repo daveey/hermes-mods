@@ -306,7 +306,8 @@ def test_retained_delivery_adjustments_use_current_item_balance(tmp_path, monkey
     assert store.delivery_display_deltas([item['item_id']]) == {}
 
 
-def test_archived_legacy_replica_preserves_delivery(tmp_path):
+@pytest.mark.parametrize('regression', [False, True])
+def test_archived_legacy_replica_preserves_delivery(tmp_path, regression):
     import sqlite3
     replicas = tmp_path/'replicas'
     replicas.mkdir()
@@ -320,12 +321,40 @@ def test_archived_legacy_replica_preserves_delivery(tmp_path):
         conn.close()
     store = V.ValueStore(tmp_path/'value.sqlite')
     scorer = S.ValueScorer(tmp_path, store, replica_dir=replicas, clock=lambda: NOW,
-        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': 1}), 'fake'))
+        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': 1, 'is_self_regression': regression}), 'fake'))
     cards, *_ = scorer._read_cards_and_penalties(NOW-1000, NOW)
     assert len(cards) == 1
     assert scorer._score_settle(cards[0], [], NOW)
     assert store.get_item('card:t_legacy')['delivery_factor'] == 1
-    assert store.item_net_delta('card:t_legacy') == 6
+    assert store.item_net_delta('card:t_legacy') == (0 if regression else 6)
+    assert bool(store.get_item('card:t_legacy')['is_self_regression']) == regression
+
+
+def test_ondemand_reconciles_settled_merge_and_late_revert(tmp_path):
+    facts = {'pr_state': 'open'}
+    def fetch(path, params=None):
+        return {'cards_by_id': {'t_focus': dict(facts)}} if path == '/v1/cards/efficiency-ledger' else {}
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, clock=lambda: NOW, aurora_fetcher=fetch,
+        llm=lambda *_: (json.dumps({'score': 8, 'delivery_factor': 1}), 'fake'))
+    card = dict(id='t_focus', title='Ship feature', status='done', created_at=NOW-100,
+        completed_at=NOW-1, result='Done', lease_owner='hub')
+    assert scorer._score_aurora_cards_ondemand([card], NOW)
+    assert store.item_net_delta('card:t_focus') == 2
+    facts['merged_pr'] = True
+    store._efficiency_cache.clear()
+    assert scorer._score_aurora_cards_ondemand([card], NOW+1)
+    assert store.item_net_delta('card:t_focus') == 8
+    facts['reverted'] = True
+    store._efficiency_cache.clear()
+    assert scorer._score_aurora_cards_ondemand([card], NOW+2)
+    assert store.item_net_delta('card:t_focus') == 0
+    scorer._score_aurora_cards_ondemand([card], NOW+3)
+    assert store.item_net_delta('card:t_focus') == 0
+    store.apply_override('card:t_focus', 9, now=NOW+4)
+    before = store.item_events('card:t_focus')
+    scorer._score_aurora_cards_ondemand([card], NOW+5)
+    assert store.item_events('card:t_focus') == before
 
 
 def test_aurora_card_evidence_reaches_settlement(tmp_path):

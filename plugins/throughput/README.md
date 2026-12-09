@@ -8,7 +8,8 @@ Per-minute tokens, sessions and cards for each gateway, shown by the Desktop thr
 Required invariant: shipping credit and automatic regression penalties follow
 structured source evidence, never the wording of a completion or an LLM flag.
 The judge still sizes intrinsic impact. Objective delivery rules apply to Aurora
-cards; legacy replica delivery retains its previous judge-supplied factor.
+cards; the frozen legacy replica path retains its previous judge-supplied delivery
+and regression accounting, as required by the spec's legacy-fallback non-goal.
 Archived/cancelled unmerged cards and
 failed completions get zero delivery; verified merge SHA (or a structured
 `merged_pr` with `merged: true` and `merged_at`) gets full delivery. Explicit
@@ -21,7 +22,8 @@ cards append one idempotent clawback at detection time without another judge cal
 Its atomic lifetime marker survives chart-event retention and expires with the item.
 Late merge/failed-completion evidence updates delivery through an atomic factor
 transition plus append-only credit adjustment, without rerunning impact scoring.
-Background and focused-session scoring share the same structured evidence hydration.
+Background and focused-session scoring share structured evidence hydration and
+late-evidence reconciliation for already-settled cards, without new judge calls.
 Positive CP merge verification persists for the item lifetime: an unavailable ledger
 or a merge outside its current window cannot reverse a previously verified ship.
 For delivery-reconciled item/session details, current stored score × factor plus

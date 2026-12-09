@@ -841,22 +841,8 @@ class ValueScorer:
                 "consecutive_failures": cons_fail,
             })
 
-            if ex and ex.get("status") == "settled" and ex.get("scorer_model") != "human":
-                old_delivery = 1.0 if ex.get("delivery_factor") is None else float(ex["delivery_factor"])
-                delivery = objective_delivery(cards_out[-1], old_delivery)
-                if delivery != old_delivery:
-                    self.store.reconcile_delivery(item_id, delivery, now=now)
-
-            if (ex and ex.get("status") == "settled" and ex.get("scorer_model") != "human"
-                    and f"clawback:{item_id}" not in known_clawbacks):
-                # Reverts often arrive AFTER the original ship was scored. Reconcile
-                # fresh objective evidence without another judge call or credit event.
-                evidence = objective_regression(cards_out[-1], now)
-                if evidence:
-                    penalties_recorded += int(self._record_regression_clawback(
-                        cards_out[-1], float(ex.get("settled_value") or 0), evidence,
-                        now, str(ex.get("rationale") or ""),
-                    ))
+            _, clawed_back = self._reconcile_objective_card(cards_out[-1], ex, now, known_clawbacks)
+            penalties_recorded += int(clawed_back)
 
             self._append_card_level_penalties(
                 pending_penalty_events,
@@ -1234,6 +1220,24 @@ class ValueScorer:
             item["title"] = req[:80]
         return True
 
+    def _reconcile_objective_card(self, item: dict[str, Any], existing: Optional[dict[str, Any]],
+                                  now: float, known_clawbacks: set[str]) -> tuple[bool, bool]:
+        """Apply late source facts identically for background and focused reads."""
+        if not existing or existing.get('status') != 'settled' or existing.get('scorer_model') == 'human':
+            return False, False
+        old = 1.0 if existing.get('delivery_factor') is None else float(existing['delivery_factor'])
+        delivery = objective_delivery(item, old)
+        changed = delivery != old and self.store.reconcile_delivery(item['item_id'], delivery, now=now)
+        clawed_back = False
+        if f"clawback:{item['item_id']}" not in known_clawbacks:
+            evidence = objective_regression(item, now)
+            if evidence:
+                clawed_back = self._record_regression_clawback(
+                    item, float(existing.get('settled_value') or 0), evidence,
+                    now, str(existing.get('rationale') or ''),
+                )
+        return bool(changed), clawed_back
+
     def _score_aurora_cards_ondemand(self, cards: list[dict[str, Any]], now: float) -> bool:
         """Score up to ``MAX_ONDEMAND_CARDS`` pending cards linked to a focused session."""
         known = self.known_machines()
@@ -1243,6 +1247,8 @@ class ValueScorer:
         ledger = self.store.efficiency_ledger(DEFAULT_LOOKBACK_S, fetcher=self._aurora_get) or {}
         shipping_by_id = card_shipping_context([c for c in cards if c.get("id")], ledger.get("cards_by_id") or {})
         self.store.preserve_verified_merges(shipping_by_id)
+        known_clawbacks = self.store.existing_clawback_ids(
+            f"clawback:{iid}" for iid, row in existing.items() if row.get("status") == "settled")
         scored_any = False
         llm_calls = 0
 
@@ -1254,7 +1260,15 @@ class ValueScorer:
             ex = existing.get(item_id)
             status = str(card.get("status") or "")
             completed_at = (parse_ts(card.get("completed_at")) or parse_ts(card.get("updated_at")) or now) if status in ("done", "archived", "cancelled") else None
-            if ex and (ex["status"] == "settled" or (ex["status"] == "skipped" and completed_at is None)):
+            if ex and ex['status'] == 'settled':
+                changed, clawed_back = self._reconcile_objective_card({
+                    **shipping_by_id[tid], 'source': 'aurora', 'kind': 'card',
+                    'item_id': item_id, 'status': status,
+                    'title': str(card.get('title') or tid), 'gateway': ex['gateway'],
+                }, ex, now, known_clawbacks)
+                scored_any |= changed or clawed_back
+                continue
+            if ex and ex['status'] == 'skipped' and completed_at is None:
                 continue
             if ex and ex["status"] == "estimated" and completed_at is None:
                 continue
@@ -1903,7 +1917,8 @@ class ValueScorer:
             score = clamp_score(parsed["score"])
             delivery = objective_delivery(item, clamp_delivery(parsed.get("delivery_factor", 1.0)))
             regression_evidence = objective_regression(item, now)
-            is_reg = regression_evidence is not None
+            legacy_reg = item.get("source") == "legacy_replica" and bool(parsed.get("is_self_regression", False))
+            is_reg = legacy_reg or regression_evidence is not None
             advisory_reg = parsed.get("is_self_regression") is True
             caused_by = parsed.get("caused_by")
             caused_by = str(caused_by).strip()[:120] if caused_by else None
@@ -1948,7 +1963,18 @@ class ValueScorer:
 
             # Objective regression: book a negative clawback when evidence is observed,
             # so introducing + fixing one's own bug dips red on discovery and nets ~0 overall.
-            if regression_evidence:
+            if legacy_reg and score > 0:
+                # Preserve the frozen replica accounting contract; CP cards never
+                # enter this reader-assigned source boundary.
+                clawback = -max(2.0, round(score, 1))
+                self.store.record_event(
+                    f"clawback:{item['item_id']}", item_id=item['item_id'], item_kind=item['kind'],
+                    event_kind='regression_clawback', delta=clawback, raw_score=abs(clawback),
+                    gateway=item['gateway'], title=item['title'],
+                    rationale=f"Self-regression discovered{f' (from {caused_by})' if caused_by else ''}: {rationale}"[:400],
+                    created_at=float(item['created_at']),
+                )
+            elif regression_evidence:
                 self._record_regression_clawback(
                     item, score, regression_evidence, now, rationale,
                 )
