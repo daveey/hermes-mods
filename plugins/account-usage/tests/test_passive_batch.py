@@ -6,6 +6,7 @@ Manual selection's synchronous, fail-closed checks are deliberately not mocked a
 """
 import importlib.util
 import json
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -221,6 +222,73 @@ def test_real_notification_adapter_cp_errors_are_fail_open(plugin, monkeypatch, 
     assert events.broadcast_plugin_event.call_count == 1
     assert Path(plugin._state_path()).exists()
     assert plugin._on_api(provider='openrouter') is None
+
+
+_WRITER = r'''
+import importlib.util, sys
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('writer', sys.argv[1])
+p = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p)
+p._worker = SimpleNamespace(is_alive=lambda: True)
+p._state_path = lambda: sys.argv[2]
+p.time.time = lambda: float(sys.argv[4])
+agent = SimpleNamespace(_credential_pool=None, _account_usage_request_id=sys.argv[3])
+snapshot = SimpleNamespace(provider='anthropic', entry_id=sys.argv[3], account_id=sys.argv[3])
+p._observe_selected(agent, snapshot)
+print('captured', flush=True)
+sys.stdin.readline()
+p._flush_pending()
+assert not p._pending
+'''
+
+
+def test_out_of_order_process_flush_cannot_regress_persisted_identity(plugin):
+    # Old process captures first but flushes after the newer process has exited.
+    args = [sys.executable, '-c', _WRITER, str(ROOT / '__init__.py'), plugin._state_path()]
+    old = subprocess.Popen(args + ['older-A', '100'], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert old.stdout.readline().strip() == 'captured'
+        new = subprocess.run(args + ['newer-B', '200'], input='\n', text=True,
+                             capture_output=True, timeout=5)
+        assert new.returncode == 0, new.stderr
+        assert json.loads(Path(plugin._state_path()).read_text())['anthropic']['entry_id'] == 'newer-B'
+        _, err = old.communicate('\n', timeout=5)
+        assert old.returncode == 0, err
+        persisted = json.loads(Path(plugin._state_path()).read_text())['anthropic']
+        assert persisted['entry_id'] == 'newer-B' and persisted['at'] == 200
+    finally:
+        if old.poll() is None:
+            old.kill()
+        old.communicate()
+
+
+def test_cross_process_writer_lock_is_nonblocking_and_retried(plugin):
+    locker = subprocess.Popen([sys.executable, '-c',
+        "import fcntl,sys; f=open(sys.argv[1], 'a'); fcntl.flock(f, fcntl.LOCK_EX); "
+        "print('locked', flush=True); sys.stdin.readline()", plugin._state_path() + '.lock'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    done = threading.Event()
+    worker = None
+    try:
+        assert locker.stdout.readline().strip() == 'locked'
+        selected(plugin)
+        def flush():
+            plugin._flush_pending()
+            done.set()
+        worker = threading.Thread(target=flush, daemon=True)
+        worker.start()
+        assert done.wait(.5), 'flusher waited for another process instead of retrying next tick'
+        assert plugin._pending[(plugin._state_path(), 'anthropic')][1] == 1
+        assert not Path(plugin._state_path()).exists()
+    finally:
+        locker.communicate('\n', timeout=5)
+        if worker:
+            worker.join(1)
+    plugin._flush_pending()
+    assert not plugin._pending
+    assert json.loads(Path(plugin._state_path()).read_text())['anthropic']['entry_id'] == 'B'
 
 
 def test_capture_and_worker_start_errors_are_swallowed(plugin, monkeypatch):

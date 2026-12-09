@@ -135,15 +135,32 @@ def _enqueue(path, provider, record, request_id=None):
 
 
 def _write_batch(path, records):
-    """One atomic local JSON replacement per home, outside the observation lock."""
+    """Coordinate background writers sharing a home; contention retries next tick.
+
+    Keep the lock file (never unlink it): replacing/unlinking the lock inode would
+    let two processes enter different locks for the same JSON path.
+    """
+    import fcntl
+    with open(path + '.lock', 'a') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _write_batch_locked(path, records)
+
+
+def _write_batch_locked(path, records):
+    """One atomic JSON replacement; delayed batches may not regress newer records."""
     try:
         with open(path) as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             data = {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         data = {}
-    data.update(records)
+    for provider, record in records.items():
+        previous = data.get(provider)
+        if (isinstance(previous, dict) and isinstance(previous.get('at'), (int, float))
+                and previous['at'] > record['at']):
+            continue
+        data[provider] = record
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w") as fh:

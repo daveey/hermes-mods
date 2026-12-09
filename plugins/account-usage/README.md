@@ -6,7 +6,10 @@ The request-local observer and `post_api_request` hook capture identity in memor
 no file writes, Desktop notifications or CP transactions run in these hooks.
 A lazy daemon coalesces the latest observation per home/provider and flushes every
 15 seconds: one atomic `account_usage_last.json` update per home, then a throttled
-Desktop notification. It never waits for credential-pool or buffer locks: contended
+Desktop notification. Background writers use a non-blocking file lock around the
+read/merge/replace and retain newer persisted observation timestamps, so delayed
+process batches cannot overwrite an already-recorded newer identity. It never waits
+for credential-pool or buffer locks: contended
 observations are dropped rather than delaying a turn. Unknown/custom pool layouts
 without core's in-memory snapshot fields still trigger usage notifications, but
 cannot supply the last-used identity.
