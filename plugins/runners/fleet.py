@@ -665,6 +665,12 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
             load=_load(entry.get('metrics'), now_ms) if entry else None,
             running=[dict(board=l['board'], task=l['task'], title=l['title'], started_at=l['started_at'])
                      for l in running])
+        if entry:
+            entry_meta = entry.get('metadata') if isinstance(entry.get('metadata'), dict) else {}
+            for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
+                v = entry.get(k) if entry.get(k) is not None else entry_meta.get(k)
+                if v is not None:
+                    row[k] = v
         rows.append(row)
     section = dict(state='unknown' if registry is None else ('stale' if stale else 'ready'), machines=rows,
                    waiting=None if claimable is None else len(claimable))

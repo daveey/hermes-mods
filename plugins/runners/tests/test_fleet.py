@@ -585,3 +585,30 @@ def test_ci_ages_out_stale_elastic_runners_but_keeps_fixed_machines():
     assert names['nsc-runner-live']['state'] == 'busy'
     assert names['nsc-runner-recent']['state'] == 'unknown'
     assert names['mac-mini-1']['state'] == 'unknown'
+
+
+def test_gateway_workers_passes_through_trouble_fields_additively():
+    reg = _registry(
+        hub={},
+        **{
+            'worker-a1': dict(
+                health_guard=dict(blocked=True, reason='disk_free_gb < 15'),
+                claim_blocked_reason='health guard tripped',
+                claim_errors=3,
+            ),
+            'worker-a2': dict(
+                metadata=dict(
+                    ambiguous_claim_hold=True,
+                    claim_hold_reason='lease ack timeout',
+                )
+            ),
+        },
+    )
+    m = {r['name']: r for r in fleet.gateway_workers(reg, [], NOW)['machines']}
+    assert 'health_guard' not in m['hub']
+    assert 'claim_blocked_reason' not in m['hub']
+    assert m['worker-a1']['health_guard'] == dict(blocked=True, reason='disk_free_gb < 15')
+    assert m['worker-a1']['claim_blocked_reason'] == 'health guard tripped'
+    assert m['worker-a1']['claim_errors'] == 3
+    assert m['worker-a2']['ambiguous_claim_hold'] is True
+    assert m['worker-a2']['claim_hold_reason'] == 'lease ack timeout'

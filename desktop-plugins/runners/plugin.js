@@ -347,7 +347,141 @@ export function ago(ms) {
 const isHub = (m) => m.name === 'hub' || (m.labels || []).includes('machine:hub')
 const isLaunching = (m) => m.state === 'launching' || holdWord(m) === 'enrolling'
 
-export function summarize(view, throttle = null) {
+const STALE_METRICS_WARN_S = 1800
+const STALE_METRICS_BAD_S = 3600
+const DISK_FREE_BAD_GB = 15
+const DISK_FREE_WARN_GB = 30
+
+function shortDuration(sec) {
+  const s = Math.max(0, Math.round(sec))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.round(s / 60)}m`
+  if (s < 48 * 3600) return `${Math.round(s / 3600)}h`
+  return `${Math.round(s / 86400)}d`
+}
+
+function metricsAgeSeconds(m, now) {
+  if (typeof m?.metrics_age_s === 'number' && Number.isFinite(m.metrics_age_s)) return Math.max(0, m.metrics_age_s)
+  if (typeof m?.load?.age_s === 'number' && Number.isFinite(m.load.age_s)) return Math.max(0, m.load.age_s)
+  const rawAt = m?.load?.at ?? m?.metrics?.at
+  if (typeof rawAt === 'number' && Number.isFinite(rawAt)) {
+    const atMs = rawAt > 0 && rawAt < 1e11 ? rawAt * 1000 : rawAt
+    return Math.max(0, (now - atMs) / 1000)
+  }
+  if (typeof rawAt === 'string' && rawAt.trim()) {
+    const parsed = Date.parse(rawAt)
+    if (Number.isFinite(parsed)) return Math.max(0, (now - parsed) / 1000)
+  }
+  return null
+}
+
+const HEALTHY_SENTINEL = /^(ok|healthy|pass|passed|clear|none|false)$/i
+
+function claimBlockedReason(m) {
+  const direct = m?.claim_blocked_reason ?? m?.metadata?.claim_blocked_reason
+  if (typeof direct === 'string' && direct.trim() && !HEALTHY_SENTINEL.test(direct.trim())) return direct.trim()
+  const hg = m?.health_guard ?? m?.metadata?.health_guard
+  if (typeof hg === 'string' && hg.trim() && !HEALTHY_SENTINEL.test(hg.trim())) return hg.trim()
+  if (hg === false) return 'health guard failed'
+  if (hg && typeof hg === 'object') {
+    const badStatus = typeof hg.status === 'string' && /^(blocked|tripped|failed|unhealthy|error)$/i.test(hg.status.trim())
+    if (hg.blocked === true || hg.claim_blocked === true || hg.ok === false || badStatus) {
+      return String(hg.reason || hg.message || hg.status || 'health guard tripped').trim()
+    }
+  }
+  return null
+}
+
+function claimHoldInfo(m) {
+  const reason = m?.claim_hold_reason ?? m?.metadata?.claim_hold_reason
+  if (typeof reason === 'string' && reason.trim() && !HEALTHY_SENTINEL.test(reason.trim())) return reason.trim()
+  const amb = m?.ambiguous_claim_hold ?? m?.metadata?.ambiguous_claim_hold
+  if (amb === true) return 'ambiguous claim hold'
+  if (typeof amb === 'string' && amb.trim() && !HEALTHY_SENTINEL.test(amb.trim())) return amb.trim()
+  if (amb && typeof amb === 'object') {
+    if (amb.active === false || amb.held === false) return null
+    const msg = String(amb.reason || amb.message || '').trim()
+    const hasReason = Boolean(msg && !HEALTHY_SENTINEL.test(msg))
+    if (amb.active === true || amb.held === true || hasReason) {
+      return hasReason ? msg : 'ambiguous claim hold'
+    }
+  }
+  return null
+}
+
+function claimErrorsInfo(m) {
+  const ce = m?.claim_errors ?? m?.metadata?.claim_errors
+  if (typeof ce === 'number' && Number.isFinite(ce) && ce >= 2) {
+    const count = Math.round(ce)
+    return { count, reason: `${count} repeated claim errors` }
+  }
+  if (Array.isArray(ce) && ce.length >= 2) {
+    const last = ce[ce.length - 1]
+    const tail = typeof last === 'string' && last.trim() ? `: ${last.trim()}` : (last && typeof last === 'object' && (last.error || last.reason) ? `: ${last.error || last.reason}` : '')
+    return { count: ce.length, reason: `${ce.length} repeated claim errors${tail}` }
+  }
+  if (ce && typeof ce === 'object') {
+    const rawCount = typeof ce.count === 'number' ? ce.count : (typeof ce.consecutive === 'number' ? ce.consecutive : 0)
+    if (Number.isFinite(rawCount) && rawCount >= 2) {
+      const count = Math.round(rawCount)
+      const tail = ce.last_error || ce.reason || ce.message
+      return { count, reason: `${count} repeated claim errors${tail ? `: ${String(tail).trim()}` : ''}` }
+    }
+  }
+  return null
+}
+
+export function workerTroubles(m, now = Date.now()) {
+  if (!m || m.state === 'stopped' || m.state === 'asleep' || m.state === 'unknown' || isLaunching(m)) return []
+  const troubles = []
+  const blocked = claimBlockedReason(m)
+  if (blocked) troubles.push({ kind: 'claim_blocked', severity: 'bad', badge: 'CLAIM BLOCKED', detail: `claim blocked: ${text(blocked)}` })
+  const hold = claimHoldInfo(m)
+  if (hold) troubles.push({ kind: 'claim_hold', severity: 'bad', badge: 'CLAIM HOLD', detail: `claim hold: ${text(hold)}` })
+  const errs = claimErrorsInfo(m)
+  if (errs) troubles.push({ kind: 'claim_errors', severity: 'bad', badge: `CLAIM ERR ×${errs.count}`, detail: text(errs.reason) })
+  const ageS = metricsAgeSeconds(m, now)
+  const metricsStale = ageS != null && ageS > STALE_METRICS_WARN_S
+  const severelyStale = m.state === 'active' && metricsStale
+  if (severelyStale) {
+    const dur = shortDuration(ageS)
+    troubles.push({
+      kind: 'stale_metrics',
+      severity: ageS > STALE_METRICS_BAD_S ? 'bad' : 'warn',
+      badge: `STALE ${dur}`,
+      detail: `metrics stale (${dur} old)`
+    })
+  }
+  const diskFree = typeof m.load?.disk_free_gb === 'number'
+    ? m.load.disk_free_gb
+    : (typeof m.metrics?.disk_free_gb === 'number' ? m.metrics.disk_free_gb : null)
+  if (!metricsStale && diskFree != null && Number.isFinite(diskFree) && diskFree < DISK_FREE_WARN_GB) {
+    const sev = diskFree < DISK_FREE_BAD_GB ? 'bad' : 'warn'
+    const gb = Math.round(diskFree)
+    const fmt = diskFree.toFixed(1).replace(/\.0$/, '')
+    troubles.push({
+      kind: 'low_disk',
+      severity: sev,
+      badge: `DISK ${gb}G`,
+      detail: `low disk: ${fmt} GB free (< ${sev === 'bad' ? DISK_FREE_BAD_GB : DISK_FREE_WARN_GB} GB)`
+    })
+  }
+  troubles.sort((a, b) => (a.severity === 'bad' ? 0 : 1) - (b.severity === 'bad' ? 0 : 1))
+  return troubles
+}
+
+export function workerTroubleSummary(m, now = Date.now()) {
+  const troubles = workerTroubles(m, now)
+  if (!troubles.length) return null
+  return {
+    severity: troubles[0].severity,
+    badge: troubles[0].badge,
+    troubles,
+    tooltip: troubles.map((t) => t.detail).join(' · ')
+  }
+}
+
+export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // A stopped machine (held and off) has no capacity: it is left out of every slot total.
   const g = (view.gateways.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m)), c = view.ci.machines || []
   const gBusy = g.reduce((n, m) => n + m.running.length, 0)
@@ -356,6 +490,8 @@ export function summarize(view, throttle = null) {
   const cBusy = slots.filter((s) => s.state === 'busy').length
   const cOffline = slots.filter((s) => s.state === 'offline').length
   const lost = g.filter((m) => m.state === 'lost').length
+  const troubledBad = g.filter((m) => workerTroubleSummary(m, now)?.severity === 'bad').length
+  const troubledWarn = g.filter((m) => workerTroubleSummary(m, now)?.severity === 'warn').length
   const unknown = [view.gateways, view.ci].some((s) => s.state !== 'ready' && s.state !== 'not_configured')
   const gWaiting = typeof view.gateways.waiting === 'number' ? view.gateways.waiting : null
   // Status-bar meters: the hub's card slots and the worker gateways' card slots. A machine
@@ -371,8 +507,9 @@ export function summarize(view, throttle = null) {
   })
   return {
     gBusy, gSlots, gWaiting, cBusy, cSlots: slots.length, cOffline, lost,
+    troubled: troubledBad + troubledWarn,
     hub: meter(hub), workers: meter(workers),
-    tone: lost ? 'bad' : unknown ? 'warn' : gBusy + cBusy ? 'good' : 'muted'
+    tone: lost || troubledBad ? 'bad' : unknown || troubledWarn ? 'warn' : gBusy + cBusy ? 'good' : 'muted'
   }
 }
 
@@ -588,13 +725,22 @@ function GatewayHead() {
 }
 
 // One grid cell per meter, so the bars and numbers line up under their header whatever the value.
-function MeterCell({ k, v }) {
+function MeterCell({ k, v, staleMetrics, diskSeverity }) {
+  if (staleMetrics) {
+    return h('span', {
+      className: 'hermes-fleet-cell hermes-fleet-meter is-stale is-trouble',
+      'data-meter': k,
+      title: `Metrics stale${v?.stale ? ` (${v.stale})` : ''} — not live`
+    }, '–')
+  }
   const p = v?.parts.find((x) => x.key === k)
-  const cls = `hermes-fleet-cell hermes-fleet-meter${v?.stale ? ' is-stale' : ''}`
+  const diskCls = k === 'disk' && diskSeverity ? ` is-disk-${diskSeverity}` : ''
+  const cls = `hermes-fleet-cell hermes-fleet-meter${v?.stale ? ' is-stale' : ''}${diskCls}`
   if (!p) return h('span', { className: `${cls} is-none`, 'data-meter': k, title: v ? undefined : 'load not reported' }, '–')
   const value = k === 'disk' ? p.text.replace(' free', '') : p.text
+  const barTone = k === 'disk' && diskSeverity ? ` is-${diskSeverity}` : (p.pct >= 90 ? ' is-high' : '')
   return h('span', { className: cls, 'data-meter': k, title: `${p.label} ${p.text}${v.stale ? ` (${v.stale})` : ''}` },
-    p.pct == null ? null : h('span', { className: `hermes-fleet-bar${p.pct >= 90 ? ' is-high' : ''}` },
+    p.pct == null ? null : h('span', { className: `hermes-fleet-bar${barTone}` },
       h('span', { style: { width: `${p.pct}%` } })),
     h('span', { className: 'hermes-fleet-num' }, value))
 }
@@ -613,6 +759,9 @@ function GatewayRow({ m, now, limit, caps }) {
   const free = m.slots == null ? 0 : Math.max(0, m.slots - m.running.length)
   const freeState = m.state === 'active' ? 'idle' : m.state === 'draining' ? 'draining' : 'unknown'
   const v = loadParts(m.load, now)
+  const trouble = workerTroubleSummary(m, now)
+  const staleMetrics = !!trouble?.troubles.some((t) => t.kind === 'stale_metrics')
+  const diskTrouble = trouble?.troubles.find((t) => t.kind === 'low_disk') || null
   // A held machine that is still up or still holds a card. Once it is off ('stopped') it has no row: StoppedNote.
   const held = m.state === 'draining'
   const word = holdWord(m)
@@ -623,16 +772,28 @@ function GatewayRow({ m, now, limit, caps }) {
       : `${word}: ${m.hold_reason ? text(m.hold_reason) : 'no reason recorded'} (held by ${m.hold_owner ? text(m.hold_owner) : m.hold_by ? text(m.hold_by) : 'unknown'}, ${typeof m.hold_at === 'number' ? ago(now - m.hold_at) : 'time unknown'}); ${holdTail}`
     : null
   const meta = [
+    trouble ? trouble.tooltip : null,
     m.pinned_only ? 'pinned only' : null,
     m.slots == null ? 'slots not set' : m.slots_source === 'local' ? 'slots from local cap' : null,
     lim && lim.throttled ? `${lim.throttled} slot(s) crossed out: ${lim.why}` : null,
     drainNote || m.reason,
-    v ? (v.stale ? `load ${v.stale}` : null) : 'load not reported'
+    staleMetrics ? null : (v ? (v.stale ? `load ${v.stale}` : null) : 'load not reported')
   ].filter(Boolean).join(' · ')
   // Flags and reasons are a small (i) at the end of the row; its tooltip is drawn by CSS from data-tip
   // (native title tooltips do not show inside the Desktop popover).
-  return h('div', { className: `hermes-fleet-row is-${m.state}`, 'data-machine': m.name },
-    h('span', { className: 'hermes-fleet-name' }, h('span', { className: 'hermes-fleet-machine-name' }, text(m.name)),
+  return h('div', {
+    className: `hermes-fleet-row is-${m.state}${trouble ? ` is-trouble is-trouble-${trouble.severity}` : ''}`,
+    'data-machine': m.name,
+    'data-trouble': trouble ? trouble.troubles.map((t) => t.kind).join(',') : undefined
+  },
+    h('span', { className: 'hermes-fleet-name' },
+      trouble ? h('span', { className: `hermes-fleet-trouble-dot is-${trouble.severity}`, 'aria-hidden': 'true' }) : null,
+      h('span', { className: 'hermes-fleet-machine-name' }, text(m.name)),
+      trouble ? h('span', {
+        className: `hermes-fleet-trouble-badge is-${trouble.severity}`,
+        'data-trouble-badge': trouble.troubles[0].kind,
+        title: trouble.tooltip
+      }, trouble.badge) : null,
       drainNote ? h('span', { className: 'hermes-fleet-drain-label', title: drainNote }, word) : null),
     h('span', { className: 'hermes-fleet-slots' },
       ...m.running.map((r, i) => h(Slot, {
@@ -646,7 +807,9 @@ function GatewayRow({ m, now, limit, caps }) {
       })),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-waiting', title: m.waiting != null ? `${m.waiting} unleased ready card(s) for gateway-dispatched profiles match placement labels (including skill labels) on ${m.name}. Need a slot here; portable cards can also fit other machines. Does not include transient admission limits or machine availability.` : undefined }, m.waiting != null ? `${m.waiting}` : ''),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-ineligible', title: m.ineligible != null ? `${m.ineligible} unleased ready card(s) for gateway-dispatched profiles cannot run here: placement labels, skill labels, machine pins or pinned-only policy do not match ${m.name}, or the card is another gateway's default-placement card that ${m.name} never picks up.` : undefined }, m.ineligible != null ? `${m.ineligible}` : ''),
-    h(MeterCell, { k: 'cpu', v }), h(MeterCell, { k: 'ram', v }), h(MeterCell, { k: 'disk', v }),
+    h(MeterCell, { k: 'cpu', v, staleMetrics }),
+    h(MeterCell, { k: 'ram', v, staleMetrics }),
+    h(MeterCell, { k: 'disk', v, staleMetrics, diskSeverity: diskTrouble?.severity || null }),
     h('span', {
       className: `hermes-fleet-cell hermes-fleet-tok${limit?.cost_source === 'measured' ? '' : ' is-none'}`,
       title: typeof limit?.tokens_per_slot_per_s === 'number'
@@ -1327,7 +1490,7 @@ export function meterTone(m) {
 
 // Pure status-chip model; the panel keeps its existing slot rendering.
 export function pipGroups(view, throttle = null, now = Date.now()) {
-  const totals = summarize(view, throttle)
+  const totals = summarize(view, throttle, now)
   const typical = Number.isFinite(view.gateways.launch_ready_s) && view.gateways.launch_ready_s > 0
     ? view.gateways.launch_ready_s : 34 * 60
   return (view.gateways.machines || [])
@@ -1341,18 +1504,24 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
       const age = Math.max(0, now / 1000 - (m.launched_at ?? launchEvent?.at ?? now / 1000))
       const lit = Math.round(Math.min(1, age / typical) * m.slots)
       const full = meterTone(hub ? totals.hub : totals.workers) === 'full'
+      const trouble = workerTroubleSummary(m, now)
       const pips = Array.from({ length: m.slots }, (_, i) => {
         if (launching) return i < lit ? 'booted' : 'boot'
         if (i < busy) return m.state === 'draining' ? 'drain' : m.state === 'lost' || full ? 'lost' : 'busy'
         if (m.state === 'draining') return 'gone'
         return i >= m.slots - throttled ? 'thr' : 'free'
       })
-      const title = launching
+      const baseTitle = launching
         ? `${m.name}: launching, ${Math.floor(age / 60)} min in (ready in ~${Math.max(0, Math.round((typical - age) / 60))})`
         : m.state === 'draining' ? `${m.name}: draining, ${busy} card${busy === 1 ? '' : 's'} finishing`
           : m.state === 'lost' ? `${m.name}: lost, holding ${busy} cards`
             : `${m.name}: ${busy}/${m.slots} busy${throttled ? `, ${throttled} throttled` : ''}`
-      return { name: m.name, hub, state: launching ? 'launching' : m.state, lost: m.state === 'lost', pips, title }
+      const title = trouble ? `${baseTitle} · ${trouble.badge} (${trouble.tooltip})` : baseTitle
+      return {
+        name: m.name, hub, state: launching ? 'launching' : m.state, lost: m.state === 'lost',
+        trouble: trouble?.severity || null, troubleText: trouble?.tooltip || null,
+        pips, title
+      }
     })
 }
 
@@ -1360,8 +1529,8 @@ export function PipChip({ groups }) {
   return h('span', { className: 'hermes-fleet-chipgroups', 'aria-hidden': true },
     ...[true, false].map((hub) => h('span', { key: String(hub), className: 'hermes-fleet-chippool' },
       ...groups.filter((g) => g.hub === hub).map((g) => h('span', {
-        key: g.name, 'data-pip-machine': g.name, title: g.title,
-        className: `hermes-fleet-chipgroup${g.hub ? ' is-hub' : ''}${g.lost ? ' is-lost' : ''}${g.state === 'launching' ? ' is-launching' : ''}`
+        key: g.name, 'data-pip-machine': g.name, 'data-pip-trouble': g.trouble || undefined, title: g.title,
+        className: `hermes-fleet-chipgroup${g.hub ? ' is-hub' : ''}${g.lost ? ' is-lost' : ''}${g.trouble ? ` is-trouble-${g.trouble}` : ''}${g.state === 'launching' ? ' is-launching' : ''}`
       }, ...g.pips.map((state, i) => h('span', { key: i, className: `hermes-fleet-pip is-${state}` })))))))
 }
 
@@ -1434,7 +1603,7 @@ export function Runners({ ctx }) {
     }
     tq.refetch()
   }
-  const s = view ? summarize(view, throttle) : null
+  const s = view ? summarize(view, throttle, now) : null
   const groups = view ? pipGroups(view, throttle, now) : []
   const launching = groups.filter((g) => g.state === 'launching').map((g) => `${g.name} launching`)
   const label = s
@@ -1541,6 +1710,8 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-chipgroup{display:inline-grid;grid-auto-flow:column;grid-template-rows:repeat(2,4px);grid-auto-columns:4px;gap:1px;padding:1px;border-radius:2px}
 .hermes-fleet-chipgroup.is-hub{box-shadow:0 0 0 1px rgba(255,255,255,.32)}
 .hermes-fleet-chipgroup.is-lost{box-shadow:0 0 0 1px #d64545}
+.hermes-fleet-chipgroup.is-trouble-bad{box-shadow:0 0 0 1px #d64545;background:rgba(214,69,69,.18)}
+.hermes-fleet-chipgroup.is-trouble-warn{box-shadow:0 0 0 1px #d08a1e;background:rgba(208,138,30,.14)}
 .hermes-fleet-pip{width:4px;height:4px;border-radius:1px;background:rgba(255,255,255,.14)}
 .hermes-fleet-pip.is-busy{background:#2ea043}
 .hermes-fleet-pip.is-lost{background:#d64545}
@@ -1569,6 +1740,8 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-bar{display:inline-block;width:36px;height:5px;border-radius:3px;background:var(--ui-stroke-secondary);overflow:hidden}
 .hermes-fleet-bar>span{display:block;height:100%;background:var(--ui-text-secondary)}
 .hermes-fleet-bar.is-high>span{background:#d9822b}
+.hermes-fleet-bar.is-bad>span{background:#d64545}
+.hermes-fleet-bar.is-warn>span{background:#d08a1e}
 .hermes-fleet-warning{color:var(--ui-text-secondary)}
 .hermes-fleet-group-head{display:grid;grid-template-columns:12px 10px minmax(0,1fr) auto 44px;column-gap:6px;align-items:center;width:100%;min-height:22px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .hermes-fleet-group-head:hover{background:var(--chrome-action-hover)}
@@ -1581,9 +1754,18 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-gw>.hermes-fleet-row>*{grid-row:1}
 .hermes-fleet-cols{font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-tertiary)}
 .hermes-fleet-cols>[data-col=waiting],.hermes-fleet-cols>[data-col=ineligible],.hermes-fleet-cols>[data-col=count],.hermes-fleet-cols>[data-col=tok]{text-align:right}
-.hermes-fleet-gw .hermes-fleet-name{grid-column:1;max-width:150px;display:flex;align-items:center;gap:6px}
+.hermes-fleet-gw .hermes-fleet-name{grid-column:1;max-width:260px;display:flex;align-items:center;gap:6px}
 .hermes-fleet-machine-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .hermes-fleet-drain-label{flex-shrink:0;font-size:10px;opacity:.75}
+.hermes-fleet-row.is-trouble-bad{background:rgba(214,69,69,.09);border-radius:4px}
+.hermes-fleet-row.is-trouble-bad .hermes-fleet-machine-name{color:#f85149;font-weight:600}
+.hermes-fleet-row.is-trouble-warn .hermes-fleet-machine-name{color:#e3a008}
+.hermes-fleet-trouble-dot{flex-shrink:0;width:6px;height:6px;border-radius:50%}
+.hermes-fleet-trouble-dot.is-bad{background:#d64545}
+.hermes-fleet-trouble-dot.is-warn{background:#d08a1e}
+.hermes-fleet-trouble-badge{flex-shrink:0;font-size:9px;font-weight:700;letter-spacing:.03em;padding:1px 5px;border-radius:3px;line-height:1.3;cursor:help}
+.hermes-fleet-trouble-badge.is-bad{background:rgba(214,69,69,.22);color:#ff7b72;border:1px solid rgba(214,69,69,.55)}
+.hermes-fleet-trouble-badge.is-warn{background:rgba(208,138,30,.2);color:#e3b341;border:1px solid rgba(208,138,30,.5)}
 .hermes-fleet-gw .hermes-fleet-slots{grid-column:2;flex-wrap:nowrap}
 .hermes-fleet-gw .hermes-fleet-cell{font-size:11px;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary)}
 .hermes-fleet-gw .hermes-fleet-waiting{grid-column:3;margin:0;text-align:right}
@@ -1593,6 +1775,9 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-gw .hermes-fleet-meter[data-meter=ram]{grid-column:6}
 .hermes-fleet-gw .hermes-fleet-meter[data-meter=disk]{grid-column:7}
 .hermes-fleet-gw .hermes-fleet-meter.is-stale,.hermes-fleet-gw .hermes-fleet-meter.is-none{color:var(--ui-text-tertiary)}
+.hermes-fleet-gw .hermes-fleet-meter.is-trouble{color:#f85149}
+.hermes-fleet-gw .hermes-fleet-meter.is-disk-bad{color:#ff7b72;font-weight:600}
+.hermes-fleet-gw .hermes-fleet-meter.is-disk-warn{color:#e3b341}
 .hermes-fleet-gw .hermes-fleet-num{flex:1;text-align:right}
 .hermes-fleet-gw .hermes-fleet-info{grid-column:10;margin-left:-8px;position:relative;box-sizing:border-box;width:13px;height:13px;border:1px solid var(--ui-text-tertiary);border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font:italic 600 9px/1 Georgia,serif;color:var(--ui-text-secondary);cursor:help}
 .hermes-fleet-gw .hermes-fleet-info.is-empty{visibility:hidden}
