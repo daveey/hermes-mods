@@ -1,17 +1,12 @@
-"""Record the pooled credential that served each successful main-agent API call.
+"""Observe served credentials without doing persistence or notification I/O in a turn.
 
-Hermes' ``post_api_request`` hook does not pass the agent, so we find the calling agent on the
-stack (the hook runs synchronously on the agent thread) and read the dispatched credential id the
-same way core's rate-limit recovery does (``agent._credential_pool_entry_id``, else
-``pool.current()``). Result goes to ``$HERMES_HOME/account_usage_last.json``:
-``{provider: {"entry_id", "account_id", "label", "at"}}`` (``account_id`` = the usage panel's
-row id, when core can name it). Fail-open: any error is swallowed.
-
-Each observed call also pushes ``plugin.account-usage.changed`` {feed, provider, at} to the Desktop
-(at most once per provider per ``PUSH_MIN_GAP_S``), so the status-bar chips re-read usage while
-quota is actually being spent instead of polling every 30 s. Only a process that already runs the
-gateway server (``hermes serve`` and its turn children) pushes: a Kanban worker or CLI has no
-Desktop client, and importing the server there would cost a heavy import for nothing.
+Request-local identity is captured before selection ContextVar teardown; the legacy
+post_api_request hook finds the agent on its stack and snapshots the local pool.
+A bounded, lossy in-memory buffer coalesces by home/provider. A daemon flushes every
+15 seconds to account_usage_last.json, then notifies an already-loaded Desktop
+server (still throttled to PUSH_MIN_GAP_S). Failed writes retry on later ticks at
+most three times. No shutdown flush: short-lived processes may lose observations.
+Manual selection ownership/consume remains synchronous and fail-closed.
 """
 from __future__ import annotations
 
@@ -23,8 +18,14 @@ import time
 import weakref
 
 _lock = threading.Lock()
-_last: dict = {}
 _observed_requests: dict = {}
+# Latest observation wins per home/provider; telemetry is intentionally lossy.
+FLUSH_INTERVAL_S = 15.0
+MAX_PENDING = 256
+MAX_FLUSH_ATTEMPTS = 3
+_pending: dict = {}
+_worker = None
+_stop = threading.Event()
 PLUGIN_ID = "account-usage"
 PUSH_MIN_GAP_S = 60.0
 _pushed: dict = {}  # provider -> monotonic time of its last push
@@ -107,101 +108,173 @@ def _wire_account_id(provider, entry):
         return None
 
 
+def _enqueue(path, provider, record, request_id=None):
+    """Capture only; no disk, network, sleep, or wait for the flusher lock."""
+    global _worker
+    if not provider or not _lock.acquire(blocking=False):
+        return
+    try:
+        if _stop.is_set():
+            return
+        if request_id:
+            _observed_requests[(path, request_id)] = None
+            while len(_observed_requests) > 1024:
+                _observed_requests.pop(next(iter(_observed_requests)))
+        key = (path, provider)
+        if key not in _pending and len(_pending) >= MAX_PENDING:
+            _pending.pop(next(iter(_pending)))
+        if record is None and key in _pending:
+            # A notification-only observation must not erase captured identity.
+            record = _pending[key][0]
+        _pending[key] = (record, 0)
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_flush_loop, name="account-usage-flush", daemon=True)
+            _worker.start()
+    finally:
+        _lock.release()
+
+
+def _write_batch(path, records):
+    """Coordinate background writers sharing a home; contention retries next tick.
+
+    Keep the lock file (never unlink it): replacing/unlinking the lock inode would
+    let two processes enter different locks for the same JSON path.
+    """
+    import fcntl
+    with open(path + '.lock', 'a') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _write_batch_locked(path, records)
+
+
+def _write_batch_locked(path, records):
+    """One atomic JSON replacement; delayed batches may not regress newer records."""
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (FileNotFoundError, ValueError):
+        data = {}
+    for provider, record in records.items():
+        previous = data.get(provider)
+        if (isinstance(previous, dict) and isinstance(previous.get('at'), (int, float))
+                and previous['at'] > record['at']):
+            continue
+        data[provider] = record
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _flush_pending():
+    with _lock:
+        batch = dict(_pending)
+        _pending.clear()
+    homes = {}
+    for (path, provider), item in batch.items():
+        homes.setdefault(path, {})[provider] = item
+    for path, items in homes.items():
+        if _stop.is_set():
+            return
+        try:
+            records = {p: rec for p, (rec, _) in items.items() if rec is not None}
+            if records:
+                _write_batch(path, records)
+            # Never notify before the corresponding /last read can see the write.
+            for provider in items:
+                _push_changed(provider)
+        except Exception:
+            # Retry next tick, at most three attempts. New observations always win.
+            with _lock:
+                for provider, (record, attempts) in items.items():
+                    key = (path, provider)
+                    if (not _stop.is_set() and attempts + 1 < MAX_FLUSH_ATTEMPTS
+                            and key not in _pending and len(_pending) < MAX_PENDING):
+                        _pending[key] = (record, attempts + 1)
+
+
+def _flush_loop():
+    while not _stop.wait(FLUSH_INTERVAL_S):
+        try:
+            _flush_pending()
+        except Exception:
+            # A broken telemetry adapter must neither kill turns nor spin a retry loop.
+            pass
+
+
+def _stop_observation():
+    # Unload is non-blocking too: do not join a worker stuck in external I/O.
+    _stop.set()
+    with _lock:
+        _pending.clear()
+        _observed_requests.clear()
+
+
+def _pool_entry(pool, entry_id):
+    """Snapshot core's in-memory pool without waiting behind credential refresh I/O.
+
+    Older/custom pools without this layout are not observed: guessing later on a
+    worker could attribute a completed call to a newly rotated credential.
+    """
+    lock = getattr(pool, '_lock', None)
+    if lock is None or not lock.acquire(blocking=False):
+        return None
+    try:
+        chosen = entry_id or getattr(pool, '_current_id', None)
+        return next((e for e in pool._entries if e.id == chosen), None)
+    finally:
+        lock.release()
+
+
 def _on_api(**kw):
-    provider = _record_api(kw)  # never raises
-    if provider:  # after the account_usage_last.json write, so the Desktop's /last read sees it
-        _push_changed(provider)
+    try:
+        _record_api(kw)
+    except Exception:
+        pass
     return None
 
 
 def _record_api(kw):
-    """Record the served credential; returns the provider whose usage moved (None: nothing to push here,
-    e.g. the request-local observer already wrote and pushed)."""
+    """Snapshot the served credential; all persistence and notifications are deferred."""
     try:
+        path = _state_path()
         request_id = kw.get('api_request_id')
-        with _lock:
-            if request_id and (_state_path(), request_id) in _observed_requests:
-                return None
+        if request_id and (path, request_id) in _observed_requests:
+            return
         agent = _find_agent(str(kw.get("session_id") or ""))
-        if agent is not None and getattr(agent, '_account_usage_observed_request', None) == kw.get('api_request_id') and kw.get('api_request_id'):
-            return None  # already observed the actual request-local credential
-        pool = getattr(agent, "_credential_pool", None) if agent is not None else None
-        if pool is None:
-            # No pool (an API key / single credential): nothing to record, but its usage still moved.
-            return str(kw.get("provider") or getattr(agent, "provider", "") or "").lower() or None
-        entry_id = getattr(agent, "_credential_pool_entry_id", None)
-        entry = None
-        if isinstance(entry_id, str) and entry_id:
-            entry = next((e for e in pool.entries() if e.id == entry_id), None)
-        if entry is None:
-            entry = pool.current()
+        if agent is not None and request_id and getattr(agent, '_account_usage_observed_request', None) == request_id:
+            return
         provider = str(kw.get("provider") or getattr(agent, "provider", "") or "").lower()
-        if not provider:
-            return None
-        if entry is None:
-            return provider
-        now = time.time()
-        rec = {"entry_id": entry.id, "label": str(entry.label or ""), "at": now}
-        account_id = _wire_account_id(provider, entry)
-        if account_id:
-            rec["account_id"] = account_id
-        with _lock:
-            path = _state_path()
-            prev = _last.get((path, provider))
-            if (prev and prev["entry_id"] == rec["entry_id"]
-                    and prev.get("account_id") == rec.get("account_id") and now - prev["at"] < 20):
-                return provider  # same account, written moments ago: usage still moved
-            _last[(path, provider)] = rec
-            try:
-                with open(path) as fh:
-                    data = json.load(fh)
-                if not isinstance(data, dict):
-                    data = {}
-            except Exception:
-                data = {}
-            data[provider] = rec
-            tmp = f"{path}.{os.getpid()}.tmp"
-            with open(tmp, "w") as fh:
-                json.dump(data, fh)
-            os.replace(tmp, path)
-        return provider  # pushed after the write, so the Desktop's /last read sees it
+        pool = getattr(agent, "_credential_pool", None) if agent is not None else None
+        entry = _pool_entry(pool, getattr(agent, '_credential_pool_entry_id', None)) if pool else None
+        record = None
+        if entry is not None:
+            record = {"entry_id": entry.id, "label": str(entry.label or ""), "at": time.time()}
+            account_id = _wire_account_id(provider, entry)
+            if account_id:
+                record["account_id"] = account_id
+        _enqueue(path, provider, record)
     except Exception:
-        return None
+        pass
 
 
 def _observe_selected(agent, snapshot):
-    """Write request-specific identity synchronously, before ContextVar teardown.
-
-    The later observer hook must not overwrite it with the unchanged shared key.
-    Observation failures never change a successful provider result.
-    """
-    agent._account_usage_observed_request = getattr(agent, '_account_usage_request_id', None)
+    """Capture request-local identity before ContextVar teardown; never persist here."""
     try:
+        request_id = getattr(agent, '_account_usage_request_id', None)
+        agent._account_usage_observed_request = request_id
         pool = getattr(agent, '_credential_pool', None)
-        entry = next((e for e in pool.entries() if e.id == snapshot.entry_id), None) if pool else None
+        entry = _pool_entry(pool, snapshot.entry_id) if pool else None
         rec = dict(entry_id=snapshot.entry_id, account_id=snapshot.account_id,
                    label=str(entry.label or '') if entry else '', at=time.time())
-        with _lock:
-            path = _state_path()
-            request_id = getattr(agent, '_account_usage_request_id', None)
-            if request_id:
-                _observed_requests[(path, request_id)] = time.monotonic()
-                while len(_observed_requests) > 1024:
-                    _observed_requests.pop(next(iter(_observed_requests)))
-            try:
-                with open(path) as fh:
-                    data = json.load(fh)
-                if not isinstance(data, dict):
-                    data = {}
-            except (OSError, ValueError):
-                data = {}
-            data[snapshot.provider] = rec
-            _last[(path, snapshot.provider)] = rec
-            tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
-            with open(tmp, 'w') as fh:
-                json.dump(data, fh)
-            os.replace(tmp, path)
-        _push_changed(str(snapshot.provider or ""))
+        _enqueue(_state_path(), str(snapshot.provider or ""), rec, request_id)
     except Exception:
         pass
 
@@ -334,7 +407,11 @@ def register(ctx):
     where = f"pid={os.getpid()} role={_process_role()}"
     if getattr(ctx, "_load_abandoned", False):
         return _abandoned(integration, log, where, started, phases)
-    ctx.on_unload(integration.unload)
+    def unload():
+        _stop_observation()
+        integration.unload()
+
+    ctx.on_unload(unload)
     ctx.register_middleware('llm_execution', integration.middleware)
     if getattr(ctx, "_load_abandoned", False):
         # Core's deadline fired between the check above and these calls, which
@@ -350,6 +427,7 @@ def _abandoned(integration, log, where, started, phases):
     # Core timed this load out: middleware/on_unload never land, so the patched
     # seams would serve no one and a queued choice would be ignored silently.
     # Undo the patches and make this process refuse selections visibly.
+    _stop_observation()
     integration.abandon()
     log.warning("account-usage: load finished after core's deadline (%.1fs, %s) %s; account selection "
                 "is refused in this process until Hermes restarts", time.perf_counter() - started, where,
