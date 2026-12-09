@@ -2930,13 +2930,35 @@ export function createStore(ctx) {
     return [...out.values()]
   }
 
+  const laneTitleKey = value => str(value).trim()
+    .replace(/^repopt:\s*/i, '')
+    .replace(/\s+\(cont\.(?:\s+\d+)?\)$/i, '')
+    .toLowerCase().replace(/[^a-z0-9_-]/g, '')
+
+  const laneSessionActivity = row => {
+    for (const value of [row.last_active, row.last_activity_at, row.started_at]) {
+      if (value === null || value === undefined || value === '') continue
+      const numeric = Number(value)
+      if (Number.isFinite(numeric)) return numeric
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed)) return parsed / 1000
+    }
+    return 0
+  }
+
+  const sortLaneThreads = threads => threads.sort((x, y) => {
+    if (x.isRepoptPrimary !== y.isRepoptPrimary) return x.isRepoptPrimary ? -1 : 1
+    return y.lastActive - x.lastActive
+  })
+
   const matchLaneSpec = ({ repoptTarget = '', cwd = '', specs = null } = {}) => {
     const cleanCwd = str(cwd || '').trim().replace(/\/+$/, '')
     const list = Array.isArray(specs) ? specs : knownLaneSpecs()
+    if (repoptTarget) {
+      const matched = list.find(sp => [sp.lane, sp.title].some(t => laneTitleKey(t) === repoptTarget))
+      return matched?.lane || ''
+    }
     for (const sp of list) {
-      const lnLow = sp.lane.toLowerCase()
-      const lnNorm = lnLow.replace(/[^a-z0-9_-]/g, '')
-      if (repoptTarget && (repoptTarget === lnLow || repoptTarget === lnNorm)) return sp.lane
       if (sp.repoPath && cleanCwd && (cleanCwd === sp.repoPath || cleanCwd.startsWith(`${sp.repoPath}/`))) return sp.lane
       if (cleanCwd && (cleanCwd.endsWith(`/code/${sp.lane}`) || cleanCwd.endsWith(`/${sp.lane}`))) return sp.lane
     }
@@ -2949,7 +2971,7 @@ export function createStore(ctx) {
     const title = str(s.title || '').trim()
     const cwd = str(s.cwd || '').trim().replace(/\/+$/, '')
     const repoptMatch = title.match(/^repopt:\s*(.+)$/i)
-    const repoptTarget = repoptMatch ? repoptMatch[1].trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : ''
+    const repoptTarget = repoptMatch ? laneTitleKey(repoptMatch[1]) : ''
     const matchedLane = matchLaneSpec({ repoptTarget, cwd, specs })
     if (!matchedLane) return { sid, matchedLane: '' }
     const outcomeKind = str(s.outcome?.kind || s.outcome?.status?.kind || '').toLowerCase()
@@ -2961,7 +2983,7 @@ export function createStore(ctx) {
         id: sid,
         title: title || `Chat · ${matchedLane}`,
         isRepoptPrimary: Boolean(repoptMatch),
-        lastActive: Number(s.last_active ?? s.last_activity_at ?? s.started_at ?? 0) || 0,
+        lastActive: laneSessionActivity(s),
         unread: Boolean(s.unread),
         running: outcomeKind === 'running' || Boolean(s.is_active)
       }
@@ -3039,11 +3061,8 @@ export function createStore(ctx) {
         }
         for (const lane of Object.keys(byLane)) {
           const b = byLane[lane]
-          b.threads.sort((x, y) => {
-            if (x.isRepoptPrimary !== y.isRepoptPrimary) return x.isRepoptPrimary ? -1 : 1
-            return y.lastActive - x.lastActive
-          })
-          if (!b.primarySessionId && b.threads.length > 0) {
+          sortLaneThreads(b.threads)
+          if (b.threads.length > 0) {
             b.primarySessionId = b.threads[0].id
             b.primaryTitle = b.threads[0].title
           }
@@ -3121,15 +3140,15 @@ export function createStore(ctx) {
           probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
           probedNonLaneIds.delete(plain)
           probedNonLaneIds.delete(clean)
-          const nextThreads = [
+          const nextThreads = sortLaneThreads([
             threadRow,
             ...(Array.isArray(prevBucket.threads) ? prevBucket.threads.filter(t => t.id !== rowId) : [])
-          ]
+          ])
           $laneSessionsByLane.set({
             ...prevByLane,
             [matchedLane]: {
-              primarySessionId: prevBucket.primarySessionId || (isRepoptPrimary ? rowId : (nextThreads[0]?.id || rowId)),
-              primaryTitle: prevBucket.primaryTitle || (isRepoptPrimary ? threadRow.title : (nextThreads[0]?.title || threadRow.title)),
+              primarySessionId: nextThreads[0].id,
+              primaryTitle: nextThreads[0].title,
               threads: nextThreads
             }
           })
@@ -3367,11 +3386,11 @@ export function createStore(ctx) {
         if ((source === 'local' || !source ? created : source) !== 'desktop') return false
         const target = str(row.title).match(/^repopt:\s*(.+)$/i)?.[1]
         if (!target) return false
-        const normalize = v => str(v).toLowerCase().replace(/[^a-z0-9_-]/g, '')
+
         const classified = classifyLaneSessionRow(row)
         const expectedLane = lane || classified?.matchedLane
         const spec = knownLaneSpecs().find(sp => sp.lane === expectedLane)
-        return Boolean(expectedLane && [expectedLane, spec?.title].filter(Boolean).some(t => normalize(t) === normalize(target)))
+        return Boolean(expectedLane && [expectedLane, spec?.title].filter(Boolean).some(t => laneTitleKey(t) === laneTitleKey(target)))
       }
       let sid = ''
       if (owner && !isSyntheticOrAutomatedSession({ id: owner })) {

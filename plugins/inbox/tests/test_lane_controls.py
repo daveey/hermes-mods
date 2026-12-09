@@ -321,6 +321,53 @@ def test_ensure_lane_session_reuses_display_title_and_peer_refreshed_desktop(env
     assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
 
 
+@pytest.mark.parametrize('suffix', [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)'])
+def test_ensure_lane_session_reuses_continuation_without_writes(env, suffix):
+    bridge, home = env
+    bridge._cp_request.return_value = {'sessions': [{
+        'id': 'rotated', 'title': 'repopt: Relay' + suffix, 'source': 'desktop',
+    }]}
+    result = bridge.ensure_lane_session(home, 'relay')
+    assert result['session_id'] == 'rotated'
+    assert result['created'] is False
+    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
+
+
+def test_lane_session_newest_active_wins_independent_of_order(env):
+    bridge, home = env
+    rows = [
+        {'id': 'old', 'title': 'repopt: Relay', 'last_active': 100},
+        {'id': 'new', 'title': 'repopt: Relay', 'last_activity_at': '2026-01-02T00:00:00Z'},
+        {'id': 'archived', 'title': 'repopt: Relay (Cont. 3)', 'last_active': 9999999999, 'archived': True},
+        {'id': 'middle', 'title': 'repopt: Relay', 'started_at': '2026-01-01T00:00:00+00:00'},
+    ]
+    for ordered in (rows, rows[::-1]):
+        bridge._cp_request.return_value = {'sessions': [dict(r, source='desktop') for r in ordered]}
+        result = bridge.ensure_lane_session(home, 'relay')
+        assert result['session_id'] == 'new'
+        assert result['created'] is False
+
+
+def test_lane_session_compares_scoped_and_global_activity(env):
+    bridge, home = env
+    def cp(*args, **kw):
+        row = {'id': 'scoped', 'title': 'repopt: Relay', 'last_active': 100} if kw.get('params', {}).get('cwd_prefix') else {
+            'id': 'global', 'title': 'repopt: Relay (Cont.)', 'last_active': 200}
+        return {'sessions': [dict(row, source='desktop')]}
+    bridge._cp_request.side_effect = cp
+    result = bridge.ensure_lane_session(home, 'relay', {'repo_path': '/code/relay'})
+    assert result['session_id'] == 'global'
+    assert result['created'] is False
+    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
+
+
+@pytest.mark.parametrize('title', ['repopt: Relay (Cont.) notes', 'Relay Cont discussion', 'repopt: Relay Cont work'])
+def test_lane_session_does_not_strip_cont_in_middle(env, title):
+    bridge, _ = env
+    row = {'id': 'unrelated', 'title': title, 'source': 'desktop'}
+    assert bridge._lane_controls()._match_existing_lane_session([row], 'relay', '') is None
+
+
 def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     bridge, _ = env
     lane_controls = bridge._lane_controls()
