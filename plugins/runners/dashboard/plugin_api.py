@@ -841,14 +841,17 @@ def _workers_command(args, *, caps=False):
     return body
 
 
+SCALER_MAX_WORKERS = 10
+
+
 def _limits_response(body):
     values = {key: body.get(key) for key in ('min', 'max', 'active')}
     asg = body.get('asg')
     asg_max = body.get('asg_max') if 'asg_max' in body else (asg.get('max') if isinstance(asg, dict) else None)
     if (not all(type(v) is int for v in values.values())
-            or not 0 <= values['min'] <= values['max'] <= 5
-            or not 0 <= values['active'] <= 5
-            or type(asg_max) is not int or not 0 <= asg_max <= 5):
+            or not 0 <= values['min'] <= values['max'] <= SCALER_MAX_WORKERS
+            or not 0 <= values['active'] <= SCALER_MAX_WORKERS
+            or type(asg_max) is not int or not 0 <= asg_max <= SCALER_MAX_WORKERS):
         raise HTTPException(503, 'invalid_scaler_response')
     return dict(contract_version=1, ok=True, **values, asg_max=asg_max)
 
@@ -999,8 +1002,8 @@ def scaler_limits():
 def set_scaler_limits(payload: dict):
     if (set(payload) != {'min', 'max'}
             or type(payload['min']) is not int or type(payload['max']) is not int
-            or not 0 <= payload['min'] <= payload['max'] <= 5):
-        raise HTTPException(400, 'limits must be integers with 0 <= min <= max <= 5')
+            or not 0 <= payload['min'] <= payload['max'] <= SCALER_MAX_WORKERS):
+        raise HTTPException(400, f'limits must be integers with 0 <= min <= max <= {SCALER_MAX_WORKERS}')
     body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
     if body.get('ok') is not True:
         raise HTTPException(503, 'invalid_scaler_response')

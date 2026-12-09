@@ -2,7 +2,7 @@
 
 The dashboard mounts `plugin_api.py` at `/api/plugins/runners`:
 
-- `GET /v1/scaler/limits`, `POST /v1/scaler/limits {min,max}`: worker-count limits (0–5).
+- `GET /v1/scaler/limits`, `POST /v1/scaler/limits {min,max}`: worker-count limits (0–10).
 - `GET /v1/scaler/caps`: `status --json` normalized to `contract_version:1`, `ok:true`,
   `default`, explicit `overrides`, and `slots:[{slot,cap,override}]`.
 - `POST /v1/scaler/caps`: exactly `{all:N}`, `{slot:"worker-aN",cap:N}` or

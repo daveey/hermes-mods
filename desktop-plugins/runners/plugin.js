@@ -1214,11 +1214,12 @@ export const RUNNERS_VERSION = '1.1.0'
 export const SCALER_COMMIT_MS = 200
 export const SCALER_READ_TIMEOUT_MS = REQUEST_TIMEOUT_MS
 export const SCALER_PEER_WAIT_MS = 1500
+export const SCALER_MAX_WORKERS = 10
 const SCALER_PATH = '/v1/scaler/limits'
 
 function validLimits(body) {
   if (body?.contract_version !== 1 || body.ok !== true ||
-      !['min', 'max', 'active', 'asg_max'].every((k) => Number.isInteger(body[k]) && body[k] >= 0 && body[k] <= 5) ||
+      !['min', 'max', 'active', 'asg_max'].every((k) => Number.isInteger(body[k]) && body[k] >= 0 && body[k] <= SCALER_MAX_WORKERS) ||
       body.min > body.max) throw Error('Invalid scaler response')
   return body
 }
@@ -1528,7 +1529,7 @@ export function ScalerControls({ client }) {
   return h('div', { className: 'hermes-fleet-scaler', 'data-slot': 'runners-scaler' },
     limits ? ['min', 'max'].map((key) => h('label', { key },
       `${key === 'min' ? 'Min' : 'Max'} workers `,
-      h('input', { type: 'range', min: 0, max: 5, step: 1, value: limits[key],
+      h('input', { type: 'range', min: 0, max: SCALER_MAX_WORKERS, step: 1, value: limits[key],
         'aria-label': `${key === 'min' ? 'Min' : 'Max'} workers`, disabled: saving,
         onChange: (e) => change(key, e.target.value), onPointerUp: commit, onKeyUp: commit, onBlur: commit }),
       h('output', null, String(limits[key])))) : null,

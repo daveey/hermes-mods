@@ -70,7 +70,7 @@ running is grey with "not seen for N min". A section the gateway cannot read say
 ## Worker autoscaler limits
 
 On the autoscaler's gateway, the panel shows **Min workers** and **Max workers** sliders
-(0–5), their confirmed values, and the number of autoscaler slots in **ACTIVE** state
+(0–10), their confirmed values, and the number of autoscaler slots in **ACTIVE** state
 (not card execution slots). Raising min above max raises max; lowering max below min lowers min.
 Dragging previews only. Pointer/key release or blur commits after a 200 ms debounce; saving disables
 the controls. The returned CLI read-back replaces the draft. An unconfirmed write shows an error and
@@ -79,7 +79,7 @@ removes the controls until the next successful read; it is never retried automat
 The authenticated `/api/plugins/runners/v1/scaler/limits` endpoint supports GET and POST
 `{"min":1,"max":5}`. Both use the installed `hermes-workers` CLI: GET runs `status --json`, POST
 runs `scale --min N --max M --json` (the CLI owns the tick lock and atomic configuration/ASG write).
-Booleans, floats, extra/missing fields, min > max and values outside 0–5 are rejected. CLI exit 2
+Booleans, floats, extra/missing fields, min > max and values outside 0–10 are rejected. CLI exit 2
 maps to HTTP 400 with its error; missing CLI or exit 3 means 404 unsupported; broken output,
 timeouts and other failures mean 503. Successful responses carry `contract_version:1`, `ok:true`,
 `min`, `max`, `active`, `asg_max`. Limits are machine-wide, not per UI profile.

@@ -33,7 +33,7 @@ test('panel slider -> debounced POST on release, readback and ACTIVE count', asy
   const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), scalerClient: f.client }))
   try {
     const min = ui.container.querySelector('input[aria-label="Min workers"]')
-    assert.equal(min.min, '0'); assert.equal(min.max, '5'); assert.equal(min.step, '1')
+    assert.equal(min.min, '0'); assert.equal(min.max, '10'); assert.equal(min.step, '1')
     assert.match(ui.container.textContent, /ACTIVE 2/)
     await drag(min, 3)
     assert.equal(f.calls.length, 1, 'drag does not POST')
@@ -238,6 +238,23 @@ for (const fail of [false, true]) {
     } finally { await ui.close() }
   })
 }
+
+test('supports scaling up to 10 workers and rejects values above 10', async () => {
+  const f = fixture({ result: { min: 2, max: 10, active: 7, asg_max: 10 } })
+  const ui = await mount(React.createElement(P.ScalerControls, { client: f.client }))
+  try {
+    const max = ui.container.querySelector('[aria-label="Max workers"]')
+    assert.equal(max.max, '10')
+    await drag(max, 10); await release(max); await waitCommit()
+    assert.deepEqual(f.calls[1].body, { min: 1, max: 10 })
+    assert.equal(max.value, '10')
+    assert.match(ui.container.textContent, /ACTIVE 7/)
+  } finally { await ui.close() }
+  for (const bad of [{ max: 11 }, { active: 11 }, { asg_max: 11 }]) {
+    const broken = P.createScalerClient({ rest: async () => limits(bad) }, { profileRoutes: async () => [route] })
+    await assert.rejects(broken.read(), /Invalid scaler response/)
+  }
+})
 
 test('unmount cancels a queued commit', async () => {
   const f = fixture()

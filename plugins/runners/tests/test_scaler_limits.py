@@ -72,9 +72,23 @@ def test_get_normalizes_status_without_writing(cli):
     assert calls[0][0] == ['/example/bin/hermes-workers', 'status', '--json']
 
 
+def test_accept_up_to_ten_workers(cli):
+    client, calls, answer = cli
+    answer.stdout = json.dumps(dict(ok=True, min=2, max=10, active=8, asg_max=10))
+    response = client.post(PREFIX + '/scaler/limits', headers=TOKEN, json={'min': 2, 'max': 10})
+    assert response.status_code == 200
+    assert response.json() == dict(contract_version=1, ok=True, min=2, max=10, active=8, asg_max=10)
+    assert calls[0][0] == ['/example/bin/hermes-workers', 'scale', '--min', '2', '--max', '10', '--json']
+
+    answer.stdout = json.dumps(dict(min=2, max=10, active=10, asg={'desired': 10, 'max': 10}))
+    read = client.get(PREFIX + '/scaler/limits', headers=TOKEN)
+    assert read.status_code == 200
+    assert read.json() == dict(contract_version=1, ok=True, min=2, max=10, active=10, asg_max=10)
+
+
 @pytest.mark.parametrize('payload', [
-    {'min': 3, 'max': 2}, {'min': -1, 'max': 5}, {'min': 0, 'max': 6},
-    {'min': 6, 'max': 6}, {'min': 0.0, 'max': 5}, {'min': 0, 'max': 5.0},
+    {'min': 3, 'max': 2}, {'min': -1, 'max': 5}, {'min': 0, 'max': 11},
+    {'min': 11, 'max': 11}, {'min': 0.0, 'max': 5}, {'min': 0, 'max': 5.0},
     {'min': True, 'max': 5}, {'min': 0, 'max': False}, {'min': '1', 'max': 5},
     {'min': None, 'max': 5}, {'min': 0}, {'max': 5}, {},
     {'min': 0, 'max': 5, 'host': 'example'},
@@ -83,6 +97,7 @@ def test_invalid_limits_never_invoke_cli(cli, payload):
     client, calls, _ = cli
     response = client.post(PREFIX + '/scaler/limits', headers=TOKEN, json=payload)
     assert response.status_code == 400
+    assert response.json() == {'detail': 'limits must be integers with 0 <= min <= max <= 10'}
     assert calls == []
 
 
@@ -114,7 +129,10 @@ def test_cli_error_maps_to_400_with_error(cli):
 
 @pytest.mark.parametrize('stdout,code', [('not json', 0), ('[]', 0), ('{}', 0),
     ('{"ok":false}', 0), ('{"ok":false,"error":"oops"}', 1),
-    ('{"min":1,"max":5,"active":1,"asg":null}', 0)])
+    ('{"min":1,"max":5,"active":1,"asg":null}', 0),
+    ('{"min":1,"max":11,"active":1,"asg":{"max":10}}', 0),
+    ('{"min":1,"max":10,"active":11,"asg":{"max":10}}', 0),
+    ('{"min":1,"max":10,"active":1,"asg":{"max":11}}', 0)])
 def test_broken_cli_fails_closed(cli, stdout, code):
     client, _, answer = cli
     answer.returncode, answer.stdout = code, stdout
