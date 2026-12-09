@@ -1174,6 +1174,8 @@ def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(a
         {'id': 't_2', 'lane': 'hermes', 'title': 'pool only', 'required_capabilities': ['pool:worker']},
         {'id': 't_3', 'lane': 'babybear', 'title': 'mini only', 'required_capabilities': ['machine:mini']},
         {'id': 't_4', 'lane': 'babybear', 'title': 'retired alpha', 'assignee': 'alpha'},
+        {'id': 't_5', 'lane': 'hermes', 'title': 'implicit machine pin', 'required_capabilities': ['machine:worker-a1']},
+        {'id': 't_6', 'lane': 'hermes', 'title': 'prefixed assignee', 'assignee': 'profile:default', 'runs_on': '["capability:linux"]'},
     ]
     fake_cp = {
         'DEFAULT_ENABLE_KEYS': (),
@@ -1187,7 +1189,7 @@ def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(a
     monkeypatch.setattr(module, '_local_cap', lambda: None)
     section = module._aurora_cp_gateway_section(module._fleet(), now_ms)
     by_name = {m['name']: m for m in section['machines']}
-    assert (by_name['worker-a1']['waiting'], by_name['worker-a1']['ineligible']) == (2, 2)
-    assert (by_name['mini']['waiting'], by_name['mini']['ineligible']) == (2, 2)
+    assert (by_name['worker-a1']['waiting'], by_name['worker-a1']['ineligible']) == (4, 2)
+    assert (by_name['mini']['waiting'], by_name['mini']['ineligible']) == (2, 4)
     assert by_name['mini']['ineligible_pool_worker'] == 1
 

@@ -371,24 +371,77 @@ def _aurora_cp():
     return _AURORA_CP_CACHE
 
 
+_AURORA_CAP_ALIASES = {
+    'ssh:mini': 'capability:ssh-mini',
+    'capability:ssh-mini': 'ssh:mini',
+    'core:ship': 'capability:core-ship',
+    'capability:core-ship': 'core:ship',
+}
+
+
+def _expand_aurora_labels(name, raw_labels):
+    """Expand worker capabilities to match Aurora CP claim-time placement rules."""
+    labels = {str(lbl).strip() for lbl in (raw_labels or ()) if str(lbl).strip()}
+    if name == 'vetter-hub':
+        labels.add('machine:vetter-hub')
+        labels.add('machine:hermes-hub')
+    else:
+        labels.discard('machine:hub')
+        labels.discard('machine:hermes-hub')
+        if name:
+            labels.add(f'machine:{name}')
+    expanded = set(labels)
+    for cap in labels:
+        alias = _AURORA_CAP_ALIASES.get(cap)
+        if alias:
+            expanded.add(alias)
+        if cap.startswith('capability:'):
+            expanded.add(cap[len('capability:'):])
+        elif ':' not in cap:
+            expanded.add(f'capability:{cap}')
+    return expanded
+
+
+def _parse_aurora_runs_on(raw_req):
+    if raw_req is None:
+        return []
+    if isinstance(raw_req, str):
+        s = raw_req.strip()
+        if not s:
+            return []
+        if s.startswith('['):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except ValueError:
+                pass
+        return [part.strip() for part in s.split(',') if part.strip()]
+    if isinstance(raw_req, (list, tuple, set)):
+        return [str(x).strip() for x in raw_req if str(x).strip()]
+    return []
+
+
 def _aurora_eligible(card, name, machines):
     """Placement matcher for Aurora CP workers (returns None when card fits, reason otherwise)."""
     entry = machines.get(name) if isinstance(machines, dict) else None
     if entry is None:
         return 'unknown_machine'
-    labels = {str(lbl) for lbl in (entry.get('labels') or ()) if lbl}
-    raw_req = card.get('runs_on')
-    if isinstance(raw_req, str):
-        req = [s.strip() for s in raw_req.split(',') if s.strip()]
-    elif isinstance(raw_req, (list, tuple, set)):
-        req = [str(s).strip() for s in raw_req if str(s).strip()]
-    else:
-        req = []
+    labels = _expand_aurora_labels(name, entry.get('labels'))
+    req = _parse_aurora_runs_on(card.get('runs_on'))
     if any(cap not in labels for cap in req):
         return 'missing_capability'
     assignee = str(card.get('assignee') or '').strip()
-    if assignee and assignee != name and f'profile:{assignee}' not in labels:
-        return 'assignee_mismatch'
+    if assignee:
+        if assignee == name or (assignee == 'hermes-hub' and name == 'vetter-hub'):
+            return None
+        if assignee in ('vetter-hub', 'hermes-hub') or (isinstance(machines, dict) and assignee in machines):
+            return 'assignee_mismatch'
+        if assignee.startswith(('profile:', 'machine:', 'pool:')):
+            if assignee not in labels:
+                return 'assignee_mismatch'
+        elif f'profile:{assignee}' not in labels:
+            return 'assignee_mismatch'
     return None
 
 
