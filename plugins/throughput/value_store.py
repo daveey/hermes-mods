@@ -358,6 +358,15 @@ class ValueStore:
         if event.get('event_kind') != 'regression_clawback':
             raise ValueError('objective clawback event required')
         with self._lock, self._conn() as c:
+            # Persist objective state with its penalty, so item-detail retention
+            # cannot later restore credit for a reverted ship. Human overrides win.
+            item = c.execute(
+                "UPDATE value_items SET is_self_regression=1 WHERE item_id=? "
+                "AND COALESCE(scorer_model, '') != 'human'",
+                (event['item_id'],),
+            )
+            if item.rowcount != 1:
+                return False
             marker = c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (event_id,))
             if marker.rowcount != 1:
                 return False

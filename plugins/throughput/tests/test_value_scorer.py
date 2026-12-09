@@ -63,7 +63,7 @@ def test_advisory_flag_never_claws_back_and_context_is_supplied(tmp_path):
     assert store.item_net_delta(item['item_id']) == 0
 
 
-def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path):
+def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path, monkeypatch):
     facts = {'merged_pr': True, 'merged_sha': 'abc123', 'reverted': False}
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':
@@ -91,9 +91,15 @@ def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path):
     assert store.item_net_delta('card:t_ship') == 0
     assert len(calls) == 1
     assert len([e for e in store.item_events('card:t_ship') if e['event_kind'] == 'regression_clawback']) == 1
-    # Chart retention must not erase lifetime penalty idempotency.
+    # Chart retention must not erase lifetime penalty idempotency or resurrect credit.
+    from throughput_under_test import value_series
+    monkeypatch.setattr(value_series, '_linked_cards_for_session', lambda *a, **kw: [
+        {'item_id': 'card:t_ship', 'task_id': 't_ship', 'title': 'Ship feature', 'task_status': 'done'}])
+    assert value_series.item_detail(store, 'session:s_owner')['linked_net_delta'] == 0
     store.prune(NOW + 15 * 86400)
     assert store.item_events('card:t_ship') == []
+    assert store.get_item('card:t_ship')['is_self_regression'] == 1
+    assert value_series.item_detail(store, 'session:s_owner')['linked_net_delta'] == 0
     scorer.tick()
     assert store.item_events('card:t_ship') == []
 
@@ -184,6 +190,21 @@ def test_delivery_reconciliation_is_atomic_retention_safe_and_preserves_human(tm
     assert stores[0].get_item('card:t_once')['delivery_factor'] == 1
 
 
+def test_late_clawback_preserves_human_override(tmp_path):
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    store.upsert_item('card:t_human', kind='card', title='Ship feature', gateway='hub',
+        created_at=NOW-100, completed_at=NOW-1, settled_value=5, delivery_factor=1,
+        status='settled', scorer_model='fake', now=NOW)
+    store.apply_override('card:t_human', 9, now=NOW+1)
+    scorer = S.ValueScorer(tmp_path, store)
+    assert not scorer._record_regression_clawback(
+        dict(item_id='card:t_human', kind='card', gateway='hub', title='Ship feature'),
+        5, 'verified revert', NOW+2, '')
+    assert store.get_item('card:t_human')['is_self_regression'] == 0
+    assert not store.existing_clawback_ids(['clawback:card:t_human'])
+    assert not [e for e in store.item_events('card:t_human') if e['event_kind'] == 'regression_clawback']
+
+
 def test_fixup_recency_uses_evidence_discovery_not_card_creation(tmp_path):
     store = V.ValueStore(tmp_path/'value.sqlite')
     scorer = S.ValueScorer(tmp_path, store,
@@ -193,6 +214,37 @@ def test_fixup_recency_uses_evidence_discovery_not_card_creation(tmp_path):
                 merged_sha='fix-sha', fixup_of_pr={'number': 42, 'merged_at': NOW-20})
     assert scorer._score_settle(item, [], NOW)
     assert store.item_net_delta('card:t_fixup') == 0
+
+
+@pytest.mark.parametrize('facts,ledger,expected', [
+    ({'completion_outcome': 'failed'}, {}, 0),
+    ({'pr_state': 'draft'}, {}, 1.25),
+    ({'pr_url': 'https://github.com/example/project/pull/1'}, {}, 1.25),
+    ({'completion_outcome': 'passed', 'is_code': False}, {}, 5),
+    ({'metadata': {'merged_pr': True}}, {}, 1.25),
+    ({}, {'merged_pr': True}, 5),
+    ({'metadata': {'completion': {'metadata': {'merged_sha': 'abc123'}}}}, {}, 5),
+    ({'reverted': True}, {'merged_pr': True}, 0),
+    ({'status': 'cancelled', 'completed_at': None}, {}, 0),
+])
+def test_ondemand_settlement_uses_objective_evidence(tmp_path, facts, ledger, expected):
+    prompts = []
+    def llm(system, user):
+        prompts.append(user)
+        return json.dumps({'score': 5, 'delivery_factor': .8}), 'fake'
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, clock=lambda: NOW, llm=llm,
+        aurora_fetcher=lambda path, params=None: {
+            'cards_by_id': {'t_focus': {**ledger, 'total_tokens': 321, 'linked_sibling_count': 2}}
+        } if path == '/v1/cards/efficiency-ledger' else {})
+    card = dict(id='t_focus', title='Ship feature', status='done', created_at=NOW-100,
+                completed_at=NOW-1, updated_at=NOW, result='Done', lease_owner='hub')
+    card.update(facts)
+    assert scorer._score_aurora_cards_ondemand([card], NOW)
+    assert store.item_net_delta('card:t_focus') == expected
+    assert store.get_item('card:t_focus')['status'] == 'settled'
+    for field in ('"total_tokens": 321', '"linked_sibling_count": 2', '"merged_pr_count":'):
+        assert field in prompts[0]
 
 
 def test_aurora_card_evidence_reaches_settlement(tmp_path):

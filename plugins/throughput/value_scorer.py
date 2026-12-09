@@ -320,6 +320,47 @@ def objective_regression(item: dict[str, Any], discovered_at: float) -> Optional
     return None
 
 
+def card_shipping_context(cards: list[dict[str, Any]], evidence_by_id: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Hydrate identical structured evidence for background and on-demand settlement."""
+    siblings_by_sha: dict[str, set[str]] = {}
+    siblings_by_parent: dict[str, set[str]] = {}
+    for tid, evidence in evidence_by_id.items():
+        if evidence.get("merged_sha"):
+            siblings_by_sha.setdefault(str(evidence["merged_sha"]), set()).add(tid)
+    for card in cards:
+        meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+        if meta.get("parent_id"):
+            siblings_by_parent.setdefault(str(meta["parent_id"]), set()).add(str(card["id"]))
+    result = {}
+    for card in cards:
+        tid = str(card["id"])
+        meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+        completion = meta.get("completion") if isinstance(meta.get("completion"), dict) else {}
+        completion_meta = completion.get("metadata") if isinstance(completion.get("metadata"), dict) else {}
+        facts = {**completion_meta, **meta}
+        for key in ("completion_outcome", "merged_pr", "merged_sha", "pr_url", "pr", "pr_state", "draft", "is_code", "work_type", "reverted", "fixup_of_pr", "fixup_of_pr_merged_at", "main_red_incident", "incident", "linked_sibling_count", "merged_pr_count", "total_tokens"):
+            if card.get(key) is not None:
+                facts[key] = card[key]
+        ledger_facts = evidence_by_id.get(tid) or {}
+        # Null/false ledger defaults must not erase richer structured metadata.
+        for key, value in ledger_facts.items():
+            if value is not None:
+                if value is False:
+                    facts.setdefault(key, value)
+                else:
+                    facts[key] = value
+        # Source custody: never trust a provenance bit provided in metadata.
+        facts["_cp_verified_merge"] = ledger_facts.get("merged_pr") is True
+        facts.setdefault("merged_pr_count", int(verified_merge(facts)))
+        facts.setdefault("total_tokens", card.get("spent_tokens") or 0)
+        if "linked_sibling_count" not in facts:
+            siblings = (siblings_by_sha.get(str(facts.get("merged_sha")), set())
+                        | siblings_by_parent.get(str(meta.get("parent_id")), set()))
+            facts["linked_sibling_count"] = len(siblings - {tid})
+        result[tid] = facts
+    return result
+
+
 _WORK_ITEM_CLOSE_RE = re.compile(r"</\s*work_item_data\s*>", re.I)
 
 
@@ -710,15 +751,7 @@ class ValueScorer:
             reverse=True,
         )
 
-        siblings_by_sha: dict[str, set[str]] = {}
-        siblings_by_parent: dict[str, set[str]] = {}
-        for other_id, other in evidence_by_id.items():
-            if other.get("merged_sha"):
-                siblings_by_sha.setdefault(str(other["merged_sha"]), set()).add(other_id)
-        for other_id, other in raw_by_id.items():
-            other_meta = other.get("metadata") or {}
-            if isinstance(other_meta, dict) and other_meta.get("parent_id"):
-                siblings_by_parent.setdefault(str(other_meta["parent_id"]), set()).add(other_id)
+        shipping_by_id = card_shipping_context(list(raw_by_id.values()), evidence_by_id)
 
         for tid, card in ordered_cards:
             status = str(card.get("status") or "")
@@ -785,32 +818,9 @@ class ValueScorer:
                 summary = str(comments[-1].get("body") or "").strip()[:800]
 
             parent_raw = meta.get("parent_id")
-            # Preserve structured completion metadata and overlay the ledger's verified
-            # merge evidence; never mine summary prose for shipping or regressions.
-            completion = meta.get("completion") if isinstance(meta.get("completion"), dict) else {}
-            completion_meta = completion.get("metadata") if isinstance(completion.get("metadata"), dict) else {}
-            facts = {**completion_meta, **meta}
-            for key in ("completion_outcome", "merged_pr", "merged_sha", "pr_url", "pr", "pr_state", "draft", "is_code", "work_type", "reverted", "fixup_of_pr", "fixup_of_pr_merged_at", "main_red_incident", "incident", "linked_sibling_count", "merged_pr_count", "total_tokens"):
-                if card.get(key) is not None:
-                    facts[key] = card[key]
-            ledger_facts = evidence_by_id.get(tid) or {}
-            # Null fields in the ledger must not erase richer structured metadata.
-            for key, value in ledger_facts.items():
-                if value is not None:
-                    if value is False:
-                        facts.setdefault(key, value)
-                    else:
-                        facts[key] = value
-            # This provenance bit is assigned here, never accepted from card metadata.
-            facts["_cp_verified_merge"] = ledger_facts.get("merged_pr") is True
-            facts.setdefault("merged_pr_count", int(verified_merge(facts)))
-            facts.setdefault("total_tokens", card.get("spent_tokens") or 0)
-            if "linked_sibling_count" not in facts:
-                sha = facts.get("merged_sha")
-                siblings = siblings_by_sha.get(str(sha), set()) | siblings_by_parent.get(str(parent_raw), set())
-                facts["linked_sibling_count"] = len(siblings - {tid})
+            # Shared with focused-session settlement; no prose-derived evidence.
             cards_out.append({
-                **facts,
+                **shipping_by_id[tid],
                 "item_id": item_id,
                 "raw_id": tid,
                 "kind": "card",
@@ -1228,6 +1238,8 @@ class ValueScorer:
         calibrations = self.store.calibration_examples()
         self.store.set_card_categories(c for c in cards if c.get("id"))
         existing = self.store.get_items(make_item_id("card", str(c["id"])) for c in cards if c.get("id"))
+        ledger = self.store.efficiency_ledger(DEFAULT_LOOKBACK_S, fetcher=self._aurora_get) or {}
+        shipping_by_id = card_shipping_context([c for c in cards if c.get("id")], ledger.get("cards_by_id") or {})
         scored_any = False
         llm_calls = 0
 
@@ -1238,7 +1250,7 @@ class ValueScorer:
             item_id = make_item_id("card", tid)
             ex = existing.get(item_id)
             status = str(card.get("status") or "")
-            completed_at = parse_ts(card.get("completed_at")) if status in ("done", "archived") else None
+            completed_at = (parse_ts(card.get("completed_at")) or parse_ts(card.get("updated_at")) or now) if status in ("done", "archived", "cancelled") else None
             if ex and (ex["status"] == "settled" or (ex["status"] == "skipped" and completed_at is None)):
                 continue
             if ex and ex["status"] == "estimated" and completed_at is None:
@@ -1290,6 +1302,7 @@ class ValueScorer:
                 if not summary and comments:
                     summary = str(comments[-1].get("body") or "").strip()[:800]
             c_item = {
+                **shipping_by_id[tid],
                 "item_id": item_id,
                 "raw_id": tid,
                 "kind": "card",
