@@ -3425,11 +3425,6 @@ export function createStore(ctx) {
   const resolvePrimaryLaneSessionId = async (laneKey, { autoCreate = false } = {}) => {
     let map = $laneSessionsByLane.get() || {}
     if (str(map[laneKey]?.primarySessionId).trim()) return str(map[laneKey].primarySessionId).trim()
-    const vw = $loopViewByLane.get()?.[laneKey]
-    const fromView = [...(Array.isArray(vw?.waiting_on_you) ? vw.waiting_on_you : []), ...(Array.isArray(vw?.active) ? vw.active : [])]
-      .map(c => str(c?.owning_session_id || '').trim())
-      .find(id => id && !id.startsWith('project_inbox_') && id !== 'needs_you_inbox')
-    if (fromView) return fromView
     map = await fetchLaneSessions({ silent: true })
     const fetched = str(map?.[laneKey]?.primarySessionId || '').trim()
     if (fetched) return fetched

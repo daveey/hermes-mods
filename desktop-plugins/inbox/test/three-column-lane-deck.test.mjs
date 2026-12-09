@@ -435,6 +435,15 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('direct-nonlane-chat'), false, 'never blanks Session Panel on non-lane session that owns an active lane card')
     assert.equal(store.matchLaneForSessionId('card_sess_t_run_1'), '', 'worker session on an active lane card is never misclassified as a lane chat')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('card_sess_t_run_1'), false, 'never blanks Session Panel on a card worker session')
+    // Clicking a lane before $laneSessionsByLane is populated must fetch the repopt primary chat, never open an arbitrary card owning_session_id
+    const prevByLane = store.$laneSessionsByLane.get()
+    store.$laneSessionsByLane.set({})
+    const openCountBefore = openedSessions.length
+    store.selectSidebarLane('babybear')
+    await sleep(15)
+    assert.equal(openedSessions.slice(openCountBefore).includes('direct-nonlane-chat'), false, 'selectSidebarLane never hijacks a non-lane card owning_session_id as the lane chat')
+    assert.equal(openedSessions.slice(openCountBefore).includes('local-repopt-babybear'), true, 'selectSidebarLane fetches and opens the standing repopt lane chat')
+    store.$laneSessionsByLane.set(prevByLane)
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear', 'other-mac-gateway'), false, 'never blanks Session Panel on cross-gateway session')
     store.$laneDeckMode.set('portfolio')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), false, 'never blanks Session Panel in portfolio mode')
