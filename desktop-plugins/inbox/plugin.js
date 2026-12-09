@@ -8446,6 +8446,17 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     }, saturation)
     const isStarved = Boolean(saturation?.starved)
     const isBurstActive = concAttr.kind === 'burst'
+    const mainCiState = str(
+      wm?.main_state
+      || saturation?.main_state
+      || (concAttr.kind === 'throttle' ? 'red' : '')
+    ).trim().toLowerCase()
+    const isCiRed = !missingLane && (
+      mainCiState === 'red'
+      || concAttr.kind === 'throttle'
+      || Boolean(saturation?.red_main_research_active)
+      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
+    )
     const floorVal = !missingLane && saturation && saturation.min_active_runs != null
       ? parseMaxCap(saturation.min_active_runs)
       : null
@@ -8524,6 +8535,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       tokensPerSec: Math.round((tokensPerMin / 60) * 10) / 10,
       totalTokens: Number(totals.tokens ?? 0) || 0,
       isPaused,
+      isCiRed,
       isThrottled,
       throttleReason,
       isStuck
@@ -8774,7 +8786,7 @@ export function LanesSidebarSection({ store }) {
                   || (!onLoops && laneDeckMode !== 'portfolio' && focusedLane === row.lane)
                 )
                 const blkCount = Math.max(row.blocked, row.cbTripped)
-                const dotColor = row.needsYou > 0
+                const dotColor = (row.needsYou > 0 || row.isCiRed)
                   ? '#ef4444'
                   : (row.isThrottled || row.isPaused || row.isStuck || row.isStarved)
                     ? '#f59e0b'
@@ -8786,6 +8798,7 @@ export function LanesSidebarSection({ store }) {
                   : null
                 const tipParts = [
                   row.title,
+                  row.isCiRed ? 'main CI red' : null,
                   row.maxSlots != null
                     ? `${row.running}/${row.maxSlots} running${utilPct !== null ? ` (${utilPct}%)` : ''}`
                     : `${row.running} running`,
@@ -8821,6 +8834,7 @@ export function LanesSidebarSection({ store }) {
                     'data-slot': 'lane-table-row',
                     'data-lane': row.lane,
                     'data-active': active ? 'true' : undefined,
+                    'data-ci-red': row.isCiRed ? 'true' : undefined,
                     'data-throttled': row.isThrottled ? 'true' : undefined,
                     'data-starved': row.isStarved ? 'true' : undefined,
                     'data-burst': row.isBurstActive ? 'true' : undefined,
@@ -8847,6 +8861,7 @@ export function LanesSidebarSection({ store }) {
                         style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                         children: [
                           jsx('span', {
+                            'data-slot': 'lane-row-dot',
                             'aria-hidden': 'true',
                             style: {
                               width: 5,
@@ -8862,6 +8877,24 @@ export function LanesSidebarSection({ store }) {
                             className: `min-w-0 truncate text-[0.8125rem] leading-[1.35] group-hover/contrib-row:text-foreground${row.needsYou > 0 || active ? ' font-semibold text-foreground' : ' text-(--ui-text-secondary)'}`,
                             children: row.title
                           }),
+                          row.isCiRed
+                            ? jsx('span', {
+                                'data-slot': 'lane-row-ci-red',
+                                title: 'Main branch CI is red',
+                                style: {
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 4,
+                                  background: 'color-mix(in srgb, #ef4444 18%, transparent)',
+                                  color: '#ef4444',
+                                  fontWeight: 700,
+                                  fontSize: '0.575rem',
+                                  lineHeight: 1.35,
+                                  letterSpacing: '0.02em'
+                                },
+                                children: 'CI'
+                              })
+                            : null,
                           row.isStarved
                             ? jsx('span', {
                                 'data-slot': 'lane-row-starved',
