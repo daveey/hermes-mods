@@ -494,7 +494,10 @@ def _click_result(h: dict, before, after, x: int, y: int, action: str) -> dict:
         red, green, blue = diff.split()
         mask = ImageChops.lighter(ImageChops.lighter(red, green), blue)
         changed = new.width * new.height - mask.histogram()[0]
-    box = (max(0, x - 100), max(0, y - 100), min(new.width, x + 101), min(new.height, y + 101))
+    # A click can resize the display; keep the evidence crop inside the new
+    # frame without changing the coordinates of the input actually sent.
+    crop_x, crop_y = min(x, new.width - 1), min(y, new.height - 1)
+    box = (max(0, crop_x - 100), max(0, crop_y - 100), min(new.width, crop_x + 101), min(new.height, crop_y + 101))
     crop = new.crop(box)
     crop = crop.resize((crop.width * 2, crop.height * 2))
     crop_path = cache_dir(h["name"]) / f"{time.time_ns()}-click-crop.png"
