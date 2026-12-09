@@ -2616,6 +2616,8 @@ test('LoopsDagView resolves node status from telemetry.cards when dagNodes omit 
     const statusByKey = Object.fromEntries(dagNodes.map(n => [n.props['data-node-key'], n.props['data-node-status']]))
     assert.deepEqual(statusByKey, { c1: 'running', c2: 'blocked', c3: 'ready' })
     assert.doesNotMatch(text(dagTree), /\bqueued\b/)
+    const c1Node = dagNodes.find(n => n.props['data-node-key'] === 'c1')
+    assert.match(text(c1Node), /running · unblocks 1/)
 
     // Selecting a node without direct status also shows resolved status in the inspector
     store.$selectedDagKey.set('c1')

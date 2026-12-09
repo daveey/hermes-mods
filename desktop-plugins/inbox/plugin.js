@@ -11680,6 +11680,7 @@ function LoopsDagView({ store, view, lane }) {
               const isDown = downstream.has(k)
               const dimmed = Boolean(selectedNode && !isSel && !isUp && !isDown)
               const nodeStatus = resolveDagNodeStatus(n, cardById)
+              const unblocksCount = Number(n.unblocks) || (childrenOf.get(k)?.size || 0)
               const tone = loopToneColor(nodeStatus)
               return jsxs('g', {
                 'data-slot': 'dag-node',
@@ -11711,7 +11712,7 @@ function LoopsDagView({ store, view, lane }) {
                     y: 34,
                     fill: tone,
                     fontSize: 9.5,
-                    children: `${nodeStatus}${n.unblocks ? ` · unblocks ${n.unblocks}` : ''}`
+                    children: `${nodeStatus}${unblocksCount ? ` · unblocks ${unblocksCount}` : ''}`
                   })
                 ]
               }, k)
