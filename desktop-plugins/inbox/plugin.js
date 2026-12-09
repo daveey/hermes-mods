@@ -3278,6 +3278,58 @@ export function createStore(ctx) {
     return ''
   }
 
+  // Discussion only prepares a draft in the standing human chat. It must not
+  // answer the ask, release a hold, or submit a worker turn as a side effect.
+  const discussInLaneChat = async entry => {
+    if (!entry) return false
+    try {
+      if (typeof host.composer?.setDraft !== 'function') throw new Error('Chat drafts are not available in this Desktop version')
+      const raw = entry.raw || entry
+      const card = raw.card || {}
+      const cardId = str(entry.card_id || card.id || raw.id).trim()
+      const owner = str(entry.owning_session_id || raw.owning_session_id || card.owning_session_id || entry.session_id).trim()
+      let lane = str(entry.lane || raw.lane || raw.context?.lane || card.lane || matchLoopForEntry(entry)?.lane).trim() || matchLaneForSessionId(owner)
+      if (!lane) lane = await resolveUnknownSessionLane(owner)
+      let sid = ''
+      if (owner && !isSyntheticOrAutomatedSession({ id: owner })) {
+        let res
+        try {
+          res = await callDesktopCoreApi(`/api/sessions/${encodeURIComponent(owner)}`)
+        } catch (e) {
+          if (!/404|not found/i.test(str(e?.message || e))) throw e
+        }
+        const row = res?.session || res
+        if (!isSyntheticOrAutomatedSession(row) && /^repopt:/i.test(str(row?.title))) {
+          const classified = classifyLaneSessionRow(row)
+          if (classified?.matchedLane && (!lane || classified.matchedLane === lane)) {
+            lane = classified.matchedLane
+            sid = owner
+          }
+        }
+      }
+      if (!lane) throw new Error('Cannot determine this card’s lane')
+      // ensure-session returns a source=desktop repopt session; unlike the
+      // sidebar's primary fallback it never picks an arbitrary recent thread.
+      if (!sid) sid = await ensureLaneHumanSession(lane)
+      if (!sid) throw new Error('Could not find or create the lane chat')
+      if (!await openLaneHumanSession(sid, { fallbackExitRoute: false })) throw new Error('Could not open lane chat')
+      const askId = str(entry.ask_id || raw.ask_id || raw.ask?.id).trim()
+      const question = str(entry.question || raw.ask?.question || raw.question || entry.summary || '').trim().slice(0, 1200)
+      const prompt = [
+        `Discuss card ${cardId || '(unlinked ask)'} in lane ${lane}: ${str(entry.title || card.title || raw.title).slice(0, 240)}`,
+        askId ? `Ask: ${askId}` : '',
+        question ? `Question/context: ${question}` : '',
+        'Help me discuss the options before deciding. Do not release or dispatch this card until I explicitly ask.'
+      ].filter(Boolean).join('\n')
+      await host.composer.setDraft(sid, prompt)
+      host.composer.focus?.()
+      return true
+    } catch (e) {
+      host.notifyError?.(e, 'Could not discuss in lane chat')
+      return false
+    }
+  }
+
   /** Three-Column Lane Selection: focuses/opens human Lane Chat in Middle Column + opens Lane Deck in Right Column. */
   const selectSidebarLane = (lane, { openChat = true, tab = null } = {}) => {
     const laneKey = str(lane).trim()
@@ -5346,6 +5398,7 @@ export function createStore(ctx) {
     onShow,
     open,
     openWorkingSession,
+    discussInLaneChat,
     openCardWorkingSession,
     openInAttention,
     openInboxTab,
@@ -7470,6 +7523,14 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                     style: { height: 22, padding: '0 8px', fontSize: '0.6875rem', color: C.muted },
                     onClick: () => store.openWorkingSession(entry),
                     children: 'Open in Session ↗'
+                  })
+                : null,
+              entry.card_id
+                ? jsx('button', {
+                    type: 'button', className: BTN,
+                    'data-action': 'discuss-in-lane-chat',
+                    onClick: () => void store.discussInLaneChat?.(entry),
+                    children: 'Discuss in Lane Chat'
                   })
                 : null,
               jsx('span', {
@@ -11403,6 +11464,12 @@ function LoopsDagView({ store, view, lane }) {
                   workerSessionId: selectedNode.worker_session_id || ''
                 }),
                 children: 'Worker Session ↗'
+              }),
+              jsx('button', {
+                type: 'button', className: BTN,
+                'data-action': 'dag-discuss-in-lane-chat',
+                onClick: () => void store.discussInLaneChat?.({ ...selectedNode, lane, card_id: selectedNode.card_id || selectedNode.id || selectedKey }),
+                children: 'Discuss in Lane Chat'
               }),
               matchingAsk
                 ? jsx('button', {
@@ -15703,6 +15770,13 @@ export function LaneDeckRightPane({ store }) {
                               onClick: () => void store.openWorkingSession?.(entry),
                               style: { height: 22, padding: '0 7px', fontSize: '0.65rem' },
                               children: '← Open in Chat'
+                            }),
+                            jsx('button', {
+                              type: 'button', className: BTN,
+                              'data-action': 'lane-waiting-discuss',
+                              onClick: () => void store.discussInLaneChat?.(entry),
+                              style: { height: 22, padding: '0 7px', fontSize: '0.65rem' },
+                              children: 'Discuss in Lane Chat'
                             })
                           ]
                         })
@@ -15726,7 +15800,13 @@ export function LaneDeckRightPane({ store }) {
                               className: BTN,
                               onClick: () => void store.openCardWorkingSession?.({ cardId: w.card_id, workerSessionId: w.working_session_id || '' }),
                               style: { ...ACCENT, height: 22, padding: '0 8px', fontSize: '0.66rem' },
-                              children: '← Discuss & Resolve in Chat'
+                              children: '← Open in Chat'
+                            }),
+                            jsx('button', {
+                              type: 'button', className: BTN,
+                              'data-action': 'lane-waiting-fallback-discuss',
+                              onClick: () => void store.discussInLaneChat?.({ ...w, lane: laneKey }),
+                              children: 'Discuss in Lane Chat'
                             })
                           ]
                         })

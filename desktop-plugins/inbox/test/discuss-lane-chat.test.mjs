@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+import { test } from 'node:test'
+
+register('data:text/javascript,' + encodeURIComponent(`
+export async function resolve(spec, ctx, next) {
+  if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
+    'export const host = { state: {} };' +
+    'export const atom = v => { let x = v; return { get: () => x, set: n => { x=n }, listen: () => () => {} } };' +
+    'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
+    'export const ROUTES_AREA = "routes"; export const PANES_AREA = "panes"; export const PALETTE_AREA = "palette";' +
+    'export const KEYBINDS_AREA = "keybinds"; export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
+    'export const useValue = a => a?.get ? a.get() : a;'), shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=jsx;', shortCircuit: true }
+  return next(spec, ctx)
+}`))
+const { createStore, AttentionCardDetail, LaneDeckRightPane } = await import('../plugin.js')
+const { host } = await import('@hermes/plugin-sdk')
+
+function fixture({ owner = null, ensure = 'standing', error = false } = {}) {
+  const calls = [], opened = [], drafts = [], errors = []
+  host.openSession = async (...args) => opened.push(args)
+  host.composer = { setDraft: async (...args) => drafts.push(args), focus() {} }
+  host.notifyError = (...args) => errors.push(args)
+  const store = createStore({
+    storage: { get: (_k, d) => d, set() {} }, onDispose() {},
+    api: async opts => {
+      calls.push(opts)
+      if (error) throw new Error('offline')
+      return { session: owner }
+    },
+    rest: async (path, opts) => {
+      calls.push({ path, ...opts })
+      return { session_id: ensure, title: 'repopt: Example' }
+    }
+  })
+  store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example', repo_path: '/code/example' }] })
+  return { store, calls, opened, drafts, errors }
+}
+
+const entry = { uid: 'ask:a1', kind: 'ask', card_id: 't_example', ask_id: 'a1',
+  title: 'Choose implementation', question: 'Small or large?', lane: 'example',
+  session_id: 'card_sess_t_example', workerSessionId: 'card_sess_t_example', raw: { lane: 'example' } }
+
+test('discussion uses verified owning repopt Desktop chat and prefills context without dispatch', async () => {
+  const f = fixture({ owner: { id: 'owner', title: 'repopt: Example', source: 'desktop', cwd: '/code/example' } })
+  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+  assert.equal(f.opened[0][0], 'owner')
+  assert.equal(f.drafts[0][0], 'owner')
+  assert.match(f.drafts[0][1], /t_example.*lane example/)
+  assert.match(f.drafts[0][1], /Ask: a1/)
+  assert.match(f.drafts[0][1], /Small or large\?/)
+  assert.match(f.drafts[0][1], /Do not release or dispatch/)
+  assert.equal(f.calls.filter(c => c.method === 'POST').length, 0)
+})
+
+test('synthetic worker owner resolves standing lane session, never opens card_sess', async () => {
+  const f = fixture()
+  assert.equal(await f.store.discussInLaneChat(entry), true)
+  assert.equal(f.opened[0][0], 'standing')
+  assert.equal(f.drafts[0][0], 'standing')
+  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
+})
+
+test('automated or CLI repopt lookalikes never receive discussion drafts', async () => {
+  for (const row of [
+    { id: 'owner', title: 'repopt: Example', source: 'cron' },
+    { id: 'owner', title: 'repopt: Example', source: 'local', created_source: 'cli' },
+    { id: 'owner', title: 'repopt: Example', source: 'desktop', automated: true }
+  ]) {
+    const f = fixture({ owner: row })
+    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+    assert.equal(f.opened[0][0], 'standing')
+  }
+})
+
+test('missing lane, failed ensure and absent composer fail visibly without dispatch', async () => {
+  const f = fixture({ ensure: '' })
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.drafts.length, 0)
+  assert.equal(f.errors.length, 1)
+  assert.equal(await f.store.discussInLaneChat({ card_id: 'unknown' }), false)
+  host.composer = null
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.opened.length, 0)
+})
+
+function render(node) {
+  if (!node || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(render)
+  if (typeof node.type === 'function') return render(node.type(node.props || {}))
+  return { ...node, props: { ...node.props, children: render(node.props?.children) } }
+}
+function all(node, action, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { node.forEach(n => all(n, action, out)); return out }
+  if (node.props?.['data-action'] === action) out.push(node)
+  all(node.props?.children, action, out)
+  return out
+}
+
+test('Attention inspector and Waiting on You expose the lane discussion action', () => {
+  const f = fixture()
+  const clicked = []
+  f.store.discussInLaneChat = e => clicked.push(e)
+  const detail = render(AttentionCardDetail({ store: f.store, entry: { ...entry, choices: [] } }))
+  const detailButton = all(detail, 'discuss-in-lane-chat')[0]
+  assert.ok(detailButton)
+  detailButton.props.onClick()
+  assert.equal(clicked[0].card_id, 't_example')
+  f.store.$selectedLoopLane.set('example')
+  f.store.$attention.set([entry])
+  f.store.$laneDeckAutoHidden.set(false)
+  f.store.$loopViewByLane.set({ example: { waiting_on_you: [], active: [] } })
+  const pane = render(LaneDeckRightPane({ store: f.store }))
+  const button = all(pane, 'lane-waiting-discuss')[0]
+  assert.ok(button)
+  button.props.onClick()
+  assert.equal(clicked[1].card_id, 't_example')
+})

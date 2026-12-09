@@ -59,6 +59,29 @@ translation retains the count without an additional card read.
 routing, polling cleanup, pending submissions and draft preservation. These
 are fixture tests, not evidence that an existing Desktop process has reloaded.
 
+## Card steering and lane discussion
+
+`POST /api/plugins/session-panel/steer-card` accepts `card_id`, nonblank `text`,
+and optional `actor` (default `human:desktop`). It resolves the card's open CP
+ask with `answer_text` and `choice_action: release`. Without an ask it posts a
+human comment and clears only active human-authority holds on blocked cards.
+It reads back the card and returns `ok`, `mode` (`ask_resolved` or
+`comment_steered`), `card_id`, nullable `ask_id`, and current `card_status`.
+Remaining non-human holds can keep the card blocked. Transport/validation
+errors are not silently converted into comments or releases.
+
+In Desktop's Inbox, Waiting on You cards and card/DAG inspectors offer
+Discuss in Lane Chat alongside the existing worker-session action. Discussion
+opens the verified human `repopt:` owner or ensures the standing Desktop lane
+chat, then prepares a concise card/ask draft. It does not submit the draft,
+resolve the ask, or dispatch the worker; press Enter to begin discussion.
+
+Tests: `tests/test_steer_card.py` exercises mounted REST and real fixture HTTP
+transport. `desktop-plugins/inbox/test/discuss-lane-chat.test.mjs` covers
+owner/standing-chat routing, synthetic/automated exclusions, draft context,
+failure handling and Inbox/Lane Deck controls. Live Desktop reload is not
+established by these fixture tests.
+
 ## Done-row hydration cost
 
 Run-stat hydration maps canonical string card IDs back to their first original
