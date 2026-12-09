@@ -183,3 +183,77 @@ def test_cold_focus_fastpath_triggers_on_visible_session_and_run_cold_thread():
         f.stopped.set()
         t.join(2.0)
         api.CoreReaders = orig_cr
+
+
+def test_restored_stripped_bundle_preserves_model_and_refs_across_age_and_canonical_passes():
+    f, r, pushed, t = make()
+    done_rows = [
+        {'id': f't_done_{i}', 'title': f'Done {i}', 'status': 'done', 'board': 'default',
+         'session': 'S1', 'completed_at': 1000 + i, 'result': 'ok'}
+        for i in range(5)
+    ]
+    r.done = lambda ids: list(done_rows) if 'S1' in ids else []
+    r.decision_inputs = lambda session, lineage: {'outcome_json': {'status': 'idle', 'at': t['now']}, 'requests': []}
+    f.changes(['S1'])
+    orig_done_ids = [row['id'] for row in f.bundles['S1']['bundle']['model']['sections']['done']]
+    orig_refs = set(f.bundles['S1']['refs'])
+    assert len(orig_done_ids) == 5 and 't_done_0' in orig_refs and 't_ccccccc3' in orig_refs
+
+    snap = json.loads(json.dumps(f.snapshot()))
+    restored = Feed(r, emit=pushed.append, clock=lambda: t['now']).restore(snap)
+    assert 'S1' in restored._reissue
+
+    # 1. age_only pass must not re-reduce restored stripped bundle into a hollowed-out model.
+    t['now'] += 10
+    restored._publish({}, age_only=True)
+    assert [row['id'] for row in restored.bundles['S1']['bundle']['model']['sections']['done']] == orig_done_ids
+    assert restored.bundles['S1']['refs'] == orig_refs
+
+    # 2. canonical_only decision pass before first full tick must update outcome_json without hollowing model or refs.
+    t['now'] += 5
+    r.decision_inputs = lambda session, lineage: {'outcome_json': {'status': 'done', 'at': t['now']}, 'requests': []}
+    restored.refresh_decisions()
+    assert restored.bundles['S1']['bundle']['outcome_json']['status'] == 'done'
+    assert [row['id'] for row in restored.bundles['S1']['bundle']['model']['sections']['done']] == orig_done_ids
+    assert restored.bundles['S1']['refs'] == orig_refs
+
+    # 3. Full tick hydrates cards/done and clears _reissue.
+    restored.tick()
+    assert 'S1' not in restored._reissue
+    assert [row['id'] for row in restored.bundles['S1']['bundle']['model']['sections']['done']] == orig_done_ids
+    assert restored.bundles['S1']['refs'] == orig_refs
+
+
+def test_run_cold_does_not_clear_shared_cold_focus_wake_on_stop():
+    api = load('_spf_fastpath_stop_wake', API_PATH)
+    r = Readers()
+    prev = Feed(r, emit=lambda p: None)
+
+    class NoopReaders(Readers):
+        def release(self):
+            pass
+
+    orig_cr = api.CoreReaders
+    api.CoreReaders = NoopReaders
+    entered_wait = threading.Event()
+    orig_wait = prev._cold_focus_wake.wait
+
+    def tracked_wait(*args, **kwargs):
+        entered_wait.set()
+        return orig_wait(*args, **kwargs)
+
+    prev._cold_focus_wake.wait = tracked_wait
+    t = threading.Thread(target=api._run_cold, args=(prev,), daemon=True)
+    t.start()
+    try:
+        assert entered_wait.wait(2.0)
+        # Resuming into a successor stops prev (waking shared _cold_focus_wake).
+        succ = Feed(r, emit=lambda p: None).resume(prev)
+        t.join(2.0)
+        assert not t.is_alive()
+        assert succ._cold_focus_wake is prev._cold_focus_wake
+        assert succ._cold_focus_wake.is_set(), 'stopped predecessor must not clear shared _cold_focus_wake'
+    finally:
+        prev.stopped.set()
+        t.join(2.0)
+        api.CoreReaders = orig_cr

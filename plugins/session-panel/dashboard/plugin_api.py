@@ -2721,9 +2721,9 @@ def _run_cold(f) -> None:
             if wake is None:
                 return
             wake.wait()
-            wake.clear()
             if f.stopped.is_set():
                 break
+            wake.clear()
             try:
                 f.hydrate_cold_focus(readers=readers)
             except Exception:

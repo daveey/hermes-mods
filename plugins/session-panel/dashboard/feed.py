@@ -1147,7 +1147,7 @@ class Feed:
     def _snapshot_locked(self) -> dict:
         return {'version': SNAPSHOT_VERSION, 'epoch': self.epoch, 'rev': self.rev, 'saved_at': self.clock(),
                 'bundles': {s: {'rev': b['rev'], 'hash': b['hash'], 'bundle': _snapshot_bundle(b['bundle']),
-                                'refs': sorted(b['refs'])}
+                                'refs': sorted(b['refs']), 'stripped': True}
                             for s, b in self.bundles.items()},
                 'interest': dict(self.interest)}
 
@@ -1177,7 +1177,8 @@ class Feed:
                     | {str(t.get('id')) for t in rows if t.get('id')})
             bundles[str(s)] = {'rev': int(held['rev']), 'hash': str(held['hash']), 'bundle': bundle,
                                'refs': refs,
-                               'lineage': set(bundle['lineage']), 'source_stale': False}
+                               'lineage': set(bundle['lineage']), 'source_stale': False,
+                               **({'snapshot_stripped': True} if held.get('stripped') else {})}
         with self._writer('restore'), self.lock:
             self.epoch = snap['epoch']
             self.rev = int(snap['rev']) + RESTORE_REV_GAP
@@ -1195,11 +1196,14 @@ class Feed:
     def _store(self, session: str, bundle: dict, *, canonical_only: bool = False, board_current: bool = False,
                reducer=None, authoritative: bool = False) -> bool:
         """Keep `bundle`; True when it differs from what clients last got (it took a new revision)."""
+        prev = self.bundles.get(session)
+        board_refresh = authoritative or board_current or not prev or bundle.get('computed_seq', 0) > prev['bundle'].get('computed_seq', 0)
+        restored_unhydrated = bool(prev and prev.get('snapshot_stripped')) and not board_refresh
         observation = (getattr(self, '_external_observations', None) or {}).get(session)
         if not authoritative and observation and not board_current and bundle.get('computed_seq', 0) <= observation[0]:
             bundle = self.readers.advance_external(bundle, observation[1])
-            bundle = {**bundle, 'model': (reducer or _model().reduce_panel)(bundle, now=self.clock(), wire=True)}
-        prev = self.bundles.get(session)
+            if not restored_unhydrated:
+                bundle = {**bundle, 'model': (reducer or _model().reduce_panel)(bundle, now=self.clock(), wire=True)}
         if canonical_only and (not prev or prev['bundle']['lineage'] != bundle['lineage']):
             return False  # expired/re-watched or reparented while the cheap read was in flight
         if canonical_only and 'processes' not in bundle and 'processes' in prev['bundle']:
@@ -1207,7 +1211,6 @@ class Feed:
             # not at read start, so they cannot restore a pre-birth/exit snapshot.
             # Preserve absence too: no runtime producer is not a known empty read.
             bundle = {**bundle, 'processes': prev['bundle']['processes']}
-        board_refresh = authoritative or board_current or not prev or bundle.get('computed_seq', 0) > prev['bundle'].get('computed_seq', 0)
         merged = canonical_only
         if prev and not authoritative:
             old = prev['bundle']
@@ -1222,14 +1225,17 @@ class Feed:
             if not board_current and not board_refresh and bundle.get('canonical_seq') and all(bundle.get(k) == old.get(k) for k in ('outcome_json', 'requests', 'processes', 'input_errors')):
                 prev['bundle'] = {**old, 'canonical_seq': max(old.get('canonical_seq', 0), bundle.get('canonical_seq', 0))}
                 return False  # no re-reduction of unchanged canonical data every second
-            if merged and bundle.get('canonical_seq'):
+            if merged and bundle.get('canonical_seq') and not restored_unhydrated:
                 # Evaluate ageing execution against current time, but retain computed_at:
                 # a fresh decision is never fresh board evidence or a renewed lease.
+                # Restored stripped bundles keep their restored model until their first full board_refresh.
                 bundle = {**bundle, 'model': (reducer or _model().reduce_panel)(bundle, now=self.clock(), wire=True)}
         ph = None if authoritative else _panel_health_for(bundle, reducer=reducer)
         h = _hash(bundle)
         rows = bundle['tasks'] + bundle['done']
         refs = set(bundle['cards']) | {str(t.get('id')) for t in rows if t.get('id')}
+        if restored_unhydrated and prev is not None:
+            refs = set(prev['refs']) | refs
         # Core's busy fallback succeeds with last-observed rows, not an exception. Keep them visible,
         # but never vouch for that source as fresh; retry even when its file stamps/cursor stay unchanged.
         source_stale = bool(bundle.get('board_errors')) or any(t.get('stale') or t.get('partial_source_unknown') or t.get('_execution_error') for t in rows)
@@ -1254,11 +1260,14 @@ class Feed:
             if not repush:
                 prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale,
                             **({'panel_health': ph} if ph is not None else {}))
+                if board_refresh:
+                    prev.pop('snapshot_stripped', None)
                 return False
         self.rev += 1
         self.bundles[session] = {'rev': self.rev, 'hash': h, 'bundle': bundle, 'refs': refs,
                                  'lineage': set(bundle['lineage']), 'source_stale': source_stale,
-                                 **({'panel_health': ph} if ph is not None else {})}
+                                 **({'panel_health': ph} if ph is not None else {}),
+                                 **({'snapshot_stripped': True} if restored_unhydrated else {})}
         return True
 
     def _publish(self, computed: dict[str, dict], *, heartbeat: bool = False, canonical_only: bool = False,
@@ -1283,7 +1292,7 @@ class Feed:
                     reducer = _model().reduce_panel
                     now = self.clock()
                     for s, held in list(self.bundles.items()):
-                        if s not in self.interest or 'model' not in held['bundle']:
+                        if s not in self.interest or 'model' not in held['bundle'] or held.get('snapshot_stripped'):
                             continue
                         base = held['bundle']
                         if observations is not None:
