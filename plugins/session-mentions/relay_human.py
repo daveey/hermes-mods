@@ -175,8 +175,10 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
                     or page.get("session_id", session_id) != session_id):
                 raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             batch = page["messages"]
+            if len(batch) > 1000:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             for row in batch:
-                if not isinstance(row, dict) or isinstance(row.get('id'), bool) or int(row['id']) <= last_id:
+                if not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= last_id:
                     raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
                 last_id = int(row['id'])
             # State and transcript are separate CP reads. Never certify rows
@@ -218,7 +220,10 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
                 continue
             if mods and is_mods_synthetic(text):
                 continue
-            return (int(row['id']), float(row['timestamp']), text), probe or is_probe(text)
+            timestamp = float(row['timestamp'])
+            if isinstance(row['timestamp'], bool) or not math.isfinite(timestamp):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            return (row['id'], timestamp, text), probe or is_probe(text)
         return None, probe
     except ProvenanceUnavailable:
         raise

@@ -336,6 +336,21 @@ def test_transcript_paging_is_bounded_and_rejects_replayed_pages(relay, monkeypa
     assert len(calls) == (2 if repeated else 16) and sent == []
 
 
+@pytest.mark.parametrize('malformed', ['fractional-id', 'string-id', 'bool-id', 'oversized-page'])
+def test_malformed_transcript_page_never_certifies_a_reply(relay, monkeypatch, malformed):
+    sent, home = relay
+    from hermes_cli import aurora_sessions
+    ids = {'fractional-id': 1.9, 'string-id': '1', 'bool-id': True}
+    if malformed == 'oversized-page':
+        rows = [dict(id=i + 1, role='user', timestamp=1800, content='reply') for i in range(1001)]
+    else:
+        rows = [dict(id=ids[malformed], role='user', timestamp=1800, content='reply')]
+    monkeypatch.setattr(aurora_sessions, 'get_messages', lambda *a, **kw: {'messages': rows})
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert sent == []
+
+
 def test_running_loop_tick_prompt_is_not_the_reply(relay, which_core):
     sent, home = relay
     reply = _user_message(home, "chat-1", 1700.0)
@@ -615,5 +630,8 @@ def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
     if mode == "loop-outage":
         assert calls and set(calls) == {"/v1/coordination/state-meta"}
     else:
-        assert calls == ["/v1/coordination/state-meta", "/v1/sessions/chat-1/messages"]
+        expected = ["/v1/coordination/state-meta", "/v1/sessions/chat-1/messages"]
+        if mode == 'empty':
+            expected.append('/v1/coordination/state-meta')
+        assert calls == expected
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
