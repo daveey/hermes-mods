@@ -507,27 +507,30 @@ def _items_cache_key() -> tuple[str, str]:
     return (str(_store()._home().resolve()), _profile())
 
 
-def _gather_items_payload() -> Dict[str, Any]:
+def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
     prof = _profile()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         f_items = pool.submit(contextvars.copy_context().run, _all_items)
-        f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof)
+        f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
         f_social = pool.submit(contextvars.copy_context().run, _all_social_sessions, prof)
         f_disc = pool.submit(contextvars.copy_context().run, _all_discussions, prof)
         rows = f_items.result()
-        asks_rows, asks_ok = f_asks.result()
+        asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
         social_rows = f_social.result()
         discussions = f_disc.result()
-    return {
+    out: Dict[str, Any] = {
         "items": rows,
         "asks": asks_rows,
         "asks_ok": asks_ok,
-        "asks_configured": bool(asks_rows) or _asks_configured(),
+        "asks_configured": (bool(asks_rows) or _asks_configured()) if include_asks else False,
         "social_sessions": social_rows,
         "discussions": discussions,
         "profile": prof,
         "feed": FEED_ID,
     }
+    if not include_asks:
+        out["asks_skipped"] = True
+    return out
 
 
 def _items_payload_fingerprint(payload: Optional[Dict[str, Any]]) -> tuple:
@@ -581,7 +584,9 @@ def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
 
 
-def _get_items_cached() -> Dict[str, Any]:
+def _get_items_cached(*, include_asks: bool = True) -> Dict[str, Any]:
+    if not include_asks:
+        return _gather_items_payload(include_asks=False)
     if not _items_swr_enabled():
         return _gather_items_payload()
     key = _items_cache_key()
@@ -602,8 +607,9 @@ def _get_items_cached() -> Dict[str, Any]:
 
 
 @router.get("/items")
-async def items() -> Dict[str, Any]:
-    payload = await asyncio.to_thread(_get_items_cached)
+async def items(include_asks: int = 1) -> Dict[str, Any]:
+    want_asks = bool(include_asks)
+    payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks)
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)

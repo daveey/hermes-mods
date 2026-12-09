@@ -1176,3 +1176,69 @@ test('LaneDeckRightPane: surfaces circuit-breaker tripped cards even when block_
     globalThis.document = prevDoc
   }
 })
+
+test('stale cached asks render amber stale badge and Retry banner across Lanes sidebar, Waiting on You, and Attention Inbox', () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  let refreshCount = 0
+  const ctx = {
+    rest: async () => {
+      refreshCount += 1
+      return { items: [], asks: [], asks_ok: true, asks_configured: true, social_sessions: [] }
+    }
+  }
+  globalThis.window = {
+    location: { hash: '#/local-craftmax', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {}
+  }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+  const store = m.createStore(ctx)
+  try {
+    store.$loopsData.set({
+      available: true,
+      loops: [{ lane: 'craftmax', repo_path: '/home/ubuntu/code/craftmax', running: 1, max_concurrent: 4, open_tasks: 5 }]
+    })
+    store.$selectedLoopLane.set('craftmax')
+    store.$asks.set([{
+      ask_id: 'ask-stale-1',
+      card_id: 't_stale_1',
+      source: 'aurora',
+      lane: 'craftmax',
+      title: 'Cached red card',
+      question: 'Retry?',
+      choices: [{ id: 'retry', label: 'Retry', choice_action: 'retry' }]
+    }])
+    store.$asksMeta.set({ stale: true, lastSyncedAt: Date.now() - 180_000, gateway: 'hermes-hub', reason: 'Control plane unreachable' })
+
+    // 1. Left Lanes sidebar shows amber (stale) pill instead of live red asks pill
+    const sidebar = render(m.LanesSidebarSection({ store }))
+    const pill = slot(sidebar, 'lanes-header-needs-you')[0]
+    assert.ok(pill)
+    assert.equal(pill.props['data-stale'], 'true')
+    assert.match(text(pill), /1 ask \(stale\)/)
+
+    // 2. Right Lane Deck Waiting on You shows Stale header + Retry banner
+    const deck = render(m.LaneDeckRightPane({ store }))
+    const waiting = slot(deck, 'lane-deck-waiting')[0]
+    assert.ok(waiting)
+    assert.equal(waiting.props['data-stale'], 'true')
+    assert.match(text(waiting), /Waiting on You \(1\) · Stale/)
+    const banner = slot(waiting, 'inbox-asks-stale-banner')[0]
+    assert.ok(banner)
+    assert.match(text(banner), /Cached asks \(last synced 3m ago\) · not live/)
+    const retryBtn = all(banner, n => n.props?.['data-action'] === 'retry-stale-asks')[0]
+    assert.ok(retryBtn)
+    retryBtn.props.onClick()
+    assert.equal(refreshCount, 1)
+
+    // 3. Attention Inbox also renders the stale banner
+    const page = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(page, 'inbox-asks-stale-banner').length, 1)
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})
