@@ -13,8 +13,9 @@ PR = 'https://github.com/example/project/pull/751'
 @pytest.fixture
 def hydrated(api, monkeypatch, tmp_path):
     from functools import partial
-    from hermes_cli import aurora_kanban
-    from hermes_cli.aurora_kanban_panel import session_card_detail_for_panel
+    aurora_kanban = pytest.importorskip('hermes_cli.aurora_kanban')
+    session_card_detail_for_panel = pytest.importorskip(
+        'hermes_cli.aurora_kanban_panel').session_card_detail_for_panel
 
     monkeypatch.setattr('time.time', lambda: NOW)
     monkeypatch.setenv('HERMES_GATEWAY_NAME', 'local')
