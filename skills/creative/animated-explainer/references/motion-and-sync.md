@@ -24,6 +24,32 @@ writing scenes that move well and proving the sync works.
 - Every infinite loop has a purpose (calling, hopping, searching). The shell stops animation under
   `prefers-reduced-motion` and freezes it on pause.
 
+## Capture and numeric motion defaults
+
+Open the built HTML with `?render`: audio and wall-clock progression stay frozen. `window.DURATION`
+is the sum of chapter cue durations plus the existing 1.2 s interchapter holds (including the final hold).
+`window.seek(t)` synchronously clamps finite seconds to `[0, DURATION]`, rebuilds the selected chapter,
+replays scene-owned `ctx.every`/`ctx.later` callbacks and samples CSS animations at local chapter time.
+Capture frame i by calling `seek(i / fps)` before a screenshot. Seek backwards and repeat the same time;
+the pixels must match after a wall-clock wait. Raw `setTimeout`, `Date`, unseeded random, network side effects,
+CSS transitions and external state in scene code are outside this contract. Use pure `scene.render(t, ctx)`
+for continuous poses; it must derive the whole pose from local time, not integrate deltas. `ctx.clock()`
+is the cue clock. Timer replay has a 100,000 callback bound and throws rather than silently dropping work.
+
+Review a contact sheet at every declared beat and 0.2 s transition scrubs; make a final sheet from the
+encoded video too. Watch the actual published video for motion quality. Do not substitute a sheet for playback.
+
+- Entrances: `cubic-bezier(0.16, 1, 0.3, 1)`; exits: `cubic-bezier(0.6, 0, 0.9, 0.35)` at half
+  the entrance duration; state-to-state: `cubic-bezier(0.65, 0, 0.35, 1)`. Linear for continuous motion only.
+- Subject fills 60–70% of its viewport; labels at least 34 px on a 1080-pixel canvas (scale proportionally).
+- Hold readable states for 1 s plus 0.25 s per word beyond three.
+- Fetch one real reference image/diagram; use a single `MODEL` to drive parts, labels and gauges.
+  Cite every numeric input and show one independently tool-computed dimensional hand check in the report.
+
+Adapted from [elvarofficial/teardown](https://github.com/elvarofficial/teardown) at a91262a (MIT),
+whose motion/review rules credit [whaleyxbt/claude-motion](https://github.com/whaleyxbt/claude-motion).
+These are bounded explainer defaults, not an adoption of its three.js runtime.
+
 ## Syncing visuals to the narration
 - `ctx.cue(phrase)` = `indexOf(phrase) / text length × clip duration`: character-proportional, accurate to ~1 s
   because tts.py trims leading silence. Pick phrases that start sentences.
