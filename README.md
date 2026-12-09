@@ -105,6 +105,8 @@ source, not the set loaded in any particular process.
 
 ## Skills
 
+Socratic tutoring preserves Jane Street’s upstream body verbatim; its provenance and MIT notice ship with the skill.
+
 | Skill | Use when |
 |---|---|
 | [creative/animated-explainer](skills/creative/animated-explainer/) | Illustrated, animated, narrated explainers ("make an explainer about X for a 6-year-old, in Russian"): one self-contained responsive HTML with Gemini TTS, karaoke captions and chapter sync. Template + `tts.py` + `build.py` + a full example. |
@@ -125,6 +127,7 @@ source, not the set loaded in any particular process.
 | [devops/machine-investigate](skills/devops/machine-investigate/) | Investigating saturation with explicit service-owner markers, launchd/systemd kill protection, CPU-time-delta attribution, disk evidence and macOS runnable threads by scheduler priority. |
 | [hermes-disk-plugin-backends](skills/hermes-disk-plugin-backends/) | Adding Hermes disk-plugin REST backends. |
 | [productivity/hermes-coach](skills/productivity/hermes-coach/) | Mine every host's Hermes sessions into redacted per-session digests in a private git repo, compute usage KPIs, and queue the most wasteful sessions for a coach Bot to label (rubric in `references/labeling.md`). `coach_mine.py --write-adoption` checks the coach plugin's curriculum against the digests (`reports/adoption.json`). `coach_eval.py` gates a change before rollout: detector variants against the labeled reply-check/fix-loop sets, and instruction-change grading over a frozen benchmark (paid CLI replay currently disabled pending enforceable cost bounds; incomplete/smoke reports cannot pass); `coach_trial.py` turns the week's top outside idea into a gated trial card. `coach_weekly.py` adds six-week source/handle/feed yield, mature-source adjustment proposals, and daily lane spend against budgets; unknown coverage stays explicit. Improvement and engine-budget Inbox cards are typed (`coach-improvement`: Keep / Undo / Not now / Never; `engine-budget`: Raise cap / Leave paused); the engine reads the decisions back (`reports/suppressions.jsonl`, `inbox-decisions.jsonl`). |
+| [productivity/socratic-tutor](skills/productivity/socratic-tutor/) | Structured Socratic practice, diagnostic placement, mastery checks and spaced review. Jane Street MIT body at 45a7e47, with Hermes routing metadata and collision cards. |
 | [productivity/ambitious-requests](skills/productivity/ambitious-requests/) | Make a request more ambitious: the Altitude / Depth / Range lenses. |
 | [productivity/asking-the-user](skills/productivity/asking-the-user/) | A step needs the user: a command to run, a Chrome sign-in, a click on another Mac, or an Inbox decision. |
 | [social-media/messaging-bridges](skills/social-media/messaging-bridges/) | WhatsApp/Signal bridges: QR-pair once, the session persists. |
