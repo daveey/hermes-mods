@@ -371,6 +371,27 @@ def _aurora_cp():
     return _AURORA_CP_CACHE
 
 
+def _aurora_eligible(card, name, machines):
+    """Placement matcher for Aurora CP workers (returns None when card fits, reason otherwise)."""
+    entry = machines.get(name) if isinstance(machines, dict) else None
+    if entry is None:
+        return 'unknown_machine'
+    labels = {str(lbl) for lbl in (entry.get('labels') or ()) if lbl}
+    raw_req = card.get('runs_on')
+    if isinstance(raw_req, str):
+        req = [s.strip() for s in raw_req.split(',') if s.strip()]
+    elif isinstance(raw_req, (list, tuple, set)):
+        req = [str(s).strip() for s in raw_req if str(s).strip()]
+    else:
+        req = []
+    if any(cap not in labels for cap in req):
+        return 'missing_capability'
+    assignee = str(card.get('assignee') or '').strip()
+    if assignee and assignee != name and f'profile:{assignee}' not in labels:
+        return 'assignee_mismatch'
+    return None
+
+
 def _aurora_cp_gateway_section(fleet, now_ms):
     """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
     import socket
@@ -457,6 +478,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
                 'title': str(c.get('title') or ''),
                 'status': 'ready',
                 'runs_on': c.get('required_capabilities') or c.get('runs_on'),
+                'assignee': c.get('assignee'),
             }
             if (c.get('unmet_dependencies') or 0) > 0:
                 parked.append({**entry, 'label': 'parked', 'wait': 'dependency_wait'})
@@ -471,8 +493,8 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         waiting = None
     registry = {'me': me, 'machines': machines}
     return fleet.gateway_workers(registry, leases, now_ms, registry_age_s=0.0,
-                                 local_cap=_local_cap(), waiting=waiting,
-                                 parked=parked or None, held=held or None)
+                                 local_cap=_local_cap(), eligible=_aurora_eligible,
+                                 waiting=waiting, parked=parked or None, held=held or None)
 
 
 def _gateway_section(*, queue_classifier=None):
