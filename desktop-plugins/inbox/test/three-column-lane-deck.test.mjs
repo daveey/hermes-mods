@@ -284,6 +284,8 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const sidebarTree = render(m.LanesSidebarSection({ store }))
     const bbRow = slot(sidebarTree, 'lane-table-row').find(r => r.props['data-lane'] === 'babybear')
     assert.equal(bbRow.props['data-active'], 'true', 'marks focused babybear lane row active in LANES')
+    assert.equal(bbRow.props['data-ci-red'], 'true', 'keeps sidebar red-CI state in lockstep with Right-Column Lane Deck')
+    assert.equal(text(slot(bbRow, 'lane-row-ci-red')[0]), 'CI', 'renders compact red CI badge on red-main sidebar lane')
     assert.equal(slot(bbRow, 'lane-thread-toggle').length, 0, 'does not render separate sub-session expander inside LANES')
     assert.equal(slot(sidebarTree, 'lane-child-thread').length, 0, 'does not render separate child session rows under LANES')
     assert.equal('$expandedSidebarLanes' in store, false, 'prunes dead $expandedSidebarLanes atom')

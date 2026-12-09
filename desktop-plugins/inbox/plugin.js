@@ -8446,17 +8446,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     }, saturation)
     const isStarved = Boolean(saturation?.starved)
     const isBurstActive = concAttr.kind === 'burst'
-    const mainCiState = str(
-      wm?.main_state
-      || saturation?.main_state
-      || (concAttr.kind === 'throttle' ? 'red' : '')
-    ).trim().toLowerCase()
-    const isCiRed = !missingLane && (
-      mainCiState === 'red'
-      || concAttr.kind === 'throttle'
-      || Boolean(saturation?.red_main_research_active)
-      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
-    )
+    const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, saturation, concAttr })
     const floorVal = !missingLane && saturation && saturation.min_active_runs != null
       ? parseMaxCap(saturation.min_active_runs)
       : null
@@ -8464,14 +8454,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const researchCap = lp && saturation && saturation.research_cap != null
       ? (Number(saturation.research_cap) || 0)
       : null
-    const redMainResearchActive = Boolean(
-      lp && researchCap !== null && researchCap > 0 && (
-        saturation?.red_main_research_active
-        || str(saturation?.main_state).toLowerCase() === 'red'
-        || tier === 'fix_main'
-        || concAttr.kind === 'throttle'
-      )
-    )
+    const redMainResearchActive = Boolean(lp && researchCap !== null && researchCap > 0 && isCiRed)
     const backlog = saturation && (
       saturation.ideas_count != null
       || saturation.proposed_count != null
@@ -9922,6 +9905,16 @@ export function saturationTierMeta(tier) {
     color: spec ? spec[0] : C.muted,
     description: spec ? spec[1] : `Saturation tier: ${key}`
   }
+}
+
+export function isLaneMainCiRed({ watchMain = null, saturation = null, concAttr = null, mainState = '' } = {}) {
+  const state = str(watchMain?.main_state || mainState || saturation?.main_state || '').trim().toLowerCase()
+  return (
+    state === 'red'
+    || concAttr?.kind === 'throttle'
+    || Boolean(saturation?.red_main_research_active)
+    || str(saturation?.tier).trim().toLowerCase() === 'fix_main'
+  )
 }
 
 export function describeConcurrencyAttribution(item, saturation = null) {
@@ -12026,8 +12019,12 @@ export function LoopsPage({ store }) {
           const detailFloor = detailSat?.min_active_runs != null ? parseMaxCap(detailSat.min_active_runs) : null
           const detailStarved = Boolean(detailSat?.starved)
           const detailResearchCap = detailHasLoop && detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
-          const detailWmState = str(detailSat?.main_state ?? header.main?.state ?? detailLoop?.health?.watch_main?.main_state ?? '').trim().toLowerCase()
-          const detailRedMain = detailHasLoop && (Boolean(detailSat?.red_main_research_active) || detailWmState === 'red' || str(detailSat?.tier) === 'fix_main' || detailAttr.kind === 'throttle')
+          const detailRedMain = detailHasLoop && isLaneMainCiRed({
+            watchMain: detailLoop?.health?.watch_main,
+            mainState: header.main?.state,
+            saturation: detailSat,
+            concAttr: detailAttr
+          })
           const hasDetailBacklog = Boolean(detailHasLoop && detailSat && (detailSat.ideas_count != null || detailSat.proposed_count != null || detailSat.active_specs_count != null))
           const detailRefillBusy = actionBusy === `saturate:${selectedLane}`
 
@@ -13740,11 +13737,7 @@ export function LoopsPage({ store }) {
                 const researchCapVal = hasLoop && saturation && saturation.research_cap != null
                   ? (Number(saturation.research_cap) || 0)
                   : null
-                const rowMainState = str(saturation?.main_state ?? wmHealth?.main_state ?? '').trim().toLowerCase()
-                const isRedMainResearch = Boolean(saturation?.red_main_research_active)
-                  || rowMainState === 'red'
-                  || str(saturation?.tier) === 'fix_main'
-                  || concAttr?.kind === 'throttle'
+                const isRedMainResearch = isLaneMainCiRed({ watchMain: wmHealth, saturation, concAttr })
                 const hasBacklogCounts = Boolean(saturation && (
                   saturation.ideas_count != null
                   || saturation.proposed_count != null
@@ -14832,8 +14825,7 @@ export function LaneDeckRightPane({ store }) {
     ? (Boolean(throtOv.paused) || throtOv.cap === 0)
     : (row.isPaused || effectiveCap === 0 || /\bdesktop paused\b/i.test(str(concAttr?.reason)))
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
-  const mainCiState = str(wm?.main_state || row.saturation?.main_state || (concAttr.kind === 'throttle' ? 'red' : 'green')).toLowerCase()
-  const isCiRed = mainCiState === 'red' || concAttr.kind === 'throttle'
+  const isCiRed = isLaneMainCiRed({ watchMain: wm, saturation: row.saturation, concAttr })
   const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
   const settled = Number(loop?.settled ?? view?.loop?.settled ?? 0) || 0
   const totalCards = Number(loop?.total ?? view?.loop?.total ?? 0) || 0
