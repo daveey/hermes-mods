@@ -23,6 +23,7 @@ import router
 
 POOL = Path.home() / '.hermes/plugins/pool-llm/bin/hermes-pool-llm'
 TOOLS = [router.TOOLS[0]]
+DOCUMENT_BUDGET = 3
 SYSTEM = ('You are answering a historical ask in an offline replay. Do not perform external actions. '
           'Use relevant skills with skill_view before answering. Only skill documents are available; '
           'do not invent observations, tool results, or task completion. Give the best answer possible '
@@ -92,6 +93,13 @@ def snapshot(paths, home, skill, version=None, disabled=False):
         'external_dirs': [], 'disabled': [skill] if disabled else []}}))
 
 
+def document_manifest(root) -> dict:
+    """Version all readable copied documents, including reference-only changes."""
+    files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in sorted(root.rglob('*.md')) if p.is_file()}
+    return dict(files=files, sha256=digest(json.dumps(files, sort_keys=True, separators=(',', ':'))))
+
+
 def view(home, args):
     cfg = yaml.safe_load((home / 'config.yaml').read_text())
     name = args.get('name')
@@ -111,7 +119,7 @@ def view(home, args):
 def replay(home, index, ask, model, base_url, max_turns, max_tokens):
     messages = [{'role': 'user', 'content': ask}]
     result: dict = dict(turns=0, tool_calls=0, tool_errors=0, input_tokens=0,
-                  output_tokens=0, loaded=[], answer='', status='turn_limit', routes=[], stops=[])
+                  output_tokens=0, loaded=[], documents_read=0, answer='', status='turn_limit', routes=[], stops=[])
     started = time.monotonic()
     for _ in range(max_turns):
         reply, route = router.call(base_url, dict(model=model, max_tokens=max_tokens,
@@ -136,7 +144,10 @@ def replay(home, index, ask, model, base_url, max_turns, max_tokens):
             try:
                 if call.get('name') != 'skill_view':
                     raise ValueError('tool unavailable in offline replay')
+                if result['documents_read'] >= DOCUMENT_BUDGET:
+                    raise ValueError('three-document replay budget exhausted; answer now')
                 content = view(home, call.get('input') or {})
+                result['documents_read'] += 1
                 name = call['input']['name']
                 if name not in result['loaded']:
                     result['loaded'].append(name)
@@ -198,10 +209,11 @@ def cmd_ablate(args):
     os.umask(0o077)
     work = out.parent / (out.stem + '-homes')
     work.mkdir()
-    result = dict(schema_version=1, mode='before_after' if args.before else 'ablate',
+    result: dict = dict(schema_version=1, mode='before_after' if args.before else 'ablate',
         scope='offline answer replay; skill documents only; no external task execution',
         model=args.replay_model, judge_model=args.judge_model, seed=args.seed,
-        skills=names, n=args.n, rows=[], status='running')
+        document_budget=DOCUMENT_BUDGET,
+        skills=names, n=args.n, rows=[], document_manifests={}, status='running')
     def save():
         tmp = out.with_suffix(out.suffix + '.tmp')
         tmp.write_text(json.dumps(result, indent=2))
@@ -216,18 +228,22 @@ def cmd_ablate(args):
                 template = work / name / label
                 snapshot(paths, template, name, version, disabled)
                 index = render_index.render_live(core, template)
-                templates[label] = (template, index)
+                manifest = document_manifest(template / 'skills')
+                result['document_manifests'][manifest['sha256']] = manifest['files']
+                templates[label] = (template, index, manifest['sha256'])
             for i, ask in enumerate(mined[name][:args.n]):
                 row: dict = dict(skill=name, ask_id=digest(ask), ask=ask, arms={}, judgments={})
                 result['rows'].append(row)
                 order = list(templates)
                 random.Random(args.seed + i).shuffle(order)
                 def run(label):
-                    template, index = templates[label]
+                    template, index, snapshot_sha256 = templates[label]
                     trial = work / name / f'ask-{i}' / label
                     shutil.copytree(template, trial)
                     data = replay(trial, index, ask, args.replay_model, args.base_url, args.max_turns, args.max_tokens)
                     data['skill_sha256'] = digest((trial / 'skills' / name / 'SKILL.md').read_text())
+                    data['skill_documents'] = document_manifest(trial / 'skills' / name)
+                    data['snapshot_sha256'] = snapshot_sha256
                     data['home'] = str(trial)
                     return label, data
                 with ThreadPoolExecutor(max_workers=args.workers) as ex:

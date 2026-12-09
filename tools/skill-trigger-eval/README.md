@@ -91,8 +91,11 @@ Both effect and repeat/noise comparisons are recorded. Summaries use `left` for 
 `compared` arm and `right` for the second. Compare the observed effect to repeat disagreement;
 no significance or causal task-success claim is inferred from ten asks.
 
+The three-document read budget is enforced across turns and calls within a response; excess
+calls return tool errors without reading more files. Failed reads do not consume the budget.
 JSON records final answers, successful loads, turns, tool calls/errors, input/output tokens,
-route metadata, elapsed seconds, version hashes, blinded judgments and the noise band. Results
+route metadata, elapsed seconds, deterministic document manifests/hashes (including versioned
+references, templates and assets), blinded judgments and the noise band. Results
 checkpoint after each arm, use private file permissions and refuse to overwrite prior evidence.
 Insufficient distinct asks fail rather than padding with generated prompts. Truncated/turn-limited
 answers or failed judges leave a failed partial result and nonzero exit, never a success row.

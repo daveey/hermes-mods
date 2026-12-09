@@ -12,12 +12,14 @@ $HERMES_HOME/cache/skill-audit/lost-<tool_call_id>.json so an agent can re-apply
 (re-applied, or judged superseded), append "<tool_call_id> <note>" to $HERMES_HOME/cache/skill-audit/acked.txt.
 """
 import argparse, glob, json, math, os, re, sqlite3, time
+import subprocess
+import sys
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+
 
 
 class OutcomesUnavailable(ValueError):
@@ -90,10 +92,6 @@ def _outcomes_env():
     return env
 
 
-class _NoOutcomeRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise OutcomesUnavailable("CP redirect refused")
-
 
 def _session_provider():
     """Recognize simple persisted provider settings without importing a writable runtime.
@@ -155,7 +153,7 @@ class OutcomeReader:
         self.rows_remaining = max_rows
         self.remaining, self.timeout = max_requests, timeout
         self.deadline = time.monotonic() + 30
-        self.opener = build_opener(_NoOutcomeRedirect)
+
 
     def get(self, path, **params):
         if not self.url:
@@ -164,18 +162,29 @@ class OutcomeReader:
             raise OutcomesUnavailable("CP request/time safety limit reached; sample incomplete")
         self.remaining -= 1
         url = self.url.rstrip("/") + path + ("?" + urlencode(params) if params else "")
-        request = Request(url, headers={"Authorization": "Bearer " + self.token} if self.token else {}, method="GET")
         try:
-            with self.opener.open(request, timeout=min(self.timeout, max(.01, self.deadline - time.monotonic()))) as response:
-                raw = response.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
+            # Killable stdlib-only child bounds DNS, headers and slow response
+            # streams too. No daemon threads or stuck HTTP readers survive.
+            remaining = min(self.timeout, self.deadline - time.monotonic())
+            if remaining <= 0:
+                raise OutcomesUnavailable("CP request/time safety limit reached; sample incomplete")
+            reply = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("outcome_http.py"))],
+                input=json.dumps(dict(url=url, token=self.token, timeout=remaining)).encode(),
+                capture_output=True, timeout=remaining)
+            if reply.returncode == 2:
                 raise OutcomesUnavailable("CP response exceeds safety limit")
-            result = json.loads(raw)
+            if reply.returncode:
+                raise OutcomesUnavailable("CP read failed; legacy SQLite not used")
+            if time.monotonic() >= self.deadline:
+                raise OutcomesUnavailable("CP request/time safety limit reached; sample incomplete")
+            result = json.loads(reply.stdout)
             if not isinstance(result, dict):
                 raise OutcomesUnavailable("Invalid CP response")
             return result
         except OutcomesUnavailable:
             raise
+        except subprocess.TimeoutExpired:
+            raise OutcomesUnavailable("CP request/time safety limit reached; sample incomplete") from None
         except Exception:
             # Do not expose response bodies, bearer tokens or private URLs in reports.
             raise OutcomesUnavailable("CP read failed; legacy SQLite not used") from None

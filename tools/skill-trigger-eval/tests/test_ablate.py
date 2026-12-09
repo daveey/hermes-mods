@@ -57,6 +57,11 @@ def test_argparse_three_arms_and_version_replay(setup, tmp_path):
             assert arm['loaded'] == ([] if name == 'disabled' else ['five-whys'])
         assert len({arm['home'] for arm in row['arms'].values()}) == 3
         assert judge.call_count == 2
+        assert data['document_budget'] == 3
+        for arm in row['arms'].values():
+            assert arm['documents_read'] <= 3
+            assert arm['snapshot_sha256'] in data['document_manifests']
+            assert 'references/detail.md' in arm['skill_documents']['files']
         assert out.stat().st_mode & 0o077 == 0
         assert not (tmp_path / (out.stem + '-homes')).exists()
 
@@ -123,3 +128,49 @@ def test_judge_blind_and_mapped():
     assert set(prompt) == {'ask','A','B'}
     assert data['winner'] == data['presentation'][0]
     assert '--provider' in captured['argv'] and 'openai' in captured['argv']
+
+
+@pytest.mark.parametrize('batch_size', [1, 5])
+def test_document_budget_enforced_across_turns_and_parallel_calls(setup, tmp_path, batch_size):
+    _, skill, _ = setup
+    home = tmp_path / 'trial'
+    ablate.snapshot({'five-whys': skill}, home, 'five-whys')
+    returned = []
+    calls_sent = 0
+    def call(url, body, **kw):
+        nonlocal calls_sent
+        if len(body['messages']) > 1:
+            returned.extend(body['messages'][-1]['content'])
+        if calls_sent >= 5:
+            return {'content': [{'type': 'text', 'text': 'Answer'}], 'stop_reason': 'end_turn'}, 'pool'
+        size = min(batch_size, 5 - calls_sent)
+        blocks = [{'type': 'tool_use', 'id': str(calls_sent + i), 'name': 'skill_view',
+                   'input': {'name': 'five-whys'}} for i in range(size)]
+        calls_sent += size
+        return {'content': blocks}, 'pool'
+    with patch.object(ablate.router, 'call', side_effect=call), \
+         patch.object(ablate, 'view', wraps=ablate.view) as view:
+        result = ablate.replay(home, '', 'ask', 'model', 'url', 8, 100)
+    assert result['status'] == 'complete'
+    assert view.call_count == 3
+    assert result['documents_read'] == 3
+    assert result['tool_calls'] == 5 and result['tool_errors'] == 2
+    assert [r['is_error'] for r in returned] == [False, False, False, True, True]
+    assert all('budget exhausted' in r['content'] for r in returned if r['is_error'])
+
+
+def test_version_reference_only_change_has_distinct_manifest(setup, tmp_path):
+    _, skill, _ = setup
+    import shutil
+    other = tmp_path / 'after'
+    shutil.copytree(skill.parent, other)
+    (other / 'references/detail.md').write_text('Different guidance.')
+    before_home, after_home = tmp_path / 'before-home', tmp_path / 'after-home'
+    for home, version in [(before_home, skill.parent), (after_home, other)]:
+        ablate.snapshot({'five-whys': skill}, home, 'five-whys', version=version)
+    before = ablate.document_manifest(before_home / 'skills/five-whys')
+    after = ablate.document_manifest(after_home / 'skills/five-whys')
+    assert before['files']['SKILL.md'] == after['files']['SKILL.md']
+    assert before['files']['references/detail.md'] != after['files']['references/detail.md']
+    assert before['sha256'] != after['sha256']
+    assert before == ablate.document_manifest(before_home / 'skills/five-whys')

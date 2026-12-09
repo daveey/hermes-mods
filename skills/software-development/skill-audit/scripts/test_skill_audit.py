@@ -328,6 +328,41 @@ class OutcomesTests(unittest.TestCase):
         self.assertIn("a\\|&lt;b&gt;", output.getvalue())
         self.assertNotIn("\x1b", output.getvalue())
 
+    def test_slow_stream_has_total_deadline_not_inactivity_timeout(self):
+        requests = []
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    # Always send before the socket inactivity timeout, but
+                    # never finish the body within the total deadline.
+                    for _ in range(100):
+                        self.wfile.write(b' ')
+                        self.wfile.flush()
+                        time.sleep(.04)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            reader = audit.OutcomeReader(cp_url=f'http://127.0.0.1:{server.server_port}', timeout=2)
+            reader.deadline = time.monotonic() + .4
+            started = time.monotonic()
+            with self.assertRaisesRegex(audit.OutcomesUnavailable, 'request/time safety limit'):
+                reader.get('/slow')
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(requests, ['/slow'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
     def test_argparse_rejects_invalid_bounds_and_modes(self):
         for args in [("--outcomes", "--days", "0"), ("--outcomes", "--outcomes-max-rows", "0"),
                      ("--outcomes", "--outcomes-max-requests", "1001"),
