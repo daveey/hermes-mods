@@ -147,7 +147,8 @@ class Inventory:
             if not (ADDR_RE.match(addr) and USER_RE.match(user)):
                 continue
             self.hosts[n] = {"addr": addr, "user": user, "os": str(h.get("os") or ""),
-                             "notes": str(h.get("notes") or ""), "via": str(h.get("via") or "").lower() or None}
+                             "notes": str(h.get("notes") or ""), "via": str(h.get("via") or "").lower() or None,
+                             "exec": h.get("exec", True) is not False}
         for n, h in self.hosts.items():  # a hop must exist, be direct, and not loop
             v = h["via"]
             if v and (v not in self.hosts or self.hosts[v]["via"] or v == n):
@@ -615,8 +616,15 @@ def _common(args: dict) -> tuple:
     except Exception as exc:
         return None, None, "", _jerr(f"tailnet inventory unavailable: {type(exc).__name__}")
     host = str(args.get("host") or "").strip().lower()
-    if not inv.get(host):
+    entry = inv.get(host)
+    if not entry:
         return None, None, host, _jerr(f"unknown host {host!r}; known: {', '.join(sorted(inv.hosts)) or 'none'}")
+    if not entry["exec"]:
+        return None, None, host, _jerr(
+            f"host {host!r} is discovery-only (exec: false); do not use tailnet_exec/tailnet_copy on it — "
+            f"use your host's dedicated SSH slot key or Aurora CP API instead.",
+            ran=False,
+        )
     return inv, requester(inv), host, ""
 
 
@@ -625,8 +633,8 @@ def tool_hosts(args: dict, **_: Any) -> str:
         inv = load_inventory()
     except Exception as exc:
         return _jerr(f"tailnet inventory unavailable: {type(exc).__name__}")
-    rows = [{"host": n, "os": h["os"], "via": h["via"], "notes": h["notes"]} for n, h in sorted(inv.hosts.items())
-            if h["via"] != "!invalid"]
+    rows = [{"host": n, "os": h["os"], "via": h["via"], "exec": h["exec"], "notes": h["notes"]}
+            for n, h in sorted(inv.hosts.items()) if h["via"] != "!invalid"]
     return json.dumps({"ok": True, "hosts": rows})
 
 
