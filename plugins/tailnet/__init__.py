@@ -53,6 +53,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -212,12 +213,39 @@ def local_auto(req: dict, host: str) -> bool:
     return host in hosts and ((not user and not chat) or bool(LOCAL_USER_RE.match(user) and chat.startswith("local-")))
 
 
+def _kanban_card_id() -> str:
+    for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_CONTROL_PLANE_CARD_ID"):
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            return _sanitize_line(v[:64])
+    return ""
+
+
+def _short_chat(chat: str) -> str:
+    if chat.startswith("local-") and len(chat) > 16:
+        return chat[:16]
+    return chat
+
+
 def who(req: dict) -> str:
-    if req.get("user"):
+    user = req.get("user") or ""
+    chat = req.get("channel") or ""
+    platform = (req.get("platform") or "").strip().lower()
+    is_local = bool(LOCAL_USER_RE.match(user) and chat.startswith("local-")) or (platform and platform != "slack")
+    if user and not is_local:
         # the id is the gateway-bound identity; the display name is self-set, so it is quoted and comes second
         name = f" (name {_q(req['name'][:40])})" if req.get("name") else ""
-        return f"slack:{req['user']}{name} in {req.get('channel') or '?'}"
-    return "no slack session (cron/cli/other)"
+        return f"slack:{user}{name} in {chat or '?'}"
+    card = _kanban_card_id()
+    short = _short_chat(chat)
+    if card:
+        return f"kanban card {card} ({short})" if short else f"kanban card {card}"
+    if user and chat.startswith("local-"):
+        return f"local session {short} ({user})"
+    if platform and platform != "slack":
+        detail = f"{user} in {short}" if (user and short) else (user or short)
+        return f"{platform} ({detail})" if detail else platform
+    return "local (cron/cli/other)"
 
 
 # ---------------------------------------------------------------- scrubbing, audit, thread line
@@ -310,16 +338,48 @@ def _q(text: str) -> str:
     return json.dumps(str(text), ensure_ascii=True)
 
 
+def _sanitize_line(text: str) -> str:
+    """Make model-written text safe for a single labeled line in the approval DM: escape newlines, tabs,
+    ASCII control chars, and Unicode control/format/bidi/separator chars so it cannot spoof another line,
+    while keeping normal quotes readable without JSON backslash noise."""
+    out = []
+    for ch in str(text):
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            cp = ord(ch)
+            cat = unicodedata.category(ch)
+            if cp < 0x20 or cp == 0x7F or cat.startswith("C") or cat in ("Zl", "Zp"):
+                out.append(f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}")
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
 def fingerprint(payload: dict) -> str:
     """sha256 prefix of the exact job that will run (target, mode, command / paths / content hash)."""
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def _reason(kind: str, host: str, what: str, req: dict, why: str, fp: str, extra: str = "") -> str:
-    """Approval/vend text. Gateway-bound fields (requester, host, fingerprint) come first and unquoted; everything
-    the model wrote is JSON-quoted after them. Callers must check the length; it is never silently cut."""
-    r = f"tailnet {kind} | requester {who(req)} | host {host} | sha256 {fp} | why {_q(why)} | command {_q(what)}"
-    return r + (f" | {extra}" if extra else "")
+    """Human-readable multi-line approval/vend text for Slack. Gateway-bound lines (action/host, From, Ref)
+    are separate from model-written lines (Why, Cmd), and model text has all newlines/control/bidi chars
+    escaped so it cannot forge another labeled line. Callers must check MAX_REASON; never silently cut."""
+    verb = "Run" if kind == "exec" else "Copy" if kind == "copy" else f"Tailnet {kind}"
+    lines = [
+        f"{verb} on {host} (tailnet {kind})",
+        f"From: {who(req)}",
+        f"Why: {_sanitize_line(why)}",
+        f"Cmd: {_sanitize_line(what)}",
+    ]
+    if extra:
+        lines.append(f"File: {extra}")
+    lines.append(f"Ref: sha256 {fp}")
+    return "\n".join(lines)
 
 
 def run_via_broker(scope: str, reason: str, job: dict, *, request_id: str = "", timeout: int) -> dict:
@@ -478,7 +538,8 @@ def _gate(inv: Inventory, req: dict, kind: str, host: str, what: str, why: str, 
                    "error": f"collect refused: request belongs to {p.get('requester')}"})
             return _jerr("this request_id belongs to another requester or conversation; nothing ran. Only the "
                          "turn that asked for it can collect it.", ran=False)
-        if p.get("fp") != fingerprint(p.get("payload") or {}) or f"sha256 {p.get('fp')} " not in p.get("reason", ""):
+        if p.get("fp") != fingerprint(p.get("payload") or {}) or not re.search(
+                rf"\bsha256 {re.escape(str(p.get('fp') or ''))}\b", p.get("reason", "")):
             audit({"kind": p.get("kind"), "host": p.get("host"), "command": p.get("what"), "requester": who(req),
                    "owner_turn": req["owner"], "ran": False, "approval": rid,
                    "error": "stored request does not match what was approved"})

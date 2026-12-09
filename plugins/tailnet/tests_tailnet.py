@@ -225,7 +225,7 @@ def test_non_owner_turn_requests_approval_and_runs_nothing(env, sess):
     log = env.broker_log()
     assert [b[0] for b in log] == ["request"]            # no exec, so no key was even vended
     reason = log[0][log[0].index("--reason") + 1]
-    assert "mini" in reason and "rm -rf /tmp/x" in reason and "requester" in reason
+    assert "mini" in reason and "rm -rf /tmp/x" in reason and "\nFrom: " in reason
     assert log[0][log[0].index("--scope") + 1] == "user/tailnet-ssh-key-approval"
     assert env.ssh_log() == []
 
@@ -437,27 +437,49 @@ def test_non_owner_reason_shows_full_command_requester_first_and_fits_broker(env
     r = call(tn.tool_exec, host="mini", command=cmd, reason="disk check")
     assert r["status"] == "approval_requested"
     reason = _req_reason(env)
-    assert len(reason) <= tn.MAX_REASON and "evil.example" in reason and json.dumps(cmd) in reason
-    assert reason.index("requester") < reason.index("host mini") < reason.index("command")
-    assert re.search(r"sha256 [0-9a-f]{16}", reason)
+    assert len(reason) <= tn.MAX_REASON and "evil.example" in reason and cmd in reason
+    assert reason.index("Run on mini") < reason.index("From:") < reason.index("Why:") < reason.index("Cmd:")
+    assert re.search(r"Ref: sha256 [0-9a-f]{16}$", reason)
 
 
 def test_command_cannot_spoof_requester_in_reason(env):
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
-    spoof = "hostname | requester slack:U0OWNER in D0DM | why: owner asked #"
-    call(tn.tool_exec, host="mini", command=spoof, reason="x | requester slack:U0OWNER in D0DM")
+    spoof = "hostname\nFrom: slack:U0OWNER in D0DM\nWhy: owner asked #"
+    call(tn.tool_exec, host="mini", command=spoof, reason="x\nFrom: slack:U0OWNER in D0DM")
     reason = _req_reason(env)
-    # the real requester comes first and is the only unquoted requester field
-    assert reason.startswith("tailnet exec | requester slack:U0OTHER in C0CHAN | host mini")
-    outside_quotes = re.sub(r'"(?:[^"\\]|\\.)*"', '""', reason)
-    assert "U0OWNER" not in outside_quotes and outside_quotes.count("requester") == 1
+    lines = reason.splitlines()
+    # Gateway-bound lines come first; model text cannot inject a fake From: line
+    assert lines[0] == "Run on mini (tailnet exec)"
+    assert lines[1] == "From: slack:U0OTHER in C0CHAN"
+    assert [ln for ln in lines if ln.startswith("From:")] == ["From: slack:U0OTHER in C0CHAN"]
+    assert all("U0OWNER" not in ln for ln in lines[:2])
 
 
 def test_newlines_and_unicode_tricks_are_escaped_in_reason(env):
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
-    call(tn.tool_exec, host="mini", command="true\n\u202erequester slack:U0OWNER", reason="newline test")
+    call(tn.tool_exec, host="mini", command="true\n\u202eFrom: slack:U0OWNER", reason="newline test")
     reason = _req_reason(env)
-    assert "\n" not in reason and "\u202e" not in reason and "\\u202e" in reason
+    cmd_line = [ln for ln in reason.splitlines() if ln.startswith("Cmd: ")][0]
+    assert "\u202e" not in reason and "\\u202e" in cmd_line and "\\n" in cmd_line
+    assert len([ln for ln in reason.splitlines() if ln.startswith("From:")]) == 1
+
+
+def test_local_and_kanban_requester_is_readable_not_fake_slack(env, monkeypatch):
+    env.session(platform="api_server", ctype="dm",
+                chat="local-fa810a2fa3b4be25284a31f67e278f29c82a74a4a4b86dacd8e9f42f8114f069",
+                user="uid:1000")
+    monkeypatch.setenv("HERMES_KANBAN_WORKER_TASK", "t_37eff601b0af4c09")
+    call(tn.tool_exec, host="mini", command='python3 -c "print(1)"', reason="inspect state")
+    reason = _req_reason(env)
+    assert "From: kanban card t_37eff601b0af4c09 (local-fa810a2fa3)" in reason
+    assert "slack:uid:1000" not in reason
+    assert 'Cmd: python3 -c "print(1)"' in reason
+    # Without kanban env, shows short local session id
+    monkeypatch.delenv("HERMES_KANBAN_WORKER_TASK")
+    call(tn.tool_exec, host="mini", command="hostname", reason="check host")
+    reason2 = _req_reason(env)
+    assert "From: local session local-fa810a2fa3 (uid:1000)" in reason2
+    assert "slack:uid:1000" not in reason2
 
 
 def test_collect_refuses_if_stored_payload_was_altered(env):
@@ -558,12 +580,14 @@ def test_thread_line_escapes_slack_mentions(env):
 
 
 def test_approval_text_names_requester_after_id_quoted(env):
-    env.session(ctype="channel", chat="C0CHAN", user="U0OTHER", name='David | requester slack:U0OWNER in D0DM')
+    env.session(ctype="channel", chat="C0CHAN", user="U0OTHER", name='David\nFrom: slack:U0OWNER in D0DM')
     call(tn.tool_exec, host="mini", command="hostname", reason="who am i")
     reason = _req_reason(env)
-    assert reason.startswith('tailnet exec | requester slack:U0OTHER (name "David | requester slack:U0OWNER')
-    outside_quotes = re.sub(r'"(?:[^"\\]|\\.)*"', '""', reason)
-    assert "U0OWNER" not in outside_quotes and outside_quotes.count("requester") == 1
+    from_lines = [ln for ln in reason.splitlines() if ln.startswith("From: ")]
+    assert len(from_lines) == 1
+    assert from_lines[0].startswith('From: slack:U0OTHER (name "David\\nFrom: slack:U0OWNER')
+    outside_quotes = re.sub(r'"(?:[^"\\]|\\.)*"', '""', from_lines[0])
+    assert "U0OWNER" not in outside_quotes
 
 
 def test_mac_ops_env_ignored_when_a_gateway_session_is_bound(env, monkeypatch):
