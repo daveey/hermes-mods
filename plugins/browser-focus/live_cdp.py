@@ -240,42 +240,46 @@ class _CDPWebSocket:
             path = f"{path}?{u.query}"
 
         raw_sock = socket.create_connection((host, port), timeout=timeout)
-        if u.scheme == "wss":
-            ctx = ssl.create_default_context()
-            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-        raw_sock.settimeout(timeout)
-        self._sock = raw_sock
+        try:
+            if u.scheme == "wss":
+                ctx = ssl.create_default_context()
+                raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            raw_sock.settimeout(timeout)
+            self._sock = raw_sock
 
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(req.encode("ascii"))
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self._sock.sendall(req.encode("ascii"))
 
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                self._sock.close()
-                raise ConnectionError("websocket handshake closed")
-            head += chunk
-            if len(head) > 65536:
-                self._sock.close()
-                raise ConnectionError("websocket handshake too large")
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("websocket handshake closed")
+                head += chunk
+                if len(head) > 65536:
+                    raise ConnectionError("websocket handshake too large")
 
-        status_line = head.split(b"\r\n", 1)[0]
-        if b" 101 " not in status_line:
-            self._sock.close()
-            raise ConnectionError(f"websocket handshake refused: {status_line[:80]!r}")
+            status_line = head.split(b"\r\n", 1)[0]
+            if b" 101 " not in status_line:
+                raise ConnectionError(f"websocket handshake refused: {status_line[:80]!r}")
 
-        self._buf = head.split(b"\r\n\r\n", 1)[1]
-        # Switch to blocking reads with a short poll timeout so close() unwinds cleanly.
-        self._sock.settimeout(1.0)
+            self._buf = head.split(b"\r\n\r\n", 1)[1]
+            # Switch to blocking reads with a short poll timeout so close() unwinds cleanly.
+            self._sock.settimeout(1.0)
+        except BaseException:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
         self._reader = threading.Thread(
             target=self._read_loop, name="live-cdp-reader", daemon=True
         )
@@ -503,6 +507,7 @@ class LiveBrowserBridge:
         self._reaper_interval_s = max(0.05, float(reaper_interval_s))
 
         self._lock = threading.RLock()
+        self._attach_lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
 
         self._ws: _CDPWebSocket | None = None
@@ -648,85 +653,103 @@ class LiveBrowserBridge:
         if not ws_url:
             ws_url = _rewrite_ws_url(f"ws://127.0.0.1/devtools/page/{tab_id}", base)
 
-        with self._lock:
-            self._ensure_reaper()
-            self._last_access = time.monotonic()
-            same_target = (
-                self._ws is not None
-                and not self._ws.closed
-                and self._cdp_base == base
-                and self._tab_id == tab_id
-            )
-            dims_changed = abs(self._width - width) > 40 or abs(self._height - height) > 40
-            if same_target:
-                self._tab_url = target_tab.get("url") or self._tab_url
-                self._tab_title = target_tab.get("title") or self._tab_title
-                if dims_changed:
-                    self._width, self._height = width, height
-                    try:
-                        self._ws.call("Page.stopScreencast", {}, timeout=2.0)
-                        self._ws.call(
-                            "Page.startScreencast",
-                            {
-                                "format": "jpeg",
-                                "quality": self._quality,
-                                "maxWidth": width,
-                                "maxHeight": height,
-                                "everyNthFrame": 1,
-                            },
-                            timeout=3.0,
-                        )
-                    except Exception:
-                        pass
-                return self._ws
-
-            self._detach_locked()
-            self._cdp_base = base
-            self._tab_id = tab_id
-            self._tab_url = target_tab.get("url") or ""
-            self._tab_title = target_tab.get("title") or ""
-            self._width = width
-            self._height = height
-            self._frame = None
-
-        ws_ref: list[_CDPWebSocket | None] = [None]
-
-        def on_ev(method: str, params: dict[str, Any]) -> None:
-            if ws_ref[0] is not None:
-                self._on_cdp_event(ws_ref[0], tab_id, method, params)
-
-        def on_cl() -> None:
-            if ws_ref[0] is not None:
-                self._on_ws_close(ws_ref[0])
-
-        ws = _CDPWebSocket(ws_url, on_event=on_ev, on_close=on_cl, timeout=5.0)
-        ws_ref[0] = ws
-
-        with self._lock:
-            self._ws = ws
-            self._tab_id = tab_id
-            self._cdp_base = base
-            self._last_access = time.monotonic()
-
-        try:
-            ws.call("Page.enable", {}, timeout=3.0)
-            ws.call(
-                "Page.startScreencast",
-                {
-                    "format": "jpeg",
-                    "quality": self._quality,
-                    "maxWidth": width,
-                    "maxHeight": height,
-                    "everyNthFrame": 1,
-                },
-                timeout=3.0,
-            )
-        except Exception:
+        with self._attach_lock:
+            restart_ws: _CDPWebSocket | None = None
+            quality = self._quality
             with self._lock:
-                if self._ws is ws:
+                self._ensure_reaper()
+                self._last_access = time.monotonic()
+                same_target = (
+                    self._ws is not None
+                    and not self._ws.closed
+                    and self._cdp_base == base
+                    and self._tab_id == tab_id
+                )
+                dims_changed = abs(self._width - width) > 40 or abs(self._height - height) > 40
+                if same_target:
+                    self._tab_url = target_tab.get("url") or self._tab_url
+                    self._tab_title = target_tab.get("title") or self._tab_title
+                    ws_existing = self._ws
+                    if dims_changed:
+                        self._width, self._height = width, height
+                        restart_ws = ws_existing
+                        quality = self._quality
+                    else:
+                        return ws_existing
+
+            if restart_ws is not None:
+                try:
+                    restart_ws.call("Page.stopScreencast", {}, timeout=2.0)
+                    restart_ws.call(
+                        "Page.startScreencast",
+                        {
+                            "format": "jpeg",
+                            "quality": quality,
+                            "maxWidth": width,
+                            "maxHeight": height,
+                            "everyNthFrame": 1,
+                        },
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+                return restart_ws
+
+            with self._lock:
+                self._detach_locked()
+                self._cdp_base = base
+                self._tab_id = tab_id
+                self._tab_url = target_tab.get("url") or ""
+                self._tab_title = target_tab.get("title") or ""
+                self._width = width
+                self._height = height
+                self._frame = None
+
+            ws_ref: list[_CDPWebSocket | None] = [None]
+
+            def on_ev(method: str, params: dict[str, Any]) -> None:
+                if ws_ref[0] is not None:
+                    self._on_cdp_event(ws_ref[0], tab_id, method, params)
+
+            def on_cl() -> None:
+                if ws_ref[0] is not None:
+                    self._on_ws_close(ws_ref[0])
+
+            ws = _CDPWebSocket(ws_url, on_event=on_ev, on_close=on_cl, timeout=5.0)
+            ws_ref[0] = ws
+
+            with self._lock:
+                if self._ws is not None and self._ws is not ws:
                     self._detach_locked()
-            raise
-        return ws
+                self._ws = ws
+                self._tab_id = tab_id
+                self._cdp_base = base
+                self._last_access = time.monotonic()
+
+            try:
+                ws.call("Page.enable", {}, timeout=3.0)
+                ws.call(
+                    "Page.startScreencast",
+                    {
+                        "format": "jpeg",
+                        "quality": self._quality,
+                        "maxWidth": width,
+                        "maxHeight": height,
+                        "everyNthFrame": 1,
+                    },
+                    timeout=3.0,
+                )
+            except Exception:
+                with self._lock:
+                    if self._ws is ws:
+                        self._detach_locked()
+                    else:
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+                raise
+            return ws
 
     def get_frame(
         self,

@@ -423,25 +423,80 @@ class TestLiveCDP(unittest.TestCase):
             short_bridge.stop()
 
     def test_reveal_propagation_in_status(self) -> None:
-        with mock.patch.object(bf, "agent_chromes", return_value=[]), \
+        import tempfile
+        with tempfile.TemporaryDirectory() as home, \
+             mock.patch.object(bf, "_hermes_home", return_value=home), \
+             mock.patch.object(bf, "agent_chromes", return_value=[]), \
              mock.patch.object(bf, "remote_cdp", return_value=self.cdp.base_url), \
              mock.patch.object(bf, "_chrome_agent_cli", return_value=None), \
              mock.patch.object(bf, "_tab_ledger_dir", return_value=None), \
              mock.patch.object(bf, "_quiet", return_value=False):
+            bf._reveal_seq = 0
+            bf._reveal_request = None
             st_before = bf.status()
             self.assertFalse(st_before["available"])
             self.assertTrue(st_before["cdp_available"])
             self.assertTrue(st_before["live_available"])
-            prev_seq = (st_before.get("reveal") or {}).get("seq", 0)
+            self.assertIsNone(st_before["reveal"])
 
             res = bf.focus(match="accounts.google.com")
             self.assertTrue(res["focused"])
 
             st_after = bf.status()
             self.assertIsNotNone(st_after["reveal"])
-            self.assertEqual(st_after["reveal"]["seq"], prev_seq + 1)
+            self.assertEqual(st_after["reveal"]["seq"], 1)
             self.assertEqual(st_after["reveal"]["tab_id"], "tab-2")
             self.assertIn("accounts.google.com", st_after["reveal"]["url"])
+
+            # Cross-process simulation: clear in-memory state (as in hermes-always-on-backend)
+            bf._reveal_seq = 0
+            bf._reveal_request = None
+            st_other_proc = bf.status()
+            self.assertIsNotNone(st_other_proc["reveal"])
+            self.assertEqual(st_other_proc["reveal"]["seq"], 1)
+            self.assertEqual(st_other_proc["reveal"]["tab_id"], "tab-2")
+
+            # Subsequent focus increments monotonically past persisted seq
+            res2 = bf.focus(match="example.com")
+            self.assertTrue(res2["focused"])
+            self.assertEqual(bf.status()["reveal"]["seq"], 2)
+
+    def test_resize_under_incoming_frames_no_deadlock_and_concurrent_attach_no_leak(self) -> None:
+        # Concurrent initial attaches serialize cleanly and leave a single active WS
+        results: list[dict] = []
+        threads = [
+            threading.Thread(target=lambda: results.append(self.bridge.get_frame(since=0, width=1024, height=768, timeout=2.0)))
+            for _ in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=3.0)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r["available"] for r in results))
+        self.assertEqual(len(self.cdp.ws_connections), 1)
+
+        # Resize while frames are pushed from the server thread does not deadlock
+        stop_push = threading.Event()
+
+        def pusher() -> None:
+            while not stop_push.is_set():
+                try:
+                    self.cdp.push_frame("tab-1", payload_bytes=b"PUSH", width=1024, height=768)
+                except Exception:
+                    pass
+                time.sleep(0.01)
+
+        pt = threading.Thread(target=pusher, daemon=True)
+        pt.start()
+        try:
+            resized = self.bridge.get_frame(since=0, width=1440, height=900, timeout=2.0)
+            self.assertTrue(resized["available"])
+        finally:
+            stop_push.set()
+            pt.join(timeout=1.0)
+        stop_cmds = [c for c in self.cdp.cdp_commands if c[1] == "Page.stopScreencast"]
+        self.assertGreaterEqual(len(stop_cmds), 1)
 
 
 if __name__ == "__main__":

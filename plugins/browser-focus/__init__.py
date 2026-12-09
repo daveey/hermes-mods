@@ -90,11 +90,29 @@ SESSION_TTL_S = 3600
 REFOCUS_S = 90
 
 
+def _reveal_file() -> str:
+    return os.path.join(_hermes_home(), "cache", "browser-focus", "reveal.json")
+
+
+def _read_persisted_reveal() -> dict[str, Any] | None:
+    try:
+        with open(_reveal_file(), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and int(data.get("seq") or 0) > 0:
+            return data
+    except Exception:
+        pass
+    return None
+
+
 def _record_reveal(tab: dict | None, reason: str = "") -> dict[str, Any]:
-    """Record a reveal request so Hermes Desktop can auto-open the Live Chrome pane."""
+    """Record a reveal request (in-memory + atomically on disk) so Hermes Desktop can auto-open Live Chrome
+    even when `browser_focus` runs in `hermes-gateway.service` and `/status` runs in `hermes-always-on-backend`."""
     global _reveal_seq, _reveal_request
     with _lock:
-        _reveal_seq += 1
+        persisted = _read_persisted_reveal()
+        persisted_seq = int((persisted or {}).get("seq") or 0)
+        _reveal_seq = max(_reveal_seq, persisted_seq) + 1
         _reveal_request = {
             "seq": _reveal_seq,
             "url": str((tab or {}).get("url") or "")[:200],
@@ -103,7 +121,17 @@ def _record_reveal(tab: dict | None, reason: str = "") -> dict[str, Any]:
             "reason": str(reason or "")[:120],
             "ts": time.time(),
         }
-        return dict(_reveal_request)
+        payload = dict(_reveal_request)
+        try:
+            path = _reveal_file()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.debug("browser-focus: persisting reveal.json failed: %s", exc)
+        return payload
 
 
 def _load_live_cdp():
@@ -114,11 +142,25 @@ def _load_live_cdp():
         return None
     key = f"_browser_focus_live_cdp_{int(path.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
-    if mod is None:
-        spec = importlib.util.spec_from_file_location(key, path)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[key] = mod
-        spec.loader.exec_module(mod)
+    if mod is None or getattr(mod, "_hermes_loading", False):
+        with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, path)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop("_hermes_loading", None)
     return mod
 
 
@@ -267,7 +309,12 @@ def status() -> dict:
     flag = os.path.join(_hermes_home(), "cache", "chrome-agent", "show")
     cdp_ok = bool(chromes) or cdp_available()
     with _lock:
-        rev = dict(_reveal_request) if _reveal_request else None
+        mem_rev = dict(_reveal_request) if _reveal_request else None
+    disk_rev = _read_persisted_reveal()
+    if disk_rev and (not mem_rev or int(disk_rev.get("seq") or 0) >= int(mem_rev.get("seq") or 0)):
+        rev = disk_rev
+    else:
+        rev = mem_rev
     return {
         "available": can_show_hide,
         "can_show_hide": can_show_hide,

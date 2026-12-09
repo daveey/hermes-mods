@@ -14,7 +14,7 @@ export async function resolve(spec, ctx, next) {
   if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,' + encodeURIComponent(
     'export const useState = v => [v, () => {}];' +
     'export const useRef = v => ({ current: v });' +
-    'export const useEffect = fn => { globalThis.__onUseEffect?.(fn) };' +
+    'export const useEffect = (fn, deps) => { globalThis.__onUseEffect?.(fn, deps) };' +
     'export const jsx = (type, props, key) => ({ type, props, key });' +
     'export const jsxs = (type, props, key) => ({ type, props, key });'), shortCircuit: true }
   return next(spec, ctx)
@@ -154,9 +154,8 @@ test('LiveChromePane: renders frame, tabs, pop-out on local, and calls POST /liv
     tabs: [{ id: 't1', title: 'Example', url: 'https://example.com/', active: true }]
   })
 
-  const cleanups = []
-  const effectFns = []
-  globalThis.__onUseEffect = fn => effectFns.push(fn)
+  const effects = []
+  globalThis.__onUseEffect = (fn, deps) => effects.push({ fn, deps })
   const tree = render(m.LiveChromePane({ ctx: {}, store }))
   globalThis.__onUseEffect = null
 
@@ -164,15 +163,36 @@ test('LiveChromePane: renders frame, tabs, pop-out on local, and calls POST /liv
   assert.equal(all(tree, n => n.props?.['data-slot'] === 'live-chrome-tab').length, 1)
   assert.equal(all(tree, n => n.props?.['data-action'] === 'pop-out').length, 1)
 
-  for (const fn of effectFns) {
-    const c = fn()
-    if (typeof c === 'function') cleanups.push(c)
-  }
+  // Verify Cmd+V / Ctrl+V does NOT call preventDefault or send a key event, allowing native onPaste
+  const viewport = all(tree, n => n.props?.['data-slot'] === 'live-chrome-viewport')[0]
+  assert.ok(viewport, 'viewport rendered')
+  let prevented = false
+  viewport.props.onKeyDown({ key: 'v', code: 'KeyV', metaKey: true, preventDefault: () => { prevented = true }, stopPropagation() {} })
+  assert.equal(prevented, false, 'Cmd+V must not preventDefault so onPaste fires')
+  viewport.props.onKeyDown({ key: 'V', code: 'KeyV', ctrlKey: true, preventDefault: () => { prevented = true }, stopPropagation() {} })
+  assert.equal(prevented, false, 'Ctrl+V must not preventDefault so onPaste fires')
+  assert.equal(calls.filter(c => c.path === '/live/input').length, 0)
+
+  let pastePrevented = false
+  viewport.props.onPaste({ clipboardData: { getData: () => 'pasted-secret' }, preventDefault: () => { pastePrevented = true } })
+  assert.equal(pastePrevented, true)
+  assert.equal(calls.filter(c => c.path === '/live/input').length, 1)
+
+  const cleanupsByDeps = effects.map(e => ({ deps: e.deps, cleanup: e.fn() }))
   await tick()
   assert.ok(calls.some(c => c.path.startsWith('/live/frame')), 'started frame polling')
 
-  // Unmount stops screencast via POST /live/stop
-  while (cleanups.length) cleanups.pop()()
+  // Cleaning up the polling effect (deps length 3: [effectiveGw, selectedTabId, retryTick]) must NOT call POST /live/stop
+  const pollEntry = cleanupsByDeps.find(e => Array.isArray(e.deps) && e.deps.length === 3)
+  assert.ok(pollEntry && typeof pollEntry.cleanup === 'function')
+  pollEntry.cleanup()
   await tick()
-  assert.ok(calls.some(c => c.path === '/live/stop' && c.method === 'POST'), 'POST /live/stop sent on unmount')
+  assert.equal(calls.filter(c => c.path === '/live/stop').length, 0, 'tab switch / retry cleanup must not stop screencast')
+
+  // Cleaning up the gateway/unmount effect (deps length 1: [effectiveGw]) DOES call POST /live/stop
+  const stopEntry = cleanupsByDeps.find(e => Array.isArray(e.deps) && e.deps.length === 1)
+  assert.ok(stopEntry && typeof stopEntry.cleanup === 'function')
+  stopEntry.cleanup()
+  await tick()
+  assert.ok(calls.some(c => c.path === '/live/stop' && c.method === 'POST'), 'POST /live/stop sent on unmount / gateway switch')
 })

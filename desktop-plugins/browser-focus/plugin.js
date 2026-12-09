@@ -455,9 +455,12 @@ export function LiveChromePane({ ctx, store }) {
       if (typeof document !== 'undefined' && document.removeEventListener) {
         document.removeEventListener('visibilitychange', onVis)
       }
-      void store.stopLive(effectiveGw)
     }
   }, [effectiveGw, selectedTabId, retryTick])
+
+  useEffect(() => () => {
+    void store.stopLive(effectiveGw)
+  }, [effectiveGw])
 
   const send = payload => {
     void store.sendLiveInput({ ...payload, tab_id: selectedTabId || frame?.tab_id || undefined }, effectiveGw)
@@ -541,6 +544,10 @@ export function LiveChromePane({ ctx, store }) {
   }
 
   const handleKeyDown = e => {
+    // Allow native paste event (Cmd+V / Ctrl+V) to fire so handlePaste forwards clipboard text via Input.insertText
+    if ((e?.metaKey || e?.ctrlKey) && !e?.altKey && String(e?.key || '').toLowerCase() === 'v') {
+      return
+    }
     const ev = classifyKeyEvent(e)
     if (!ev) return
     e.preventDefault()
