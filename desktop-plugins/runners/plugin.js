@@ -349,6 +349,9 @@ const isLaunching = (m) => m.state === 'launching' || holdWord(m) === 'enrolling
 
 const STALE_METRICS_WARN_S = 1800
 const STALE_METRICS_BAD_S = 3600
+const STUCK_DRAIN_IDLE_WARN_S = 900
+const STUCK_DRAIN_IDLE_BAD_S = 2700
+const STUCK_DRAIN_BUSY_WARN_S = 7200
 const DISK_FREE_BAD_GB = 15
 const DISK_FREE_WARN_GB = 30
 
@@ -440,6 +443,28 @@ export function workerTroubles(m, now = Date.now()) {
   if (hold) troubles.push({ kind: 'claim_hold', severity: 'bad', badge: 'CLAIM HOLD', detail: `claim hold: ${text(hold)}` })
   const errs = claimErrorsInfo(m)
   if (errs) troubles.push({ kind: 'claim_errors', severity: 'bad', badge: `CLAIM ERR ×${errs.count}`, detail: text(errs.reason) })
+  if (m.state === 'draining' && typeof m.hold_at === 'number' && Number.isFinite(m.hold_at)) {
+    const drainAgeS = Math.max(0, (now - m.hold_at) / 1000)
+    const busyCount = Array.isArray(m.running) ? m.running.length : 0
+    const reasonSuffix = m.hold_reason ? `: ${text(m.hold_reason)}` : ''
+    if (busyCount === 0 && drainAgeS >= STUCK_DRAIN_IDLE_WARN_S) {
+      const dur = shortDuration(drainAgeS)
+      troubles.push({
+        kind: 'stuck_draining',
+        severity: drainAgeS >= STUCK_DRAIN_IDLE_BAD_S ? 'bad' : 'warn',
+        badge: `STUCK DRAIN ${dur}`,
+        detail: `stuck draining (${dur} idle)${reasonSuffix}`
+      })
+    } else if (busyCount > 0 && drainAgeS >= STUCK_DRAIN_BUSY_WARN_S) {
+      const dur = shortDuration(drainAgeS)
+      troubles.push({
+        kind: 'stuck_draining',
+        severity: 'warn',
+        badge: `DRAIN ${dur}`,
+        detail: `draining ${dur} (${busyCount} card${busyCount === 1 ? '' : 's'} still finishing)${reasonSuffix}`
+      })
+    }
+  }
   const ageS = metricsAgeSeconds(m, now)
   const metricsStale = ageS != null && ageS > STALE_METRICS_WARN_S
   const severelyStale = m.state === 'active' && metricsStale

@@ -72,6 +72,41 @@ test('workerTroubles: stale metrics (>30m warn, >1h bad, <=30m healthy, asleep i
   assert.deepEqual(P.workerTroubles(drainingStale, NOW), [], 'stale disk reading on draining worker does not alert')
 })
 
+test('workerTroubles: stuck draining (idle >=15m warn, >=45m bad; busy >=2h warn; enrolling ignored)', () => {
+  const freshIdle = baseMachine('macbook', { state: 'draining', hold_at: NOW - 5 * 60_000, hold_reason: 'rolling' })
+  assert.deepEqual(P.workerTroubles(freshIdle, NOW), [])
+
+  const idleWarn = baseMachine('macbook', { state: 'draining', hold_at: NOW - 20 * 60_000, hold_reason: 'cutover' })
+  const iw = P.workerTroubleSummary(idleWarn, NOW)
+  assert.equal(iw?.severity, 'warn')
+  assert.equal(iw?.badge, 'STUCK DRAIN 20m')
+  assert.match(iw?.tooltip, /stuck draining \(20m idle\): cutover/)
+
+  const idleBad = baseMachine('mini', { state: 'draining', hold_at: NOW - 2 * 3600_000, hold_reason: 'PR179' })
+  const ib = P.workerTroubleSummary(idleBad, NOW)
+  assert.equal(ib?.severity, 'bad')
+  assert.equal(ib?.badge, 'STUCK DRAIN 2h')
+  assert.match(ib?.tooltip, /stuck draining \(2h idle\): PR179/)
+
+  const busyShort = baseMachine('worker-a1', {
+    state: 'draining', hold_at: NOW - 45 * 60_000, running: [{ board: 'hermes', task: 't_1', title: 'x' }]
+  })
+  assert.deepEqual(P.workerTroubles(busyShort, NOW), [])
+
+  const busyLong = baseMachine('worker-a1', {
+    state: 'draining', hold_at: NOW - 3 * 3600_000, running: [{ board: 'hermes', task: 't_1', title: 'x' }]
+  })
+  const bl = P.workerTroubleSummary(busyLong, NOW)
+  assert.equal(bl?.severity, 'warn')
+  assert.equal(bl?.badge, 'DRAIN 3h')
+  assert.match(bl?.tooltip, /1 card still finishing/)
+
+  const enrolling = baseMachine('worker-a3', {
+    state: 'draining', hold_at: NOW - 2 * 3600_000, hold_reason: 'worker-scaler: enrolling i-123'
+  })
+  assert.deepEqual(P.workerTroubles(enrolling, NOW), [])
+})
+
 test('workerTroubles: healthy sentinels and empty/inactive hold objects do not false-alert', () => {
   for (const val of ['ok', 'OK', 'healthy', 'pass', 'passed', 'clear', 'none', 'false']) {
     assert.equal(P.workerTroubleSummary(baseMachine('w-hg', { health_guard: val }), NOW), null, `health_guard=${val}`)

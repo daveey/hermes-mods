@@ -428,7 +428,8 @@ test('draining: hover text carries the hold reason, holder and age; the row show
   for (const slot of stale.querySelectorAll('.hermes-fleet-slot.is-draining')) assert.ok(slot.title.startsWith(unavailable))
   assert.doesNotMatch(stale.querySelector('.hermes-fleet-info').dataset.tip, /no reason recorded|held by unknown/)
   const legacy = ui.container.querySelector('[data-machine="legacy"]')
-  assert.ok(legacy.querySelector('.hermes-fleet-info').dataset.tip.startsWith('draining: no reason recorded (held by operator-b, 2h ago); finishes running cards, takes no new ones'))
+  assert.ok(legacy.querySelector('.hermes-fleet-info').dataset.tip.includes('draining: no reason recorded (held by operator-b, 2h ago); finishes running cards, takes no new ones'))
+  assert.equal(legacy.querySelector('.hermes-fleet-trouble-badge')?.textContent, 'STUCK DRAIN 2h')
   await ui.close()
 })
 
