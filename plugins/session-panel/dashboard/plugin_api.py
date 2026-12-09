@@ -298,8 +298,9 @@ class _AuroraPassReads:
     """One display pass's raw reads, shared by translators and prefetch workers.
 
     Cache raw responses, not enriched rows: execution ages and per-lineage
-    selection remain owned by core. No cross-pass TTL or version assumption is
-    made (comments, parent mutations and run heartbeats can change independently).
+    selection remain owned by core. This pass adds no cross-pass TTL or version
+    assumption; reads opt into core's bounded display cache on their actual
+    executor thread (comments, parents and run heartbeats still revalidate).
     """
     def __init__(self, client, *, implicit_client=True):
         from concurrent.futures import ThreadPoolExecutor
@@ -325,7 +326,14 @@ class _AuroraPassReads:
                 future = self._reads[key] = Future()
         if owner:
             try:
-                with self._gate:
+                # Executor threads do not inherit core's display-poller scope.
+                # Enter it at the actual read, including speculative prefetches,
+                # so list-stamped details and concurrent panels share its cache.
+                try:
+                    from hermes_cli.aurora_read_cache import poller_reads
+                except ImportError:
+                    poller_reads = contextlib.nullcontext
+                with self._gate, poller_reads():
                     value = fetch()
                 keep = cacheable(value)
                 # Neither translators nor consumers can modify another read's snapshot.
