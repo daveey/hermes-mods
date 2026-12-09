@@ -83,6 +83,7 @@ A new guard also belongs in private `home/plugins-every-host.txt`; export must n
 - A feature doc may only claim what its tests prove. Each Behavior bullet that names an entry path (terminal,
   execute_code, tool, REST, Desktop...) needs a test for that path listed under `## Tests`. Don't widen a claim
   ("terminal or execute_code") without adding the test for the new path; mark an untested path "untested".
+- Desktop `ctx.register({ area: 'panes' })` layout invariants: never set `dock.enforce: true` on non-`'center'` edge docks (`pos: 'left' | 'right' | 'top' | 'bottom'`, which re-splits and decays `workspace` weight across boots), use `placement: 'main'` (not `'right'`) for persistent 3rd-column panes so `revealPane` never un-collapses the `⌘J` `'right'` tool rail (`terminal`/`files`/`review`), and note `hermes.desktop.paneStates.v1` `widthOverride` overrides `layoutTree.v2` `weights` for any pane declaring `data.width`.
 
 ## Live self-testing (Desktop + gateway)
 

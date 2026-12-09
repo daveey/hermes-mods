@@ -2681,14 +2681,18 @@ def _compute_loop_view(
     return view
 
 
+_FRONTMATTER_BLOCK_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", flags=re.S)
+_FRONTMATTER_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+
+
 def _parse_idea_markdown_details(raw_text: str) -> dict[str, Any]:
     """Extract frontmatter scalar metadata, 1-line summary, and structured H2/H3 sections from an idea/spec doc."""
     meta: dict[str, str] = {}
     body = raw_text
-    m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", raw_text, flags=re.S)
+    m = _FRONTMATTER_BLOCK_RE.match(raw_text)
     if m:
         for line in m.group(1).splitlines():
-            km = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$", line)
+            km = _FRONTMATTER_KV_RE.match(line)
             if km:
                 val = km.group(2).strip().strip('"').strip("'")
                 if val and val.lower() not in ("null", "none", "~"):
@@ -3618,7 +3622,7 @@ def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
 
 def _update_markdown_frontmatter(raw_doc: str, updates: dict[str, Any], *, drop_keys: tuple[str, ...] = ()) -> str:
     """Update top-level scalar YAML frontmatter keys in a markdown document while preserving body and unknown keys."""
-    m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", raw_doc, flags=re.S)
+    m = _FRONTMATTER_BLOCK_RE.match(raw_doc)
     fmt_val = lambda v: "null" if v is None else ("true" if v is True else ("false" if v is False else str(v)))
     if not m:
         lines = [f"{k}: {fmt_val(v)}" for k, v in updates.items() if k not in drop_keys]
@@ -3629,7 +3633,7 @@ def _update_markdown_frontmatter(raw_doc: str, updates: dict[str, Any], *, drop_
     seen: set[str] = set()
     out_lines: list[str] = []
     for line in fm_block.splitlines():
-        km = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        km = _FRONTMATTER_KV_RE.match(line)
         if km:
             key = km.group(1)
             if key in drop_keys:
