@@ -1,6 +1,8 @@
 """Aurora routing must be live-path-only, fail closed, and never touch live CP in tests."""
+import gc
 import json
 import sqlite3
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
@@ -87,16 +89,75 @@ def test_bridge_transaction_rollback_and_commit(tmp_path, monkeypatch):
     assert not (tmp_path / 'home/merge-queues/history.sqlite').exists()
 
 
-def test_existing_store_switches_without_reopening_sqlite(tmp_path, monkeypatch):
+def test_sqlite_test_backend_closes_connections(tmp_path):
+    # SQLite's native context manager commits/rolls back but does not close.
+    # The injected backend must match CPConnection's close-on-exit lifetime,
+    # otherwise a later GC checkpoints old WAL writes during Aurora operations.
+    with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
+        store = Service(tmp_path / 'home').store()
+        store.set_meta('before', 1)
+    assert connect.call_count == 2
+    connection = store._connection_factory(store.path)
+    with connection as c:
+        assert c.execute('SELECT value FROM meta WHERE key=?', ('before',)).fetchone() == ('1',)
+    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+        connection.execute('SELECT 1')
+
+
+@pytest.mark.parametrize('cp_available', [False, True])
+def test_existing_store_switches_without_reopening_sqlite(tmp_path, monkeypatch, cp_available):
     store = Service(tmp_path / 'home').store()
     store.set_meta('before', 1)
-    before = store.path.stat().st_mtime_ns
+
+    def files():
+        # Include WAL/SHM too: unchanged main-file mtime alone misses WAL writes.
+        return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in store.path.parent.iterdir()}
+
+    before = files()
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    with pytest.raises(sqlite3.OperationalError):
-        store.set_meta('after', 2)
-    assert store.path.stat().st_mtime_ns == before
-    with sqlite3.connect(store.path) as c:
-        assert c.execute("SELECT value FROM meta WHERE key='after'").fetchone() is None
+    requests = []
+
+    def respond(req, timeout):
+        # Exercise delayed finalization during the CP call, not before the baseline.
+        gc.collect()
+        requests.append(req.full_url)
+        if not cp_available:
+            raise urllib.error.URLError('fixture unavailable')
+        if req.full_url.endswith('/tx/begin'):
+            data = {'tx_id': 'fixture'}
+        elif req.full_url.endswith('/exec'):
+            data = {'columns': ['value'], 'rows': [['2']], 'rowcount': 1}
+        else:
+            data = {}
+
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return json.dumps(data).encode()
+        return Response()
+
+    # Guard both the injected fallback and the raw opener. Even a read-only
+    # reopening violates cutover, regardless of whether it changes file bytes.
+    with patch.object(store, '_connection_factory', side_effect=AssertionError('SQLite fallback')) as fallback, \
+            patch.object(sqlite3, 'connect', side_effect=AssertionError('SQLite reopened')) as connect, \
+            patch.object(urllib.request, 'urlopen', respond):
+        if cp_available:
+            store.set_meta('after', 2)
+            assert store.get_meta('after') == 2
+            assert any(url.endswith('/commit') for url in requests)
+        else:
+            with pytest.raises(sqlite3.OperationalError, match='URLError'):
+                store.set_meta('after', 2)
+        assert requests and all('/v1/stores/pg-schema/merge_queues/' in url for url in requests)
+        fallback.assert_not_called()
+        connect.assert_not_called()
+        assert files() == before
+
+    # Verification is deliberately after the no-touch interval; close this
+    # inspection connection explicitly as well as ending its transaction.
+    from contextlib import closing
+    with closing(sqlite3.connect(store.path)) as c:
+        assert c.execute('SELECT key, value FROM meta').fetchall() == [('before', '1')]
 
 
 def test_cp_config_precedence_and_profile_boundary(tmp_path, monkeypatch):
