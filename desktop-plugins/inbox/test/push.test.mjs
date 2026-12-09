@@ -183,3 +183,111 @@ test('a single-gateway answer older than a full pass never overwrites the newer 
     assert.deepEqual(store.$items.get().filter(i => i.gateway === 'mini').map(i => i.session_id), ['new'])
   } finally { delete globalThis.document }
 })
+
+test('failed or timed-out secondary gateway never pins resolved Aurora asks once routed gateway succeeds', async () => {
+  globalThis.document = fakeDocument()
+  try {
+    const { ctx, store } = setup()
+    let localFail = true
+    let miniFail = false
+    let liveAsks = [{ ask_id: 'ask-resolved-1', card_id: 't_1', source: 'aurora', lane: 'craftmax', title: 'Stale red card' }]
+    let releaseMini = null
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') {
+        if (localFail) throw new Error('hub restarting')
+        return { feed: 'feed-local', asks_ok: true, items: [{ session_id: 'loc-1', updated_at: 1 }], asks: liveAsks }
+      }
+      if (releaseMini) await new Promise(r => { releaseMini = r })
+      if (miniFail) throw new Error('mini timed out')
+      return { feed: 'feed-mini', asks_ok: true, items: [{ session_id: 'mini-1', updated_at: 1 }], asks: liveAsks }
+    }
+
+    // Pass 1: routed (local) fails during restart while mini succeeds -> ask gets tagged gateway='mini'
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`), ['mini:ask-resolved-1'])
+
+    // Pass 2: ask is resolved in Aurora CP; routed (local) recovers while mini stalls then times out
+    localFail = false
+    miniFail = true
+    liveAsks = []
+    let unblockMini
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') {
+        return { feed: 'feed-local', asks_ok: true, items: [{ session_id: 'loc-1', updated_at: 2 }], asks: [] }
+      }
+      await new Promise(r => { unblockMini = r })
+      throw new Error('mini timed out')
+    }
+    const p = store.refresh()
+    await sleep(10)
+    // Even mid-refresh while mini is still pending, routed gateway's authoritative answer clears the stale Aurora ask
+    assert.deepEqual(store.$asks.get(), [], 'commitPartial clears stale Aurora ask immediately')
+    unblockMini()
+    await p
+    assert.deepEqual(store.$asks.get(), [], 'failed secondary gateway does not resurrect resolved Aurora ask')
+    assert.deepEqual(store.$items.get().map(i => `${i.gateway}:${i.session_id}`).sort(), ['local:loc-1', 'mini:mini-1'], 'gateway-local items from failed secondary remain intact')
+  } finally { delete globalThis.document }
+})
+
+test('refreshGateway on routed gateway clears stale Aurora asks tagged to other gateways', async () => {
+  globalThis.document = fakeDocument()
+  try {
+    const { ctx, store } = setup()
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') throw new Error('hub restarting')
+      return {
+        feed: 'feed-mini',
+        asks_ok: true,
+        items: [{ session_id: 'mini-1', updated_at: 1 }],
+        asks: [
+          { ask_id: 'ask-aurora-1', source: 'aurora', title: 'Resolved Aurora ask' },
+          { ask_id: 'ask-local-only', source: 'custom-local', title: 'Non-Aurora ask' }
+        ]
+      }
+    }
+    await store.refresh()
+    assert.equal(store.$asks.get().length, 2)
+
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') {
+        return { feed: 'feed-local', asks_ok: true, items: [], asks: [{ ask_id: 'ask-oob', source: 'aurora', title: 'Live OOB' }] }
+      }
+      throw new Error('mini unreachable')
+    }
+    await store.refreshGateway('local')
+    assert.deepEqual(
+      store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`).sort(),
+      ['local:ask-oob', 'mini:ask-local-only']
+    )
+    assert.deepEqual(store.$items.get().map(i => `${i.gateway}:${i.session_id}`), ['mini:mini-1'])
+  } finally { delete globalThis.document }
+})
+
+test('unconfigured secondary gateway does not wipe routed Aurora asks during a routed outage', async () => {
+  globalThis.document = fakeDocument()
+  try {
+    const { ctx, store } = setup()
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') {
+        return { feed: 'feed-local', asks_ok: true, items: [], asks: [{ ask_id: 'ask-live', source: 'aurora', title: 'Open ask' }] }
+      }
+      return { feed: 'feed-mini', asks_ok: true, asks_configured: false, items: [], asks: [] }
+    }
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['ask-live'])
+
+    // Now routed gateway blips while unconfigured mini still responds with asks: []
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') throw new Error('brief hub restart')
+      return { feed: 'feed-mini', asks_ok: true, asks_configured: false, items: [], asks: [] }
+    }
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['ask-live'], 'unconfigured secondary must not wipe routed Aurora snapshot')
+  } finally { delete globalThis.document }
+})
