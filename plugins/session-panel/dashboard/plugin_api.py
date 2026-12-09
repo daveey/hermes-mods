@@ -289,6 +289,133 @@ class BoardChanges:
 _PASS_IDS = itertools.count(1)
 
 
+# Bound HTTP work across membership prefetch and foreground/detail reads together.
+# More concurrent sessions must not multiply the load on a single CP worker.
+_AURORA_READ_WORKERS = 3
+
+
+class _AuroraPassReads:
+    """One display pass's raw reads, shared by translators and prefetch workers.
+
+    Cache raw responses, not enriched rows: execution ages and per-lineage
+    selection remain owned by core. No cross-pass TTL or version assumption is
+    made (comments, parent mutations and run heartbeats can change independently).
+    """
+    def __init__(self, client):
+        from concurrent.futures import ThreadPoolExecutor
+        self.client = client
+        self._lock = threading.Lock()
+        self._gate = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
+        self._reads = {}
+        self._warming = set()
+        self._stopped = threading.Event()
+        self._pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
+                                        thread_name_prefix='panel-aurora-read')
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    def _read(self, key, fetch, *, cacheable=lambda value: True):
+        from concurrent.futures import Future
+        with self._lock:
+            future = self._reads.get(key)
+            owner = future is None
+            if owner:
+                future = self._reads[key] = Future()
+        if owner:
+            try:
+                with self._gate:
+                    value = fetch()
+                keep = cacheable(value)
+                # Neither translators nor consumers can modify another read's snapshot.
+                future.set_result(copy.deepcopy(value))
+                if not keep:
+                    with self._lock:
+                        if self._reads.get(key) is future:
+                            del self._reads[key]
+            except BaseException as exc:
+                future.set_exception(exc)
+                with self._lock:
+                    if self._reads.get(key) is future:
+                        del self._reads[key]  # an outage/404 is never a successful empty read
+        return copy.deepcopy(future.result())
+
+    def list_cards(self, **kwargs):
+        key = ('list', tuple(sorted(kwargs.items())))
+        return self._read(key, lambda: self.client.list_cards(**kwargs))
+
+    def get_card(self, card_id):
+        return self._read(('card', card_id), lambda: self.client.get_card(card_id),
+                          cacheable=lambda value: isinstance(value, dict)
+                          and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
+
+    def session_tasks_client(self, ids):
+        # Core's implicit-client singleton path uses the complete open board
+        # (<500), whereas its explicit-client singleton path queries only 200.
+        # Preserve the implicit path's membership when injecting this client.
+        unique = list(dict.fromkeys(str(s).strip() for s in ids if str(s).strip()))
+        if len(unique) != 1:
+            return self
+        shared, sid = self, unique[0]
+
+        class SingletonClient:
+            def __getattr__(self, name):
+                return getattr(shared, name)
+
+            def list_cards(self, **kwargs):
+                if kwargs == {'owning_session_id': sid, 'include_terminal': False, 'limit': 200}:
+                    opened = shared.list_cards(include_terminal=False, limit=500)
+                    if len(opened) < 500:
+                        return [c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
+                return shared.list_cards(**kwargs)
+
+        return SingletonClient()
+
+    def prefetch(self, lineages, statuses, card_limit):
+        """Start only this chunk's reads; callers need not wait for other chats.
+
+        Mirror core's exact open-board fast path and per-owner terminal query.
+        Never use a truncated terminal list as authority for open membership.
+        """
+        for ids in lineages:
+            ids = tuple(ids)
+            if ids not in self._warming:
+                self._warming.add(ids)
+                self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
+
+    def _warm(self, ids, statuses, card_limit):
+        try:
+            opened = self.list_cards(include_terminal=False, limit=500)
+            seen = set()
+            for sid in ids:
+                if self._stopped.is_set():
+                    return
+                # Same terminal-inclusive query as done(); keep its independent limit.
+                self.list_cards(owning_session_id=sid, include_terminal=True, limit=200)
+                rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
+                        if len(opened) < 500 else
+                        self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
+                for card in rows:
+                    if self._stopped.is_set():
+                        return
+                    cid = card.get('id')
+                    if not cid or cid in seen or card.get('status') not in statuses:
+                        continue
+                    seen.add(cid)
+                    if len(seen) > card_limit:
+                        return
+                    try:
+                        self.get_card(cid)
+                    except Exception:
+                        pass  # foreground read owns failure reporting and retry
+        except Exception:
+            pass  # do not turn a prefetch failure into cached deletion
+
+    def close(self):
+        self._stopped.set()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class CoreReaders:
     """Feed reads against this gateway's own boards, board replicas and state.db, read-only (query_only). Each thread has its own
     connections (the feed thread and catch-up request threads read concurrently); a connection is reopened when its
@@ -635,7 +762,7 @@ class CoreReaders:
         if previous is not None:
             yield
             return
-        scope = {'lineages': {}, 'local': {}, 'members': {}, 'remote': {}, 'cards': {}}
+        scope: dict[str, Any] = {'lineages': {}, 'local': {}, 'members': {}, 'remote': {}, 'cards': {}}
         held = getattr(self._local, 'pass_reads', None)
         if held is not None:
             # Inside a feed pass the board files are stamped once per chunk, here, not on every card read; a
@@ -658,15 +785,50 @@ class CoreReaders:
                     scope['lineages'][s] = e
             scope['ids'] = list(dict.fromkeys(i for v in scope['lineages'].values()
                                               if isinstance(v, list) for i in v[:50]))
+            # Only supported core translators participate. Older cores and the
+            # direct HTTP fallback retain their existing serial/error semantics.
+            client = self._aurora_pass_client(held if held is not None else scope)
+            if client is not None:
+                scope['aurora_client'] = client
+                client.prefetch((v[:50] for v in scope['lineages'].values() if isinstance(v, list)),
+                                self._DEFAULT_LISTED_STATUSES, _load_feed().CHAIN_CARDS)
             yield
         finally:
             self._local.batch = previous
+            if held is None and scope.get('aurora_client') is not None:
+                scope['aurora_client'].close()
+
+    def _aurora_pass_client(self, held) -> Optional[_AuroraPassReads]:
+        if 'aurora_client' in held:
+            return held['aurora_client']
+        if not self._aurora_kanban_active():
+            return None
+        try:
+            from hermes_cli import aurora_kanban as ak
+        except ImportError:
+            return None
+        helpers = [getattr(ak, name, None) for name in
+                   ('session_tasks_for_panel', 'session_card_detail_for_panel')]
+        if not all(callable(fn) and 'client' in inspect.signature(fn).parameters for fn in helpers):
+            return None
+        bound = [(getattr(fn, 'keywords', {}) or {}).get('client') for fn in helpers]
+        if any(bound):
+            # Do not override an explicitly supplied translator client, nor
+            # combine readers of different owners/endpoints in one pass.
+            if bound[0] is not bound[1]:
+                return None
+            client = bound[0]
+        else:
+            client = ak.AuroraKanbanClient()
+        held['aurora_client'] = _AuroraPassReads(client)
+        return held['aurora_client']
 
     @contextmanager
     def pass_scope(self):
-        """One feed pass on this thread: every chunk's `batch` shares the pass's card records, so a card held by
-        chats in several chunks is read once a pass, not once a chunk (738 reads for 439 cards in a 71-chat hub
-        pass, 2026-11-26). Thread-local, created by the pass and dropped when it ends: never a cross-pass memo.
+        """One feed pass on this thread: chunks share card records and Aurora raw reads, including nested parent
+        hydration and per-owner listings. Prefetch has three workers with a shared three-request HTTP budget;
+        the foreground can consume any completed read without joining other sessions.
+        Created by the pass and dropped when it ends: never a cross-pass memo.
         The board files are stamped once per chunk (`batch`), and a replaced file clears the shared cards there.
         Content writes during the pass are seen by the next pass, as within one chunk before. [daveey]"""
         if getattr(self._local, 'pass_reads', None) is not None:
@@ -676,7 +838,12 @@ class CoreReaders:
         try:
             yield
         finally:
-            self._local.pass_reads = None
+            try:
+                client = self._local.pass_reads.get('aurora_client')
+                if client is not None:
+                    client.close()
+            finally:
+                self._local.pass_reads = None
 
     def _file_stamp(self):
         stamp = []
@@ -827,6 +994,10 @@ class CoreReaders:
             if active:
                 panel_fn = getattr(_ak, 'session_tasks_for_panel', None)
                 if callable(panel_fn):
+                    scope = getattr(self._local, 'batch', None)
+                    client = scope.get('aurora_client') if scope is not None else None
+                    if client is not None:
+                        return panel_fn(list(ids), tuple(statuses), client=client.session_tasks_client(ids))
                     return panel_fn(list(ids), tuple(statuses))
                 try:
                     return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
@@ -1333,9 +1504,18 @@ class CoreReaders:
                     miss_positions[key] = []
                 miss_positions[key].append(idx)
         if misses:
+            # Translators can issue nested parent reads. Carry this pass's raw
+            # client explicitly; thread locals are not inherited by the pool.
+            shared_client = scope.get('aurora_client') if scope is not None else None
             def _fetch(key: tuple[str, str]):
-                return key, self._card(key[0], key[1])
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(misses))) as pool:
+                previous = getattr(self._local, 'batch', None)
+                if shared_client is not None:
+                    self._local.batch = {'aurora_client': shared_client}
+                try:
+                    return key, self._card(key[0], key[1])
+                finally:
+                    self._local.batch = previous
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_AURORA_READ_WORKERS, len(misses))) as pool:
                 for key, value in pool.map(_fetch, misses):
                     if value is None:
                         continue
@@ -1498,7 +1678,9 @@ class CoreReaders:
                 if callable(detail_fn):
                     # Preserve additive CP fields through older core translators without
                     # another per-card read or process-global monkeypatching.
-                    client = (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
+                    scope = getattr(self._local, 'batch', None)
+                    shared = scope.get('aurora_client') if scope is not None else None
+                    client = shared or (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
                     captured = {}
 
                     class CaptureClient:
