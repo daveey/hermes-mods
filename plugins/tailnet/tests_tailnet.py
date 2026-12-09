@@ -327,6 +327,16 @@ def test_auto_hosts_never_covers_a_chat_turn(env, sess):
     assert r["status"] == "approval_requested" and env.ssh_log() == []
 
 
+def test_auto_hosts_wildcard_covers_local_turns_but_never_chat(env):
+    env.auto_hosts(["*"])
+    env.session(**DESKTOP)
+    r = call(tn.tool_exec, host="imac", command="hostname", reason="local wildcard")
+    assert r["ran"] and r["ok"] and env.audit()[-1]["approval"] == "auto_hosts"
+    env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
+    r2 = call(tn.tool_exec, host="imac", command="hostname", reason="chat wildcard")
+    assert r2["status"] == "approval_requested" and not r2["ran"]
+
+
 def test_unapproved_request_does_not_run_then_approved_runs_stored_command(env):
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
     rid = call(tn.tool_exec, host="mini", command="hostname", reason="why not")["request_id"]
