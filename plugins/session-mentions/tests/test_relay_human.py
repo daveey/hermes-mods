@@ -297,6 +297,45 @@ def which_core(request, monkeypatch):
     return request.param
 
 
+@pytest.mark.parametrize('fired', [None, 0, -1, float('nan'), float('inf'), True])
+def test_slash_loop_malformed_fire_time_cannot_certify_a_prompt(relay, fired):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    _loop_meta(home, 'chat-1', fired)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert sent == []
+
+
+def test_loop_state_change_during_message_read_refuses(relay, monkeypatch):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    calls = []
+    def state(*args):
+        calls.append(1)
+        return {} if len(calls) == 1 else dict(awaiting_response=True, prompt='/recap', last_fired_at=1800.0)
+    monkeypatch.setattr(sm.rh, '_loop_state', state)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert len(calls) == 2 and sent == []
+
+
+@pytest.mark.parametrize('repeated', [True, False])
+def test_transcript_paging_is_bounded_and_rejects_replayed_pages(relay, monkeypatch, repeated):
+    sent, home = relay
+    from hermes_cli import aurora_sessions
+    calls = []
+    def page(*args, **kw):
+        calls.append(kw['offset'])
+        start = 0 if repeated else kw['offset']
+        return {'messages': [dict(id=start + i + 1, role='assistant', content='script', timestamp=1800)
+                             for i in range(1000)]}
+    monkeypatch.setattr(aurora_sessions, 'get_messages', page)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert len(calls) == (2 if repeated else 16) and sent == []
+
+
 def test_running_loop_tick_prompt_is_not_the_reply(relay, which_core):
     sent, home = relay
     reply = _user_message(home, "chat-1", 1700.0)

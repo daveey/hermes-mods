@@ -28,6 +28,7 @@ it.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import time
@@ -164,8 +165,9 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
         # scripted session. Page through this session's full canonical history.
         rows = []
         offset = 0
+        last_id = 0
         profile = sessions.profile_name_for_state_path(state_db)
-        while True:
+        for _ in range(16):
             page = sessions.get_messages(session_id,
                 profile_name=profile, limit=1000, offset=offset, order='oldest',
                 include_ancestors=False, include_inactive=True, include_compacted=True)
@@ -173,10 +175,20 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
                     or page.get("session_id", session_id) != session_id):
                 raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             batch = page["messages"]
+            for row in batch:
+                if not isinstance(row, dict) or isinstance(row.get('id'), bool) or int(row['id']) <= last_id:
+                    raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+                last_id = int(row['id'])
+            # State and transcript are separate CP reads. Never certify rows
+            # under an observation that changed while paging the transcript.
+            if _loop_state(state_db, session_id) != state:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             rows.extend(batch)
             if len(batch) < 1000:
                 break
             offset += len(batch)
+        else:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
         first_user = next((r for r in rows if r.get("role") == "user"), None)
         probe = first_user is not None and is_probe(first_user.get("content"))
         # Historical rows establish the opener, not a relayable reply or tick.
@@ -186,7 +198,12 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
             and r.get('display_kind') in (None, '', *_TYPED_KINDS)]
         tick_id = None
         if state.get('awaiting_response') and str(state.get('prompt') or '').lstrip().startswith('/'):
-            since = float(state.get('last_fired_at') or 0)
+            raw_since = state.get('last_fired_at')
+            since = float(raw_since) if not isinstance(raw_since, bool) else float('nan')
+            if not math.isfinite(since) or since <= 0:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            if any(not math.isfinite(float(r.get('timestamp'))) for r in active_rows):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             typed_tick = any(r.get('role') == 'user' and r.get('display_kind') == 'loop_tick'
                 and float(r.get('timestamp') or 0) >= since - 1 for r in active_rows)
             if since and not typed_tick:

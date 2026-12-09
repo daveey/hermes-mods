@@ -45,6 +45,10 @@ def install(module, monkeypatch):
                         out.append((str(f), stat.st_mtime_ns, stat.st_size))
                     except OSError:
                         out.append((str(f), None))
+            if paths:
+                asks_sig = module._asks_signature(Path(paths[0]).parent.parent, cached=cached)
+                if asks_sig is not None:
+                    out.append(('aurora_asks', asks_sig))
             return tuple(out)
         monkeypatch.setattr(module, '_signature', signature)
         return

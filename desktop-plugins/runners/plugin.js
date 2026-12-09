@@ -96,11 +96,11 @@ export const DISCOVERY_MS = 300000
 export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   const routes = new Map()
   const connections = new Map()
-  async function fetchRoute(route) {
+  async function fetchRoute(route, force = false) {
     const key = routeKey(route)
     const s = routes.get(key) || { route, failures: 0, nextAt: 0 }
     routes.set(key, { ...s, route })
-    if (clock() < s.nextAt) return
+    if (!force && clock() < s.nextAt) return
     try {
       const body = await ctx.rest(
         `/v1/fleet?profile=${encodeURIComponent(route.targetProfile)}`,
@@ -119,7 +119,7 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
       })
     }
   }
-  async function pollConnection(id, list) {
+  async function pollConnection(id, list, force = false) {
     const now = clock()
     const c = connections.get(id) || { owner: null, sweptAt: -Infinity, answered: false, afterFailure: false }
     connections.set(id, c)
@@ -130,7 +130,7 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     const lead = owner || byDefault || list[0]
     // The lead's gateway is pushing this route's fleet: no request until the safety read (or a push says "changed").
     const ls = state(lead)
-    if (ls?.body && !ls.dirty && now - (ls.liveAt ?? -Infinity) < PUSH_TRUST_MS && now - (ls.fetchedAt ?? -Infinity) < SAFETY_MS) return
+    if (!force && ls?.body && !ls.dirty && now - (ls.liveAt ?? -Infinity) < PUSH_TRUST_MS && now - (ls.fetchedAt ?? -Infinity) < SAFETY_MS) return
     // Until the owner is known, sweep every poll; if a sweep got answers but no profile
     // serves CI, settle on the lead and keep re-sweeping only every DISCOVERY_MS.
     const sweep = (!owner && !c.answered) || c.afterFailure || now - c.sweptAt >= DISCOVERY_MS
@@ -144,7 +144,7 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
       if (healthy) targets.push(healthy)
     }
     const before = new Map(targets.map((r) => [routeKey(r), state(r)]))
-    await Promise.all(targets.map(fetchRoute))
+    await Promise.all(targets.map((r) => fetchRoute(r, force)))
     for (const r of targets) {
       const s = state(r)
       if (!s?.body || s.failures || s.at < now) continue // skipped (backoff), failed or old
@@ -155,14 +155,14 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     // A new lead failure (not a backoff skip): the next poll asks the other profiles.
     if (!sweep && (state(lead)?.failures || 0) > (before.get(routeKey(lead))?.failures || 0)) c.afterFailure = true
   }
-  async function poll() {
+  async function poll({ force = false } = {}) {
     const list = (await hostRef.profileRoutes()).filter(validRoute)
     const keys = new Set(list.map(routeKey))
     for (const k of routes.keys()) if (!keys.has(k)) routes.delete(k)
     const groups = new Map()
     for (const r of list) groups.set(r.connectionId, [...(groups.get(r.connectionId) || []), r])
     for (const id of connections.keys()) if (!groups.has(id)) connections.delete(id)
-    await Promise.all([...groups].map(([id, g]) => pollConnection(id, g)))
+    await Promise.all([...groups].map(([id, g]) => pollConnection(id, g, force)))
     return merge([...routes.values()], clock())
   }
   // One `plugin.runners.fleet` push: apply it to every route whose last answer came from that gateway process and
@@ -506,6 +506,17 @@ export function workerTroubleSummary(m, now = Date.now()) {
   }
 }
 
+// Reference clock for per-worker staleness/drain-age checks: evaluate against when the gateway
+// snapshot was actually captured so a paused window or backing-off poll never paints healthy
+// workers with false per-worker STALE badges.
+export function gatewaySnapshotNow(view, now = Date.now()) {
+  const gwAt = view?.gateways?.at
+  if (typeof gwAt === 'number' && Number.isFinite(gwAt)) return Math.min(now, gwAt)
+  const viewAt = view?.at
+  if (typeof viewAt === 'number' && Number.isFinite(viewAt)) return Math.min(now, viewAt)
+  return now
+}
+
 export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // A stopped machine (held and off) has no capacity: it is left out of every slot total.
   const g = (view.gateways.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m)), c = view.ci.machines || []
@@ -515,8 +526,9 @@ export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   const cBusy = slots.filter((s) => s.state === 'busy').length
   const cOffline = slots.filter((s) => s.state === 'offline').length
   const lost = g.filter((m) => m.state === 'lost').length
-  const troubledBad = g.filter((m) => workerTroubleSummary(m, now)?.severity === 'bad').length
-  const troubledWarn = g.filter((m) => workerTroubleSummary(m, now)?.severity === 'warn').length
+  const troubleNow = gatewaySnapshotNow(view, now)
+  const troubledBad = g.filter((m) => workerTroubleSummary(m, troubleNow)?.severity === 'bad').length
+  const troubledWarn = g.filter((m) => workerTroubleSummary(m, troubleNow)?.severity === 'warn').length
   const unknown = [view.gateways, view.ci].some((s) => s.state !== 'ready' && s.state !== 'not_configured')
   const gWaiting = typeof view.gateways.waiting === 'number' ? view.gateways.waiting : null
   // Status-bar meters: the hub's card slots and the worker gateways' card slots. A machine
@@ -777,14 +789,14 @@ export function holdWord(m) {
     ? 'enrolling' : m?.state
 }
 
-function GatewayRow({ m, now, limit, caps }) {
+function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
   const capRow = caps?.source?.limits.slots.find(row => row.slot === m.name)
   const lim = slotLimit(m, limit)
   const over = (i) => !!lim && i >= lim.allowed
   const free = m.slots == null ? 0 : Math.max(0, m.slots - m.running.length)
   const freeState = m.state === 'active' ? 'idle' : m.state === 'draining' ? 'draining' : 'unknown'
-  const v = loadParts(m.load, now)
-  const trouble = workerTroubleSummary(m, now)
+  const v = loadParts(m.load, snapshotNow)
+  const trouble = workerTroubleSummary(m, snapshotNow)
   const staleMetrics = !!trouble?.troubles.some((t) => t.kind === 'stale_metrics')
   const diskTrouble = trouble?.troubles.find((t) => t.kind === 'low_disk') || null
   // A held machine that is still up or still holds a card. Once it is off ('stopped') it has no row: StoppedNote.
@@ -1539,8 +1551,10 @@ export function ScalerControls({ client }) {
 
 export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, capsClient }) {
   const caps = useCaps(capsClient)
-  const s = summarize(view, throttle)
+  const snapshotNow = gatewaySnapshotNow(view, now)
+  const s = summarize(view, throttle, now)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
+  const updatedAt = typeof view.gateways?.at === 'number' && Number.isFinite(view.gateways.at) ? view.gateways.at : view.at
   return h('div', { className: 'hermes-fleet', 'data-runners-version': RUNNERS_VERSION, 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers'),
@@ -1553,10 +1567,10 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
       h(CapsControls, { caps })),
     h('div', { className: 'hermes-fleet-gw' },
       h(GatewayHead),
-      ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name), caps }))),
+      ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, snapshotNow, limit: limitRow(throttle, m.name), caps }))),
     h(Timeline, { events: view.gateways.events, now }),
     h(StoppedNote, { machines: stopped, now, hiddenProbes: view.gateways.hidden_probes, hiddenStopped: view.gateways.hidden_stopped }),
-    h('div', { className: 'hermes-fleet-foot' }, `Updated ${ago(now - view.at)} · every ${POLL_OPEN_MS / 1000}s`)
+    h('div', { className: 'hermes-fleet-foot' }, `Updated ${ago(now - updatedAt)} · every ${POLL_OPEN_MS / 1000}s`)
   )
 }
 
@@ -1574,6 +1588,7 @@ function useNow(active) {
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     if (!active) return
+    setNow(Date.now())
     const t = setInterval(() => setNow(Date.now()), 5000)
     return () => clearInterval(t)
   }, [active])
@@ -1589,6 +1604,7 @@ export function meterTone(m) {
 // Pure status-chip model; the panel keeps its existing slot rendering.
 export function pipGroups(view, throttle = null, now = Date.now()) {
   const totals = summarize(view, throttle, now)
+  const troubleNow = gatewaySnapshotNow(view, now)
   const typical = Number.isFinite(view.gateways.launch_ready_s) && view.gateways.launch_ready_s > 0
     ? view.gateways.launch_ready_s : 34 * 60
   return (view.gateways.machines || [])
@@ -1602,7 +1618,7 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
       const age = Math.max(0, now / 1000 - (m.launched_at ?? launchEvent?.at ?? now / 1000))
       const lit = Math.round(Math.min(1, age / typical) * m.slots)
       const full = meterTone(hub ? totals.hub : totals.workers) === 'full'
-      const trouble = workerTroubleSummary(m, now)
+      const trouble = workerTroubleSummary(m, troubleNow)
       const pips = Array.from({ length: m.slots }, (_, i) => {
         if (launching) return i < lit ? 'booted' : 'boot'
         if (i < busy) return m.state === 'draining' ? 'drain' : m.state === 'lost' || full ? 'lost' : 'busy'
@@ -1646,12 +1662,18 @@ export function Runners({ ctx }) {
   const transport = useMemo(() => transportFor(ctx), [ctx])
   const client = useQueryClient()
   const throttleLive = useRef(-Infinity)
+  const forceNext = useRef(false)
+  const wasVisible = useRef(visible)
   const repairClient = useMemo(() => createRepairClient(ctx), [ctx])
   const scalerClient = useMemo(() => createScalerClient(ctx), [ctx])
   const capsClient = useMemo(() => createCapsClient(ctx), [ctx])
   const query = useQuery({
     queryKey: ['runners', 'fleet'],
-    queryFn: () => transport.poll(),
+    queryFn: () => {
+      const force = forceNext.current
+      forceNext.current = false
+      return transport.poll({ force })
+    },
     refetchInterval: visible ? (open ? POLL_OPEN_MS : POLL_CLOSED_MS) : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
@@ -1663,7 +1685,20 @@ export function Runners({ ctx }) {
     window.addEventListener('hermes-show-runners', show)
     return () => window.removeEventListener('hermes-show-runners', show)
   }, [])
-  useEffect(() => { if (open && visible) query.refetch() }, [open])
+  useEffect(() => {
+    if (open && visible) {
+      forceNext.current = true
+      query.refetch()
+    }
+  }, [open])
+  useEffect(() => {
+    const resumed = !wasVisible.current && visible
+    wasVisible.current = visible
+    if (resumed) {
+      forceNext.current = true
+      query.refetch()
+    }
+  }, [visible])
   useEffect(() => {
     const offFleet = onPush(ctx, FLEET_EVENT, (ev) => {
       if (transport.applyPush(ev?.payload)) client.setQueryData(['runners', 'fleet'], transport.view())
