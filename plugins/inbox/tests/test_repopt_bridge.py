@@ -2474,16 +2474,10 @@ class LoopHeartbeatsTests(unittest.TestCase):
         # delta: paused -> not starved
         self.assertFalse(loops_by["delta"]["saturation"]["starved"])
 
-        # Starved-lane warning alerts in system_health
+        # Low-activity/idle lanes are not flagged as system_health degraded warnings
         sat_alerts = [a for a in res["system_health"]["alerts"] if a.get("source") == "saturation"]
-        self.assertEqual(len(sat_alerts), 2)
-        by_lane_alert = {a["lane"]: a for a in sat_alerts}
-        self.assertEqual(by_lane_alert["alpha"]["severity"], "warn")
-        self.assertEqual(by_lane_alert["alpha"]["title"], "alpha starved (1+1 < floor 3)")
-        self.assertEqual(by_lane_alert["gamma"]["severity"], "warn")
-        self.assertEqual(by_lane_alert["gamma"]["title"], "gamma starved (1+0 < floor 4)")
+        self.assertEqual(sat_alerts, [])
         self.assertEqual(res["system_health"]["degraded_count"], len(res["system_health"]["alerts"]))
-        self.assertGreaterEqual(res["system_health"]["degraded_count"], 2)
 
     def test_fleet_saturation_zero_cap_returns_none_utilization(self) -> None:
         code_root = Path(self.tmp.name) / "code"

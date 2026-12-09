@@ -8651,6 +8651,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const title = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawTitle) ? rawTitle.split('/')[1] : rawTitle
     const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? saturation?.running ?? 0) || 0
     const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
+    const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? pm?.scheduled ?? 0) || 0
     const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
     const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
@@ -8731,6 +8732,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       hasLoop: Boolean(lp),
       running,
       ready,
+      scheduled,
       maxSlots,
       blocked,
       cbTripped,
@@ -8926,7 +8928,7 @@ export function LanesSidebarSection({ store }) {
                     type: 'button',
                     'data-slot': 'lanes-header-saturate',
                     'data-action': 'saturate-fleet',
-                    title: `Saturate ${fleetStarved.length} starved lane${fleetStarved.length === 1 ? '' : 's'} (${fleetStarved.join(', ')})`,
+                    title: `Refill ${fleetStarved.length} lane${fleetStarved.length === 1 ? '' : 's'} below activity floor (${fleetStarved.join(', ')})`,
                     disabled: Boolean(actionBusy),
                     onClick: e => {
                       e?.stopPropagation?.()
@@ -9001,7 +9003,7 @@ export function LanesSidebarSection({ store }) {
                 const blkCount = Math.max(row.blocked, row.cbTripped)
                 const dotColor = (row.needsYou > 0 || row.isCiRed)
                   ? '#ef4444'
-                  : (row.isThrottled || row.isPaused || row.isStuck || row.isStarved)
+                  : (row.isThrottled || row.isPaused || row.isStuck)
                     ? '#f59e0b'
                     : row.running > 0
                       ? '#22c55e'
@@ -9015,6 +9017,7 @@ export function LanesSidebarSection({ store }) {
                   row.maxSlots != null
                     ? `${row.running}/${row.maxSlots} running${utilPct !== null ? ` (${utilPct}%)` : ''}`
                     : `${row.running} running`,
+                  (!row.isPaused && row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0) ? 'no tasks running or scheduled' : null,
                   row.floorVal !== null ? `floor ${row.floorVal} (${row.running}+${row.ready})` : null,
                   row.tier ? `tier: ${row.tier}` : null,
                   row.researchCap !== null
@@ -9049,7 +9052,6 @@ export function LanesSidebarSection({ store }) {
                     'data-active': active ? 'true' : undefined,
                     'data-ci-red': row.isCiRed ? 'true' : undefined,
                     'data-throttled': row.isThrottled ? 'true' : undefined,
-                    'data-starved': row.isStarved ? 'true' : undefined,
                     'data-burst': row.isBurstActive ? 'true' : undefined,
                     'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
                     title: tipParts.join(' · '),
@@ -9106,22 +9108,6 @@ export function LanesSidebarSection({ store }) {
                                   letterSpacing: '0.02em'
                                 },
                                 children: 'CI'
-                              })
-                            : null,
-                          row.isStarved
-                            ? jsx('span', {
-                                'data-slot': 'lane-row-starved',
-                                style: {
-                                  flexShrink: 0,
-                                  padding: '0 4px',
-                                  borderRadius: 999,
-                                  background: 'color-mix(in srgb, #f59e0b 16%, transparent)',
-                                  color: '#f59e0b',
-                                  fontWeight: 700,
-                                  fontSize: '0.55rem',
-                                  lineHeight: 1.35
-                                },
-                                children: 'STARVED'
                               })
                             : null,
                           row.isBurstActive
@@ -10242,15 +10228,6 @@ function renderSaturationPills({
   const bAct = Number(saturation?.active_specs_count ?? 0) || 0
 
   return [
-    isStarved
-      ? jsx('span', {
-          'data-slot': `${pfx}-starved-pill`,
-          ...laneAttr,
-          title: `Starved: ${isDetail ? running : (Number(saturation?.running ?? running) || 0)}+${isDetail ? ready : (Number(saturation?.ready ?? ready) || 0)} < floor ${floorVal ?? 2}`,
-          style: { ...pillBase, border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)', background: 'color-mix(in srgb, #f59e0b 12%, transparent)', color: '#f59e0b', fontWeight: 700 },
-          children: 'STARVED'
-        }, 'starved')
-      : null,
     isStarved && hasLoop && !missingLane
       ? jsx('button', {
           type: 'button',
@@ -10258,7 +10235,7 @@ function renderSaturationPills({
           'data-slot': `${pfx}-refill-btn`,
           'data-action': 'refill-lane',
           'data-lane': lane,
-          title: isDetail ? `Run repopt saturate for ${lane}` : `Refill starved lane ${lane} via repopt saturate`,
+          title: isDetail ? `Run repopt saturate for ${lane}` : `Refill ${lane} via repopt saturate`,
           disabled: Boolean(actionBusy),
           onClick: e => {
             e?.stopPropagation?.()
@@ -10303,7 +10280,7 @@ function renderSaturationPills({
           ...laneAttr,
           'data-floor-met': isStarved ? 'false' : 'true',
           title: `Activity floor: ${running} running + ${ready} ready ${isStarved ? '<' : '≥'} floor ${floorVal}`,
-          style: { ...pillBase, border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 55%, transparent)' : C.border}`, color: isStarved ? '#f59e0b' : (isDetail || isPaused ? C.muted : '#22c55e'), fontWeight: isStarved ? 700 : 600 },
+          style: { ...pillBase, border: `1px solid ${C.border}`, color: isStarved || isDetail || isPaused ? C.muted : '#22c55e', fontWeight: 600 },
           children: `floor ${floorVal}`
         }, 'floor')
       : null,
@@ -13713,26 +13690,6 @@ export function LoopsPage({ store }) {
                   }
                 })
               }),
-              fleetSatStarved.length > 0
-                ? jsx('span', {
-                    'data-slot': 'fleet-saturation-starved-badge',
-                    title: `Starved lanes: ${fleetSatStarved.join(', ')}`,
-                    style: {
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      padding: '1px 7px',
-                      borderRadius: 999,
-                      border: '1px solid color-mix(in srgb, #f59e0b 55%, transparent)',
-                      background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
-                      color: '#f59e0b',
-                      fontSize: '0.66rem',
-                      fontWeight: 700,
-                      fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap'
-                    },
-                    children: `${fleetSatStarved.length} starved`
-                  })
-                : null,
               fleetSatThrottled.length > 0
                 ? jsx('span', {
                     'data-slot': 'fleet-saturation-throttled-badge',
@@ -13759,7 +13716,7 @@ export function LoopsPage({ store }) {
                     className: BTN,
                     'data-slot': 'fleet-saturate-btn',
                     'data-action': 'saturate-fleet',
-                    title: `Refill starved lanes via repopt saturate (${fleetSatStarved.join(', ')})`,
+                    title: `Refill lanes below activity floor via repopt saturate (${fleetSatStarved.join(', ')})`,
                     disabled: Boolean(actionBusy),
                     onClick: () => void store.saturateLoops?.(),
                     style: {
@@ -15201,11 +15158,9 @@ export function LaneDeckRightPane({ store }) {
         ? { label: 'THROTTLED', color: '#f59e0b' }
         : row.isBurstActive || throtOv?.mode === 'burst'
           ? { label: 'BURST', color: '#06b6d4' }
-          : row.isStarved
-            ? { label: 'STARVED', color: '#f59e0b' }
-            : row.running > 0
-              ? { label: 'RUNNING', color: '#22c55e' }
-              : { label: 'IDLE', color: C.muted }
+          : row.running > 0
+            ? { label: 'RUNNING', color: '#22c55e' }
+            : { label: 'IDLE', color: C.muted }
 
   // Waiting on You items (lane-filtered attention asks + view.waiting_on_you fallback + pending idea/spec approvals)
   const laneAttentionAsks = attention.filter(e => {
@@ -15329,7 +15284,7 @@ export function LaneDeckRightPane({ store }) {
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (row.cbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${row.cbTripped} circuit-breaker card${row.cbTripped === 1 ? '' : 's'} tripped` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
-  if (row.isStarved) healthAlerts.push({ tone: '#f59e0b', text: `Queue starved (${row.running}+${row.ready} < floor ${row.floorVal ?? 2})` })
+  const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 
   const curSliderVal = sliderCap !== null ? sliderCap : (effectiveCap != null ? effectiveCap : Math.max(8, row.running || 8))
 
@@ -15495,7 +15450,7 @@ export function LaneDeckRightPane({ store }) {
                 children: [
                   jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Running' }),
                   jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: `${row.running}/${effectiveCap ?? '∞'}` }),
-                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${row.ready} ready` })
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: noTasksActive ? '0 scheduled' : ((row.scheduled || 0) > 0 ? `${row.ready} ready · ${row.scheduled} sched` : `${row.ready} ready`) })
                 ]
               }),
               jsxs('div', {
@@ -15561,9 +15516,9 @@ export function LaneDeckRightPane({ store }) {
                   jsx('button', {
                     type: 'button',
                     className: BTN,
-                    onClick: () => (row.isStarved && !row.isThrottled ? void store.saturateLoops?.({ lane: laneKey }) : store.$throttleDrawerOpen.set(!throttleOpen)),
+                    onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
                     style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
-                    children: row.isStarved && !row.isThrottled ? 'Refill' : (throttleOpen ? 'Hide' : 'Adjust')
+                    children: throttleOpen ? 'Hide' : 'Adjust'
                   })
                 ]
               })
@@ -15571,7 +15526,7 @@ export function LaneDeckRightPane({ store }) {
                 'data-slot': 'lane-deck-health-strip',
                 style: { fontSize: '0.65rem', color: C.muted, display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
                 children: [
-                  jsx('span', { children: '✓ Healthy · No errors or throttles active' }, 'ok'),
+                  jsx('span', { children: noTasksActive ? 'No tasks currently running or scheduled' : '✓ Healthy · No errors or throttles active' }, 'ok'),
                   totalCards > 0 ? jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} cards settled` }, 'settled') : null
                 ]
               })
@@ -16955,7 +16910,7 @@ export function LaneDeckRightPane({ store }) {
                                   ]
                                 }, cid)
                               })
-                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: `${row.ready} ready cards queued.` })
+                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: row.ready === 0 && (row.scheduled || 0) === 0 ? 'No tasks currently scheduled.' : `${row.ready} ready cards queued.` })
                         ]
                       })
                     ]
