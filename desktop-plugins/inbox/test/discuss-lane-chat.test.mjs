@@ -20,7 +20,7 @@ const { host } = await import('@hermes/plugin-sdk')
 function fixture({ owner = null, ensure = 'standing', error = false } = {}) {
   const calls = [], opened = [], drafts = [], errors = []
   host.openSession = async (...args) => opened.push(args)
-  host.composer = { setDraft: async (...args) => drafts.push(args), focus() {} }
+  host.composer = { setDraft: async (...args) => { drafts.push(args); return true }, focus() {} }
   host.notifyError = (...args) => errors.push(args)
   const store = createStore({
     storage: { get: (_k, d) => d, set() {} }, onDispose() {},
@@ -72,6 +72,19 @@ test('automated or CLI repopt lookalikes never receive discussion drafts', async
     assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
     assert.equal(f.opened[0][0], 'standing')
   }
+})
+
+test('unacknowledged draft fails visibly and focus targets the addressed lane session', async () => {
+  const f = fixture()
+  const focused = []
+  host.composer.setDraft = async () => false
+  host.composer.focus = sid => focused.push(sid)
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.errors.length, 1)
+  assert.deepEqual(focused, [])
+  host.composer.setDraft = async () => true
+  assert.equal(await f.store.discussInLaneChat(entry), true)
+  assert.deepEqual(focused, ['standing'])
 })
 
 test('missing lane, failed ensure and absent composer fail visibly without dispatch', async () => {

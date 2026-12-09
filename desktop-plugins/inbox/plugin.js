@@ -3321,8 +3321,8 @@ export function createStore(ctx) {
         question ? `Question/context: ${question}` : '',
         'Help me discuss the options before deciding. Do not release or dispatch this card until I explicitly ask.'
       ].filter(Boolean).join('\n')
-      await host.composer.setDraft(sid, prompt)
-      host.composer.focus?.()
+      if (!await host.composer.setDraft(sid, prompt)) throw new Error('Lane chat opened but its composer is not ready; please try Discuss in Lane Chat again')
+      host.composer.focus?.(sid)
       return true
     } catch (e) {
       host.notifyError?.(e, 'Could not discuss in lane chat')
