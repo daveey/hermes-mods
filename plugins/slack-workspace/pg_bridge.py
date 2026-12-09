@@ -86,12 +86,12 @@ class Connection(_base.CPPostgresConnection):
         super().__init__(url, token, schema='slack_workspace', timeout=10)
         self.namespace = ns
 
-    def _post(self, path, payload):
+    def _post(self, path, payload, **kwargs):
         # Belt-and-suspenders test isolation even if a fixture inherits PRIMARY
         # and production credentials. Only a disposable loopback endpoint passes.
         if _guard.pytest_live_aurora_blocked() and _guard.is_live_control_plane_url(self.base_url):
             raise sqlite3.OperationalError('live Aurora access blocked under tests')
-        result = super()._post(path, dict(payload, namespace=self.namespace))
+        result = super()._post(path, dict(payload, namespace=self.namespace), **kwargs)
         # The implicit partition key is not part of sqlite3.Row / SELECT *.
         for item in result.get('results', [result]):
             for hidden in ('store_namespace',):

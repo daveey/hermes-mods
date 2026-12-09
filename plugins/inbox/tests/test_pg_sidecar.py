@@ -72,7 +72,7 @@ def test_atomic_uses_remote_transaction_without_sqlite(live, monkeypatch):
     inbox = store.Inbox(home=live, db_factory=Sessions)
     bridge = inbox._pg_bridge()
     calls = []
-    def post(self, path, payload):
+    def post(self, path, payload, **kwargs):
         calls.append((path, payload))
         if path.endswith('/tx/begin'):
             return {'tx_id': 'fixture-tx'}
