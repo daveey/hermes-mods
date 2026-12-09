@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CACHE_DIR="${HERMES_DESKTOP_DIR:-$HOME/.cache/hermes-mods-desktop-test-deps}"
+CACHE_DIR="${HERMES_DESKTOP_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-mods-desktop-test-deps}"
 STAMP='react@19.3.0 react-dom@19.3.0 jsdom@29.1.1 @tanstack/react-query@5.104.1 radix-ui@1.7.0'
 
 if [[ ! -f "$CACHE_DIR/.stamp" || "$(cat "$CACHE_DIR/.stamp")" != "$STAMP" ]]; then
