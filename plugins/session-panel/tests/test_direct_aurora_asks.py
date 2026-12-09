@@ -309,7 +309,7 @@ def test_named_profile_inherits_parent_aurora_env_file(monkeypatch, tmp_path):
     assert aa.control_plane_token(home=profile_home) == 'parent-tok'
 
 
-def test_direct_aurora_asks_read_and_reduce_model(fake_cp, tmp_path):
+def test_direct_aurora_asks_read_and_reduce_model(fake_cp, tmp_path, monkeypatch):
     sid = 'local-sess-1'
     fake_cp.sessions[sid] = _sample_session_state(sid)
 
@@ -317,6 +317,11 @@ def test_direct_aurora_asks_read_and_reduce_model(fake_cp, tmp_path):
     model = _load('_sp_direct_model_2', 'model.py')
 
     readers = _make_reader(api, tmp_path)
+    # This is the asks HTTP/model contract, not core session hydration. Supply
+    # canonical session existence explicitly in no-core CI; never rely on a
+    # local state.db fallback or on another test having imported core.
+    monkeypatch.setattr(readers, '_aurora_session_rows', lambda ids, **kw: {
+        key: {'id': key, 'profile_name': 'default'} for key in ids if key in fake_cp.sessions})
     # Works even with NO state.db and NO actions.sqlite3 on disk!
     inputs = readers.decision_inputs(sid, [sid])
     assert len(inputs['requests']) == 2

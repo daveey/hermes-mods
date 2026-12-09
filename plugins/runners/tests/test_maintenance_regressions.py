@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures('runners_cp')
+
 from plugins.runners.config import ConfigFile
 from plugins.runners.providers.base import Credential, HTTPResponse
 from plugins.runners.providers.github_actions import _Failure

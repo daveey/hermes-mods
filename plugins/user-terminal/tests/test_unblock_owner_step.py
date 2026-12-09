@@ -1,8 +1,12 @@
-"""Owner-step evidence predicates and the retired SQL advisory hook."""
+"""Owner-step evidence predicates and the CP-only unblock hook."""
+from datetime import datetime, timezone
 import importlib.util
+import io
 import json
 import sqlite3
 from pathlib import Path
+from urllib.error import URLError
+import urllib.request
 
 import pytest
 
@@ -85,7 +89,8 @@ def test_comment_job_id_evidence_shape(body, has_job_id):
 
 
 @pytest.mark.parametrize("key", os_mod.WORKER_ENV)
-def test_worker_context_never_resolves_a_board(monkeypatch, key):
+def test_worker_context_never_reads_cp_or_resolves_a_board(monkeypatch, key):
+    monkeypatch.setattr(os_mod, "_card_history", lambda _: pytest.fail("worker read CP"))
     monkeypatch.setenv(key, "t_other")
     assert os_mod.transform_unblock_result("kanban_unblock", {"task_id": TASK}, OK_RESULT,
         db_path=lambda _: pytest.fail("worker resolved board"),
@@ -98,7 +103,8 @@ def test_worker_context_never_resolves_a_board(monkeypatch, key):
     ("kanban_unblock", json.dumps({"ok": True, "task_id": TASK, "status": "blocked"})),
     ("kanban_comment", OK_RESULT),
 ])
-def test_unrelated_result_never_resolves_a_board(tool, result):
+def test_unrelated_result_never_reads_cp_or_resolves_a_board(monkeypatch, tool, result):
+    monkeypatch.setattr(os_mod, "_card_history", lambda _: pytest.fail("unrelated result read CP"))
     assert os_mod.transform_unblock_result(tool, {"task_id": TASK}, result,
         db_path=lambda _: pytest.fail("unrelated result resolved board"),
         jobs_root=lambda: pytest.fail("unrelated result scanned jobs")) is None
@@ -111,28 +117,120 @@ def _plugin():
     return ut
 
 
-@pytest.mark.parametrize("comment_at", [None, BLOCK_AT, BLOCK_AT + 40])
-def test_retired_plugin_hook_never_reads_local_board(tmp_path, monkeypatch, caplog, comment_at):
-    db = tmp_path / "kanban.db"
-    with sqlite3.connect(db) as con:
-        con.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, "
-                    "payload TEXT, created_at INTEGER)")
-        con.execute("CREATE TABLE task_comments (task_id TEXT, body TEXT, created_at INTEGER)")
-        con.execute("INSERT INTO task_events VALUES (1, ?, 'blocked', ?, ?)",
-                    (TASK, json.dumps({"human_request": OWNER_REQUEST}), BLOCK_AT))
-        if comment_at is not None:
-            con.execute("INSERT INTO task_comments VALUES (?, ?, ?)",
-                        (TASK, "Ran it: job 20261112-140501-a1b2c3, exit 0", comment_at))
-    before = db.read_bytes()
+def block(request=OWNER_REQUEST, *, event_id=1, at=BLOCK_AT):
+    return {"id": event_id, "kind": "blocked", "payload": {"human_request": request},
+            "created_at": datetime.fromtimestamp(at, timezone.utc).isoformat()}
+
+
+@pytest.fixture
+def cp_hook(tmp_path, monkeypatch):
     ut = _plugin()
-    seen = []
-    monkeypatch.setattr(ut, "board_db_path", lambda board: seen.append(board) or str(db))
+    for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN", "HERMES_AURORA_CP_TOKEN",
+                "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "test-token")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780")
+    db = tmp_path / "kanban.db"
+    db.write_bytes(b"stale local board")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    monkeypatch.setattr(ut, "board_db_path", lambda _: pytest.fail("resolved retired local board"))
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("opened retired local board"))
-    monkeypatch.setattr(ut, "jobs_dir", lambda **_: pytest.fail("scanned jobs from retired advisory"))
-    assert ut.transform_tool_result(tool_name="kanban_unblock", args={"task_id": TASK, "board": "ops"},
-                                    result=OK_RESULT, session_id="s1", duration_ms=3) is None
-    assert seen == ["ops"] and "retired" in caplog.text
-    assert db.read_bytes() == before and list(tmp_path.iterdir()) == [db]
+    jobs = tmp_path / "jobs"
+    monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(jobs))
+    history = {"card": {"id": TASK, "status": "ready"}, "events": [block()], "comments": []}
+    calls = []
+
+    def urlopen(request, *, timeout):
+        calls.append(request)
+        assert request.get_method() == "GET"
+        assert request.full_url == f"http://127.0.0.1:18780/v1/cards/{TASK}"
+        assert request.get_header("Authorization") == "Bearer test-token"
+        assert 0 < timeout <= 2
+        return io.BytesIO(json.dumps(history).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    def run():
+        response = json.dumps({"ok": True, "source": "aurora", "task_id": TASK,
+                               "card": {"status": "ready"}, "priority_raised": {"from": 0, "to": 210}})
+        result = ut.transform_tool_result(tool_name="kanban_unblock", args={"task_id": TASK, "board": "ops"},
+                                          result=response, session_id="s1", duration_ms=3)
+        assert db.read_bytes() == b"stale local board"
+        return result
+
+    return run, history, calls, jobs
+
+
+@pytest.mark.parametrize("comment_at, body, expect_advice", [
+    (None, "", True),
+    (BLOCK_AT - 40, "Ran it: job 20261112-140501-a1b2c3, exit 0", True),
+    (BLOCK_AT, "Ran it: job 20261112-140501-a1b2c3, exit 0", True),
+    (BLOCK_AT + 40, "Approved. Unblocking.", True),
+    (BLOCK_AT + 40, "Ran it: job 20261112-140501-a1b2c3, exit 0", False),
+])
+def test_registered_hook_checks_cp_block_and_comment_evidence(cp_hook, comment_at, body, expect_advice):
+    run, history, calls, jobs = cp_hook
+    if comment_at is not None:
+        history["comments"].append({"body": body, "created_at": comment_at})
+    result = run()
+    assert len(calls) == 1 and not jobs.exists()
+    if expect_advice:
+        result = json.loads(result)
+        assert "run_in_user_terminal" in result["next_step"]
+        assert result["owner_step"] == {key: OWNER_REQUEST[key] for key in ("interaction", "action", "scope")}
+        assert result["priority_raised"] == {"from": 0, "to": 210}
+    else:
+        assert result is None
+
+
+def test_typed_cp_request_needs_no_owner_terminal_keywords(cp_hook):
+    run, history, _, _ = cp_hook
+    request = {"interaction": "user_terminal", "action": "Run the reconciliation", "scope": "./reconcile.sh"}
+    history["events"] = [block(request)]
+    assert json.loads(run())["owner_step"] == request
+
+
+def test_later_irrelevant_block_supersedes_owner_block(cp_hook):
+    run, history, calls, _ = cp_hook
+    history["events"] = [block(APPROVAL_REQUEST, event_id=2, at=BLOCK_AT + 5), block()]
+    assert run() is None and len(calls) == 1
+
+
+def test_history_without_block_is_unchanged(cp_hook):
+    run, history, calls, _ = cp_hook
+    history["events"] = [{"kind": "unblocked", "created_at": BLOCK_AT + 5}]
+    assert run() is None and len(calls) == 1
+
+
+def test_later_local_terminal_job_suppresses_advice(cp_hook):
+    run, _, calls, jobs = cp_hook
+    jobs.mkdir()
+    job(jobs)
+    assert run() is None and len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["disabled", "kanban-opt-out", "missing-token", "outage"])
+def test_registered_hook_refuses_or_handles_cp_outage_without_opening_local_board(
+    cp_hook, monkeypatch, caplog, mode,
+):
+    run, _, calls, jobs = cp_hook
+    if mode == "disabled":
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    elif mode == "kanban-opt-out":
+        monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    elif mode == "missing-token":
+        monkeypatch.delenv("HERMES_AURORA_CP_TOKEN")
+    else:
+        def unavailable(request, *, timeout):
+            calls.append(request)
+            raise URLError("fixture CP outage")
+        monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    assert run() is None
+    assert not jobs.exists()
+    assert len(calls) == (1 if mode == "outage" else 0)
+    assert ("fixture CP outage" if mode == "outage" else "local board readers are retired") in caplog.text
 
 
 def test_plugin_registers_the_hook_on_both_paths(monkeypatch):

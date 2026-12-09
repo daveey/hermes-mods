@@ -38,13 +38,16 @@ def relay(tmp_path, monkeypatch):
     # messages and typed state-meta boundaries, never this fixture database.
     import types
     from contextlib import contextmanager
-    def get_messages(session_id, *, order='latest', limit=1000, offset=0, **kwargs):
+    def get_messages(session_id, *, order='latest', limit=1000, offset=0,
+                     include_inactive=False, include_compacted=False, **kwargs):
         path = home / 'state.db'
         if not path.exists():
             return {'messages': []}
         with sqlite3.connect(path) as con:
             con.row_factory = sqlite3.Row
-            rows = con.execute('SELECT * FROM messages WHERE session_id=? ORDER BY id ' +
+            active = '' if include_inactive else ' AND active=1'
+            compacted = '' if include_compacted else ' AND compacted=0'
+            rows = con.execute('SELECT * FROM messages WHERE session_id=?' + active + compacted + ' ORDER BY id ' +
                 ('DESC' if order == 'latest' else 'ASC') + ' LIMIT ? OFFSET ?',
                 (session_id, limit, offset)).fetchall()
         return {'messages': [dict(r) for r in rows]}
@@ -96,12 +99,14 @@ def relay(tmp_path, monkeypatch):
 
 
 def _user_message(home: Path, session: str, at: float, content: str = "left", display_kind: str | None = None,
-                  compressed: int = 0) -> int:
+                  compressed: int = 0, *, active: bool = True, compacted: bool = False) -> int:
     db = sqlite3.connect(home / "state.db")
     db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
-               "role TEXT, content TEXT, timestamp REAL, display_kind TEXT, _compressed_summary INTEGER DEFAULT 0)")
-    cur = db.execute("INSERT INTO messages (session_id, role, content, timestamp, display_kind, _compressed_summary) "
-                     "VALUES (?, 'user', ?, ?, ?, ?)", (session, content, at, display_kind, compressed))
+               "role TEXT, content TEXT, timestamp REAL, display_kind TEXT, _compressed_summary INTEGER DEFAULT 0, "
+               "active INTEGER NOT NULL, compacted INTEGER NOT NULL)")
+    cur = db.execute("INSERT INTO messages (session_id, role, content, timestamp, display_kind, _compressed_summary, "
+                     "active, compacted) VALUES (?, 'user', ?, ?, ?, ?, ?, ?)",
+                     (session, content, at, display_kind, compressed, active, compacted))
     db.commit()
     db.close()
     return int(cur.lastrowid or 0)
@@ -357,6 +362,44 @@ def test_newest_probe_prompt_in_a_chat_is_refused(relay):
     _user_message(home, "chat-1", 1600.0, "a real question")
     _user_message(home, "chat-1", 1700.0, "[selfheal-probe] Reply with just: ok")
     assert "[selfheal-probe] session" in _comment() and sent == []
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_inactive_probe_opener_blocks_active_followup(relay, compacted):
+    sent, home = relay
+    _user_message(home, "probe-1", 1600.0, "[selfheal-probe] scripted opener",
+                  active=False, compacted=compacted)
+    _user_message(home, "probe-1", 1700.0, "scripted followup")
+
+    assert "[selfheal-probe] session" in _comment(session="probe-1") and sent == []
+    out = _guard(session="probe-1")
+    assert out["action"] == "block" and "[selfheal-probe] session" in out["message"]
+
+
+def test_only_active_human_reply_relays_from_genuine_chat(relay):
+    sent, home = relay
+    _user_message(home, "chat-1", 1600.0, "a real question", active=False)
+    reply = _user_message(home, "chat-1", 1700.0, "use the left one")
+    _user_message(home, "chat-1", 1800.0, "inactive newer row", active=False)
+    _user_message(home, "chat-1", 1900.0, "compacted newer row", compacted=True)
+
+    assert _guard() is None
+    assert json.loads(_comment()) == {"ok": True}
+    assert sent[0]["args"]["relayed_human"]["message_id"] == reply
+
+
+def test_cp_transcript_outage_refuses_without_local_fallback(relay, monkeypatch):
+    from hermes_cli import aurora_sessions
+
+    sent, home = relay
+    _user_message(home, "chat-1", 1700.0, "use the left one")
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("CP transcript unavailable")
+
+    monkeypatch.setattr(aurora_sessions, "get_messages", unavailable)
+    assert sm.rh.UNAVAILABLE_REFUSAL in _comment() and sent == []
+    assert _guard() == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
 
 
 def test_coach_nudge_after_the_reply_is_skipped(relay):

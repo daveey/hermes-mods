@@ -1,11 +1,15 @@
-"""Per-model token series: registry ``tokens_by_model`` + local ``session_model_usage`` sampling, scalar parity
+"""Per-model token series: registry ``tokens_by_model`` + CP session usage sampling, scalar parity
 (sum of model rows + unreported == scalar, every sampled minute), and the ``by=model`` payload."""
+import json
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 
 import pytest
 
 from throughput_under_test import sampler as S
 from throughput_under_test import series as SE
+from throughput_under_test import store as ST
 from throughput_under_test.store import Store, apportion, model_name
 
 M = 1_800_000_000 // 60 * 60  # a minute boundary
@@ -258,6 +262,27 @@ def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
     root, smp, clock = local_sampler(tmp_path)
     root.mkdir(parents=True)
     store = assembly.open_persistence(assembly.profile_scope(home=root))
+    (root / "throughput-aurora-source.json").write_text(
+        json.dumps({"gateway": "hub", "scope": "aurora_sessions"}))
+
+    def counters(url, token, method, path):
+        assert (url, token, method, path) == ("http://fixture.invalid", "fixture", "GET", "/v1/usage/counters")
+        # The fake CP serves counters from the disposable core-written ledger.
+        # The sampler itself only sees the response, never this SQLite file.
+        with closing(sqlite3.connect(root / "state.db")) as conn:
+            rows = conn.execute(
+                "SELECT model, SUM(input_tokens + output_tokens), "
+                "SUM(cache_read_tokens + cache_write_tokens) "
+                "FROM session_model_usage WHERE task='' GROUP BY model").fetchall()
+            io, cache, started, ended = conn.execute(
+                "SELECT SUM(input_tokens + output_tokens), SUM(cache_read_tokens + cache_write_tokens), "
+                "COUNT(*), COUNT(ended_at) FROM sessions").fetchone()
+        return {"scope": "aurora_sessions", "at": datetime.fromtimestamp(clock(), timezone.utc).isoformat(),
+                "tokens_io_total": io, "tokens_cache_total": cache,
+                "sessions_started_total": started, "sessions_ended_total": ended,
+                "tokens_by_model": {model: [io, cache] for model, io, cache in rows}}
+
+    monkeypatch.setattr(ST, "_cp_request", counters)
 
     def account(model, **tokens):
         store.usage.queue_usage("s1", usage.UsageDelta(tokens=usage.TokenCounts(**tokens),
@@ -267,12 +292,14 @@ def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
     try:
         store.sessions.create(sessions.NewSession(session_id="s1", source="cli"))
         account("m-a", input_tokens=10, output_tokens=5, cache_read_tokens=3)
+        # CP reports cumulative counters, so both routes need a first-minute baseline.
+        account("m-b", input_tokens=1)
         smp.tick()
         account("m-a", input_tokens=20, output_tokens=2, cache_read_tokens=1)
         account("m-b", input_tokens=7, output_tokens=1)
+        step(smp, clock, 1)
     finally:
         store.close()
-    step(smp, clock, 1)
     io = metric_rows(smp.store, "hub")
     assert io[""][M] == 30.0 and io["m-a"][M] == 22.0 and io["m-b"][M] == 8.0 and io["unreported"][M] == 0.0
     cache = metric_rows(smp.store, "hub", "tokens_cache")

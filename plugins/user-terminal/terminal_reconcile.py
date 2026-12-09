@@ -14,6 +14,7 @@ RECEIPT = 'terminal-result-receipt.json'
 
 
 def _scope(job, home):
+    from persistence import CapabilityUnsupported
     from hermes_cli.plugin_session import in_delegated_child
     if in_delegated_child(include_subprocesses=True):
         raise PermissionError('delegated child cannot mutate terminal completion authority')
@@ -21,8 +22,15 @@ def _scope(job, home):
     recorded = meta.get('home')
     if not recorded or Path(recorded).resolve() != Path(home).resolve():
         raise PermissionError('terminal job belongs to another profile home')
-    from persistence_assembly import profile_scope
+    from persistence_assembly import profile_scope, store_location
     scope = profile_scope(home=Path(home))
+    if store_location(scope) is not None:
+        raise CapabilityUnsupported('completions.physical_owner_cp_required')
+    # The provider selector alone misses Aurora's local coordination rollback.
+    # Use the same read-only, scope-aware predicate as AuroraStore.
+    from persistence.aurora._backend import _physical_owner_disabled
+    if _physical_owner_disabled(scope):
+        raise CapabilityUnsupported('completions.physical_owner_cp_required')
     owner = meta.get('owner') or {}
     if owner.get('board_backend') == 'cp' and (
             owner.get('profile_home') != str(scope.profile_dir)
@@ -82,7 +90,7 @@ def enroll(job, home, enrollment, save):
         raise PermissionError('cannot enroll an unbound already-final terminal job')
     if prior != record:
         save(path, record)
-    with open_persistence(scope) as store:
+    with open_persistence(scope, physical=True) as store:
         _capability(store, job)
         # Publish uncertainty BEFORE sending. A crash/lost response, including
         # one after a previous rejected attempt, requires exact replay forever.
@@ -178,7 +186,7 @@ def reconcile(job, home, status, save):
         cached = ReconciledTerminal(**cached_record['receipt'])
         validate(cached)
         return cached
-    with open_persistence(scope) as store:
+    with open_persistence(scope, physical=True) as store:
         _capability(store, job)
         result = store.completions.reconcile_terminal(enrollment=enrollment,
             receipt_id=receipt_id, payload=request)

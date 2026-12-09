@@ -138,8 +138,8 @@ class MultiHome(InstallCause):
         # Two complete authorities, stores and disjoint account pools. The same core
         # factory wrappers serve both; middleware must use the turn's home.
         other = Backend('test_runtime_authority_and_main_identity')
-        other.setUp()
         self.addCleanup(other.doCleanups)
+        other.setUp(cp=self.cp, selection_module=self.s)
         token = set_hermes_home_override(str(self.home))
         self.addCleanup(reset_hermes_home_override, token)
         first = self.integration()

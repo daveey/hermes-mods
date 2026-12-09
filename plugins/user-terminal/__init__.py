@@ -3140,10 +3140,14 @@ def caller_surfaces(session_id: str | None) -> list[str]:
         try:
             with _cp_persistence_reader(_home()) as store:
                 row = store.sessions.get(session_id)
-                if row is not None:
-                    ids.append(str(row.source or ""))
+                if row is not None and str(row.source or '').strip():
+                    ids.append(str(row.source))
+                else:
+                    ids.append('canonical_source_unavailable')
         except Exception:
-            pass
+            # Missing canonical evidence is not proof of an owner surface. Keep
+            # an explicit veto rather than silently dropping a possible source.
+            ids.append('canonical_source_unavailable')
     return sorted({str(i).strip().lower() for i in ids if str(i or "").strip()})
 
 

@@ -160,14 +160,15 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
             raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
         state = _loop_state(state_db, session_id)
         prefixes = core_synthetic_prefixes()
-        # Load the full session: a long synthetic tail must not hide the last
-        # human message or the slash tick's original row.
+        # The opener can be inactive or compacted, but it still identifies a
+        # scripted session. Page through this session's full canonical history.
         rows = []
         offset = 0
         profile = sessions.profile_name_for_state_path(state_db)
         while True:
             page = sessions.get_messages(session_id,
-                profile_name=profile, limit=1000, offset=offset, order='oldest', include_ancestors=False)
+                profile_name=profile, limit=1000, offset=offset, order='oldest',
+                include_ancestors=False, include_inactive=True, include_compacted=True)
             if (not isinstance(page, dict) or not isinstance(page.get("messages"), list)
                     or page.get("session_id", session_id) != session_id):
                 raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
@@ -178,14 +179,16 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
             offset += len(batch)
         first_user = next((r for r in rows if r.get("role") == "user"), None)
         probe = first_user is not None and is_probe(first_user.get("content"))
-        candidates = [r for r in rows if r.get('role') == 'user'
+        # Historical rows establish the opener, not a relayable reply or tick.
+        active_rows = [r for r in rows if r.get('active', True) and not r.get('compacted')]
+        candidates = [r for r in active_rows if r.get('role') == 'user'
             and not r.get('_compressed_summary')
             and r.get('display_kind') in (None, '', *_TYPED_KINDS)]
         tick_id = None
         if state.get('awaiting_response') and str(state.get('prompt') or '').lstrip().startswith('/'):
             since = float(state.get('last_fired_at') or 0)
             typed_tick = any(r.get('role') == 'user' and r.get('display_kind') == 'loop_tick'
-                and float(r.get('timestamp') or 0) >= since - 1 for r in rows)
+                and float(r.get('timestamp') or 0) >= since - 1 for r in active_rows)
             if since and not typed_tick:
                 ticks = [r for r in candidates if not r.get('display_kind')
                     and float(r.get('timestamp') or 0) >= since - 1

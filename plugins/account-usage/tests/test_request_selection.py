@@ -1,12 +1,14 @@
 """Alternative seams: real core identities/SDK clients, synthetic credentials only."""
 import copy
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import time
 import unittest
 from unittest.mock import patch
 
+from cp_fixtures import pending_cp_http
 from core_path import use_core
 use_core()
 from agent.credential_pool import PooledCredential
@@ -587,7 +589,8 @@ class RequestLocalDispatch(unittest.TestCase):
 
 
 def child_consume(path, key, gate, results):
-    gate.wait(10)
+    if not gate.wait(10):
+        raise TimeoutError("consume gate did not open")
     results.put(selection().PendingStore(path).consume(key, model='claude-fixture'))
 
 
@@ -597,7 +600,14 @@ class AtomicPending(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.s = selection()
-        self.store = self.s.PendingStore(Path(self.temp.name) / 'pending.sqlite3')
+        self.cp, url, token = self.enterContext(pending_cp_http())
+        self.enterContext(patch.dict(os.environ, {
+            'HERMES_HOME': self.temp.name,
+            'HERMES_AURORA_CP_URL': url,
+            'HERMES_AURORA_CP_TOKEN': token,
+            'NO_PROXY': '127.0.0.1',
+        }))
+        self.store = self.s.PendingStore(Path(self.temp.name) / 'account_usage_selection.sqlite3')
         self.key = ('profile-A', 'durable-A', 'anthropic')
 
     def test_once_cancel_replacement_and_profile_isolation(self):
@@ -626,15 +636,26 @@ class AtomicPending(unittest.TestCase):
         results = ctx.Queue()
         children = [ctx.Process(target=child_consume, args=(self.store.path, self.key, gate, results))
                     for _ in range(2)]
+        def stop_child(process):
+            if process.is_alive():
+                process.kill()
+            process.join(5)
+            process.close()
+
         for p in children:
             p.start()
+            self.addCleanup(stop_child, p)
+        self.addCleanup(results.close)
         gate.set()
         values = [results.get(timeout=5) for p in children]
         for p in children:
             p.join(5)
             self.assertEqual(p.exitcode, 0)
         self.assertEqual(sum(v is not None for v in values), 1)
-        self.assertNotIn('token', self.store.path.read_bytes().decode('latin1'))
+        self.assertEqual([v['account_id'] for v in values if v is not None], ['B'])
+        self.assertEqual(self.store.read(self.key)['state'], 'consumed')
+        self.assertFalse(self.store.path.exists())
+        self.assertNotIn('token', '\n'.join(self.cp.db.iterdump()))
 
 
 if __name__ == '__main__':

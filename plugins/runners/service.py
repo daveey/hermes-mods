@@ -626,6 +626,11 @@ class Service:
         if carry is _NO_CARRY or (carry is not None and carry.current != current):
             carry = None
         host_flip = {}  # host id -> _host_flip
+        # Collection timestamps repeat across projected rows. Cache only inside
+        # this build: now/TTL are fixed, numeric types retain boundary rounding,
+        # and original carried computation times/deadlines are never renewed.
+        runner_flip = lru_cache(maxsize=256, typed=True)(
+            lambda at: _next_flip((at,), (0, policy.inventory_ttl), now))
         # Preserve first-match semantics even for callers supplying duplicate host ids.
         maintenance_by_host = {}
         for host in hosts:
@@ -669,7 +674,8 @@ class Service:
             if tracked:
                 if hid not in host_flip:
                     host_flip[hid] = self._host_flip(host_results.get(hid), maintenance, now)
-                flip = min(host_flip[hid], _next_flip((observed.get('at'),), (0, policy.inventory_ttl), now))
+                observation_flip = runner_flip(at) if type(at) in (int, float) else math.inf
+                flip = min(host_flip[hid], observation_flip)
                 built.rows[rid] = (src, observed, row, p, provenance, now, flip, _state_signature(observed))
         # Many rows share an expiry. Cache parsing within this build only; the
         # clock is still checked for every row and no threshold is rounded.

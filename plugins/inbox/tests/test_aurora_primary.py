@@ -5,6 +5,8 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -309,13 +311,41 @@ def test_resolve_and_archive_actions(aurora):
 
 def test_atomic_never_touches_state_db(aurora, monkeypatch):
     inbox, db, _ = aurora
-    post(inbox)
-    opened = []
-    real = sqlite3.connect
+    sid = post(inbox)["session_id"]
+    with closing(inbox._side()) as side:
+        item = dict(side.execute("SELECT * FROM items WHERE session_id=?", (sid,)).fetchone())
 
-    def spy(path, *a, **k):
-        opened.append(str(path))
-        return real(path, *a, **k)
-    monkeypatch.setattr(store.sqlite3, "connect", spy)
-    inbox.outcome("draft:example")
-    assert opened and not any(p.endswith("state.db") for p in opened)
+    calls = []
+
+    def query(sql, params):
+        assert "FROM inbox.items WHERE key=?" in sql
+        assert params == ("draft:example",)
+        calls.append("query")
+        return SimpleNamespace(fetchone=lambda: item)
+
+    def config(home):
+        assert home == inbox.home
+        return "http://fixture.invalid", "fixture"
+
+    def open_side(home):
+        assert home == inbox.home
+        return SimpleNamespace(execute=query, begin=lambda: calls.append("begin"),
+                               commit=lambda: calls.append("commit"),
+                               rollback=lambda: pytest.fail("unexpected CP rollback"),
+                               close=lambda: calls.append("close"))
+
+    adapter = store._load_mtime_module(HERE / "cp_sessions.py", "_hermes_inbox_cp_sessions")
+
+    def open_sessions(home, url, token, *, read_only):
+        assert (home, url, token, read_only) == (inbox.home, *config(inbox.home), False)
+        calls.append("open_sessions")
+        return db
+
+    monkeypatch.setattr(adapter, "CPSessions", open_sessions)
+    monkeypatch.setattr(store.Inbox, "_pg_bridge", staticmethod(
+        lambda: SimpleNamespace(config=config, open_connection=open_side)))
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda path, *a, **kw: pytest.fail(f"unexpected SQLite open: {path}"))
+    out = store.Inbox(home=inbox.home).outcome("draft:example")
+    assert out["session_id"] == sid and out["state"] == "open" and out["message_count"] == 1
+    assert calls == ["open_sessions", "begin", "query", "commit", "close"]

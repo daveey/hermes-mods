@@ -50,6 +50,13 @@ def _drive(job: Path, answers: list[str], timeout: float = 20) -> bytes:
 @pytest.fixture(autouse=True)
 def _confirm_env(monkeypatch):
     monkeypatch.setenv("HERMES_PLATFORM", "cli")  # local-handler cases are owner CLI calls
+    # Command/relay tests have an explicit canonical source observation. Source
+    # admission/outage tests below override this boundary, never caller_surfaces.
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    source_store = SimpleNamespace(sessions=SimpleNamespace(
+        get=lambda sid: SimpleNamespace(source='cli')))
+    monkeypatch.setattr(ut, '_cp_persistence_reader', lambda home: nullcontext(source_store))
     # This suite tests direct terminal fallback. Responsibility routing has its own
     # suite; never discover a developer's installed app behind mocked subprocesses.
     monkeypatch.setattr(ut, "_signed_opener_python", lambda: None, raising=False)
@@ -280,9 +287,26 @@ def test_owner_gate(remote, monkeypatch, env, ok):
 
 
 def test_owner_gate_reads_session_row_source(remote, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
     monkeypatch.setenv("HERMES_SESSION_SOURCE", "desktop")
-    monkeypatch.setattr(ut, "caller_surfaces", lambda sid: ["desktop", "slack"] if sid == "s-slack" else ["desktop"])
-    assert ut.owner_refusal("s-slack") and ut.owner_refusal("s-desk") is None
+    sources = {'s-slack': 'slack', 's-desk': 'desktop'}
+    store = SimpleNamespace(sessions=SimpleNamespace(
+        get=lambda sid: SimpleNamespace(source=sources[sid]) if sid in sources else None))
+    monkeypatch.setattr(ut, '_cp_persistence_reader', lambda home: nullcontext(store))
+    assert ut.owner_refusal('s-slack')
+    assert ut.owner_refusal('s-desk') is None
+    assert ut.owner_refusal('missing')
+
+
+def test_owner_gate_cp_outage_retains_veto(remote, monkeypatch):
+    monkeypatch.setenv('HERMES_SESSION_SOURCE', 'desktop')
+    def unavailable(home):
+        raise OSError('CP unavailable')
+    monkeypatch.setattr(ut, '_cp_persistence_reader', unavailable)
+    assert 'canonical_source_unavailable' in ut.caller_surfaces('s-slack')
+    assert ut.owner_refusal('s-slack')
+    assert not _outbox(remote[0])
 
 
 def test_owner_dm_refusal_routes_to_ops_not_paste_it(remote, monkeypatch):
