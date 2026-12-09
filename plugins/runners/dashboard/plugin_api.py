@@ -501,7 +501,8 @@ def _aurora_cp_gateway_section(fleet, now_ms):
                 or card.get('lease_holder')
                 or (card.get('metadata') or {}).get('worker_id')
             )
-            if not holder:
+            # CP's worker registry, not historical leases, owns machine membership.
+            if not holder or str(holder) not in machines:
                 continue
             started_s = parse_ts(
                 card.get('current_run_started_at')
@@ -560,7 +561,10 @@ def _gateway_section(*, queue_classifier=None):
         try:
             section = _aurora_cp_gateway_section(fleet, now_ms)
             if section is not None:
-                return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
+                # Launch intentions remain timeline events until CP registers the worker;
+                # the ledger cannot supply authoritative slots or fresh host metrics.
+                return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time(),
+                                                include_launching=False)
         except Exception as exc:
             logging.getLogger(__name__).warning('runners fleet: aurora_cp fallback failed: %s', exc)
             if aurora_primary:
