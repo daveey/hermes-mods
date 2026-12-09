@@ -2575,3 +2575,53 @@ test('summarizeLaneGuardian and LaneGuardianPanel honor nested guardian_state.re
   const retroBtn = all(panelTree, n => n.props && n.props['data-testid'] === 'guardian-trigger-retro')[0]
   assert.equal(retroBtn.props.disabled, true)
 })
+
+test('LoopsDagView resolves node status from telemetry.cards when dagNodes omit status', async () => {
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/loops' || path.startsWith('/loops?')) {
+        return { loops: [{ lane: 'craftmax', running: 1, ready: 1, blocked: 1, max_concurrent_runs: 8, status: 'active' }] }
+      }
+      if (path.startsWith('/loops/view')) {
+        return {
+          ...SAMPLE_VIEW,
+          lane: 'craftmax',
+          telemetry: {
+            ...SAMPLE_VIEW.telemetry,
+            cards: [
+              { id: 'c1', title: 'Upgrade Paper', st: 'running', ms: 'core' },
+              { id: 'c2', title: 'Server Write', st: 'blocked', ms: 'core' },
+              { id: 'c3', title: 'Ready Leaf', st: 'ready', ms: 'core' }
+            ],
+            dagNodes: [
+              { key: 'c1', col: 0, row: 0, title: 'Upgrade Paper', sub: 'core', cardIds: ['c1'], deps: [] },
+              { key: 'c2', col: 1, row: 0, title: 'Server Write', sub: 'core', cardIds: ['c2'], deps: ['c1'] },
+              { key: 'c3', col: 0, row: 1, title: 'Ready Leaf', sub: 'core', cardIds: ['c3'], deps: [] }
+            ]
+          }
+        }
+      }
+      return { ok: true }
+    }
+  })
+
+  try {
+    await store.fetchLoops()
+    store.openLoopDetail('craftmax', 'dag')
+    await store.fetchLoopView('craftmax')
+
+    const dagTree = render(m.LoopsPage({ store }))
+    const dagNodes = slot(dagTree, 'dag-node')
+    assert.equal(dagNodes.length, 3)
+    const statusByKey = Object.fromEntries(dagNodes.map(n => [n.props['data-node-key'], n.props['data-node-status']]))
+    assert.deepEqual(statusByKey, { c1: 'running', c2: 'blocked', c3: 'ready' })
+    assert.doesNotMatch(text(dagTree), /\bqueued\b/)
+
+    // Selecting a node without direct status also shows resolved status in the inspector
+    store.$selectedDagKey.set('c1')
+    const selectedTree = render(m.LoopsPage({ store }))
+    assert.match(text(slot(selectedTree, 'loops-dag-inspector')[0]), /Status: running/)
+  } finally {
+    store.dispose()
+  }
+})

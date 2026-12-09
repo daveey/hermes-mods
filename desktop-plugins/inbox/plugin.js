@@ -9597,9 +9597,12 @@ const LOOP_STATUS_COLOR = {
   settled: '#22c55e',
   running: '#3b82f6',
   in_progress: '#3b82f6',
+  ready: '#06b6d4',
+  scheduled: '#a855f7',
   ci: '#a855f7',
   merge_queue: '#a855f7',
   blocked: '#f59e0b',
+  triage: '#f59e0b',
   dep_gated: '#71717a',
   failed: '#ef4444',
   pass: '#22c55e',
@@ -11492,10 +11495,44 @@ function LoopsMiniSparkline({ series = [], windowLabel = '' }) {
   })
 }
 
+function buildDagCardMap(view) {
+  const map = new Map()
+  const cards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
+  for (const c of cards) {
+    const cid = str(c?.id || c?.card_id)
+    if (cid) map.set(cid, c)
+  }
+  return map
+}
+
+function resolveDagNodeCard(node, cardById) {
+  if (!node || !cardById) return null
+  const candidates = [
+    ...(Array.isArray(node.cardIds) ? node.cardIds : []),
+    node.card_id,
+    node.id,
+    node.key
+  ]
+  for (const raw of candidates) {
+    const cid = str(raw)
+    if (cid && cardById.has(cid)) return cardById.get(cid)
+  }
+  return null
+}
+
+function resolveDagNodeStatus(node, cardById, fallback = 'queued') {
+  const direct = str(node?.status || node?.st).trim()
+  if (direct) return direct
+  const card = resolveDagNodeCard(node, cardById)
+  const fromCard = str(card?.st || card?.status).trim()
+  return fromCard || fallback
+}
+
 function LoopsDagView({ store, view, lane }) {
   const selectedKey = useValue(store.$selectedDagKey)
   const attention = useValue(store.$attention)
   const nodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+  const cardById = buildDagCardMap(view)
 
   if (!nodes.length) {
     return jsx('div', {
@@ -11564,8 +11601,10 @@ function LoopsDagView({ store, view, lane }) {
   }
 
   const selectedNode = selectedKey ? byKey.get(selectedKey) || null : null
+  const selectedCard = resolveDagNodeCard(selectedNode, cardById)
+  const selectedStatus = selectedNode ? resolveDagNodeStatus(selectedNode, cardById, 'unknown') : 'unknown'
   const matchingAsk = selectedNode
-    ? attention.find(e => e.card_id && str(e.card_id) === str(selectedNode.card_id || selectedNode.id || selectedNode.key))
+    ? attention.find(e => e.card_id && str(e.card_id) === str(selectedNode.card_id || selectedNode.cardIds?.[0] || selectedNode.id || selectedNode.key))
     : null
 
   return jsxs('div', {
@@ -11621,10 +11660,12 @@ function LoopsDagView({ store, view, lane }) {
               const isUp = upstream.has(k)
               const isDown = downstream.has(k)
               const dimmed = Boolean(selectedNode && !isSel && !isUp && !isDown)
-              const tone = loopToneColor(n.status)
+              const nodeStatus = resolveDagNodeStatus(n, cardById)
+              const tone = loopToneColor(nodeStatus)
               return jsxs('g', {
                 'data-slot': 'dag-node',
                 'data-node-key': k,
+                'data-node-status': nodeStatus,
                 'data-blast': isSel ? 'selected' : isUp ? 'upstream' : isDown ? 'downstream' : 'none',
                 transform: `translate(${p.x}, ${p.y})`,
                 style: { cursor: 'pointer', opacity: dimmed ? 0.28 : 1 },
@@ -11651,7 +11692,7 @@ function LoopsDagView({ store, view, lane }) {
                     y: 34,
                     fill: tone,
                     fontSize: 9.5,
-                    children: `${str(n.status || 'queued')}${n.unblocks ? ` · unblocks ${n.unblocks}` : ''}`
+                    children: `${nodeStatus}${n.unblocks ? ` · unblocks ${n.unblocks}` : ''}`
                   })
                 ]
               }, k)
@@ -11680,7 +11721,7 @@ function LoopsDagView({ store, view, lane }) {
                   jsx('div', { style: { fontWeight: 650 }, children: str(selectedNode.title || selectedKey) }),
                   jsx('div', {
                     style: { fontSize: '0.72rem', color: C.muted, marginTop: 2 },
-                    children: `Status: ${str(selectedNode.status || 'unknown')} · Upstream: ${upstream.size} · Downstream blast radius: ${downstream.size}`
+                    children: `Status: ${selectedStatus} · Upstream: ${upstream.size} · Downstream blast radius: ${downstream.size}`
                   })
                 ]
               }),
@@ -11689,8 +11730,8 @@ function LoopsDagView({ store, view, lane }) {
                 className: BTN,
                 'data-action': 'dag-open-worker',
                 onClick: () => void store.openCardWorkingSession?.({
-                  cardId: selectedNode.card_id || selectedNode.id || selectedKey,
-                  workerSessionId: selectedNode.worker_session_id || ''
+                  cardId: selectedNode.card_id || selectedNode.cardIds?.[0] || selectedNode.id || selectedKey,
+                  workerSessionId: selectedNode.worker_session_id || selectedCard?.worker_session_id || ''
                 }),
                 children: 'Worker Session ↗'
               }),
@@ -15503,7 +15544,8 @@ export function LaneDeckRightPane({ store }) {
         : '0 active')
 
   const dagNodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
-  const dagBlocked = dagNodes.filter(n => /block/i.test(str(n?.status))).length
+  const dagCardById = buildDagCardMap(view)
+  const dagBlocked = dagNodes.filter(n => /block/i.test(resolveDagNodeStatus(n, dagCardById, ''))).length
   const dagSummary = !view
     ? 'loading…'
     : (dagNodes.length
