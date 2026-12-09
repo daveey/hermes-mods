@@ -80,6 +80,8 @@ def test_disabled_and_traversal(setup, tmp_path):
     home = tmp_path/'trial'
     ablate.snapshot({'five-whys': skill}, home, 'five-whys', disabled=True)
     assert 'five-whys' in (home/'config.yaml').read_text()
+    with pytest.raises(ValueError, match='invalid skill name'):
+        ablate.view(home, {'name': '', 'file_path': 'five-whys/SKILL.md'})
     with pytest.raises(ValueError, match='disabled'):
         ablate.view(home, {'name': 'five-whys'})
     (home/'config.yaml').write_text('skills:\n  disabled: []\n')

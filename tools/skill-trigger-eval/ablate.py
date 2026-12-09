@@ -95,11 +95,13 @@ def snapshot(paths, home, skill, version=None, disabled=False):
 def view(home, args):
     cfg = yaml.safe_load((home / 'config.yaml').read_text())
     name = args.get('name')
-    if not isinstance(name, str) or '/' in name or name in ('.', '..'):
+    if not isinstance(name, str) or not name or '/' in name or name in ('.', '..'):
         raise ValueError('invalid skill name')
     if name in cfg['skills']['disabled']:
         raise ValueError('skill disabled')
     root = (home / 'skills' / name).resolve()
+    if root.parent != (home / 'skills').resolve() or not (root / 'SKILL.md').is_file():
+        raise ValueError('unknown skill')
     path = (root / args.get('file_path', 'SKILL.md')).resolve()
     if not path.is_relative_to(root) or path.suffix != '.md':
         raise ValueError('only confined Markdown skill documents may be read')
