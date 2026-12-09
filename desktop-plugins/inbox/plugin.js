@@ -14584,7 +14584,7 @@ export function LoopsPage({ store }) {
 // ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
 
 export const LANE_DECK_SECTION_IDS = ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops']
-export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, milestones: false, inflight: false, dag: false, ops: false }
+export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, milestones: false, inflight: true, dag: false, ops: false }
 
 /** Open/closed map for the Lane Deck's collapsible sections; unknown/missing ids fall back to defaults. */
 export function normalizeLaneDeckSections(raw) {
@@ -16718,7 +16718,7 @@ export function LaneDeckRightPane({ store }) {
               }),
 
           // ── 5. Collapsible Sections (Burndown | Milestone Progress | In Flight Right Now | Blocker DAG | Ops & Roles) ──
-          // Independent panels, each collapsible to a one-line summary. Burndown open by default; Milestones & In Flight default minimized.
+          // Independent panels, each collapsible to a one-line summary. Burndown & In Flight Right Now open by default; Milestones, Blocker DAG & Ops default minimized.
           jsx(LaneDeckSection, {
             id: 'burndown',
             title: 'Burndown',

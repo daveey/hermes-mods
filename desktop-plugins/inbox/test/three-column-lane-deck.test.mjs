@@ -382,18 +382,18 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(slot(deckTree, 'lane-ci-incident-extra')[0]), /\+1 more fix card/)
     assert.ok(all(ciIncident, n => n?.props?.['data-action'] === 'open-ci-fixer-session').length === 1, 'renders Session button for active fixer')
 
-    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
-    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, bogus: true }), { meta: false, burndown: false, milestones: true, inflight: false, dag: false, ops: true })
-    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: true }), { meta: true, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, bogus: true }), { meta: false, burndown: false, milestones: true, inflight: true, dag: false, ops: true })
+    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: false }), { meta: true, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
 
-    // Sections replace tabs: no tab strip; Burndown open by default, Milestones + In Flight + Blocker DAG + Ops & Roles collapsed to one summary line
+    // Sections replace tabs: no tab strip; Burndown & In Flight Right Now open by default; Milestones + Blocker DAG + Ops & Roles collapsed to one summary line
     assert.equal(slot(deckTree, 'lane-deck-tabs').length, 0, 'no tab strip')
     const sections = slot(deckTree, 'lane-deck-section')
     assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
-    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'false', 'false', 'false'])
+    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'true', 'false', 'false'])
     assert.equal(slot(deckTree, 'lane-deck-burndown').length, 1, 'burndown chart body shown by default')
     assert.equal(slot(deckTree, 'lane-deck-milestones').length, 0, 'milestones body hidden while collapsed by default')
-    assert.equal(slot(deckTree, 'lane-deck-inflight').length, 0, 'in-flight body hidden while collapsed by default')
+    assert.equal(slot(deckTree, 'lane-deck-inflight').length, 1, 'in-flight body shown by default')
     assert.equal(slot(deckTree, 'lane-role-row').length, 0, 'roles hidden while Ops & Roles is collapsed')
     const summaries = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
     assert.match(summaries.burndown, /settled|no scope yet/)
@@ -402,9 +402,8 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(summaries.ops, /running · .* soon · \d+\/7 roles active/)
     assert.ok(summaries.dag.length > 0, 'dag summary line present')
 
-    // Expanding Milestone Architecture Progress & In Flight Right Now shows their rows independently
+    // In Flight Right Now is already expanded by default; expanding Milestone Architecture Progress shows both panels
     slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
-    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'inflight').props.onClick()
     assert.equal(store.$laneDeckSections.get().milestones, true)
     assert.equal(store.$laneDeckSections.get().inflight, true)
     const deckWithMilestonesInflight = render(m.LaneDeckRightPane({ store }))
@@ -413,11 +412,10 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(msRows[0]), /SQLITE.*2\/2 done.*100%/)
     assert.match(text(msRows[1]), /WORKERS.*0\/2 done.*1 running.*1 CI\/Q.*0%/)
     const infRows = slot(deckWithMilestonesInflight, 'lane-deck-inflight-row')
-    assert.equal(infRows.length, 1, 'renders active in-flight row when expanded')
+    assert.equal(infRows.length, 1, 'renders active in-flight row by default')
     assert.match(text(infRows[0]), /WORKERS.*Fixguarded quota authority on pool workers.*worker-a1.*26m.*50m.*#3/)
-    // Collapse them back so subsequent assertions see clean state
+    // Collapse milestones back so subsequent assertions see clean state
     slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
-    slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'inflight').props.onClick()
 
     // Meta-Ops starts collapsed to a one-line summary; expanding shows the Accelerate & Retro numerical cards
     assert.equal(slot(deckTree, 'meta-op-accelerate-metrics').length, 0, 'meta-ops details hidden while collapsed')
