@@ -271,7 +271,7 @@ def _sidecar_paths() -> list:
     return paths
 
 
-def _signature(paths) -> tuple:
+def _signature(paths, *, cached=False) -> tuple:
     """(path, mtime_ns, size) of each sidecar and its -wal / -journal; None for a missing file."""
     out = []
     remote_versions = {}
@@ -286,7 +286,8 @@ def _signature(paths) -> tuple:
                 conn = bridge.open_connection(home)
                 try:
                     conn.read_only = True
-                    remote_versions[cfg] = conn.execute('SELECT version FROM change_version').fetchone()[0]
+                    remote_versions[cfg] = (conn.observed_version() if cached else
+                                            conn.execute('SELECT version FROM change_version').fetchone()[0])
                 finally:
                     conn.close()
             out.append((str(path), 'postgres', remote_versions[cfg]))
@@ -335,7 +336,7 @@ class _Watch:
         every tick still pushes every two ticks (the Desktop coalesces bursts). A write through this API has
         finished when it calls check(), so it pushes at once."""
         try:
-            sig = _signature(self._resolve())
+            sig = _signature(self._resolve(), cached=settle)
         except Exception:
             log.debug("inbox watch: signature failed", exc_info=True)
             return False
