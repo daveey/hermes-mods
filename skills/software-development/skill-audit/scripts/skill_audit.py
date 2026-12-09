@@ -245,7 +245,9 @@ class OutcomeReader:
                     if not isinstance(run, dict):
                         raise OutcomesUnavailable("Invalid CP run")
                     ended = _epoch(run.get("ended_at"))
-                    if ended is not None and ended >= since:
+                    # Preserve invalid telemetry for explicit exclusion accounting;
+                    # never turn it into an apparently valid empty sample.
+                    if ended is None or ended >= since:
                         runs.append({**run, "task_id": card["id"]})
                 if len(runs) > self.max_rows:
                     raise OutcomesUnavailable("CP run safety limit reached; sample incomplete")

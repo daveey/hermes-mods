@@ -252,6 +252,20 @@ class OutcomesTests(unittest.TestCase):
         self.assertNotIn("private response", result.stdout + result.stderr)
         self.assertEqual(len(requests), 1)
 
+    def test_aurora_invalid_end_times_are_explicitly_excluded(self):
+        runs = [self.run_record(ended_at=None), self.run_record('r2', ended_at='invalid')]
+        def route(path, query):
+            if path == '/v1/cards':
+                return 200, {'cards': [{'id': 'c1'}], 'has_more': False}
+            if path == '/v1/cards/c1':
+                return 200, {'runs': runs, 'runs_complete': True}
+            self.fail('Invalid runs must not read session messages')
+        with cp_server(route) as (url, requests):
+            result = self.cli('--outcomes', '--cp-url', url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Excluded: 2 run records: missing/invalid run time window', result.stdout)
+        self.assertEqual(len(requests), 2)
+
     def test_env_file_selects_aurora_and_process_env_wins(self):
         (self.home / "aurora-cp.env").write_text("export HERMES_AURORA_PRIMARY='true'\nHERMES_AURORA_CP_URL=\"http://example.invalid\" # comment\n")
         reader = audit.OutcomeReader()

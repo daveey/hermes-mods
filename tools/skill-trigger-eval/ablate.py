@@ -57,6 +57,21 @@ def asks_from_sources(sources, n):
     return out
 
 
+def copy_support(src, dest):
+    """Copy confined Markdown; a symlinked support root must not be traversed."""
+    root = src.parent.resolve()
+    for sub in ('references', 'templates', 'assets'):
+        directory = root / sub
+        if directory.is_symlink():
+            continue
+        for file in directory.rglob('*.md'):
+            if file.is_symlink() or not file.is_file() or not file.resolve().is_relative_to(root):
+                continue
+            target = dest / file.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(file.read_text())
+
+
 def snapshot(paths, home, skill, version=None, disabled=False):
     """Only documents, no symlinks to user state or executable support files."""
     for name, src in paths.items():
@@ -64,13 +79,7 @@ def snapshot(paths, home, skill, version=None, disabled=False):
         dest.mkdir(parents=True)
         (dest / 'SKILL.md').write_text(src.read_text())
         # References may be needed by any skill. Confine reads to copied Markdown.
-        for sub in ('references', 'templates', 'assets'):
-            for file in (src.parent / sub).rglob('*.md'):
-                if file.is_symlink() or not file.is_file():
-                    continue
-                target = dest / file.relative_to(src.parent)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(file.read_text())
+        copy_support(src, dest)
     if version:
         src = Path(version).expanduser()
         if src.is_dir():
@@ -84,11 +93,7 @@ def snapshot(paths, home, skill, version=None, disabled=False):
             target = home / 'skills' / skill / sub
             if target.exists():
                 shutil.rmtree(target)
-            for file in (src.parent / sub).rglob('*.md'):
-                if file.is_file() and not file.is_symlink():
-                    dst = home / 'skills' / skill / file.relative_to(src.parent)
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_text(file.read_text())
+        copy_support(src, home / 'skills' / skill)
     (home / 'config.yaml').write_text(yaml.safe_dump({'skills': {
         'external_dirs': [], 'disabled': [skill] if disabled else []}}))
 

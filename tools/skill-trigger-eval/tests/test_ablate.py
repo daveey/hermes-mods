@@ -174,3 +174,23 @@ def test_version_reference_only_change_has_distinct_manifest(setup, tmp_path):
     assert before['files']['references/detail.md'] != after['files']['references/detail.md']
     assert before['sha256'] != after['sha256']
     assert before == ablate.document_manifest(before_home / 'skills/five-whys')
+
+
+@pytest.mark.parametrize('sub', ['references', 'templates', 'assets'])
+@pytest.mark.parametrize('versioned', [False, True])
+def test_snapshot_rejects_symlinked_support_directory(setup, tmp_path, sub, versioned):
+    _, skill, _ = setup
+    import shutil
+    external = tmp_path / 'external'
+    external.mkdir()
+    (external / 'private.md').write_text('Must never be copied or sent to inference.')
+    directory = skill.parent / sub
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.symlink_to(external, target_is_directory=True)
+    home = tmp_path / 'snapshot'
+    ablate.snapshot({'five-whys': skill}, home, 'five-whys',
+                    version=skill.parent if versioned else None)
+    assert (home / 'skills/five-whys/SKILL.md').is_file()
+    assert not (home / 'skills/five-whys' / sub).exists()
+    assert not any(p.name == 'private.md' for p in home.rglob('*.md'))
