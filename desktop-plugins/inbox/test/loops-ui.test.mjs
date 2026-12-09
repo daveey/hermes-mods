@@ -2177,6 +2177,30 @@ test('Rich saturation telemetry, [restore_cap=N] burst attribution, one-click Sa
     await detailRefillP
     assert.ok(viewFetchCount > prevViews, 'refilling selected detail lane also refreshes fetchLoopView')
 
+    // Verify summarizeSaturateResult formats spawned, decomposed, burst, and skipped outcomes cleanly
+    const sumActive = m.summarizeSaturateResult({
+      spawned_count: 1,
+      spawned_cards: [{ lane: 'chromax', tier: 'promote' }],
+      decomposed_count: 4,
+      decomposed_specs: [{ lane: 'repoptimizer', posted_count: 4 }],
+      burst_actions: [{ lane: 'repoptimizer', from_cap: 4, to_cap: 6 }]
+    })
+    assert.equal(sumActive.kind, 'success')
+    assert.match(sumActive.message, /Saturated fleet: spawned 1 card \(chromax\), decomposed 4 slice cards \(repoptimizer\), burst repoptimizer 4→6/)
+
+    const sumNoop = m.summarizeSaturateResult({
+      spawned_count: 0,
+      decomposed_count: 0,
+      repos: {
+        chromax: {
+          starved: true,
+          skipped: [{ tier: 'promote', reason: 'open_card_exists' }, { tier: 'ideate_research', reason: 'cooldown_active' }]
+        }
+      }
+    })
+    assert.equal(sumNoop.kind, 'info')
+    assert.match(sumNoop.message, /No new saturation cards spawned \(chromax: card already open, cooldown active\)/)
+
     // 4. Regression guards:
     // (a) Stale saturation.burst_active=true in status file never overrides live CI Guard throttle, saturate-restore, or human pin
     const staleThrottleAttr = m.describeConcurrencyAttribution(

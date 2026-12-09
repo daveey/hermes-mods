@@ -10,6 +10,7 @@ import re
 import secrets
 from pathlib import Path
 from typing import Any
+import urllib.error
 from urllib.parse import quote
 
 ACTOR = "operator:desktop"
@@ -36,8 +37,26 @@ def _connection(bridge, home, lane):
     return cfg, f"/v1/lanes/{quote(lane, safe='')}"
 
 
-def _write(bridge, cfg, path, body):
-    result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
+def _write(bridge, cfg, path, body, *, lane: str | None = None):
+    try:
+        result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404 or not lane:
+            raise
+        exc.close()
+        try:
+            bridge._cp_request(
+                *cfg,
+                "POST",
+                "/v1/lanes",
+                body={"name": lane, "actor": body.get("actor") or ACTOR},
+                timeout=WRITE_TIMEOUT_S,
+            )
+        except urllib.error.HTTPError as post_exc:
+            if post_exc.code != 409:
+                raise
+            post_exc.close()
+        result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
     if not isinstance(result, dict) or not isinstance(result.get("lane"), dict):
         raise RuntimeError("CP did not acknowledge lane update")
     return result
@@ -77,9 +96,7 @@ def role_frequency(bridge, home, lane, payload):
         if "preset" not in policy:
             lanes = bridge._cp_request(*cfg, "GET", "/v1/lanes").get("lanes") or []
             current = next((row for row in lanes if row.get("name") == lane), None)
-            if current is None:
-                raise KeyError(f"unknown lane: {lane}")
-            existing = current.get("effective_role_policy") or current.get("role_policy") or {}
+            existing = (current.get("effective_role_policy") or current.get("role_policy") or {}) if isinstance(current, dict) else {}
             policy = {"preset": "custom", "dials": {**(existing.get("dials") or {}), **policy["dials"]}}
         body["role_policy"] = policy
         if payload.get("ttl_seconds") is not None:
@@ -94,7 +111,7 @@ def role_frequency(bridge, home, lane, payload):
         if job is None:
             raise FileNotFoundError(f"repo-manager-{lane} cron job not found")
     try:
-        result = _write(bridge, cfg, path, body)
+        result = _write(bridge, cfg, path, body, lane=lane)
         if sync:
             assert jobs is not None and job is not None
             ln = result["lane"]
@@ -145,7 +162,7 @@ def throttle(bridge, home, lane, payload):
                     reason=f"no-throttle pin-red: desktop {mode}",
                     max_concurrent_runs_ttl_seconds=ttl)
     try:
-        return {"ok": True, "mode": mode, **_write(bridge, cfg, path, body)}
+        return {"ok": True, "mode": mode, **_write(bridge, cfg, path, body, lane=lane)}
     finally:
         bridge.invalidate_cache(lane)
 

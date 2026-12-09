@@ -29,6 +29,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
+import urllib.error
 import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
@@ -319,6 +320,39 @@ def _cp_request(
 ) -> dict[str, Any]:
     cp = _aurora_cp()
     return cp.request_json(base_url, token, method, path, params=params, body=body, timeout=timeout)
+
+
+def _cp_put_or_create_lane(
+    base_url: str,
+    token: str,
+    lane_name: str,
+    body: dict[str, Any],
+    *,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """PUT `/v1/lanes/{lane_name}`, auto-bootstrapping via `POST /v1/lanes` if CP returns HTTP 404."""
+    put_path = f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}"
+    try:
+        return _cp_request(base_url, token, "PUT", put_path, body=body, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        exc.close()
+    actor = str(body.get("actor") or "operator:desktop").strip() or "operator:desktop"
+    try:
+        _cp_request(
+            base_url,
+            token,
+            "POST",
+            "/v1/lanes",
+            body={"name": lane_name, "actor": actor},
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as post_exc:
+        if post_exc.code != 409:
+            raise
+        post_exc.close()
+    return _cp_request(base_url, token, "PUT", put_path, body=body, timeout=timeout)
 
 
 def invalidate_cache(lane: Optional[str] = None) -> None:
@@ -2882,12 +2916,11 @@ def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) 
         body["reason"] = str(payload["reason"]).strip()
 
     invalidate_cache(lane_name)
-    res = _cp_request(
+    res = _cp_put_or_create_lane(
         base_url,
         token,
-        "PUT",
-        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}",
-        body=body,
+        lane_name,
+        body,
         timeout=8.0,
     )
     if isinstance(res, dict):
@@ -2963,12 +2996,11 @@ def update_lane_role_policy(hermes_home: Path, lane: str, payload: dict[str, Any
             body["role_policy_ttl_seconds"] = ttl_val
 
     invalidate_cache(lane_name)
-    res = _cp_request(
+    res = _cp_put_or_create_lane(
         base_url,
         token,
-        "PUT",
-        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}",
-        body=body,
+        lane_name,
+        body,
         timeout=8.0,
     )
     if isinstance(res, dict):
@@ -3164,7 +3196,48 @@ def _validate_repopt_repo_dir(repo_path: str) -> Path:
     return target
 
 
-def _merge_saturation_into_watch_status(hermes_home: Path, repos_map: dict[str, Any]) -> None:
+def _count_newly_posted_lane_cards(rinfo: dict[str, Any]) -> int:
+    added = 0
+    for act in rinfo.get("actions") or ():
+        if not isinstance(act, dict) or not act.get("executed"):
+            continue
+        kind = act.get("kind")
+        if kind == "spawn_card":
+            added += 1
+        elif kind == "in_process_decompose":
+            raw_posted = act.get("posted_count")
+            if isinstance(raw_posted, int) and not isinstance(raw_posted, bool) and raw_posted > 0:
+                added += raw_posted
+    return added
+
+
+def _format_saturate_error_detail(
+    parsed: Optional[dict[str, Any]],
+    stderr_str: str,
+    stdout_str: str,
+    rc: Any,
+) -> str:
+    if isinstance(parsed, dict):
+        err_val = parsed.get("error")
+        if isinstance(err_val, str) and err_val.strip():
+            return err_val.strip()[:500]
+    raw = (stderr_str or stdout_str or f"exit {rc}").strip()
+    if len(raw) <= 500:
+        return raw
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if lines:
+        tail = " | ".join(lines[-4:])
+        if tail:
+            return tail[-500:]
+    return raw[-500:]
+
+
+def _merge_saturation_into_watch_status(
+    hermes_home: Path,
+    repos_map: dict[str, Any],
+    *,
+    fleet: Optional[dict[str, Any]] = None,
+) -> None:
     """Best-effort atomic update of per-lane `saturation` in an existing `repopt-watch-main-status.json`."""
     if not isinstance(repos_map, dict) or not repos_map:
         return
@@ -3180,13 +3253,23 @@ def _merge_saturation_into_watch_status(hermes_home: Path, repos_map: dict[str, 
             return
         container = dict(existing[container_key])
         changed = False
+        unstarved_lanes: set[str] = set()
+        now_iso = datetime.now(timezone.utc).isoformat()
         for lname, rinfo in repos_map.items():
             if not isinstance(rinfo, dict):
                 continue
             prev_entry = container.get(lname)
-            if not isinstance(prev_entry, dict):
-                continue
-            next_entry = dict(prev_entry)
+            if isinstance(prev_entry, dict):
+                next_entry = dict(prev_entry)
+            else:
+                next_entry = {
+                    "lane": lname,
+                    "repo": str(rinfo.get("repo") or ""),
+                    "ok": True,
+                    "action": "saturate",
+                    "main_state": rinfo.get("main_state"),
+                    "last_run_at": now_iso,
+                }
             prev_sat = dict(next_entry["saturation"]) if isinstance(next_entry.get("saturation"), dict) else {}
             for k in (
                 "min_active_runs",
@@ -3200,12 +3283,29 @@ def _merge_saturation_into_watch_status(hermes_home: Path, repos_map: dict[str, 
             ):
                 if k in rinfo and rinfo[k] is not None:
                     prev_sat[k] = rinfo[k]
+            newly_added = _count_newly_posted_lane_cards(rinfo)
+            if newly_added > 0 and prev_sat.get("starved"):
+                run_n = int(rinfo.get("running") or 0)
+                ready_n = int(rinfo.get("ready") or 0)
+                floor_n = int(rinfo.get("min_active_runs") or prev_sat.get("min_active_runs") or 2)
+                if (run_n + ready_n + newly_added) >= floor_n:
+                    prev_sat["starved"] = False
+                    unstarved_lanes.add(lname)
+            elif prev_sat.get("starved") is False:
+                unstarved_lanes.add(lname)
             next_entry["saturation"] = prev_sat
             container[lname] = next_entry
             changed = True
         if not changed:
             return
-        updated_payload = {**existing, container_key: container}
+        updated_payload: dict[str, Any] = {**existing, container_key: container}
+        if isinstance(fleet, dict):
+            next_fleet = dict(fleet)
+            if isinstance(next_fleet.get("starved_lanes"), list) and unstarved_lanes:
+                next_fleet["starved_lanes"] = [
+                    x for x in next_fleet["starved_lanes"] if str(x) not in unstarved_lanes
+                ]
+            updated_payload["fleet"] = next_fleet
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -3372,27 +3472,31 @@ def run_loops_saturate(
         except ValueError:
             parsed = None
 
+    repos_map = parsed.get("repos") if isinstance(parsed, dict) and isinstance(parsed.get("repos"), dict) else {}
+    fleet_obj = parsed.get("fleet") if isinstance(parsed, dict) and isinstance(parsed.get("fleet"), dict) else None
+    if repos_map:
+        _merge_saturation_into_watch_status(home, repos_map, fleet=fleet_obj)
+        invalidate_cache()
+
     if isinstance(rc, int) and rc != 0:
-        detail = (
-            str(parsed.get("error")).strip()
-            if isinstance(parsed, dict) and parsed.get("error")
-            else (stderr_str or stdout_str or f"exit {rc}")[:500]
-        )
+        detail = _format_saturate_error_detail(parsed, stderr_str, stdout_str, rc)
         raise RuntimeError(f"repopt saturate failed: {detail}")
 
     if parsed is None:
         raise RuntimeError("repopt saturate returned invalid JSON output")
 
     if parsed.get("ok") is False:
-        detail = str(parsed.get("error") or "saturation evaluation failed").strip()
+        detail = _format_saturate_error_detail(parsed, stderr_str, stdout_str, rc)
         raise RuntimeError(f"repopt saturate failed: {detail}")
 
-    repos_map = parsed.get("repos") if isinstance(parsed.get("repos"), dict) else {}
-    _merge_saturation_into_watch_status(home, repos_map)
-    invalidate_cache()
+    if not repos_map:
+        invalidate_cache()
 
     actions: list[dict[str, Any]] = []
     spawned_cards: list[dict[str, Any]] = []
+    decomposed_specs: list[dict[str, Any]] = []
+    decomposed_count = 0
+    burst_actions: list[dict[str, Any]] = []
     for lname, rinfo in repos_map.items():
         if not isinstance(rinfo, dict):
             continue
@@ -3401,8 +3505,16 @@ def run_loops_saturate(
                 continue
             act_rec = {"lane": lname, **act}
             actions.append(act_rec)
-            if act.get("kind") == "spawn_card":
+            kind = act.get("kind")
+            if kind == "spawn_card":
                 spawned_cards.append(act_rec)
+            elif kind == "in_process_decompose":
+                decomposed_specs.append(act_rec)
+                raw_posted = act.get("posted_count")
+                if isinstance(raw_posted, int) and not isinstance(raw_posted, bool) and raw_posted > 0:
+                    decomposed_count += raw_posted
+            elif kind == "cap_burst":
+                burst_actions.append(act_rec)
 
     return {
         "ok": True,
@@ -3411,6 +3523,9 @@ def run_loops_saturate(
         "repo_paths": [str(p) for p in repo_dirs],
         "spawned_cards": spawned_cards,
         "spawned_count": len(spawned_cards),
+        "decomposed_specs": decomposed_specs,
+        "decomposed_count": decomposed_count,
+        "burst_actions": burst_actions,
         "actions": actions,
         "fleet": parsed.get("fleet"),
         "repos": repos_map,
