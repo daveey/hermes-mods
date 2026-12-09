@@ -794,3 +794,104 @@ test('healThreeColumnLayoutTree repairs crushed workspace weights, un-minimizes 
   )
   assert.equal(secondReloads, 0)
 })
+
+test('approving ideas is instant, never grays out remaining ideas or lane controls, coalesces refresh, and rolls back only failed items', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const pendingResolvers = []
+  let viewFetchCount = 0
+  let pendingOnServer = [
+    { file: 'docs/ideas/idea-a.md', title: 'Idea A', summary: 'First idea' },
+    { file: 'docs/ideas/idea-b.md', title: 'Idea B', summary: 'Second idea' },
+    { file: 'docs/ideas/idea-c.md', title: 'Idea C', summary: 'Third idea' }
+  ]
+
+  const ctx = {
+    rest: async (path, opts = {}) => {
+      if (path === '/loops/spec-decision') {
+        return new Promise((resolve, reject) => {
+          pendingResolvers.push({ body: opts.body, resolve, reject })
+        })
+      }
+      if (path.startsWith('/loops/view')) {
+        viewFetchCount++
+        return {
+          lane: 'craftmax',
+          repo_path: '/home/ubuntu/code/craftmax',
+          pending_idea_approvals: pendingOnServer.slice(),
+          specs: [],
+          waiting_on_you: []
+        }
+      }
+      if (path.startsWith('/loops')) {
+        return { loops: [{ lane: 'craftmax', repo_path: '/home/ubuntu/code/craftmax', running: 2, max_concurrent: 12 }] }
+      }
+      return {}
+    }
+  }
+
+  const fakeWin = {
+    location: { hash: '#/local-craftmax', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: { api: async () => ({ sessions: [] }) }
+  }
+  globalThis.window = fakeWin
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  const store = m.createStore(ctx)
+  try {
+    store.$loopsData.set({ loops: [{ lane: 'craftmax', repo_path: '/home/ubuntu/code/craftmax', running: 2, max_concurrent: 12 }] })
+    store.$selectedLoopLane.set('craftmax')
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        repo_path: '/home/ubuntu/code/craftmax',
+        pending_idea_approvals: pendingOnServer.slice(),
+        specs: [],
+        waiting_on_you: []
+      }
+    })
+
+    const beforeTree = render(m.LaneDeckRightPane({ store }))
+    const initialApproveBtns = all(beforeTree, n => n?.props?.['data-action'] === 'approve-spec-idea')
+    assert.equal(initialApproveBtns.length, 3, 'starts with 3 pending ideas')
+
+    // Click Approve Build on Idea A while network request stays pending
+    const p1 = store.submitSpecDecision({ lane: 'craftmax', repo_path: '/home/ubuntu/code/craftmax', spec_file: 'docs/ideas/idea-a.md', decision: 'approve' })
+    assert.equal(store.$loopActionBusy.get(), '', 'must not set global $loopActionBusy while spec decision is in flight')
+
+    const midTree = render(m.LaneDeckRightPane({ store }))
+    const remainingApproveBtns = all(midTree, n => n?.props?.['data-action'] === 'approve-spec-idea')
+    assert.equal(remainingApproveBtns.length, 2, 'Idea A disappears immediately before network resolves')
+    assert.ok(remainingApproveBtns.every(b => !b.props.disabled), 'remaining idea buttons stay enabled (never grayed out)')
+
+    // Rapidly approve Idea B while Idea A is still in flight
+    const p2 = store.submitSpecDecision({ lane: 'craftmax', repo_path: '/home/ubuntu/code/craftmax', spec_file: 'docs/ideas/idea-b.md', decision: 'approve' })
+    assert.equal(pendingResolvers.length, 2, 'both spec-decision POSTs fire concurrently without blocking')
+    const afterTwoTree = render(m.LaneDeckRightPane({ store }))
+    assert.equal(all(afterTwoTree, n => n?.props?.['data-action'] === 'approve-spec-idea').length, 1, 'both Idea A and Idea B hide immediately')
+
+    // Idea A succeeds, Idea B fails -> Idea B rolls back cleanly, Idea A stays hidden
+    pendingOnServer = pendingOnServer.filter(sp => sp.file !== 'docs/ideas/idea-a.md')
+    pendingResolvers[0].resolve({ ok: true, decision: 'approve', spec_file: 'idea-a.md' })
+    pendingResolvers[1].reject(new Error('network blip'))
+    await Promise.all([p1, p2])
+
+    const afterRollbackTree = render(m.LaneDeckRightPane({ store }))
+    const afterRollbackCards = slot(afterRollbackTree, 'lane-waiting-idea-card')
+    assert.equal(afterRollbackCards.length, 2, 'failed Idea B reappears while succeeded Idea A stays hidden')
+    assert.doesNotMatch(text(afterRollbackTree), /Idea A/)
+    assert.match(text(afterRollbackTree), /Idea B/)
+    assert.match(text(afterRollbackTree), /Idea C/)
+
+    // Wait for single coalesced background refresh
+    await sleep(320)
+    assert.equal(viewFetchCount, 1, 'coalesces rapid spec decisions into a single background fetchLoopView')
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})
