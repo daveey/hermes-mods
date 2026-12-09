@@ -123,6 +123,22 @@ def wire_bundle(bundle):
     return {k: v for k, v in bundle.items() if k not in WIRE_OMIT}
 
 
+def _snapshot_bundle(bundle):
+    """Persist what restart recovery and wire catch-ups need, without megabytes of raw `cards`/`done` blobs.
+
+    `Feed.restore()` marks every restored session for immediate recomputation (`_retry`, `_carried`, `_reissue`)
+    and preserves its `refs` separately, while `wire_bundle()` already omits `cards` and `done`.
+    """
+    if not isinstance(bundle, dict):
+        return bundle
+    out = dict(bundle)
+    if 'cards' in out:
+        out['cards'] = {}
+    if 'done' in out:
+        out['done'] = []
+    return out
+
+
 PROCESS_FEED = None          # the one feed of this process (plugin_api.feed())
 PROCESS_LOCK = threading.Lock()
 RESTART = None               # plugin_api.feed: a plugin reload restarts (resumes) the feed at once
@@ -250,7 +266,7 @@ class _Stop(threading.Event):
 
     def set(self):
         super().set()
-        for name in ('_wake', '_cold', '_decide', '_board', '_native_stop'):
+        for name in ('_wake', '_cold', '_cold_focus_wake', '_decide', '_board', '_native_stop'):
             e = getattr(self._feed, name, None)
             if e is not None:
                 e.set()
@@ -340,12 +356,14 @@ class Feed:
         self._decision_lock = threading.Lock()  # cheap read lane, never board computation
         self._registrations = queue.SimpleQueue()
         self._refresh_requests = queue.SimpleQueue()
+        self._cold_focus_queue = queue.SimpleQueue()
         self._refresh_targets: set[str] = set()
         self._active_refresh: set[str] = set()
         self._vouched_sessions: set[str] = set()
         # [daveey 2026-11-22] "no polling. Update only when the data changes": the producer threads sleep on these.
         self._wake = threading.Event()       # a pass is due: a source file changed, or a read found no bundle
         self._cold = threading.Event()       # ...the latter: a reader is waiting, skip the write-burst debounce
+        self._cold_focus_wake = threading.Event()  # focused uncached session: hydrate on the fast-path lane at once
         self._decide = threading.Event()     # the decision lane's own: a source file changed
         self._board_stamps: Any = None       # the board files alone, as of the last pass that read their events
         self._urgent: list[str] = []         # tick thread only: chats with no bundle, most recently asked first
@@ -470,6 +488,14 @@ class Feed:
         if any(s not in entries for s in wanted):
             self._cold.set()  # the producer computes it on its own thread, at once
             self._wake.set()
+        cold_focus = []
+        if visible_session and visible_session not in entries:
+            cold_focus.append(visible_session)
+        elif len(wanted) == 1 and wanted[0] not in entries:
+            cold_focus.append(wanted[0])
+        if cold_focus:
+            self._cold_focus_queue.put(tuple(cold_focus))
+            self._cold_focus_wake.set()
         selected = [entries[s] for s in wanted if s in entries and (reset or entries[s][0] > since)]
         parts = [entry[1] + b':' + entry[2] for entry in selected]
         payload = (header + b',"reset":' + (b'true' if reset else b'false')
@@ -507,6 +533,7 @@ class Feed:
             self._watch_tokens = {s: object() for s in self.interest}
             self._registrations = getattr(prev, '_registrations', self._registrations)
             self._refresh_requests = getattr(prev, '_refresh_requests', self._refresh_requests)
+            self._cold_focus_queue = getattr(prev, '_cold_focus_queue', self._cold_focus_queue)
             self._refresh_targets = set(getattr(prev, '_refresh_targets', ())) & set(self.interest)
             self._vouched_sessions = set()
             self._panel_updates = getattr(prev, '_panel_updates', self._panel_updates)
@@ -514,7 +541,7 @@ class Feed:
             self._board_requested = dict(getattr(prev, '_board_requested', {}))
             self._panel_subscribers = dict(getattr(prev, '_panel_subscribers', {}))
             self._board_dirty = set(getattr(prev, '_board_dirty', ()))
-            for name in ('_wake', '_cold', '_decide', '_board'):
+            for name in ('_wake', '_cold', '_cold_focus_wake', '_decide', '_board'):
                 setattr(self, name, getattr(prev, name, getattr(self, name)))
             self.failures = {s: dict(f) for s, f in getattr(prev, 'failures', {}).items()}
             self._retry = set(getattr(prev, '_retry', ())) | set(bundles)  # recompute every carried chat next pass
@@ -1051,6 +1078,61 @@ class Feed:
                             self._flights.pop(s)
                         flight.ready.set()
 
+    def hydrate_cold_focus(self, *, readers=None) -> int:
+        """Fast-path hydration for newly focused uncached sessions without waiting on a full-board tick."""
+        requested: list[str] = []
+        seen: set[str] = set()
+        while True:
+            try:
+                batch = self._cold_focus_queue.get_nowait()
+            except queue.Empty:
+                break
+            for s in batch:
+                if s and s not in seen:
+                    seen.add(s)
+                    requested.append(str(s))
+        if not requested or self.stopped.is_set() or self._successor is not None:
+            return 0
+        self.watch(requested)
+        with self.lock:
+            todo = [s for s in requested if s in self.interest and s not in self.bundles]
+        if not todo:
+            return 0
+        r = self.readers if readers is None else readers
+        ident = threading.get_ident()
+        published = 0
+        for s in todo:
+            if self.stopped.is_set():
+                break
+            with self.lock:
+                if s not in self.interest or s in self.bundles or s in self._flights:
+                    continue
+                self._retry.discard(s)
+                seq = next(self._seq)
+                read_at = self.clock()
+                flight = self._flights[s] = _Flight(ident)
+            try:
+                bundle = self.compute(s, seq=seq, readers=r)
+                bundle['computed_at'] = read_at
+                flight.bundle = bundle
+                with self.lock:
+                    self.failures.pop(s, None)
+                published += len(self._publish({s: bundle}))
+            except Exception as e:
+                with self.lock:
+                    f = self.failures.setdefault(s, {'count': 0})
+                    f.update(count=f['count'] + 1, error=f'{type(e).__name__}: {e}'[:300], at=self.clock())
+                    self._retry.add(s)
+                    first = f['count'] == 1
+                self._wake.set()
+                (log.warning if first else log.debug)('session-panel cold focus: %s failed', s, exc_info=True)
+            finally:
+                with self.lock:
+                    if self._flights.get(s) is flight:
+                        self._flights.pop(s)
+                    flight.ready.set()
+        return published
+
     # ── across processes ────────────────────────────────────────────────────
     def snapshot(self, timeout: Optional[float] = None) -> Optional[dict]:
         """What a later process of this gateway needs to carry this feed on (Feed.restore): the revision space, the
@@ -1064,7 +1146,8 @@ class Feed:
 
     def _snapshot_locked(self) -> dict:
         return {'version': SNAPSHOT_VERSION, 'epoch': self.epoch, 'rev': self.rev, 'saved_at': self.clock(),
-                'bundles': {s: {'rev': b['rev'], 'hash': b['hash'], 'bundle': b['bundle']}
+                'bundles': {s: {'rev': b['rev'], 'hash': b['hash'], 'bundle': _snapshot_bundle(b['bundle']),
+                                'refs': sorted(b['refs'])}
                             for s, b in self.bundles.items()},
                 'interest': dict(self.interest)}
 
@@ -1085,10 +1168,15 @@ class Feed:
         for s, held in (snap.get('bundles') or {}).items():
             if str(s) not in interest:
                 continue  # nobody watches it any more: a later registration computes it fresh
-            bundle = held['bundle']
+            bundle = dict(held['bundle'])
+            bundle.setdefault('cards', {})
+            bundle.setdefault('done', [])
             rows = list(bundle['tasks']) + list(bundle['done'])
+            refs = (set(str(r) for r in (held.get('refs') or ()))
+                    | set(bundle['cards'])
+                    | {str(t.get('id')) for t in rows if t.get('id')})
             bundles[str(s)] = {'rev': int(held['rev']), 'hash': str(held['hash']), 'bundle': bundle,
-                               'refs': set(bundle['cards']) | {str(t.get('id')) for t in rows if t.get('id')},
+                               'refs': refs,
                                'lineage': set(bundle['lineage']), 'source_stale': False}
         with self._writer('restore'), self.lock:
             self.epoch = snap['epoch']
