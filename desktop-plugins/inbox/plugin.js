@@ -717,6 +717,58 @@ export function askDedupeKey(ask) {
   return realAsk || cardId || reqId
 }
 
+export function fmtStaleAge(lastSyncedAt, now = Date.now()) {
+  if (!Number.isFinite(lastSyncedAt) || lastSyncedAt <= 0) return ''
+  const sec = Math.max(0, Math.floor((now - lastSyncedAt) / 1000))
+  if (sec < 60) return 'just now'
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`
+  return `${Math.floor(sec / 3600)}h ago`
+}
+
+function AsksStaleBanner({ asksMeta, onRetry, compact = false }) {
+  if (!asksMeta || !asksMeta.stale) return null
+  const age = fmtStaleAge(asksMeta.lastSyncedAt)
+  const msg = age
+    ? `Cached asks (last synced ${age}) · not live`
+    : 'Cached asks · not live'
+  return jsxs('div', {
+    'data-slot': 'inbox-asks-stale-banner',
+    role: 'status',
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+      padding: compact ? '4px 8px' : '6px 10px',
+      borderRadius: 6,
+      border: '1px solid color-mix(in srgb, #f59e0b 40%, var(--border))',
+      background: 'color-mix(in srgb, #f59e0b 10%, transparent)',
+      color: '#f59e0b',
+      fontSize: compact ? '0.66rem' : '0.72rem',
+      lineHeight: 1.3
+    },
+    children: [
+      jsx('span', { children: msg }),
+      onRetry
+        ? jsx('button', {
+            type: 'button',
+            'data-action': 'retry-stale-asks',
+            className: BTN,
+            onClick: () => void onRetry(),
+            style: {
+              height: compact ? 18 : 22,
+              padding: '0 7px',
+              fontSize: compact ? '0.62rem' : '0.68rem',
+              color: '#f59e0b',
+              borderColor: 'color-mix(in srgb, #f59e0b 45%, var(--border))'
+            },
+            children: 'Retry'
+          })
+        : null
+    ]
+  })
+}
+
 /** True when an ask originates from the shared Aurora CP feed (global across gateways). */
 export function isAuroraAsk(ask) {
   if (!ask || typeof ask !== 'object') return false
@@ -1739,6 +1791,7 @@ export function createStore(ctx) {
   const $nuanceDraft = atom(null)
   const $verifying = atom({})
   const $asksHealthy = atom({})
+  const $asksMeta = atom({ stale: false, lastSyncedAt: 0, gateway: '', reason: '' })
   const $undoQueue = atom([])
 
   // Per-card inline discussion state
@@ -2016,20 +2069,27 @@ export function createStore(ctx) {
     }
 
     inflight = Promise.all(
-      gws.map(gateway =>
-        restWithTimeout(
-          ctx.rest('/items', gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }),
+      gws.map(gateway => {
+        const isPrimary = gateway === routed
+        const itemsPath = isPrimary ? '/items' : '/items?include_asks=0'
+        return restWithTimeout(
+          ctx.rest(itemsPath, isPrimary ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }),
           timeoutMs
         )
           .then(r => {
             noteFeed(gateway, r && r.feed)
+            const rawAsks = Array.isArray(r && r.asks) ? r.asks : []
+            const asks = isPrimary ? rawAsks : rawAsks.filter(x => !isAuroraAsk(x))
             const ans = {
               gateway,
               profile: r && r.profile,
               items: r && r.items,
-              asks: Array.isArray(r && r.asks) ? r.asks : [],
-              asks_ok: !!(r && r.asks_ok !== false),
-              asks_configured: r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
+              asks,
+              asks_ok: isPrimary ? !!(r && r.asks_ok !== false) : false,
+              asks_configured: isPrimary
+                ? (r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined)
+                : false,
+              asks_skipped: !isPrimary,
               social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
               discussions: r && typeof r.discussions === 'object' && r.discussions ? r.discussions : null,
               failed: false
@@ -2047,7 +2107,7 @@ export function createStore(ctx) {
             resolvedByGw.set(gateway, ans)
             return ans
           })
-      )
+      })
     )
       .then(answers => {
         const curHealth = $asksHealthy.get()
@@ -2056,24 +2116,77 @@ export function createStore(ctx) {
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
-        const nextHealth = { ...curHealth }
-        const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
-        let discChanged = false
-        for (const a of answers) {
-          nextHealth[a.gateway] = !a.failed && a.asks_ok !== false
-          if (!a.failed && a.discussions) {
-            nextDiscByGw[a.gateway] = a.discussions
-            discChanged = true
+        const finalize = (finalAnswers, authAns, fallbackFailed = false) => {
+          const nextHealth = { ...curHealth }
+          const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
+          let discChanged = false
+          for (const a of finalAnswers) {
+            nextHealth[a.gateway] = !a.failed && !a.asks_skipped && a.asks_ok !== false
+            if (!a.failed && a.discussions) {
+              nextDiscByGw[a.gateway] = a.discussions
+              discChanged = true
+            }
           }
+          if (discChanged) $discussionsByGw.set(nextDiscByGw)
+          const failedGateways = new Set(finalAnswers.filter(a => a.failed).map(a => a.gateway))
+          const askAnswers = authAns
+            ? pruneStaleAuroraAsks(finalAnswers, { routed: authAns.gateway })
+            : finalAnswers
+          const prevMeta = $asksMeta.get() || {}
+          const hadAsksFailure = fallbackFailed || finalAnswers.some(a => a.failed || (!a.asks_skipped && a.asks_ok === false))
+          if (authAns) {
+            $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway: authAns.gateway, reason: '' })
+          } else if (hadAsksFailure || prevMeta.lastSyncedAt > 0 || $asks.get().some(isAuroraAsk)) {
+            $asksMeta.set({ ...prevMeta, stale: true, reason: 'Control plane unreachable' })
+          } else {
+            $asksMeta.set({ stale: false, lastSyncedAt: 0, gateway: '', reason: '' })
+          }
+          $asksHealthy.set(nextHealth)
+          $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass, { prune: true, failedGateways }))
+          $socialSessions.set(mergeSocialSessions(finalAnswers))
+          $items.set(mergeItems(finalAnswers))
+          markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
         }
-        if (discChanged) $discussionsByGw.set(nextDiscByGw)
-        const failedGateways = new Set(answers.filter(a => a.failed).map(a => a.gateway))
-        const askAnswers = pruneStaleAuroraAsks(answers, { routed })
-        $asksHealthy.set(nextHealth)
-        $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass, { prune: true, failedGateways }))
-        $socialSessions.set(mergeSocialSessions(answers))
-        $items.set(mergeItems(answers))
-        markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
+
+        const primaryAuth = answers.find(a => isAuthoritativeAuroraAnswer(a, routed)) || null
+        if (primaryAuth || gws.length <= 1) {
+          finalize(answers, primaryAuth, false)
+          return
+        }
+        // Single-source fallback: only probe reachable secondary gateways for Aurora asks if primary failed or isn't configured.
+        return (async () => {
+          let authAns = null
+          let fallbackFailed = false
+          for (const a of answers) {
+            if (a.gateway === routed || a.failed) continue
+            const idx = answers.findIndex(x => x.gateway === a.gateway)
+            try {
+              const fb = await restWithTimeout(
+                ctx.rest('/items', { connectionId: a.gateway, timeoutMs: 8000 }),
+                timeoutMs
+              )
+              noteFeed(a.gateway, fb && fb.feed)
+              const fbAns = {
+                ...a,
+                asks: Array.isArray(fb && fb.asks) ? fb.asks : [],
+                asks_ok: !!(fb && fb.asks_ok !== false),
+                asks_configured: fb && typeof fb.asks_configured === 'boolean' ? fb.asks_configured : undefined,
+                asks_skipped: false,
+                failed: false
+              }
+              if (idx >= 0) answers[idx] = fbAns
+              if (!fbAns.asks_ok) fallbackFailed = true
+              if (fbAns.asks_ok && fbAns.asks_configured !== false) {
+                authAns = fbAns
+                break
+              }
+            } catch {
+              fallbackFailed = true
+              if (idx >= 0) answers[idx] = { ...answers[idx], asks_ok: false, asks_skipped: false }
+            }
+          }
+          finalize(answers, authAns, fallbackFailed)
+        })()
       })
       .finally(() => {
         inflight = null
@@ -2091,9 +2204,12 @@ export function createStore(ctx) {
       return inflight
     }
     const routed = routedGateway()
+    const curMeta = $asksMeta.get() || {}
+    const isAsksOwner = gateway === routed || (curMeta.gateway && curMeta.gateway === gateway) || !curMeta.gateway
+    const itemsPath = isAsksOwner ? '/items' : '/items?include_asks=0'
     const mine = ++readGen
     return Promise.resolve()
-      .then(() => ctx.rest('/items', gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }))
+      .then(() => ctx.rest(itemsPath, gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }))
       .then(r => {
         if (!r || !Array.isArray(r.items)) return refresh()
         noteFeed(gateway, r.feed)
@@ -2102,20 +2218,30 @@ export function createStore(ctx) {
         const others = $items.get().filter(i => i.gateway !== gateway)
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
 
-        const liveAns = {
-          gateway,
-          profile: r.profile,
-          asks: Array.isArray(r.asks) ? r.asks : [],
-          asks_ok: r.asks_ok !== false,
-          asks_configured: typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
-          failed: false
+        if (isAsksOwner) {
+          const liveAns = {
+            gateway,
+            profile: r.profile,
+            asks: Array.isArray(r.asks) ? r.asks : [],
+            asks_ok: r.asks_ok !== false,
+            asks_configured: typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
+            failed: false
+          }
+          const isAuth = isAuthoritativeAuroraAnswer(liveAns, routed)
+            || (Boolean(curMeta.gateway) && curMeta.gateway === gateway && liveAns.asks_ok && liveAns.asks_configured !== false)
+          if (isAuth) {
+            const otherAsks = $asks.get().filter(a => a.gateway !== gateway && !isAuroraAsk(a))
+            const nextAsks = mergeAsks([
+              liveAns,
+              ...otherAsks.map(a => ({ gateway: a.gateway, profile: a.profile, asks: [a] }))
+            ])
+            $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway, reason: '' })
+            $asks.set(filterPendingAsks(nextAsks, mine, { prune: true, gateway }))
+          } else if (r.asks_ok === false) {
+            $asksMeta.set({ ...curMeta, stale: true, reason: 'Aurora asks unavailable' })
+          }
+          $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
         }
-        const dropOtherAurora = isAuthoritativeAuroraAnswer(liveAns, routed)
-        const otherAsks = $asks.get().filter(a => a.gateway !== gateway && !(dropOtherAurora && isAuroraAsk(a)))
-        const nextAsks = mergeAsks([
-          liveAns,
-          ...otherAsks.map(a => ({ gateway: a.gateway, profile: a.profile, asks: [a] }))
-        ])
         const otherSocial = $socialSessions.get().filter(s => s.gateway !== gateway)
         const nextSocial = mergeSocialSessions([
           { gateway, profile: r.profile, social_sessions: Array.isArray(r.social_sessions) ? r.social_sessions : [] },
@@ -2124,8 +2250,6 @@ export function createStore(ctx) {
         if (r.discussions && typeof r.discussions === 'object') {
           $discussionsByGw.set({ ...($discussionsByGw.get() || {}), [gateway]: r.discussions })
         }
-        $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
-        $asks.set(filterPendingAsks(nextAsks, mine, { prune: true, gateway }))
         $socialSessions.set(nextSocial)
         $items.set(live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
@@ -5569,6 +5693,7 @@ export function createStore(ctx) {
     $items,
     $asks,
     $asksHealthy,
+    $asksMeta,
     $socialSessions,
     $attention,
     $selectedUid,
@@ -8059,6 +8184,7 @@ export function AttentionInboxPage({ store }) {
   const selectedUid = useValue(store.$selectedUid)
   const category = useValue(store.$category)
   const selected = useValue(store.$selected)
+  const asksMeta = useValue(store.$asksMeta || FALLBACK_BOOL_ATOM)
   const discussionsByGw = useValue(store.$discussionsByGw)
   const discussThreadsMap = useValue(store.$discussThreads)
   const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
@@ -8212,6 +8338,12 @@ export function AttentionInboxPage({ store }) {
           })
         ]
       }),
+      asksMeta?.stale
+        ? jsx('div', {
+            style: { padding: '6px 14px 0' },
+            children: jsx(AsksStaleBanner, { asksMeta, onRetry: () => store.refresh() })
+          })
+        : null,
 
       // Main Body: Empty / Split Triage
       !filtered.length
@@ -8845,6 +8977,8 @@ export function LanesSidebarSection({ store }) {
   const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
   const attention = useValue(store.$attention)
   const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
+  const asksMeta = useValue(store.$asksMeta || FALLBACK_BOOL_ATOM)
+  const asksStale = Boolean(asksMeta && asksMeta.stale)
   const lanesOpen = Boolean(useValue(store.$lanesOpen || FALLBACK_BOOL_ATOM))
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
@@ -8981,7 +9115,10 @@ export function LanesSidebarSection({ store }) {
                     type: 'button',
                     'data-slot': 'lanes-header-needs-you',
                     'data-action': 'open-attention-from-lanes',
-                    title: `Open Attention Inbox — ${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'} needing you (⌘⇧I)`,
+                    'data-stale': asksStale ? 'true' : undefined,
+                    title: asksStale
+                      ? `Cached snapshot (${fmtStaleAge(asksMeta?.lastSyncedAt) || 'stale'}) — ${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'} (not live)`
+                      : `Open Attention Inbox — ${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'} needing you (⌘⇧I)`,
                     onClick: e => {
                       e?.stopPropagation?.()
                       store.openInboxTab?.()
@@ -8990,8 +9127,10 @@ export function LanesSidebarSection({ store }) {
                       border: 0,
                       padding: '1px 5px',
                       borderRadius: 999,
-                      background: 'color-mix(in srgb, #ef4444 18%, transparent)',
-                      color: '#ef4444',
+                      background: asksStale
+                        ? 'color-mix(in srgb, #f59e0b 18%, transparent)'
+                        : 'color-mix(in srgb, #ef4444 18%, transparent)',
+                      color: asksStale ? '#f59e0b' : '#ef4444',
                       fontSize: '0.6rem',
                       fontWeight: 700,
                       fontVariantNumeric: 'tabular-nums',
@@ -8999,7 +9138,9 @@ export function LanesSidebarSection({ store }) {
                       lineHeight: 1.2,
                       cursor: 'pointer'
                     },
-                    children: `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'}`
+                    children: asksStale
+                      ? `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'} (stale)`
+                      : `${totalNeedsYou} ask${totalNeedsYou === 1 ? '' : 's'}`
                   })
                 : null
             ]
@@ -9271,7 +9412,7 @@ export function LanesSidebarSection({ store }) {
                       jsx('span', {
                         'data-slot': 'lane-col-asks',
                         style: row.needsYou > 0
-                          ? cellNumStyle('#ef4444', 700, 1)
+                          ? cellNumStyle(asksStale ? '#f59e0b' : '#ef4444', 700, asksStale ? 0.85 : 1)
                           : cellNumStyle(C.muted, 400, 0.4),
                         children: row.needsYou > 0 ? String(row.needsYou) : '—'
                       }),
@@ -15287,6 +15428,8 @@ export function LaneDeckRightPane({ store }) {
   const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
   const attention = useValue(store.$attention) || []
   const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
+  const asksMeta = useValue(store.$asksMeta || FALLBACK_BOOL_ATOM)
+  const asksStale = Boolean(asksMeta && asksMeta.stale)
   const selectedLaneRaw = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
   const deckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM) || 'detail'
   const deckSections = normalizeLaneDeckSections(useValue(store.$laneDeckSections || FALLBACK_BOOL_ATOM))
@@ -16628,14 +16771,15 @@ export function LaneDeckRightPane({ store }) {
               })
             : jsxs('div', {
                 'data-slot': 'lane-deck-waiting',
+                'data-stale': asksStale ? 'true' : undefined,
                 style: {
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 7,
                   padding: 10,
                   borderRadius: 9,
-                  border: '1px solid color-mix(in srgb, #ef4444 45%, var(--border))',
-                  background: 'color-mix(in srgb, #ef4444 5%, transparent)'
+                  border: `1px solid color-mix(in srgb, ${asksStale ? '#f59e0b' : '#ef4444'} 45%, var(--border))`,
+                  background: `color-mix(in srgb, ${asksStale ? '#f59e0b' : '#ef4444'} 5%, transparent)`
                 },
                 children: [
                   jsxs('div', {
@@ -16644,7 +16788,10 @@ export function LaneDeckRightPane({ store }) {
                       jsxs('div', {
                         style: { display: 'flex', alignItems: 'center', gap: 6 },
                         children: [
-                          jsx('strong', { style: { fontSize: '0.76rem', color: '#ef4444' }, children: `Waiting on You (${waitingTotal})` }),
+                          jsx('strong', {
+                            style: { fontSize: '0.76rem', color: asksStale ? '#f59e0b' : '#ef4444' },
+                            children: asksStale ? `Waiting on You (${waitingTotal}) · Stale` : `Waiting on You (${waitingTotal})`
+                          }),
                           (waitingScope === 'all' || allLanesAskCount > laneAttentionAsks.length)
                             ? jsx('button', {
                                 type: 'button',
@@ -16673,6 +16820,7 @@ export function LaneDeckRightPane({ store }) {
                       })
                     ]
                   }),
+                  asksStale ? jsx(AsksStaleBanner, { asksMeta, onRetry: () => store.refresh(), compact: true }) : null,
                   ...laneAttentionAsks.slice(0, 6).map(entry => {
                     const choices = Array.isArray(entry.choices) && entry.choices.length > 0
                       ? entry.choices.slice(0, 3)

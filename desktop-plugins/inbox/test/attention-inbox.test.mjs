@@ -408,7 +408,7 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
     retainMaxPolls: 5,
     rest: async (path, opts = {}) => {
       restCalls.push([path, opts])
-      if (path === '/items') {
+      if (path === '/items' || path.startsWith('/items?')) {
         if (opts.connectionId === 'hub-remote') {
           return { items: [serverItems[0]], asks: [], social_sessions: [], profile: 'social', feed: 'f-rem' }
         }
@@ -814,7 +814,7 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   const progStore = m.createStore({
     refreshTimeoutMs: 60,
     rest: (path, opts = {}) => {
-      if (path === '/items' && opts.connectionId === 'hung-gw') {
+      if ((path === '/items' || path.startsWith('/items?')) && opts.connectionId === 'hung-gw') {
         return new Promise(r => { releaseHung = r }) // never settles within timeoutMs
       }
       if (path === '/items') {
