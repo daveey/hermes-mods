@@ -53,6 +53,57 @@ matter for an old prototype worktree passed as `--core`.
 Cross-host usage for the retire list: `collect_usage.sh` prints every home's `skills/.usage.json`; `usage.py`
 merges dumps (`parse_dump`, `merge`, `idle`).
 
+## Answer ablation and version gates
+
+`ablate` is a bounded offline answer replay, not a replay of external actions. It exposes only
+`skill_view` and copied Markdown support documents; it cannot execute shell commands or mutate
+historical user/project state. Quality and adherence are judged from final answers and recorded
+skill loads, not from claims of completing the original task. Missing context can make a result
+inconclusive. This is not a replacement for task-specific integration tests.
+
+Run inference on a pool worker (`pool:worker`), not on the hub. Start the pool server and export
+its private token as above. `--replay-model class:standard` uses the server's supported
+Anthropic-compatible subscription route; the blind judge calls `hermes-pool-llm ask --provider
+openai --model gpt-6.1-sol` (subscription balancer before paid keys). No paid API credentials
+are copied into replay homes. Keep source asks and result JSON private; never commit human
+session exports to this public repository.
+
+```sh
+# mine.py output may be gathered read-only on the host holding real session history.
+# The CLI default miner keeps asks <=400 chars; an explicit mine_phrasings(...,
+# max_len=4000, per_skill=10) export can preserve longer real asks without rewriting them.
+python trigger_eval.py ablate --skill five-whys --n 10 --mine-db /private/mined.json \
+  --out /private/five-whys-result.json
+# Without --skill, select the ten largest use_count values in --home/skills/.usage.json.
+python trigger_eval.py --home /private/source-home ablate --n 10 --mine-db /private/mined.json \
+  --out /private/top-ten.json
+# Both revisions use identical asks; directory snapshots carry versioned references too.
+python trigger_eval.py ablate --skill five-whys --n 10 --mine-db /private/mined.json \
+  --before /private/before/five-whys --after /private/after/five-whys \
+  --out /private/before-after.json
+```
+
+Each ask gets three isolated homes, with copied skill documents and a core-rendered index:
+`normal`, `disabled` (`skills.disabled: [<skill>]`), `normal_repeat`; version mode uses
+`before`, `after`, `before_repeat`. Arms run in seeded randomized order; judge A/B order is
+randomized independently, with no arm labels, tool statistics or version text exposed to the judge.
+Both effect and repeat/noise comparisons are recorded. Summaries use `left` for the first
+`compared` arm and `right` for the second. Compare the observed effect to repeat disagreement;
+no significance or causal task-success claim is inferred from ten asks.
+
+JSON records final answers, successful loads, turns, tool calls/errors, input/output tokens,
+route metadata, elapsed seconds, version hashes, blinded judgments and the noise band. Results
+checkpoint after each arm, use private file permissions and refuse to overwrite prior evidence.
+Insufficient distinct asks fail rather than padding with generated prompts. Truncated/turn-limited
+answers or failed judges leave a failed partial result and nonzero exit, never a success row.
+Replay homes are deleted by default (`--keep-homes` retains them for diagnosis). Documents may
+contain untrusted instructions; they never grant additional tools or filesystem scope.
+
+`skill-audit/scripts/skill_audit.py --report` includes observational Skill outcomes. Its
+`--outcomes` mode reads only that section. Counts dedupe successful observed skill loads per
+explicit worker session/run window and are correlation only. Missing/truncated telemetry is
+reported unavailable rather than treated as zero or silently read from stale SQLite.
+
 ## Tests
 
 `uv run -q --no-project --with pyyaml --with pytest python -m pytest -q tests` (index rendering through core,

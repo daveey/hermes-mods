@@ -4,14 +4,357 @@ references, overlaps, stale skills and weak descriptions.
 
   skill_audit.py --report [--days 7]   full markdown report (weekly audit job)
   skill_audit.py --signal [--days 7]   stable lines only; empty when nothing needs attention (daily monitor)
+  skill_audit.py --outcomes [--days 7] [--cp-url URL]   read-only run/load correlation only
 
 Stdlib only. Reads $HERMES_HOME (default ~/.hermes): skills/, skills/.usage.json, skills/.bundled_manifest,
 state.db, and every dir in config.yaml skills.external_dirs. Writes the arguments of each lost write to
 $HERMES_HOME/cache/skill-audit/lost-<tool_call_id>.json so an agent can re-apply the note. After handling one
 (re-applied, or judged superseded), append "<tool_call_id> <note>" to $HERMES_HOME/cache/skill-audit/acked.txt.
 """
-import argparse, glob, json, os, re, sqlite3, time
+import argparse, glob, json, math, os, re, sqlite3, time
 from collections import defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class OutcomesUnavailable(ValueError):
+    """No complete, bounded observational sample could be read."""
+
+
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _epoch(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            number = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(number):
+        return None
+    return number / 1000 if number > 1e12 else number
+
+
+def _outcome(run):
+    # Lifecycle outcomes, not judged correctness. Unknown/released/running are not failures.
+    value = run.get("outcome") or run.get("status")
+    if value in ("completed", "done", "success", "succeeded", "passed"):
+        return "completed"
+    if value == "blocked":
+        return "blocked"
+    if value in ("failed", "failure", "crashed", "timed_out", "spawn_failed", "gave_up"):
+        return "failed"
+    return None
+
+
+def _outcomes_env():
+    """Read only the active home's CP env file, with process env taking precedence.
+
+    Alias/flag names follow core aurora_env and aurora_kanban. Never load .env,
+    mutate os.environ, import bootstrappers, or fall back to another profile.
+    """
+    env = {}
+    path = Path(HOME) / "aurora-cp.env"
+    if path.exists():
+        with path.open(encoding="utf-8") as stream:
+            text = stream.read(65537)
+        if len(text) > 65536:
+            raise OutcomesUnavailable("CP environment file exceeds safety limit")
+        for line in text.splitlines():
+            match = re.match(r"^\s*(?:export\s+)?([A-Z_][A-Z_0-9]*)\s*=\s*(.*?)\s*$", line)
+            if match:
+                key, value = match.groups()
+                if value[:1] in ("'", '\"'):
+                    end = value.find(value[0], 1)
+                    if end < 0:
+                        raise OutcomesUnavailable("Malformed CP environment file")
+                    value = value[1:end]
+                else:
+                    value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+                env[key] = value
+    env.update(os.environ)
+    return env
+
+
+class _NoOutcomeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise OutcomesUnavailable("CP redirect refused")
+
+
+def _session_provider():
+    """Recognize simple persisted provider settings without importing a writable runtime.
+
+    Core persistence_assembly also selects Aurora via persistence.provider. YAML
+    indirection/merges are deliberately unavailable, not a SQLite fallback.
+    """
+    path = Path(HOME) / "config.yaml"
+    if not path.exists():
+        return "sqlite"
+    with path.open(encoding="utf-8") as stream:
+        text = stream.read(262145)
+    if len(text) > 262144 or re.search(r"(?:^|\s)<<\s*:", text):
+        raise OutcomesUnavailable("Persistence config exceeds supported read-only syntax/size")
+    sections = list(re.finditer(r"^(?:persistence|'persistence'|\"persistence\")[ \t]*:[ \t]*([^\n]*)\n?", text, re.M))
+    if not sections:
+        if re.search(r"\bpersistence\b", text):
+            raise OutcomesUnavailable("Persistence config requires explicit --cp-url or supported block syntax")
+        return "sqlite"
+    if len(sections) != 1:
+        raise OutcomesUnavailable("Ambiguous persistence config")
+    section = sections[0]
+    inline = section[1].split("#", 1)[0].strip()
+    if inline:
+        match = re.fullmatch(r"\{\s*['\"]?provider['\"]?\s*:\s*['\"]?(sqlite|aurora)['\"]?\s*\}", inline)
+    else:
+        block = re.split(r"\n(?=[^\s#])", text[section.end():], maxsplit=1)[0]
+        matches = list(re.finditer(r"^[ \t]+['\"]?provider['\"]?[ \t]*:[ \t]*['\"]?(sqlite|aurora)['\"]?[ \t]*(?:#.*)?$", block, re.M))
+        match = matches[0] if len(matches) == 1 else None
+    if not match:
+        raise OutcomesUnavailable("Persistence provider config unavailable; specify --cp-url for Aurora")
+    return match[1]
+
+
+class OutcomeReader:
+    """Bounded GET-only CP and mode=ro SQLite readers; no runtime/config writes."""
+    def __init__(self, *, cp_url=None, max_rows=10000, max_requests=100, timeout=3):
+        self.env = _outcomes_env()
+        truthy = {"1", "true", "yes", "on"}
+        enabled = lambda key: str(self.env.get(key, "")).strip().lower() in truthy
+        token = next((self.env[k] for k in ("HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN",
+                                          "HERMES_CONTROL_PLANE_TOKEN") if self.env.get(k)), "")
+        self.kanban_aurora = bool(cp_url) or enabled("HERMES_AURORA_PRIMARY") or (
+            enabled("HERMES_AURORA_KANBAN") if self.env.get("HERMES_AURORA_KANBAN")
+            else bool(token))
+        self.sessions_aurora = (bool(cp_url) or enabled("HERMES_AURORA_PRIMARY") or
+                               enabled("HERMES_AURORA_SESSIONS") or _session_provider() == "aurora")
+        self.url = cp_url or self.env.get("HERMES_AURORA_CP_URL") or self.env.get("HERMES_CONTROL_PLANE_URL")
+        if (self.kanban_aurora or self.sessions_aurora) and not self.url:
+            raise OutcomesUnavailable("Aurora selected but CP URL unavailable; legacy SQLite not used")
+        if self.url:
+            try:
+                parsed = urlsplit(self.url)
+            except ValueError:
+                raise OutcomesUnavailable("Invalid CP URL") from None
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise OutcomesUnavailable("Invalid CP URL")
+        self.token, self.max_rows = token, max_rows
+        self.rows_remaining = max_rows
+        self.remaining, self.timeout = max_requests, timeout
+        self.deadline = time.monotonic() + 30
+        self.opener = build_opener(_NoOutcomeRedirect)
+
+    def get(self, path, **params):
+        if not self.url:
+            raise OutcomesUnavailable("CP URL unavailable")
+        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+            raise OutcomesUnavailable("CP request/time safety limit reached; sample incomplete")
+        self.remaining -= 1
+        url = self.url.rstrip("/") + path + ("?" + urlencode(params) if params else "")
+        request = Request(url, headers={"Authorization": "Bearer " + self.token} if self.token else {}, method="GET")
+        try:
+            with self.opener.open(request, timeout=min(self.timeout, max(.01, self.deadline - time.monotonic()))) as response:
+                raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise OutcomesUnavailable("CP response exceeds safety limit")
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise OutcomesUnavailable("Invalid CP response")
+            return result
+        except OutcomesUnavailable:
+            raise
+        except Exception:
+            # Do not expose response bodies, bearer tokens or private URLs in reports.
+            raise OutcomesUnavailable("CP read failed; legacy SQLite not used") from None
+
+    def consume(self, count):
+        self.rows_remaining -= count
+        if self.rows_remaining < 0 or time.monotonic() >= self.deadline:
+            raise OutcomesUnavailable("Row/time safety limit reached; sample incomplete")
+
+    def sql(self, path, query, params=()):
+        if not Path(path).is_file():
+            raise OutcomesUnavailable("SQLite source unavailable")
+        until = min(self.deadline, time.monotonic() + self.timeout)
+        try:
+            with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                                         timeout=self.timeout)) as con:
+                con.row_factory = sqlite3.Row
+                con.execute("PRAGMA query_only=ON")
+                con.set_progress_handler(lambda: int(time.monotonic() >= until), 1000)
+                rows = con.execute(query, (*params, self.max_rows + 1)).fetchall()
+        except sqlite3.Error:
+            raise OutcomesUnavailable("SQLite source unreadable or unsupported schema") from None
+        if len(rows) > self.max_rows:
+            raise OutcomesUnavailable("SQLite row safety limit reached; sample incomplete")
+        self.consume(len(rows))
+        return [dict(row) for row in rows]
+
+    def runs(self, since, lane=None):
+        if not self.kanban_aurora:
+            if lane:
+                raise OutcomesUnavailable("Lane filtering requires Aurora")
+            path = self.env.get("HERMES_KANBAN_DB") or os.path.join(HOME, "kanban.db")
+            return self.sql(path, "SELECT * FROM task_runs WHERE ended_at>=? ORDER BY ended_at,id LIMIT ?", (since,))
+        runs, cards, offset = [], set(), 0
+        while True:
+            params = dict(include_terminal="true", limit=100, offset=offset)
+            if lane:
+                params["lane"] = lane
+            page = self.get("/v1/cards", **params)
+            batch = page.get("cards")
+            if not isinstance(batch, list) or len(batch) > 100:
+                raise OutcomesUnavailable("Invalid CP cards page")
+            self.consume(len(batch))
+            for card in batch:
+                if not isinstance(card, dict) or not isinstance(card.get("id"), str):
+                    raise OutcomesUnavailable("Invalid CP card")
+                if card["id"] in cards:
+                    raise OutcomesUnavailable("Repeated CP card; unstable pagination")
+                cards.add(card["id"])
+                if len(cards) > self.max_rows:
+                    raise OutcomesUnavailable("CP card safety limit reached; sample incomplete")
+                detail = self.get("/v1/cards/" + quote(card["id"], safe=""))
+                batch_runs = detail.get("runs")
+                if not isinstance(batch_runs, list) or detail.get("runs_complete") is False:
+                    raise OutcomesUnavailable("Incomplete CP runs")
+                self.consume(len(batch_runs))
+                for run in batch_runs:
+                    if not isinstance(run, dict):
+                        raise OutcomesUnavailable("Invalid CP run")
+                    ended = _epoch(run.get("ended_at"))
+                    if ended is not None and ended >= since:
+                        runs.append({**run, "task_id": card["id"]})
+                if len(runs) > self.max_rows:
+                    raise OutcomesUnavailable("CP run safety limit reached; sample incomplete")
+            offset += len(batch)
+            if page.get("has_more") is False or ("has_more" not in page and len(batch) < 100):
+                return runs
+            if not batch:
+                raise OutcomesUnavailable("Incomplete CP card pagination")
+
+    def loads(self, sid):
+        if not self.sessions_aurora:
+            return self.sql(os.path.join(HOME, "state.db"),
+                            "SELECT session_id,timestamp,tool_name,role,content FROM messages "
+                            "WHERE session_id=? AND tool_name='skill_view' ORDER BY timestamp LIMIT ?", (sid,))
+        rows, after = [], 0
+        while True:
+            page = self.get("/v1/sessions/" + quote(sid, safe="") + "/messages", limit=100,
+                            after_id=after, order="oldest", channel="all", include_ancestors="false",
+                            include_inactive="false", include_compacted="true")
+            batch = page.get("messages")
+            if page.get("session_found") is False or not isinstance(batch, list) or len(batch) > 100:
+                raise OutcomesUnavailable("Session messages unavailable")
+            if any(not isinstance(row, dict) for row in batch):
+                raise OutcomesUnavailable("Invalid session messages")
+            if page.get("anchor_found") is False or page.get("session_id", sid) != sid:
+                raise OutcomesUnavailable("Session identity or cursor mismatch")
+            ids = [row.get("id") for row in batch]
+            if any(not isinstance(value, int) or isinstance(value, bool) for value in ids) or any(
+                    value <= previous for previous, value in zip([after] + ids, ids)):
+                raise OutcomesUnavailable("Invalid session message cursor")
+            self.consume(len(batch))
+            rows.extend(batch)
+            if len(rows) > self.max_rows:
+                raise OutcomesUnavailable("CP message safety limit reached; sample incomplete")
+            if batch:
+                after = ids[-1]
+            if page.get("has_more") is False or ("has_more" not in page and len(batch) < 100):
+                return rows
+            if not batch:
+                raise OutcomesUnavailable("Incomplete CP message pagination")
+
+
+def skill_outcomes(days, *, reader=None, lane=None, **options):
+    """Correlate successful skill_view results with explicit run sessions/time windows.
+
+    Core .usage.json is aggregate-only. repopt skill-roi uses skills_used metadata,
+    not session loads. Neither is substituted here for observed successful loads.
+    """
+    try:
+        reader = reader or OutcomeReader(**options)
+        now = time.time()
+        runs = reader.runs(now - days * 86400, lane=lane)
+        counts, seen, sessions = defaultdict(lambda: dict(completed=0, blocked=0, failed=0)), {}, {}
+        omitted = defaultdict(int)
+        for run in runs:
+            outcome = _outcome(run)
+            if outcome is None:
+                omitted["unresolved/other outcomes"] += 1
+                continue
+            start, end = _epoch(run.get("started_at")), _epoch(run.get("ended_at"))
+            if start is None or end is None or not (start <= end <= now) or end < now - days * 86400:
+                omitted["missing/invalid run time window"] += 1
+                continue
+            rid = run.get("id")
+            meta = _object(run.get("metadata"))
+            sid = run.get("session_id") or meta.get("session_id")
+            if not isinstance(sid, str) or not sid or rid is None:
+                omitted["missing explicit run/session identity"] += 1
+                continue
+            identity = str(rid)
+            fingerprint = (sid, outcome, start, end)
+            if identity in seen:
+                if seen[identity] != fingerprint:
+                    raise OutcomesUnavailable("Conflicting duplicate run records")
+                continue
+            seen[identity] = fingerprint
+            if sid not in sessions:
+                sessions[sid] = reader.loads(sid)
+            names = set()
+            for row in sessions[sid]:
+                stamp = _epoch(row.get("timestamp", row.get("created_at")))
+                if row.get("session_id", sid) != sid or row.get("role") != "tool" or row.get("tool_name") != "skill_view":
+                    continue
+                result = _object(row.get("content"))
+                name = result.get("name")
+                if stamp is not None and start <= stamp <= end and result.get("success") is True and isinstance(name, str) and name:
+                    names.add(name)
+            if not names:
+                omitted["no observed successful named skill load in run window"] += 1
+            for name in names:
+                counts[name][outcome] += 1
+        return dict(available=True, counts=dict(counts), omitted=dict(omitted),
+                    source=("Aurora" if reader.kanban_aurora else "SQLite") + " runs + " +
+                    ("Aurora" if reader.sessions_aurora else "SQLite") + " session tool results")
+    except (OutcomesUnavailable, OSError, UnicodeError) as exc:
+        return dict(available=False, reason=str(exc) if isinstance(exc, OutcomesUnavailable) else "Source unavailable")
+
+
+def print_skill_outcomes(report, days):
+    print(f"\n## Skill outcomes, last {days} days (correlation only)\n")
+    print("Observational co-occurrence, not causation or a skill quality score. "
+          "Counts are distinct run/skill pairs; multi-skill rows must not be summed as distinct runs.")
+    print("Only successful named skill_view tool results inside the explicit worker session and run time window "
+          "are observed. Auto/preloaded skills, unpersisted loads and child/ancestor sessions are not inferred. "
+          "Failed includes crashed, timed_out, spawn_failed and gave_up; other unresolved outcomes are excluded.")
+    if not report["available"]:
+        print("\nUnavailable: " + report["reason"])
+        return
+    print("\nSource: " + report["source"] + "; window uses run end time (UTC).")
+    print("\n| skill | completed | blocked | failed |\n|---|---:|---:|---:|")
+    for name, row in sorted(report["counts"].items()):
+        label = name.replace("\\", "\\\\").replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+        label = "".join(ch if ch.isprintable() else " " for ch in label)
+        print(f"| {label} | {row['completed']} | {row['blocked']} | {row['failed']} |")
+    if not report["counts"]:
+        print("\nNo correlated loads in the available sample; this is not evidence of no skill use.")
+    for reason, count in sorted(report["omitted"].items()):
+        print(f"- Excluded: {count} run records: {reason}.")
 
 CAP = 100_000            # tools/skill_manager_tool.py MAX_SKILL_CONTENT_CHARS
 WARN, CRIT = 0.70, 0.90
@@ -239,8 +582,29 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--report", action="store_true")
     g.add_argument("--signal", action="store_true")
+    g.add_argument("--outcomes", action="store_true", help="read-only skill/run correlation report only")
     ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--cp-url", help="use Aurora CP for runs and session loads (GET only)")
+    ap.add_argument("--outcomes-lane", help="optional Aurora lane scope")
+    ap.add_argument("--outcomes-max-rows", type=int, default=10000)
+    ap.add_argument("--outcomes-max-requests", type=int, default=100)
+    ap.add_argument("--outcomes-timeout", type=float, default=3)
     a = ap.parse_args()
+    if not 1 <= a.days <= 3650:
+        ap.error("--days must be between 1 and 3650")
+    if not 1 <= a.outcomes_max_rows <= 100000 or not 1 <= a.outcomes_max_requests <= 1000:
+        ap.error("outcomes row/request limits must be positive and at most 100000/1000")
+    if not math.isfinite(a.outcomes_timeout) or not .01 <= a.outcomes_timeout <= 30:
+        ap.error("--outcomes-timeout must be between 0.01 and 30 seconds")
+
+    def outcomes_report():
+        print_skill_outcomes(skill_outcomes(a.days, cp_url=a.cp_url, lane=a.outcomes_lane,
+                             max_rows=a.outcomes_max_rows, max_requests=a.outcomes_max_requests,
+                             timeout=a.outcomes_timeout), a.days)
+
+    if a.outcomes:
+        outcomes_report()
+        return
 
     skills, man, use = load_skills(), bundled(), usage()
     custom = {n: s for n, s in skills.items() if n not in man}
@@ -300,6 +664,7 @@ def main():
     for n, s in skills.items():
         if s.get("shadows"):
             print(f"- {n}: {s['path']} shadows {s['shadows']}")
+    outcomes_report()
 
 
 if __name__ == "__main__":

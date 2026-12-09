@@ -27,12 +27,20 @@ metadata:
   call never followed by a successful write to that skill in the same session, whose new text is not in any skill
   file now. Used as a cron `--monitor-script`, so the agent only runs when this output changes.
 - `--report`: the full audit (near-cap skills, lost writes, broken `references/` links, unreferenced supporting
-  files, name/description overlaps, per-skill usage, weak descriptions, shadowed names).
+  files, name/description overlaps, per-skill usage, weak descriptions, shadowed names), including Skill outcomes:
+  completed/blocked/failed runs correlated with observed session skill loads, not causal effectiveness.
+- `--outcomes`: the read-only outcomes section alone; use `--cp-url`/`--outcomes-lane` for a bounded Aurora collection.
+  Unavailable sources and excluded runs are explicit; missing telemetry is not a zero outcome count.
 - Each lost write's original arguments are saved to `$HERMES_HOME/cache/skill-audit/lost-<id>.json`.
 
 ## Procedure
 
 1. Run `--report` (or read the injected one). Re-run it at the end to show before/after.
+   Edits to the ten most-used skills (rank `skills/.usage.json` by `use_count`) should cite a
+   `tools/skill-trigger-eval/trigger_eval.py ablate` result, or its paired `--before/--after` result,
+   on the same mined asks. Compare effect against the normal-repeat noise band; report inconclusive
+   or unavailable evidence honestly. Run replays on pool workers and use the pool LLM judge before paid keys.
+   See that tool's README for privacy, isolated homes and offline-replay limitations.
 2. **Lost writes first** (they are notes a session meant to keep). For each `lost-<id>.json`: read the
    arguments, check the target skill (and its references and sibling sub-skills) for the same fact in other words,
    and check the live system or repo if the note may be stale. Re-apply what is still true and missing,

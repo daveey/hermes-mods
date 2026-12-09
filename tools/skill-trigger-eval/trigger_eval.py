@@ -356,7 +356,11 @@ def main(argv=None) -> int:
     pc = sub.add_parser("place-cards")
     pc.add_argument("--mods-live", default="~/.hermes/repos/hermes-mods")
     pc.add_argument("--mods-worktree")
+    import ablate
+    ablate.add_parser(sub)
     a = p.parse_args(argv)
+    if a.cmd == "ablate":
+        return ablate.cmd_ablate(a)
     if a.cmd in ("gen-cards", "draft"):
         a.model = "claude-sonnet-5-5" if a.model == "claude-opus-5-5" else a.model
     return {"index": cmd_index, "gen-cards": cmd_gen_cards, "run": cmd_run, "report": cmd_report,
