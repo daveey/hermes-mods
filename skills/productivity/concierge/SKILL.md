@@ -48,6 +48,8 @@ Never wait on a worker inside a turn, never poll it, never predict its result.
 session_title, status, reported_at, archived_at, note} ]}`.
 `status` is one of `answered | dispatched | done | blocked | failed`.
 
+When the user explicitly reacts to delivered work, record `verdict: accepted | changed | dropped` and `verdict_note` (their stated reason) on the matching ledger row. Never ask for a verdict, infer acceptance from silence/automatic merge, or confuse the agent's completion status with human feedback. For a linked Aurora card, also run `hermes kanban verdict <task-id> accepted|changed|dropped --note '<stated reaction>'`, then read the exact card back to verify `metadata.user_verdict` and `metadata.user_verdict_note`. This records feedback only; it does not complete/archive/reopen work. If the CLI has not deployed yet, use the existing card PATCH metadata merge with those same keys; never replace the whole metadata object.
+
 - Write a row whenever you route a request (answered rows too).
 - After compaction or on any wakeup, re-read the ledger before acting. A row with
   `status != answered` and no `reported_at` is a report you still owe.
