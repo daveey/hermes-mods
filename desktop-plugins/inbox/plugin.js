@@ -14530,8 +14530,8 @@ export function LoopsPage({ store }) {
 
 // ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
 
-export const LANE_DECK_SECTION_IDS = ['burndown', 'dag', 'ops']
-export const LANE_DECK_SECTION_DEFAULTS = { burndown: true, dag: false, ops: false }
+export const LANE_DECK_SECTION_IDS = ['meta', 'burndown', 'dag', 'ops']
+export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, dag: false, ops: false }
 
 /** Open/closed map for the Lane Deck's collapsible sections; unknown/missing ids fall back to defaults. */
 export function normalizeLaneDeckSections(raw) {
@@ -15213,6 +15213,14 @@ export function LaneDeckRightPane({ store }) {
     : (Array.isArray(loop?.burn_series) ? loop.burn_series : [])
 
   // One-line summaries for the collapsed Lane Deck sections
+  const accelGates = accelLastNum?.gates_boosted ?? accelLastNum?.priority_boosts ?? guardianSummary.suggestions.filter(sg => sg.kind === 'root_blocker').length
+  const accelDrag = accelLastNum?.edges_cut ?? guardianSummary.anomalyCount
+  const metaSummary = [
+    isAccelRunning ? 'Accelerate RUNNING' : `Accelerate ${accelTl?.last_run_at ? fmtRelShort(accelTl.last_run_at) : 'idle'}`,
+    `${accelGates} boosted`,
+    `${accelDrag} drag`,
+    isRetroRunning ? 'Retro RUNNING' : `Retro ${guardianSummary.retroCommits}/${guardianSummary.retroCommitThreshold} commits`
+  ].join(' · ')
   const burnEta = fmtDeckEta(loop?.rolling_eta_days ?? loop?.rollingEtaDays)
   const burnClosedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
   const burndownSummary = [
@@ -15880,37 +15888,14 @@ export function LaneDeckRightPane({ store }) {
               })()
             : null,
 
-          // ── 3. Active Meta-Operations Spotlight (Accelerate Graph & Retro) ──
-          jsxs('div', {
-            'data-slot': 'lane-deck-meta-ops',
-            style: {
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 7,
-              padding: 10,
-              borderRadius: 9,
-              border: `1px solid ${(isAccelRunning || isRetroRunning) ? 'color-mix(in srgb, #3b82f6 50%, var(--border))' : C.border}`,
-              background: (isAccelRunning || isRetroRunning)
-                ? 'color-mix(in srgb, #3b82f6 6%, transparent)'
-                : 'color-mix(in srgb, var(--foreground) 2%, transparent)'
-            },
+          // ── 3. Meta-Operations (Accelerate Graph & Retro): collapsible, collapsed by default ──
+          jsx(LaneDeckSection, {
+            id: 'meta',
+            title: 'Meta-Ops',
+            summary: metaSummary,
+            open: deckSections.meta,
+            onToggle: toggleSection('meta'),
             children: [
-              jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
-                children: [
-                  jsx('strong', { style: { fontSize: '0.75rem' }, children: 'Meta-Operations · Accelerate & Retro' }),
-                  jsx('span', {
-                    style: { fontSize: '0.63rem', color: (isAccelRunning || isRetroRunning) ? '#3b82f6' : C.muted, fontWeight: 650 },
-                    children: isAccelRunning && isRetroRunning
-                      ? '2 RUNNING LIVE'
-                      : isAccelRunning
-                        ? 'ACCELERATE RUNNING'
-                        : isRetroRunning
-                          ? 'RETRO RUNNING'
-                          : guardianSummary.label
-                  })
-                ]
-              }),
               // Accelerate Graph Numerical Summary + Session Log card
               jsxs('div', {
                 'data-slot': 'meta-op-card-accelerate',
