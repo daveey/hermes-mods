@@ -601,7 +601,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.ok(Object.keys(store.$decidedSpecFiles.get()).length > 0, 'optimistically marks decided idea immediately on click')
     await approvePromise
     assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && String(c.body?.spec_file || '').endsWith('.md')))
-    assert.equal(slot(deckWithExpandedIdea, 'lane-working-now-row').length, 1)
+    assert.equal(slot(deckWithExpandedIdea, 'lane-deck-working-now').length, 0, 'redundant Working On Now block removed from Ops & Roles in favor of top-level In Flight Right Now')
     assert.equal(slot(deckWithExpandedIdea, 'lane-working-soon-row').length, 2)
   } finally {
     disposers.forEach(fn => fn())

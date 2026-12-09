@@ -12727,42 +12727,30 @@ export function LoopsPage({ store }) {
                         }),
                         jsx('div', {
                           style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '4px 6px' },
-                          children: groups.map((g, idx) => {
-                            const gid = str(g.id ?? g.name)
-                            const gLabel = str(g.name || g.label || gid)
-                            const gCards = allCards.filter(c => cardMs(c) === gid || (g.name && cardMs(c) === str(g.name)))
-                            const gs = gCards.length
-                              ? gCards.filter(c => ['done', 'settled', 'completed'].includes(cardSt(c))).length
-                              : (Number(g.done ?? g.settled ?? 0) || 0)
-                            const gRun = gCards.length
-                              ? gCards.filter(c => ['running', 'in_progress'].includes(cardSt(c))).length
-                              : (Number(g.running ?? 0) || 0)
-                            const gt = gCards.length
-                              ? gCards.length
-                              : Math.max(gs, Number(g.total ?? 0) || 0)
-                            const gpct = gt > 0 ? Math.round((gs / gt) * 100) : 0
-                            return jsxs('button', {
+                          children: buildLaneMilestoneRows(view, { includeEmpty: true }).map((ms, idx) =>
+                            jsxs('button', {
                               type: 'button',
                               'data-slot': 'loops-swimlane-row',
-                              title: `${gLabel}: ${gs}/${gt} (${gpct}%)`,
+                              title: `${ms.label}: ${ms.done}/${ms.total} (${ms.pct}%)`,
                               onClick: () => {
-                                store.$explorerGroupFilter.set(gid)
+                                store.$explorerGroupFilter.set(ms.id)
                                 store.$selectedLoopTab.set('explorer')
                               },
                               style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 7px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.71rem', minWidth: 0 },
                               children: [
-                                jsx('span', { style: { width: 76, flexShrink: 0, textAlign: 'left', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: gLabel }),
+                                jsx('span', { style: { width: 76, flexShrink: 0, textAlign: 'left', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: ms.label }),
                                 jsx('div', {
                                   style: { flex: 1, minWidth: 36, height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
                                   children: [
-                                    jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } }, 'done'),
-                                    gRun > 0 && gt > 0 ? jsx('div', { style: { width: `${Math.round((gRun / gt) * 100)}%`, height: '100%', background: '#3b82f6' } }, 'run') : null
+                                    jsx('div', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done'),
+                                    ms.runningPct > 0 ? jsx('div', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                                    ms.ciQueuePct > 0 ? jsx('div', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null
                                   ]
                                 }),
-                                jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.66rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
+                                jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.66rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' }, children: `${ms.done}/${ms.total} (${ms.pct}%)` })
                               ]
-                            }, idx)
-                          })
+                            }, ms.id || idx)
+                          )
                         })
                       ]
                     })
@@ -14702,11 +14690,8 @@ export const CANONICAL_DECK_ROLES = [
 ]
 
 function fmtRelShort(ts) {
-  if (ts == null || ts === '') return '—'
-  const ms = typeof ts === 'number'
-    ? (ts > 1e12 ? ts : ts * 1000)
-    : Date.parse(str(ts))
-  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  const ms = parseUtcTsMs(ts)
+  if (ms == null) return '—'
   const sec = Math.max(0, Math.round((Date.now() - ms) / 1000))
   if (sec < 60) return `${sec}s ago`
   const min = Math.round(sec / 60)
@@ -14746,33 +14731,37 @@ function fmtDurationCompact(ts, nowMs = Date.now()) {
 
 const CI_QUEUE_WAIT_KINDS = new Set(['github_pr_checks', 'merge_queue', 'github_pr_merged', 'github_run'])
 
-export function buildLaneMilestoneRows(view) {
+export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   const rawGroups = Array.isArray(view?.telemetry?.groups) ? view.telemetry.groups : []
   const allCards = Array.isArray(view?.telemetry?.cards)
     ? view.telemetry.cards
     : (Array.isArray(view?.cards) ? view.cards : [])
 
-  let groups = rawGroups
-  if (groups.length === 0 && allCards.length > 0) {
-    const seen = new Set()
-    const synth = []
-    for (const c of allCards) {
-      const ms = str(c?.ms ?? c?.milestone ?? '').trim()
-      if (!ms || seen.has(ms)) continue
-      seen.add(ms)
-      synth.push({ id: ms, label: ms, sub: '' })
+  // Single O(C) pass to bucket cards by milestone/group key
+  const cardsByMs = new Map()
+  for (const c of allCards) {
+    const cms = str(c?.ms ?? c?.milestone ?? c?.group ?? '').trim()
+    if (!cms) continue
+    let list = cardsByMs.get(cms)
+    if (!list) {
+      list = []
+      cardsByMs.set(cms, list)
     }
-    groups = synth
+    list.push(c)
   }
+
+  const groups = rawGroups.length > 0
+    ? rawGroups
+    : [...cardsByMs.keys()].map(ms => ({ id: ms, label: ms, sub: '' }))
 
   const rows = groups.map(g => {
     const id = str(g?.id ?? g?.name ?? '').trim()
+    const nameKey = str(g?.name ?? '').trim()
     const label = str(g?.label || g?.name || id).trim() || id
     const sub = str(g?.sub || g?.subtitle || '').trim()
-    const gCards = allCards.filter(c => {
-      const cms = str(c?.ms ?? c?.milestone ?? c?.group ?? '').trim()
-      return cms === id || (g?.name && cms === str(g.name).trim())
-    })
+    const byId = id ? (cardsByMs.get(id) || []) : []
+    const byName = (nameKey && nameKey !== id) ? (cardsByMs.get(nameKey) || []) : []
+    const gCards = byName.length > 0 ? [...byId, ...byName] : byId
 
     let done = 0
     let running = 0
@@ -14819,6 +14808,7 @@ export function buildLaneMilestoneRows(view) {
     return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct }
   })
 
+  if (includeEmpty) return rows
   const nonEmpty = rows.filter(r => r.total > 0)
   return nonEmpty.length > 0 ? nonEmpty : rows
 }
@@ -17170,71 +17160,11 @@ export function LaneDeckRightPane({ store }) {
                     ]
                   }),
 
-                  // 7. Working On Now & Working On Soon
+                  // 7. Working On Soon (active tasks live in top-level "In Flight Right Now" section)
                   jsxs('div', {
                     'data-slot': 'lane-deck-work-queues',
                     style: { display: 'flex', flexDirection: 'column', gap: 8 },
                     children: [
-                      // Working On Now
-                      jsxs('div', {
-                        'data-slot': 'lane-deck-working-now',
-                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
-                        children: [
-                          jsxs('div', {
-                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-                            children: [
-                              jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Now (${activeNowCards.length})` }),
-                              jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: `${row.running} active leases` })
-                            ]
-                          }),
-                          activeNowCards.length > 0
-                            ? activeNowCards.slice(0, 8).map(c => {
-                                const cid = str(c.card_id || c.id)
-                                const prNum = extractPrNum(c)
-                                const worker = str(c.lease?.worker_id || c.worker || '').trim()
-                                const phase = str(c.phase || c.status || 'running').toUpperCase()
-                                return jsxs('div', {
-                                  'data-slot': 'lane-working-now-row',
-                                  'data-card-id': cid,
-                                  style: {
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    gap: 6,
-                                    padding: '6px 8px',
-                                    borderRadius: 6,
-                                    border: `1px solid ${C.border}`,
-                                    background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
-                                  },
-                                  children: [
-                                    jsxs('div', {
-                                      style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 },
-                                      children: [
-                                        jsx('span', { style: { fontSize: '0.72rem', fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(c.title || cid) }),
-                                        jsxs('div', {
-                                          style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.61rem', color: C.muted },
-                                          children: [
-                                            jsx('span', { style: { color: '#22c55e', fontWeight: 700 }, children: phase }),
-                                            worker ? jsx('span', { children: `· ${worker}` }) : null,
-                                            prNum ? jsx('span', { style: { color: 'var(--accent)' }, children: `· #${prNum}` }) : null
-                                          ]
-                                        })
-                                      ]
-                                    }),
-                                    jsx('button', {
-                                      type: 'button',
-                                      className: BTN,
-                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: str(c.working_session_id || '') }),
-                                      style: { height: 20, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
-                                      children: 'Session ↗'
-                                    })
-                                  ]
-                                }, cid)
-                              })
-                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: 'No active tasks running right now.' })
-                        ]
-                      }),
-
                       // Working On Soon
                       jsxs('div', {
                         'data-slot': 'lane-deck-working-soon',
