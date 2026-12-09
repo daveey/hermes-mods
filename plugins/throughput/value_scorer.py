@@ -279,7 +279,7 @@ def verified_merge(item: dict[str, Any]) -> bool:
 
 
 def objective_delivery(item: dict[str, Any], suggested: float) -> float:
-    if item.get("kind") != "card":
+    if item.get("kind") != "card" or item.get("source") == "legacy_replica":
         return suggested  # Interactive and legacy source custody is unchanged.
     merged = verified_merge(item)
     if item.get("completion_outcome") == "failed":
@@ -822,6 +822,7 @@ class ValueScorer:
             # Shared with focused-session settlement; no prose-derived evidence.
             cards_out.append({
                 **shipping_by_id[tid],
+                "source": "aurora",
                 "item_id": item_id,
                 "raw_id": tid,
                 "kind": "card",
@@ -1305,6 +1306,7 @@ class ValueScorer:
                     summary = str(comments[-1].get("body") or "").strip()[:800]
             c_item = {
                 **shipping_by_id[tid],
+                "source": "aurora",
                 "item_id": item_id,
                 "raw_id": tid,
                 "kind": "card",
@@ -1580,6 +1582,7 @@ class ValueScorer:
                             summary = _extract_completion_summary(c, tid, result_col)
 
                     cards_out.append({
+                        "source": "legacy_replica",
                         "item_id": item_id,
                         "raw_id": str(tid),
                         "kind": "card",

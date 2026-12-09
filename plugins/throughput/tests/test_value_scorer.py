@@ -218,6 +218,7 @@ def test_fixup_recency_uses_evidence_discovery_not_card_creation(tmp_path):
 
 @pytest.mark.parametrize('facts,ledger,expected', [
     ({'completion_outcome': 'failed'}, {}, 0),
+    ({'completion_outcome': 'failed', 'metadata': {'source': 'legacy_replica'}}, {}, 0),
     ({'pr_state': 'draft'}, {}, 1.25),
     ({'pr_url': 'https://github.com/example/project/pull/1'}, {}, 1.25),
     ({'completion_outcome': 'passed', 'is_code': False}, {}, 5),
@@ -303,6 +304,28 @@ def test_retained_delivery_adjustments_use_current_item_balance(tmp_path, monkey
     store.apply_override(item['item_id'], 9, now=later+3)
     # Human overrides use the original retained-event contract, not reconstruction.
     assert store.delivery_display_deltas([item['item_id']]) == {}
+
+
+def test_archived_legacy_replica_preserves_delivery(tmp_path):
+    import sqlite3
+    replicas = tmp_path/'replicas'
+    replicas.mkdir()
+    conn = sqlite3.connect(replicas/'fixture.db')
+    try:
+        conn.execute('CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, created_at REAL, completed_at REAL, result TEXT)')
+        conn.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',
+            ('t_legacy', 'Ship feature', 'Implement feature', 'archived', NOW-100, NOW-1, 'Done'))
+        conn.commit()
+    finally:
+        conn.close()
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, replica_dir=replicas, clock=lambda: NOW,
+        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': 1}), 'fake'))
+    cards, *_ = scorer._read_cards_and_penalties(NOW-1000, NOW)
+    assert len(cards) == 1
+    assert scorer._score_settle(cards[0], [], NOW)
+    assert store.get_item('card:t_legacy')['delivery_factor'] == 1
+    assert store.item_net_delta('card:t_legacy') == 6
 
 
 def test_aurora_card_evidence_reaches_settlement(tmp_path):

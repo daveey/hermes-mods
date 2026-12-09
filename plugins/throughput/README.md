@@ -7,7 +7,9 @@ Per-minute tokens, sessions and cards for each gateway, shown by the Desktop thr
 
 Required invariant: shipping credit and automatic regression penalties follow
 structured source evidence, never the wording of a completion or an LLM flag.
-The judge still sizes intrinsic impact. Archived/cancelled unmerged cards and
+The judge still sizes intrinsic impact. Objective delivery rules apply to Aurora
+cards; legacy replica delivery retains its previous judge-supplied factor.
+Archived/cancelled unmerged cards and
 failed completions get zero delivery; verified merge SHA (or a structured
 `merged_pr` with `merged: true` and `merged_at`) gets full delivery. Explicit
 non-code `is_code: false` / `work_type: research|non_code|analysis` plus a passed
