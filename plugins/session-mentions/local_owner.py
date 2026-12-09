@@ -68,7 +68,8 @@ async def deliver(target, req, *, connect=None):
                     page = await client.rpc("session.transcript", session_id=sid,
                                             limit=_limit(req["args"].get("limit")), order="latest", inline_images=False)
                     return {**base, "ok": True, "messages": _messages(page),
-                            "has_more": bool(page.get("next_cursor")), "title": ""}
+                            "has_more": bool(page.get("next_cursor")), "title": "",
+                            "agent_state": page.get("agent_state")}
                 sender = req.get("sender") or {}
                 ref = f"@session:{sender.get('profile') or 'default'}/{sender['session_id']}" if sender.get("session_id") else ""
                 header = ("[Message from another Hermes session"

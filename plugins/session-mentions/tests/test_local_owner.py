@@ -105,6 +105,26 @@ def test_received_owner_refusal_is_retry_safe(rpc_error):
     assert out["retry_safe"] and out["status"] == "refused"
 
 
+@pytest.mark.parametrize("report", [None, {"state": "blocked", "message": "Waiting for approval", "revision": 9,
+                                        "source": "agent-fixture", "seq": 2, "expires_at": 900, "authority": "agent"}])
+def test_read_preserves_explicit_state_without_observer_writes(rpc_error, report):
+    class ReportingClient(Client):
+        async def rpc(self, method, **params):
+            page = await super().rpc(method, **params)
+            return {**page, "agent_state": report}
+    client = ReportingClient()
+    out = deliver(client, request(action="read"))
+    assert out["ok"] and out["agent_state"] == report
+    assert [method for method, _ in client.calls] == ["session.transcript"]
+    assert "client" not in client.calls[0][1]
+
+
+def test_read_state_failure_never_reports_idle(rpc_error):
+    out = deliver(Client(("session.transcript", rpc_error("storage_unavailable"))), request(action="read"))
+    assert not out["ok"] and out["reason"] == "storage_unavailable"
+    assert "agent_state" not in out
+
+
 def test_admission_conflict_is_not_resendable(rpc_error):
     out = deliver(Client(("prompt.submit", rpc_error("admission_conflict"))), request())
     assert not out["retry_safe"] and out["status"] == "unknown"
