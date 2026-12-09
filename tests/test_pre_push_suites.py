@@ -531,6 +531,29 @@ class GateEdges(unittest.TestCase):
                         with patch.dict(os.environ, {'HERMES_DESKTOP_PACKAGE': str(cache)}):
                             self.assertEqual(resolve(), cache)
 
+    def test_desktop_cache_producer_matches_resolver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bin_dir = home / 'bin'
+            bin_dir.mkdir()
+            for name, body in {
+                'npm': 'mkdir -p "$3/node_modules"',
+                'node': 'printf "%s" "$HERMES_DESKTOP_PACKAGE"',
+            }.items():
+                shim = bin_dir / name
+                shim.write_text('#!/bin/sh\n' + body + '\n')
+                shim.chmod(0o755)
+            for xdg in ('', str(home / 'xdg-cache')):
+                with self.subTest(xdg=xdg), patch.dict(os.environ, {
+                    'HOME': str(home), 'XDG_CACHE_HOME': xdg,
+                    'HERMES_DESKTOP_PACKAGE': '', 'HERMES_DESKTOP_DIR': '',
+                    'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                }):
+                    result = subprocess.check_output(
+                        ['bash', str(ROOT / 'scripts/test-desktop-plugins'), 'example.test.mjs'],
+                        text=True)
+                    self.assertEqual(Path(result), self.gate['desktop_package_path']())
+
     def test_receipt_requires_success_and_recent_nonfuture_timestamp(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'receipt.json'
