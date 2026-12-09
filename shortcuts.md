@@ -24,8 +24,7 @@ All of them show up in **Settings → Keybinds** and can be rebound there.
 | ⌘⇧E | Rename the session; the field is pre-filled with an AI short name | core patches 0020, 0042 | [core/ai-session-rename.md](core/ai-session-rename.md) |
 | ⌘⇧P | Move the selected session into a project (palette typeahead over every gateway's projects). A name that doesn't exist offers **Create project** with an empty `~/code/<slug>` | core patches 0018, 0030 | [core/project-palette.md](core/project-palette.md) |
 | ⌘⇧K | Open the Kanban board (needs the Kanban desktop plugin enabled). **Moved:** composer "send next queued" goes to ⌘⌥K | core patch 0056 | [core/kanban-board-hotkey.md](core/kanban-board-hotkey.md) |
-| ⇧⌘F | Spin out: turn the follow-up work at the end of a session into new sessions | plugin [spin-out](plugins/spin-out/) | `./install.sh` |
-| ⌥⌘F | Reveal and focus session search, including a closed sidebar; repeat to refocus. Escape clears and hides; empty blur hides. No new binding is added by core patches 6508–6512 or the 7018 navigation-block follow-up: 7018 removes built-in/contributed page-navigation rows without unregistering palette routes or shortcuts. The search field remains a disclosure of the existing `session.focusSearch` action (core default ⇧⌘F, i.e. `mod+shift+f`); the sidebar "New session" row was removed and ⌘N / the composer / tab plus / command palette remain. Whitespace-only or empty blur hides, a non-empty query stays; Clear dismisses. This installation remaps `session.focusSearch` to ⌥⌘F (`mod+alt+f`) because spin-out owns ⇧⌘F; core defaults remain unchanged. Source tests and installed proof are prior owner evidence, not rerun here. | plugin spin-out; core patches 6508–6512, 7018 | [core/mirror-6595-c-desktop-sidebar-search-and-new-session-row.md](core/mirror-6595-c-desktop-sidebar-search-and-new-session-row.md) |
+| ⌥⌘F | Reveal and focus session search, including a closed sidebar; repeat to refocus. Escape clears and hides; empty blur hides. No new binding is added by core patches 6508–6512 or the 7018 navigation-block follow-up: 7018 removes built-in/contributed page-navigation rows without unregistering palette routes or shortcuts. The search field remains a disclosure of the existing `session.focusSearch` action (core default ⇧⌘F, i.e. `mod+shift+f`); the sidebar "New session" row was removed and ⌘N / the composer / tab plus / command palette remain. Whitespace-only or empty blur hides, a non-empty query stays; Clear dismisses. A historical spin-out install may have persisted a remap to ⌥⌘F (`mod+alt+f`); spin-out is retired and no longer owns ⇧⌘F. Existing user keybind overrides are left intact; check Settings → Keybinds. Source tests and installed proof are prior owner evidence, not rerun here. | core patches 6508–6512, 7018; historical user remap | [core/mirror-6595-c-desktop-sidebar-search-and-new-session-row.md](core/mirror-6595-c-desktop-sidebar-search-and-new-session-row.md) |
 | ⌘⇧B | Break the stalled tool call (`/break`) | community plugin intelligent-tool-break | `./install.sh --community` |
 
 The day-to-day loop they're built for: **⌘]** to the next chat waiting on you → answer it →
@@ -38,7 +37,7 @@ There are two kinds, and they install differently.
 
 ### 1. Plugin shortcuts: nothing to build
 
-spin-out and intelligent-tool-break register their shortcuts through the Desktop plugin SDK
+inbox and intelligent-tool-break register their shortcuts through the Desktop plugin SDK
 (`KEYBINDS_AREA`). Run `./install.sh` (and `--community`). The desktop half hot-reloads; the backend
 half needs a gateway or Desktop-backend restart.
 
@@ -80,7 +79,7 @@ that works:
 
 **c. Rewrite as a Desktop plugin (no fork).** Some of these can work as a plugin, using
 `KEYBINDS_AREA` plus the `host` API from `@hermes/plugin-sdk`. Look at
-[desktop-plugins/spin-out/plugin.js](desktop-plugins/spin-out/plugin.js) for a working keybind
+[desktop-plugins/inbox/plugin.js](desktop-plugins/inbox/plugin.js) for a working keybind
 contribution. Roughly:
 
 | Shortcut | As a plugin? |
@@ -92,7 +91,7 @@ contribution. Roughly:
 | ⌘⇧P | Possible through `PALETTE_AREA` + `host.request('session.workspace.move', …)`. The cross-gateway project list is core (0024). |
 
 If a built-in already owns the chord you want, pick another one, or unbind the built-in in
-Settings → Keybinds. spin-out does the second for ⇧⌘F.
+Settings → Keybinds. Retiring a plugin does not reset existing user overrides.
 
 ## Gotchas
 
@@ -104,8 +103,8 @@ Settings → Keybinds. spin-out does the second for ⇧⌘F.
   Commit your patches on a fork and turn on `updates.fork_merge_upstream` (patch 0007), or you lose them.
 - **Every label needs every locale.** New keybind labels need an entry in every
   `apps/desktop/src/i18n/*.ts` locale and in `overlay-gaps.json`, or the i18n tests fail.
-- **Moved bindings.** 0021 takes ⌘⇧]/⌘⇧[ away from profile next/prev. spin-out moves session search
-  to ⌥⌘F; reload the window once after installing it.
+- **Moved bindings.** 0021 takes ⌘⇧]/⌘⇧[ away from profile next/prev. Historical spin-out
+  installations moved session search to ⌥⌘F; adjust any remaining override in Settings → Keybinds.
 - **Two shortcuts on one chord.** The registry lets a handler pass through, but two non-passthrough
   actions on one chord is a conflict. The keybind tests in `apps/desktop/src/lib/keybinds/actions.test.ts`
   catch it.

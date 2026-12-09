@@ -57,7 +57,7 @@ place() { # src dst
 }
 
 echo "agent plugins -> $H/plugins"
-for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-guard lanes orchestrator kanban-honest-done session-repair push-guard ship-only-guard core-update __pycache__; do
+for legacy in blocked-panel user-steps open-asks prompt-coach system-one spin-out owner-recommendation-guard lanes orchestrator kanban-honest-done session-repair push-guard ship-only-guard core-update __pycache__; do
   if [ -L "$H/plugins/$legacy" ]; then
     rm "$H/plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
@@ -200,7 +200,7 @@ PY
 fi
 
 echo "desktop plugins -> $H/desktop-plugins"
-for legacy in blocked-panel user-steps open-asks coach spin-out owner-recommendation-guard lanes orchestrator session-tasks __pycache__; do
+for legacy in blocked-panel user-steps open-asks coach prompt-coach spin-out owner-recommendation-guard lanes orchestrator session-tasks __pycache__; do
   if [ -L "$H/desktop-plugins/$legacy" ]; then
     rm "$H/desktop-plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
