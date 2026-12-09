@@ -150,6 +150,22 @@ def _loop_state(state_db: Path, session_id: str) -> dict:
     return state
 
 
+def _checked_loop_state(state_db: Path, session_id: str) -> dict:
+    state = _loop_state(state_db, session_id)
+    if not isinstance(state, dict) or type(state.get('awaiting_response', False)) is not bool:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    if state.get('awaiting_response'):
+        if not isinstance(state.get('prompt'), str) or not state['prompt'].strip():
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        raw = state.get('last_fired_at')
+        if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        fired = float(raw)
+        if not math.isfinite(fired) or fired <= 0:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    return state
+
+
 def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int,
                   order: str, include_ancestors: bool, include_inactive: bool,
                   include_compacted: bool) -> dict:
@@ -158,7 +174,10 @@ def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int
     Reuse the canonical authenticated CP client and row adapter, but not the
     lossy get_messages wrapper: a display-compatible ID is not relay evidence.
     """
-    from hermes_cli import aurora_sessions as sessions
+    try:
+        from hermes_cli import aurora_sessions as sessions
+    except ImportError as exc:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL) from exc
 
     params = dict(channel='all', limit=limit, offset=offset, order=order,
         include_ancestors=str(include_ancestors).lower(),
@@ -178,7 +197,7 @@ def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int
     for row in data['messages']:
         if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= 0
                 or row.get('session_id', session_id) != session_id
-                or not isinstance(row.get('role'), str) or not row['role'].strip()
+                or row.get('role') not in ('system', 'developer', 'user', 'assistant', 'tool', 'function')
                 or not isinstance(row.get('created_at'), str)
                 or not isinstance(row.get('metadata'), dict)):
             raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
@@ -207,7 +226,7 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
         from hermes_cli import aurora_sessions as sessions
         if not sessions.is_aurora_primary_enabled():
             raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
-        state = _loop_state(state_db, session_id)
+        state = _checked_loop_state(state_db, session_id)
         prefixes = core_synthetic_prefixes()
         # The opener can be inactive or compacted, but it still identifies a
         # scripted session. Page through this session's full canonical history.
@@ -231,7 +250,7 @@ def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tup
                 last_id = int(row['id'])
             # State and transcript are separate CP reads. Never certify rows
             # under an observation that changed while paging the transcript.
-            if _loop_state(state_db, session_id) != state:
+            if _checked_loop_state(state_db, session_id) != state:
                 raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
             rows.extend(batch)
             if len(batch) < 1000:

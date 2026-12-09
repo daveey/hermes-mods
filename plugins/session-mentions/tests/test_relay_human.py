@@ -602,7 +602,7 @@ def test_raw_cp_ids_are_checked_before_desktop_normalization(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('bad', [
-    {'role': None}, {'role': ''}, {'role': 1}, {'created_at': 'invalid'},
+    {'role': None}, {'role': ''}, {'role': 1}, {'role': 'user '}, {'role': 'unknown'}, {'created_at': 'invalid'},
     {'created_at': None}, {'created_at': True}, {'metadata': []}, {'metadata': None},
     {'metadata': {'active': 'false'}}, {'metadata': {'compacted': '0'}},
     {'metadata': {'_compressed_summary': []}}, {'metadata': {'display_kind': 1}},
@@ -623,6 +623,23 @@ def test_raw_cp_provenance_cannot_be_repaired_by_display_defaults(tmp_path, monk
         monkeypatch.setattr(sessions, '_get_client', lambda: client)
         assert sm.rh.stamp(TARGET, 'chat-1', base=tmp_path,
             state_db=tmp_path / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+
+
+@pytest.mark.parametrize('state', [
+    {'awaiting_response': True, 'prompt': None, 'last_fired_at': 1800},
+    {'awaiting_response': True, 'last_fired_at': 1800},
+    {'awaiting_response': True, 'prompt': '', 'last_fired_at': 1800},
+    {'awaiting_response': 'false', 'prompt': '/recap', 'last_fired_at': 1800},
+    {'awaiting_response': True, 'prompt': ['/recap'], 'last_fired_at': 1800},
+])
+def test_malformed_loop_state_cannot_certify_scripted_tick(relay, monkeypatch, state):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: state)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+        state_db=home / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+    assert _guard() == {'action': 'block', 'message': sm.rh.UNAVAILABLE_REFUSAL}
+    assert sent == []
 
 
 @pytest.mark.parametrize("mode", ["optout", "physical-optout", "offline", "loop-outage", "transcript-outage", "empty"])
