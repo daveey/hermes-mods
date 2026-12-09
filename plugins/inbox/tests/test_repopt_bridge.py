@@ -3138,6 +3138,51 @@ class LoopHeartbeatsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 self.bridge.run_loops_saturate(self.home, {"lane": "alpha"}, runner=_timeout_runner)
 
+            # 4b. Traceback stderr tail extraction + missing status-file lane insertion + immediate unstarve
+            long_tb = (
+                "Traceback (most recent call last):\n"
+                + ("  File \"/very/long/path/frame.py\", line 123, in helper\n    do_something()\n" * 12)
+                + "urllib.error.HTTPError: HTTP Error 404: Not Found\n"
+            )
+            def _tb_runner(cmd, env, timeout_s):
+                return SimpleNamespace(returncode=1, stdout="", stderr=long_tb)
+
+            with self.assertRaisesRegex(RuntimeError, "HTTP Error 404: Not Found"):
+                self.bridge.run_loops_saturate(self.home, {"lane": "alpha"}, runner=_tb_runner)
+
+            def _beta_decompose_runner(cmd, env, timeout_s):
+                out_json = {
+                    "ok": True,
+                    "execute": True,
+                    "fleet": {"running": 0, "ready": 0, "total_cap": 8, "utilization": 0.0, "starved_lanes": ["beta"]},
+                    "repos": {
+                        "beta": {
+                            "lane": "beta",
+                            "repo": "softmax-universe/beta-repo",
+                            "main_state": "green",
+                            "running": 0,
+                            "ready": 0,
+                            "min_active_runs": 2,
+                            "tier": "burst_build",
+                            "starved": True,
+                            "burst_active": True,
+                            "actions": [
+                                {"kind": "cap_burst", "lane": "beta", "from_cap": 4, "to_cap": 6, "executed": True},
+                                {"kind": "in_process_decompose", "tier": "decompose", "lane": "beta", "posted_count": 3, "executed": True},
+                            ],
+                        }
+                    },
+                }
+                return SimpleNamespace(returncode=0, stdout=json.dumps(out_json), stderr="")
+
+            res_beta = self.bridge.run_loops_saturate(self.home, {"lane": "beta"}, runner=_beta_decompose_runner)
+            self.assertEqual(res_beta["decomposed_count"], 3)
+            self.assertEqual(len(res_beta["burst_actions"]), 1)
+            merged_beta = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertIn("beta", merged_beta["repos"])
+            self.assertFalse(merged_beta["repos"]["beta"]["saturation"]["starved"])
+            self.assertEqual(merged_beta["fleet"]["starved_lanes"], [])
+
         # 5. Single-worker uvicorn stampede & poll-TTL regression guard
         self.assertGreaterEqual(self.bridge._TTL_S, 30.0)
         self.assertLessEqual(self.bridge._PORTFOLIO_ENRICH_MAX_WORKERS, 4)

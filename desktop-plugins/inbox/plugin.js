@@ -1627,6 +1627,74 @@ export function discussScopeKey(entry) {
   return `${str(entry.gateway || LOCAL)}:${str(entry.profile || 'default')}:${tkey}`
 }
 
+export function summarizeSaturateResult(res, laneKey = '') {
+  if (!res || typeof res !== 'object') return null
+  const scopeLabel = laneKey ? `Refilled ${laneKey}` : 'Saturated fleet'
+  const actions = Array.isArray(res.actions) ? res.actions : []
+  const spawnedCards = Array.isArray(res.spawned_cards)
+    ? res.spawned_cards
+    : actions.filter(a => a && a.kind === 'spawn_card')
+  const spawnedCount = typeof res.spawned_count === 'number' ? res.spawned_count : spawnedCards.length
+  const decomposedSpecs = Array.isArray(res.decomposed_specs)
+    ? res.decomposed_specs
+    : actions.filter(a => a && a.kind === 'in_process_decompose')
+  const decomposedCount = typeof res.decomposed_count === 'number'
+    ? res.decomposed_count
+    : decomposedSpecs.reduce((acc, a) => acc + (typeof a?.posted_count === 'number' && a.posted_count > 0 ? a.posted_count : 0), 0)
+  const bursts = Array.isArray(res.burst_actions)
+    ? res.burst_actions
+    : actions.filter(a => a && a.kind === 'cap_burst')
+
+  const parts = []
+  if (spawnedCount > 0) {
+    const byLane = [...new Set(spawnedCards.map(c => str(c?.lane).trim()).filter(Boolean))]
+    const suffix = !laneKey && byLane.length > 0 ? ` (${byLane.slice(0, 3).join(', ')})` : ''
+    parts.push(`spawned ${spawnedCount} card${spawnedCount === 1 ? '' : 's'}${suffix}`)
+  }
+  if (decomposedCount > 0) {
+    const byLane = [...new Set(decomposedSpecs.map(c => str(c?.lane).trim()).filter(Boolean))]
+    const suffix = !laneKey && byLane.length > 0 ? ` (${byLane.slice(0, 3).join(', ')})` : ''
+    parts.push(`decomposed ${decomposedCount} slice card${decomposedCount === 1 ? '' : 's'}${suffix}`)
+  }
+  if (bursts.length > 0) {
+    const burstText = bursts
+      .slice(0, 2)
+      .map(b => `${str(b?.lane || laneKey).trim()} ${b?.from_cap ?? '?'}→${b?.to_cap ?? '?'}`)
+      .join(', ')
+    parts.push(`burst ${burstText}`)
+  }
+
+  if (parts.length > 0) {
+    return { kind: 'success', message: `${scopeLabel}: ${parts.join(', ')}` }
+  }
+
+  const repos = res.repos && typeof res.repos === 'object' ? res.repos : {}
+  const targetEntries = laneKey && repos[laneKey]
+    ? [[laneKey, repos[laneKey]]]
+    : Object.entries(repos).filter(([, r]) => r && typeof r === 'object' && r.starved)
+  const reasonLabels = {
+    open_card_exists: 'card already open',
+    meta_role_active: 'meta-role already running',
+    cooldown_active: 'cooldown active',
+    already_decomposed: 'active specs already decomposed'
+  }
+  const skipNotes = []
+  for (const [ln, rinfo] of targetEntries.slice(0, 2)) {
+    const skipped = Array.isArray(rinfo?.skipped) ? rinfo.skipped : []
+    const reasons = [...new Set(skipped.map(s => reasonLabels[s?.reason] || str(s?.reason).trim()).filter(Boolean))]
+    if (reasons.length > 0) {
+      skipNotes.push(laneKey ? reasons.slice(0, 2).join(', ') : `${ln}: ${reasons.slice(0, 2).join(', ')}`)
+    }
+  }
+  const detail = skipNotes.length > 0 ? ` (${skipNotes.join('; ')})` : ''
+  return {
+    kind: 'info',
+    message: laneKey
+      ? `No new cards needed on ${laneKey}${detail}`
+      : `No new saturation cards spawned${detail}`
+  }
+}
+
 export function createStore(ctx) {
   const $items = atom([])
   const $asks = atom([])
@@ -2763,6 +2831,8 @@ export function createStore(ctx) {
           refreshes.push(fetchLoopView(selLane, { campaign: $selectedLoopCampaign.get(), silent: true }))
         }
         await Promise.allSettled(refreshes)
+        const summary = summarizeSaturateResult(res, laneKey)
+        if (summary) host.notify?.(summary)
         return res
       } catch (e) {
         host.notifyError?.(e, laneKey ? `Could not refill ${laneKey}` : 'Could not saturate starved lanes')
