@@ -92,6 +92,8 @@ class OutcomesTests(unittest.TestCase):
                  r.get("ended_at"), json.dumps(r.get("metadata", {"session_id": r.get("session_id")})))
                 for r in runs])
         with sqlite3.connect(self.home / "state.db") as db:
+            db.execute("CREATE TABLE sessions (id TEXT)")
+            db.execute("INSERT INTO sessions VALUES ('s1')")
             db.execute("CREATE TABLE messages (session_id TEXT,timestamp REAL,role TEXT,tool_name TEXT,content TEXT)")
             db.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", [
                 (r.get("session_id"), r.get("timestamp"), r.get("role"), r.get("tool_name"), r.get("content"))
@@ -130,6 +132,17 @@ class OutcomesTests(unittest.TestCase):
         self.assertIn("not causation", result.stdout)
         self.assertIn("missing explicit run/session identity", result.stdout)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.home.iterdir()})
+
+    def test_missing_session_is_unavailable(self):
+        self.sqlite_sources([self.run_record(sid="absent")], [])
+        result = self.cli("--outcomes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unavailable: Explicit worker session telemetry unavailable", result.stdout)
+
+    def test_explicit_worker_session_metadata(self):
+        run = self.run_record(sid=None, metadata={"worker_session_id": "s1"})
+        result = audit.skill_outcomes(7, reader=self.reader([run], [self.load()]))
+        self.assertEqual(result["counts"]["alpha"]["completed"], 1)
 
     def test_full_report_includes_outcomes_signal_does_not(self):
         # Empty Hermes source home is an honest unavailable outcome report.

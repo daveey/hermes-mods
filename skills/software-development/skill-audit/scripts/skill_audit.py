@@ -248,7 +248,10 @@ class OutcomeReader:
 
     def loads(self, sid):
         if not self.sessions_aurora:
-            return self.sql(os.path.join(HOME, "state.db"),
+            db = os.path.join(HOME, "state.db")
+            if not self.sql(db, "SELECT id FROM sessions WHERE id=? LIMIT ?", (sid,)):
+                raise OutcomesUnavailable("Explicit worker session telemetry unavailable")
+            return self.sql(db,
                             "SELECT session_id,timestamp,tool_name,role,content FROM messages "
                             "WHERE session_id=? AND tool_name='skill_view' ORDER BY timestamp LIMIT ?", (sid,))
         rows, after = [], 0
@@ -302,7 +305,7 @@ def skill_outcomes(days, *, reader=None, lane=None, **options):
                 continue
             rid = run.get("id")
             meta = _object(run.get("metadata"))
-            sid = run.get("session_id") or meta.get("session_id")
+            sid = run.get("session_id") or meta.get("session_id") or meta.get("worker_session_id")
             if not isinstance(sid, str) or not sid or rid is None:
                 omitted["missing explicit run/session identity"] += 1
                 continue

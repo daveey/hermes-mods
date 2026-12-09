@@ -69,6 +69,12 @@ def test_insufficient_real_asks_no_padding(setup, tmp_path):
                           '--mine-db', str(asks), '--out', str(tmp_path/'r.json')])
 
 
+def test_duplicate_source_asks_not_repeated(setup):
+    _, _, asks = setup
+    asks.write_text(json.dumps({'five-whys': ['Why does it fail?'] * 10}))
+    assert ablate.asks_from_sources([str(asks), str(asks)], 10) == {'five-whys': ['Why does it fail?']}
+
+
 def test_disabled_and_traversal(setup, tmp_path):
     _, skill, _ = setup
     home = tmp_path/'trial'
