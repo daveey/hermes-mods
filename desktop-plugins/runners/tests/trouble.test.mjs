@@ -225,3 +225,41 @@ test('status bar pills and summarize surface troubled workers in red/amber with 
     await ui.close()
   }
 })
+
+test('stale cached snapshot does not falsely paint healthy workers with per-worker STALE or STUCK DRAIN badges', async () => {
+  const snapshotAt = NOW - 31 * 60_000
+  const activeFresh = baseMachine('worker-a1', {
+    load: { cpu_load1: 1.5, cpu_cores: 8, ram_used_pct: 50, disk_free_gb: 120, at: snapshotAt - 60_000, stale: false }
+  })
+  const drainingFresh = baseMachine('macbook', {
+    state: 'draining',
+    running: [],
+    hold_reason: 'drain test',
+    hold_at: snapshotAt - 60_000,
+    load: { cpu_load1: 0.5, cpu_cores: 8, ram_used_pct: 40, disk_free_gb: 600, at: snapshotAt - 60_000, stale: false }
+  })
+  const view = {
+    gateways: { state: 'stale', reason: 'last update 31m ago · Timed out', machines: [activeFresh, drainingFresh], events: [], at: snapshotAt },
+    ci: { state: 'not_configured', machines: [] },
+    at: NOW
+  }
+
+  assert.equal(P.summarize(view, null, NOW).troubled, 0)
+  assert.deepEqual(P.pipGroups(view, null, NOW).map((g) => g.trouble), [null, null])
+
+  const ui = await mount(React.createElement(P.Panel, { view, now: NOW }))
+  try {
+    const a1Row = ui.container.querySelector('[data-machine="worker-a1"]')
+    assert.ok(!a1Row.classList.contains('is-trouble'), 'healthy worker in stale snapshot must not be marked troubled')
+    assert.equal(a1Row.querySelector('.hermes-fleet-trouble-badge'), null)
+    assert.equal(a1Row.querySelector('[data-meter="disk"]')?.textContent, '120 GB')
+
+    const macRow = ui.container.querySelector('[data-machine="macbook"]')
+    assert.ok(!macRow.classList.contains('is-trouble'), 'recently draining worker in stale snapshot must not show STUCK DRAIN')
+    assert.equal(macRow.querySelector('.hermes-fleet-trouble-badge'), null)
+
+    assert.match(ui.container.querySelector('.hermes-fleet-foot')?.textContent || '', /Updated 31m ago/)
+  } finally {
+    await ui.close()
+  }
+})

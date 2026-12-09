@@ -366,6 +366,54 @@ test('polls every 15s open or closed, updates the open panel in place, stops whi
   }
 })
 
+test('visibility resume and force poll bypass backoff and refresh immediately', async () => {
+  let t = NOW
+  let fail = false
+  let calls = 0
+  const ctx = {
+    rest: async () => {
+      calls++
+      if (fail) throw Error('Timed out connecting to Hermes backend after 5000ms')
+      return fleet()
+    }
+  }
+  const host = { profileRoutes: async () => [route] }
+  const transport = P.createTransport(ctx, host, () => t)
+  await transport.poll()
+  assert.equal(calls, 1)
+
+  fail = true
+  t += 15000
+  await transport.poll()
+  assert.equal(calls, 2)
+
+  // Inside backoff: normal poll skips, forced poll retries immediately.
+  fail = false
+  t += 1000
+  await transport.poll()
+  assert.equal(calls, 2, 'normal poll respects backoff')
+  const recovered = await transport.poll({ force: true })
+  assert.equal(calls, 3, 'forced poll bypasses backoff')
+  assert.equal(recovered.gateways.state, 'ready')
+
+  // In Runners UI, hiding then returning to visible triggers an immediate refetch.
+  const uiCtx = ctxWith([fleet(), fleet()])
+  const ui = await mount(React.createElement(P.Runners, { ctx: uiCtx }))
+  try {
+    assert.equal(uiCtx.calls.length, 1)
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+    await React.act(async () => document.dispatchEvent(new window.Event('visibilitychange')))
+    await ui.flush()
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    await React.act(async () => document.dispatchEvent(new window.Event('visibilitychange')))
+    await ui.flush()
+    assert.equal(uiCtx.calls.length, 2, 'returning to visible triggers immediate refetch')
+  } finally {
+    delete document.visibilityState
+    await ui.close()
+  }
+})
+
 test('status bar: per-machine slot pips; green with room, red when the pool is full', async () => {
   const v = fleet()
   const s = P.summarize(P.merge([{ route, body: v, at: NOW, failures: 0, nextAt: 0 }], NOW))
