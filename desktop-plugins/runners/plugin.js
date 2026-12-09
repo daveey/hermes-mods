@@ -71,6 +71,7 @@ export const PUSH_TRUST_MS = 120000
 export const SAFETY_MS = 240000
 export const BACKOFF_MAX_MS = 300000
 export const REQUEST_TIMEOUT_MS = 5000
+export const SNAPSHOT_STALE_MS = 60000
 const text = (v) => String(v ?? '').slice(0, 300)
 const RANK = { ready: 0, stale: 1, unknown: 2, unavailable: 3, not_configured: 4 }
 
@@ -1549,23 +1550,36 @@ export function ScalerControls({ client }) {
     error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null)
 }
 
-export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, capsClient }) {
+export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, capsClient, refreshing = false, onRefresh = null }) {
   const caps = useCaps(capsClient)
   const snapshotNow = gatewaySnapshotNow(view, now)
   const s = summarize(view, throttle, now)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
   const updatedAt = typeof view.gateways?.at === 'number' && Number.isFinite(view.gateways.at) ? view.gateways.at : view.at
+  const snapshotAgeMs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? Math.max(0, now - updatedAt) : 0
+  const snapshotStale = view.gateways.state === 'stale' || snapshotAgeMs > SNAPSHOT_STALE_MS
+  const staleAgeText = ago(snapshotAgeMs).replace(/ ago$/, '')
   return h('div', { className: 'hermes-fleet', 'data-runners-version': RUNNERS_VERSION, 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
-      h('span', null, 'Gateway workers'),
+      h('span', null, 'Gateway workers',
+        refreshing ? h('span', { className: 'hermes-fleet-refreshing', 'data-slot': 'runners-refreshing' }, ' · Refreshing…') : null),
       h('span', null, `${s.gBusy} / ${s.gSlots} slots busy`,
         s.gWaiting != null ? h('span', { title: 'Unleased ready cards assigned to gateway-dispatched profiles, counted once across board replicas. Excludes non-dispatched assignees; some cards cannot run on every machine.' }, ` · ${s.gWaiting} waiting`) : null)),
-    h(SectionNote, { section: view.gateways }),
+    snapshotStale
+      ? h('div', { className: 'hermes-fleet-stale-banner', role: 'status', 'data-slot': 'runners-stale-banner' },
+          h('span', null, `Cached snapshot (${staleAgeText === 'just now' ? 'stale' : `${staleAgeText} old`})${view.gateways.reason ? ` · ${text(view.gateways.reason)}` : ' · not live'}`),
+          onRefresh ? h('button', {
+            type: 'button',
+            className: 'hermes-fleet-retry',
+            disabled: refreshing,
+            onClick: onRefresh
+          }, refreshing ? 'Refreshing…' : 'Retry') : null)
+      : h(SectionNote, { section: view.gateways }),
     h(ThrottleBar, { throttle, onThrottle, error: throttleError }),
     h('div', { className: 'hermes-fleet-scaler-group' },
       scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
       h(CapsControls, { caps })),
-    h('div', { className: 'hermes-fleet-gw' },
+    h('div', { className: `hermes-fleet-gw${snapshotStale ? ' is-snapshot-stale' : ''}` },
       h(GatewayHead),
       ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, snapshotNow, limit: limitRow(throttle, m.name), caps }))),
     h(Timeline, { events: view.gateways.events, now }),
@@ -1664,6 +1678,9 @@ export function Runners({ ctx }) {
   const throttleLive = useRef(-Infinity)
   const forceNext = useRef(false)
   const wasVisible = useRef(visible)
+  const mounted = useRef(true)
+  const refreshSeq = useRef(0)
+  const [refreshing, setRefreshing] = useState(false)
   const repairClient = useMemo(() => createRepairClient(ctx), [ctx])
   const scalerClient = useMemo(() => createScalerClient(ctx), [ctx])
   const capsClient = useMemo(() => createCapsClient(ctx), [ctx])
@@ -1680,24 +1697,30 @@ export function Runners({ ctx }) {
     retry: false,
     staleTime: 5000
   })
+  const triggerRefresh = () => {
+    const seq = ++refreshSeq.current
+    forceNext.current = true
+    setRefreshing(true)
+    Promise.resolve(query.refetch()).finally(() => {
+      if (mounted.current && refreshSeq.current === seq) setRefreshing(false)
+    })
+  }
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(() => {
     const show = () => setOpen(true)
     window.addEventListener('hermes-show-runners', show)
     return () => window.removeEventListener('hermes-show-runners', show)
   }, [])
   useEffect(() => {
-    if (open && visible) {
-      forceNext.current = true
-      query.refetch()
-    }
+    if (open && visible) triggerRefresh()
   }, [open])
   useEffect(() => {
     const resumed = !wasVisible.current && visible
     wasVisible.current = visible
-    if (resumed) {
-      forceNext.current = true
-      query.refetch()
-    }
+    if (resumed) triggerRefresh()
   }, [visible])
   useEffect(() => {
     const offFleet = onPush(ctx, FLEET_EVENT, (ev) => {
@@ -1754,7 +1777,7 @@ export function Runners({ ctx }) {
       className: 'hermes-fleet-popover',
       'data-selectable-text': 'true',
       style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
-    }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient, capsClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
+    }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient, capsClient, refreshing, onRefresh: triggerRefresh }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
 }
 
@@ -1860,6 +1883,12 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet>:not(.hermes-fleet-gw){contain:inline-size}
 .hermes-fleet-head{display:flex;justify-content:space-between;margin-top:8px;font-weight:600;text-transform:uppercase;font-size:11px;color:var(--ui-text-secondary)}
 .hermes-fleet-head:first-child{margin-top:0}
+.hermes-fleet-refreshing{font-weight:400;text-transform:none;color:var(--ui-text-tertiary)}
+.hermes-fleet-stale-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0;padding:4px 8px;border:1px solid rgba(208,138,30,.45);border-radius:4px;background:rgba(208,138,30,.12);color:#e3b341;font-size:11px}
+.hermes-fleet-retry{flex-shrink:0;padding:1px 7px;border:1px solid rgba(208,138,30,.6);border-radius:3px;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer}
+.hermes-fleet-retry:hover:not(:disabled){background:rgba(208,138,30,.2)}
+.hermes-fleet-retry:disabled{opacity:.55;cursor:default}
+.hermes-fleet-gw.is-snapshot-stale{opacity:.65}
 .hermes-fleet-row{display:grid;grid-template-columns:150px minmax(0,1fr) 44px;column-gap:8px;align-items:center;min-height:20px}
 .hermes-fleet-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hermes-fleet-slots{display:flex;flex-wrap:wrap;align-items:center;gap:2px}

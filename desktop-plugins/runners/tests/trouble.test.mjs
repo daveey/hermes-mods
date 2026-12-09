@@ -194,6 +194,8 @@ test('GatewayRow surfaces trouble inline in red/amber and hides severely stale m
     const healthyRow = ui.container.querySelector('[data-machine="hub"]')
     assert.ok(!healthyRow.classList.contains('is-trouble'))
     assert.equal(healthyRow.querySelector('.hermes-fleet-trouble-badge'), null)
+    assert.equal(ui.container.querySelector('[data-slot="runners-stale-banner"]'), null, 'fresh snapshot has no stale banner')
+    assert.equal(ui.container.querySelector('.hermes-fleet-gw.is-snapshot-stale'), null, 'fresh snapshot does not dim table')
   } finally {
     await ui.close()
   }
@@ -258,8 +260,35 @@ test('stale cached snapshot does not falsely paint healthy workers with per-work
     assert.ok(!macRow.classList.contains('is-trouble'), 'recently draining worker in stale snapshot must not show STUCK DRAIN')
     assert.equal(macRow.querySelector('.hermes-fleet-trouble-badge'), null)
 
+    const banner = ui.container.querySelector('[data-slot="runners-stale-banner"]')
+    assert.ok(banner, 'stale snapshot renders a prominent panel-level banner')
+    assert.match(banner.textContent, /Cached snapshot \(31m old\)/)
+    assert.match(banner.textContent, /Timed out/)
+    assert.ok(ui.container.querySelector('.hermes-fleet-gw.is-snapshot-stale'), 'stale snapshot dims the worker table')
     assert.match(ui.container.querySelector('.hermes-fleet-foot')?.textContent || '', /Updated 31m ago/)
   } finally {
     await ui.close()
+  }
+
+  let retried = 0
+  const uiRetry = await mount(React.createElement(P.Panel, { view, now: NOW, refreshing: false, onRefresh: () => { retried++ } }))
+  try {
+    const btn = uiRetry.container.querySelector('.hermes-fleet-retry')
+    assert.ok(btn && !btn.disabled)
+    assert.equal(btn.textContent, 'Retry')
+    await React.act(async () => btn.click())
+    assert.equal(retried, 1)
+  } finally {
+    await uiRetry.close()
+  }
+
+  const uiRefreshing = await mount(React.createElement(P.Panel, { view, now: NOW, refreshing: true, onRefresh: () => {} }))
+  try {
+    assert.match(uiRefreshing.container.querySelector('[data-slot="runners-refreshing"]')?.textContent || '', /Refreshing/)
+    const btn = uiRefreshing.container.querySelector('.hermes-fleet-retry')
+    assert.ok(btn?.disabled)
+    assert.equal(btn.textContent, 'Refreshing…')
+  } finally {
+    await uiRefreshing.close()
   }
 })
