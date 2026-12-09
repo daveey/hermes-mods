@@ -4,7 +4,11 @@ import importlib.util
 import sys
 import threading
 import time
+import collections
+import copy
 from pathlib import Path
+
+import pytest
 
 
 def _load_feed():
@@ -99,3 +103,289 @@ def test_core_readers_cards_batch_hydrates_concurrently_under_aurora(monkeypatch
     res = readers.cards_batch([("c1", "default"), ("c2", "default"), ("c3", "default"), ("c4", "default")])
     assert [r["detail"]["task"]["id"] for r in res] == ["c1", "c2", "c3", "c4"]
     assert peak >= 2, f"expected concurrent card hydration, peak concurrency was {peak}"
+
+
+def _load_api():
+    path = Path(__file__).resolve().parents[1] / 'dashboard' / 'plugin_api.py'
+    spec = importlib.util.spec_from_file_location('_panel_aurora_pass_test', path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class CountingCP:
+    """Injected raw transport; production selectors/translators remain real."""
+    def __init__(self, sessions=6):
+        self.cards = {}
+        for sid in [*(f'S{i}' for i in range(sessions)), 'shared']:
+            for suffix, status in [('a', 'blocked'), ('b', 'ready'), ('done', 'done')]:
+                cid = f'{sid}-{suffix}'
+                self.cards[cid] = {
+                    'card': {'id': cid, 'title': cid, 'status': status, 'lane': 'example',
+                             'owning_session_id': sid, 'version': 1,
+                             'created_at': '2026-01-01T00:00:00Z'},
+                    'dependencies': ['parent'] if status == 'blocked' else [],
+                    'runs': [], 'comments': [],
+                }
+        self.cards['parent'] = {'card': {'id': 'parent', 'title': 'Shared parent',
+                                       'status': 'ready', 'lane': 'example'}}
+        self.calls = collections.Counter()
+        self.lock = threading.Lock()
+        self.active = self.peak = 0
+        self.delay = 0.0
+
+    def _read(self, key, fetch):
+        with self.lock:
+            self.calls[key] += 1
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if self.delay:
+                time.sleep(self.delay)
+            return copy.deepcopy(fetch())
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def list_cards(self, **kwargs):
+        def fetch():
+            rows = [v['card'] for v in self.cards.values()]
+            if 'owning_session_id' in kwargs:
+                rows = [c for c in rows if c.get('owning_session_id') == kwargs['owning_session_id']]
+            if not kwargs.get('include_terminal'):
+                rows = [c for c in rows if c['status'] not in ('done', 'archived', 'cancelled')]
+            return rows[:kwargs.get('limit', 500)]
+        return self._read(('list', tuple(sorted(kwargs.items()))), fetch)
+
+    def get_card(self, cid):
+        return self._read(('card', cid), lambda: self.cards[cid])
+
+
+def _current_core_reader(monkeypatch, tmp_path, cp):
+    ak = pytest.importorskip('hermes_cli.aurora_kanban')
+    if not hasattr(ak, 'session_tasks_for_panel'):
+        pytest.skip('current core panel helpers required')
+    api = _load_api()
+    monkeypatch.setattr(ak, 'is_primary', lambda: True)
+    monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: cp)
+    monkeypatch.setattr(ak, '_OPEN_CARDS_CACHE', None)
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda *a, **kw: None)
+    monkeypatch.setattr(r, 'lineage', lambda s: [s, 'shared'])
+    monkeypatch.setattr(r, 'panel_inputs', lambda *a: {'requests': [], 'processes': [], 'outcome_json': None})
+    monkeypatch.setattr(r, 'panel_stamps', lambda ids: {s: (None, (), '') for s in ids})
+    monkeypatch.setattr(r, 'stamps', lambda: 1)
+    monkeypatch.setattr(r, 'board_stamps', lambda: 1)
+    monkeypatch.setattr(r, 'board_changes', lambda cursor: (api.BoardChanges(full=True), 1))
+    return api, r
+
+
+def test_aurora_tick_shares_raw_reads_across_chunks_and_matches_real_reducer(monkeypatch, tmp_path):
+    cp = CountingCP()
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    feed = api._load_feed()
+    monkeypatch.setattr(feed, 'CHUNK', 2)
+    monkeypatch.setattr(feed, 'FIRST_CHUNK', 2)
+    monkeypatch.setattr(api.time, 'time', lambda: 1800000000.0)
+    sessions = [f'S{i}' for i in range(6)]
+    plain = feed.Feed(r, emit=lambda _: None, clock=lambda: 1800000000.0)
+    # The old serial path is an oracle, with the exact same core translation.
+    oracle = {s: plain.compute(s)['model'] for s in sessions}
+    serial_calls = sum(cp.calls.values())
+    cp.calls.clear()
+    batched = feed.Feed(r, emit=lambda _: None, clock=lambda: 1800000000.0)
+    batched.watch(sessions)
+    batched.tick()
+    assert not batched.failures
+    assert {s: batched.bundles[s]['bundle']['model'] for s in sessions} == oracle
+    # One open listing + one terminal listing per owner, not per lineage/chat.
+    lists = {k: v for k, v in cp.calls.items() if k[0] == 'list'}
+    assert len(lists) == 8 and set(lists.values()) == {1}, lists
+    details = {k: v for k, v in cp.calls.items() if k[0] == 'card'}
+    assert len(details) == 15 and set(details.values()) == {1}, details
+    assert sum(cp.calls.values()) < serial_calls
+    assert r._local.pass_reads is None
+
+
+def test_aurora_next_tick_sees_card_parent_run_and_membership_mutations(monkeypatch, tmp_path):
+    cp = CountingCP(1)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None, clock=lambda: 1800000000.0)
+    f.watch(['S0'])
+    f.tick()
+    before = f.bundles['S0']['bundle']['model']
+    cp.cards['S0-a']['card'].update(title='Changed card', version=2)
+    cp.cards['parent']['card']['title'] = 'Changed parent'
+    # Mutations without a listed-card version change must also be read again.
+    cp.cards['S0-b']['comments'] = [{'id': 'c', 'body': 'Changed comment'}]
+    cp.cards['S0-b']['runs'] = [{'id': 'r', 'status': 'completed', 'summary': 'New run'}]
+    cp.cards['shared-b']['card']['owning_session_id'] = 'foreign'
+    cp.calls.clear()
+    f._retry.add('S0')
+    f.tick()
+    bundle = f.bundles['S0']['bundle']
+    assert bundle['model'] != before
+    assert bundle['cards']['S0-a']['detail']['task']['title'] == 'Changed card'
+    assert bundle['cards']['parent']['detail']['task']['title'] == 'Changed parent'
+    assert bundle['cards']['S0-b']['detail']['comments'][0]['body'] == 'Changed comment'
+    assert bundle['cards']['S0-b']['detail']['runs'][0]['id'] == 'r'
+    assert 'shared-b' not in {t['id'] for t in bundle['tasks']}
+    assert cp.calls[('card', 'parent')] == 1
+
+
+def test_aurora_raw_singleflight_copies_failures_and_scope_isolation():
+    api = _load_api()
+    cp = CountingCP(1)
+    cp.delay = 0.02
+    from concurrent.futures import ThreadPoolExecutor
+    shared = api._AuroraPassReads(cp)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(shared.get_card, ['S0-a'] * 8))
+        assert cp.calls[('card', 'S0-a')] == 1
+        rows[0]['card']['title'] = 'consumer mutation'
+        assert shared.get_card('S0-a')['card']['title'] == 'S0-a'
+        for _ in range(2):
+            with pytest.raises(KeyError):
+                shared.get_card('missing')
+        assert cp.calls[('card', 'missing')] == 2
+        cp.cards['empty'] = {}
+        assert shared.get_card('empty') == {}
+        cp.cards['empty'] = {'card': {'id': 'empty', 'title': 'Now available'}}
+        assert shared.get_card('empty')['card']['title'] == 'Now available'
+        assert cp.calls[('card', 'empty')] == 2
+        other = api._AuroraPassReads(CountingCP(1))
+        try:
+            other.client.cards['S0-a']['card']['title'] = 'Other owner'
+            assert other.get_card('S0-a')['card']['title'] == 'Other owner'
+            assert shared.get_card('S0-a')['card']['title'] == 'S0-a'
+        finally:
+            other.close()
+    finally:
+        shared.close()
+
+
+def test_aurora_prefetch_and_foreground_share_one_small_concurrency_budget():
+    api = _load_api()
+    cp = CountingCP(8)
+    cp.delay = 0.01
+    shared = api._AuroraPassReads(cp)
+    try:
+        shared.prefetch([[f'S{i}'] for i in range(8)], ('ready', 'blocked'), 64)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(shared.get_card, [f'S{i}-a' for i in range(8)]))
+    finally:
+        shared.close()
+    assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+    assert all(n == 1 for key, n in cp.calls.items() if key[0] == 'card')
+
+
+@pytest.mark.parametrize('open_count', [201, 500, 501])
+def test_singleton_lineage_keeps_core_open_listing_completeness(monkeypatch, tmp_path, open_count):
+    cp = CountingCP(0)
+    cp.cards = {
+        f'c{i}': {'card': {'id': f'c{i}', 'title': f'Card {i}', 'status': 'ready',
+                          'owning_session_id': 'root', 'lane': 'example'}}
+        for i in range(open_count)
+    }
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    # Disable the core's cross-pass open-list cache for this injected transport.
+    import hermes_cli.aurora_kanban as ak
+    monkeypatch.setattr(ak, '_cached_open_cards', lambda cli: cli.list_cards(include_terminal=False, limit=500))
+    expected = r.linked(['root'])
+    with r.pass_scope(), r.batch(['root']):
+        actual = r.linked(['root'])
+    assert [c['id'] for c in actual] == [c['id'] for c in expected]
+    assert len(actual) == (201 if open_count == 201 else 200)
+
+
+def test_full_terminal_page_never_hides_newer_open_membership(monkeypatch, tmp_path):
+    cp = CountingCP(0)
+    cp.cards = {
+        f'd{i}': {'card': {'id': f'd{i}', 'title': 'Old completion', 'status': 'done',
+                          'owning_session_id': 'root', 'lane': 'example'}}
+        for i in range(200)
+    }
+    cp.cards['new'] = {'card': {'id': 'new', 'title': 'New work', 'status': 'ready',
+                              'owning_session_id': 'root', 'lane': 'example'}}
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    with r.pass_scope(), r.batch(['root']):
+        assert [c['id'] for c in r.linked(['root'])] == ['new']
+        assert len(r.done(['root'])) == 200
+
+
+def test_explicitly_bound_core_client_keeps_its_singleton_limit(monkeypatch, tmp_path):
+    import functools
+    cp = CountingCP(0)
+    cp.cards = {
+        f'c{i}': {'card': {'id': f'c{i}', 'status': 'ready',
+                          'owning_session_id': 'root', 'lane': 'example'}}
+        for i in range(201)
+    }
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    import hermes_cli.aurora_kanban as ak
+    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    for name in ('session_tasks_for_panel', 'session_card_detail_for_panel'):
+        monkeypatch.setattr(ak, name, functools.partial(getattr(ak, name), client=cp))
+    monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: pytest.fail('must retain bound client'))
+    assert len(r.linked(['root'])) == 200
+    with r.pass_scope(), r.batch(['root']):
+        assert len(r.linked(['root'])) == 200
+
+
+def test_prefetch_does_not_block_a_different_sessions_read_and_closes_on_error(monkeypatch, tmp_path):
+    cp = CountingCP(2)
+    entered, release = threading.Event(), threading.Event()
+    original = cp.list_cards
+    def blocked(**kwargs):
+        if kwargs.get('owning_session_id') == 'S1' and kwargs.get('include_terminal'):
+            entered.set()
+            assert release.wait(5)
+        return original(**kwargs)
+    cp.list_cards = blocked
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    captured = []
+    class StopProbe(Exception):
+        pass
+    try:
+        with pytest.raises(StopProbe), r.pass_scope(), r.batch(['S0', 'S1']):
+            captured.append(r._local.batch['aurora_client'])
+            assert entered.wait(2)
+            # No join of the slow session is needed before S0 can publish.
+            assert r.linked(['S0', 'shared'])
+            assert r.done(['S0', 'shared'])
+            release.set()
+            raise StopProbe()
+    finally:
+        release.set()
+    assert r._local.batch is None and r._local.pass_reads is None
+    assert cp.active == 0
+    assert all(not thread.is_alive() for thread in captured[0]._pool._threads)
+
+
+def test_unavailable_raw_listing_is_not_a_pass_wide_empty_result():
+    api = _load_api()
+    cp = CountingCP(0)
+    original = cp.list_cards
+    calls = []
+    def flaky(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise OSError('CP unavailable')
+        return original(**kwargs)
+    cp.list_cards = flaky
+    shared = api._AuroraPassReads(cp)
+    try:
+        with pytest.raises(OSError, match='CP unavailable'):
+            shared.list_cards(include_terminal=False, limit=500)
+        assert shared.list_cards(include_terminal=False, limit=500)
+        assert shared.list_cards(include_terminal=False, limit=500)
+        assert len(calls) == 2
+    finally:
+        shared.close()
