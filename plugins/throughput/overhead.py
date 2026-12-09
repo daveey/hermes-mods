@@ -1,21 +1,8 @@
-"""Deterministic classifier separating real product cards from Hermes/meta overhead.
+"""Deterministic product / platform / ceremony taxonomy shared by throughput and scoring.
 
-Used consistently across card throughput (``cards.py``), bucketed series (``series.py``),
-value scoring (``value_scorer.py``), value series (``value_series.py``), and fleet
-concurrency guidance (``concurrency.py``) with zero circular imports.
-
-A card is classified as **Hermes/Meta Overhead** when:
-* Its ``lane`` is a Hermes/meta/system lane (e.g. ``hermes``, ``meta``, ``system``,
-  ``self-work``, ``housekeeping``, ``triage``, ``alerts``), OR
-* Its ``tags`` / ``labels`` contain meta/overhead markers (e.g. ``auto_replan_prerequisite``,
-  ``pr-review``, ``exact-head-review``, ``desktop-probe``, ``ship-ceremony``, ``merge-gate``,
-  ``worker-scaler:*``, ``meta:*``, ``hermes:*``), OR
-* Its ``title`` or ``body`` matches automated meta/ceremony patterns (exact-head review,
-  PR review, replan, alarm/alert, probe/desktop-probe, heartbeat, ship-ceremony, merge-gate,
-  sync/stash recovery, housekeeping, triage, canary, healthcheck, self-heal, coach, guard).
-
-Real product work (``babybear``, ``coglet``, ``askeve``, ``research``, ``games``, and user
-product cards that do not match pure meta ceremony) stays classified as **Product Cards**.
+Legacy overhead helpers retain their boolean interface: only ceremony is overhead.
+Platform engineering is valuable work, not ceremony. Ceremony rules take precedence
+over platform lanes; generic landing checklists in bodies do not classify a card.
 """
 from __future__ import annotations
 
@@ -23,6 +10,8 @@ from functools import lru_cache
 import json
 import re
 from typing import Any, Iterable, Optional
+
+PLATFORM_LANES = frozenset({"hermes", "ops", "infra", "maintenance", "system"})
 
 OVERHEAD_LANES = frozenset({
     "hermes",
@@ -57,7 +46,6 @@ OVERHEAD_META_ROLES = frozenset({
 })
 
 OVERHEAD_TAGS = frozenset({
-    "hermes",
     "hermes-meta",
     "meta",
     "overhead",
@@ -98,12 +86,12 @@ OVERHEAD_TAGS = frozenset({
     "shepherd",
     "accelerate",
     "vetter",
+    "judge",
     "session-gotchas",
 })
 
 OVERHEAD_TAG_PREFIXES = (
     "meta:",
-    "hermes:",
     "overhead:",
     "worker-scaler:",
     "auto_replan",
@@ -129,7 +117,7 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "repopt meta-role",
         re.compile(
-            r"(?:^(?:\[[^\]]+\]\s*)?(?:scout|critic|promote|promoter|shepherd|accelerate)\s*:"
+            r"(?:^(?:\[[^\]]+\]\s*)?(?:scout|critic|promote|promoter|shepherd|accelerate|judge|vetter)\s*:"
             r"|^(?:\[[^\]]+\]\s*)?(?:code\s+|[a-z0-9_-]+\s+)?retro\s*:"
             r"|\[repopt:saturate:(?:ideate|promote|critic|scout|retro|accelerate)[^\]]*\]"
             r"|\bsession-gotchas\b)",
@@ -283,7 +271,7 @@ def _classify_text(title: str, body: str) -> tuple[bool, str]:
     return False, ""
 
 
-def classify_overhead_card(
+def classify_card_category(
     title: str = "",
     body: str = "",
     *,
@@ -291,26 +279,43 @@ def classify_overhead_card(
     tags: Optional[Any] = None,
     role: Optional[str] = None,
     non_blocking: Optional[bool] = None,
-) -> tuple[bool, str]:
-    """Classify a card as Hermes/meta overhead (True, reason) vs product work (False, '')."""
+) -> tuple[str, str]:
+    """Return product, platform, or ceremony, with ceremony taking precedence."""
     if non_blocking is True:
-        return True, "Overhead/meta non-blocking card"
+        return "ceremony", "Overhead/meta non-blocking card"
 
     if isinstance(role, str):
         norm_role = role.strip().lower()
         if norm_role in OVERHEAD_META_ROLES:
-            return True, f"Overhead/meta role ({norm_role})"
+            return "ceremony", f"Overhead/meta role ({norm_role})"
 
     norm_lane = normalize_lane(lane)
-    if norm_lane in OVERHEAD_LANES:
-        return True, f"Overhead/meta lane ({norm_lane})"
+    if norm_lane in OVERHEAD_LANES - PLATFORM_LANES:
+        return "ceremony", f"Overhead/meta lane ({norm_lane})"
 
     if tags is not None:
         for tag in parse_tags(tags):
             if tag in OVERHEAD_TAGS or tag.startswith(OVERHEAD_TAG_PREFIXES):
-                return True, f"Overhead/meta tag ({tag})"
+                return "ceremony", f"Overhead/meta tag ({tag})"
 
-    return _classify_text(title or "", body or "")
+    is_ceremony, reason = _classify_text(title or "", body or "")
+    if is_ceremony:
+        return "ceremony", reason
+    if norm_lane in PLATFORM_LANES:
+        return "platform", f"Platform engineering lane ({norm_lane})"
+    return "product", ""
+
+
+def classify_overhead_card(
+    title: str = "", body: str = "", *, lane: Optional[str] = None,
+    tags: Optional[Any] = None, role: Optional[str] = None,
+    non_blocking: Optional[bool] = None,
+) -> tuple[bool, str]:
+    """Backward-compatible boolean API; only ceremony is zero-value overhead."""
+    category, reason = classify_card_category(
+        title, body, lane=lane, tags=tags, role=role, non_blocking=non_blocking
+    )
+    return (True, reason) if category == "ceremony" else (False, "")
 
 
 def is_overhead_card(

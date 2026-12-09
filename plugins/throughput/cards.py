@@ -31,13 +31,18 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from .overhead import classify_overhead_card, normalize_lane
+from .overhead import classify_card_category, normalize_lane
 from .sampler import ro_connect
 from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, batch_rows, minute_of
 
 
 class CardEvent(tuple):
-    """Backward-compatible ``(t, gw)`` tuple carrying overhead classification metadata."""
+    """Backward-compatible ``(t, gw)`` tuple carrying taxonomy metadata."""
+
+    category: str
+    is_overhead: bool
+    lane: Optional[str]
+    overhead_reason: str
 
     def __new__(
         cls,
@@ -47,9 +52,13 @@ class CardEvent(tuple):
         is_overhead: bool = False,
         lane: Optional[str] = None,
         overhead_reason: str = "",
+        category: Optional[str] = None,
     ):
         obj = super().__new__(cls, (t, gw))
-        obj.is_overhead = bool(is_overhead)
+        obj.category = category if category in ("product", "platform", "ceremony") else (
+            "ceremony" if is_overhead else classify_card_category(lane=lane)[0]
+        )
+        obj.is_overhead = obj.category == "ceremony"
         obj.lane = normalize_lane(lane)
         obj.overhead_reason = str(overhead_reason or "")
         return obj
@@ -67,6 +76,7 @@ class CardEvent(tuple):
             "t": self[0],
             "gw": self[1],
             "is_overhead": self.is_overhead,
+            "category": self.category,
             "lane": self.lane,
             "overhead_reason": self.overhead_reason,
         }
@@ -79,30 +89,42 @@ def _meta_role_nb(meta: Any) -> tuple[Optional[str], Optional[bool]]:
     return (role if isinstance(role, str) else None), (True if meta.get("non_blocking") is True else None)
 
 
-def _unpack_event(ev: Any) -> tuple[float, str, bool]:
+def _has_category_source(row: dict) -> bool:
+    """Empty optional keys in legacy serialized events are not taxonomy evidence."""
+    role, nb = _meta_role_nb(row.get("metadata"))
+    return row.get("category") in ("product", "platform", "ceremony") or any(
+        row.get(k) for k in ("title", "body", "lane", "tags", "labels", "role", "non_blocking")
+    ) or bool(role or nb)
+
+
+def event_category(ev: Any) -> str:
+    """Read additive taxonomy, falling back to legacy boolean-only events."""
     if isinstance(ev, CardEvent):
-        return float(ev[0]), str(ev[1]), bool(ev.is_overhead)
+        return ev.category
+    if isinstance(ev, dict):
+        if ev.get("category") in ("product", "platform", "ceremony"):
+            return ev["category"]
+        if _has_category_source(ev):
+            role, nb = _meta_role_nb(ev.get("metadata"))
+            return classify_card_category(
+                str(ev.get("title") or ""), str(ev.get("body") or ""),
+                lane=ev.get("lane"), tags=ev.get("tags") or ev.get("labels"),
+                role=ev.get("role") or role, non_blocking=ev["non_blocking"] if isinstance(ev.get("non_blocking"), bool) else nb,
+            )[0]
+        return "ceremony" if ev.get("is_overhead") else "product"
+    is_ov = bool(getattr(ev, "is_overhead", False))
+    if len(ev) >= 3 and isinstance(ev[2], bool):
+        is_ov = ev[2]
+    return "ceremony" if is_ov else "product"
+
+
+def _unpack_event(ev: Any) -> tuple[float, str, bool]:
     if isinstance(ev, dict):
         t = ev.get("t", ev.get("ts"))
         gw = ev.get("gw", ev.get("gateway", UNATTRIBUTED))
-        if "is_overhead" in ev:
-            is_ov = bool(ev["is_overhead"])
-        else:
-            role, nb = _meta_role_nb(ev.get("metadata"))
-            is_ov, _ = classify_overhead_card(
-                str(ev.get("title") or ""),
-                str(ev.get("body") or ""),
-                lane=ev.get("lane"),
-                tags=ev.get("tags") or ev.get("labels"),
-                role=role,
-                non_blocking=nb,
-            )
-        return float(t), str(gw), is_ov
-    t, gw = ev[0], ev[1]
-    is_ov = bool(getattr(ev, "is_overhead", False))
-    if not is_ov and len(ev) >= 3 and isinstance(ev[2], bool):
-        is_ov = ev[2]
-    return float(t), str(gw), is_ov
+    else:
+        t, gw = ev[:2]
+    return float(t), str(gw), event_category(ev) == "ceremony"
 
 
 def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tuple[Optional[CardEvent], bool]:
@@ -119,16 +141,12 @@ def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tu
         tags = row.get("tags") or row.get("labels")
         title = str(row.get("title") or "")
         body = str(row.get("body") or "")
-        has_meta = any(k in row for k in ("is_overhead", "lane", "title", "tags", "labels", "metadata", "overhead_reason"))
-        if "is_overhead" in row and row["is_overhead"] is not None:
-            is_ov = bool(row["is_overhead"])
-            reason = str(row.get("overhead_reason") or ("Overhead/meta card" if is_ov else ""))
-        else:
-            role, nb = _meta_role_nb(row.get("metadata"))
-            is_ov, reason = classify_overhead_card(
-                title, body, lane=lane, tags=tags, role=role, non_blocking=nb
-            )
-        return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), has_meta
+        has_meta = any(k in row for k in ("category", "is_overhead", "lane", "title", "body", "tags", "labels", "metadata", "role", "non_blocking", "overhead_reason"))
+        category = event_category(row)
+        role, nb = _meta_role_nb(row.get("metadata"))
+        _, reason = classify_card_category(title, body, lane=lane, tags=tags, role=role, non_blocking=nb)
+        reason = str(row.get("overhead_reason") or reason)
+        return CardEvent(t, gw, category=category, lane=lane, overhead_reason=reason), has_meta
     if isinstance(row, (list, tuple)) and len(row) >= 2:
         ts, gw_raw = row[0], row[1]
         if ts is None:
@@ -143,13 +161,14 @@ def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tu
             title = str(row[4] or "") if len(row) >= 5 else ""
             role, nb = _meta_role_nb(row[5] if len(row) >= 6 else None)
             if isinstance(third, bool):
-                is_ov = third
-                reason = "Overhead/meta card" if is_ov else ""
+                category = event_category({"is_overhead": third, "lane": lane, "title": title,
+                                           "metadata": row[5] if len(row) >= 6 else None}) if lane or title or role or nb else ("ceremony" if third else "product")
+                reason = "Overhead/meta card" if category == "ceremony" else ""
             else:
-                is_ov, reason = classify_overhead_card(
+                category, reason = classify_card_category(
                     title or str(third or ""), lane=lane, role=role, non_blocking=nb
                 )
-            return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), True
+            return CardEvent(t, gw, category=category, lane=lane, overhead_reason=reason), True
         return CardEvent(t, gw, is_overhead=False), False
     return None, False
 
@@ -158,10 +177,12 @@ def _parse_presplit(prod_rows: Any, over_rows: Any, since: float, known: Optiona
     out: list[CardEvent] = []
     for is_ov, rows in ((False, prod_rows), (True, over_rows)):
         for row in (rows or ()):
-            ev, _ = _parse_aurora_row(row, since, known)
+            ev, had_meta = _parse_aurora_row(row, since, known)
+            if isinstance(row, dict):
+                had_meta = _has_category_source(row) or row.get("is_overhead") is not None
             if ev is not None:
                 reason = (ev.overhead_reason or "Overhead/meta card") if is_ov else ""
-                out.append(CardEvent(ev.t, ev.gw, is_overhead=is_ov, lane=ev.lane, overhead_reason=reason))
+                out.append(CardEvent(ev.t, ev.gw, category=ev.category if had_meta else ("ceremony" if is_ov else "product"), lane=ev.lane, overhead_reason=reason))
     return out
 
 EPHEMERAL = "ephemeral"
@@ -394,10 +415,13 @@ class Cards:
             "boot_map": {},
         }
         if has_classification or not (created_out or done_out):
-            out["product_created"] = [e for e in created_out if not e.is_overhead]
+            out["product_created"] = [e for e in created_out if e.category == "product"]
             out["overhead_created"] = [e for e in created_out if e.is_overhead]
-            out["product_done"] = [e for e in done_out if not e.is_overhead]
+            out["product_done"] = [e for e in done_out if e.category == "product"]
             out["overhead_done"] = [e for e in done_out if e.is_overhead]
+            for category in ("platform", "ceremony"):
+                out[f"{category}_created"] = [e for e in created_out if e.category == category]
+                out[f"{category}_done"] = [e for e in done_out if e.category == category]
         return out
 
     def _build(self, now: float) -> dict:
@@ -460,35 +484,38 @@ class Cards:
             finally:
                 c.close()
             for t, on, title, body, lane, tags in rows:
-                is_ov, reason = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                created.append((t, on, is_ov, lane, reason))
+                category, reason = classify_card_category(str(title or ""), str(body or ""), lane=lane, tags=tags)
+                created.append((t, on, category, lane, reason))
             for tid, t, on, title, body, lane, tags in done:
                 key = (str(db), tid, float(t))
                 claim = self._claims.get(key)
                 if claim is None:
                     claim = self._claims[key] = parse_claim(fresh.get(tid))
-                is_ov, reason = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                done_raw.append((t, claim, is_ov, lane, reason))
+                category, reason = classify_card_category(str(title or ""), str(body or ""), lane=lane, tags=tags)
+                done_raw.append((t, claim, category, lane, reason))
                 if boot_uuid(claim[1]) and not claim[0]:
                     votes.append((boot_uuid(claim[1]), on))
         self._claims = {k: v for k, v in self._claims.items() if k[2] >= since}  # drop cards out of the window
         bmap = learn_boot_map(votes, known)
         self._advisory_known = None if known is None else frozenset(known)
         created_events = [
-            CardEvent(t, classify(on, known), is_overhead=is_ov, lane=lane, overhead_reason=reason)
-            for t, on, is_ov, lane, reason in created
+            CardEvent(t, classify(on, known), category=category, lane=lane, overhead_reason=reason)
+            for t, on, category, lane, reason in created
         ]
         done_events = [
-            CardEvent(t, attribute(h, lk, bmap, known), is_overhead=is_ov, lane=lane, overhead_reason=reason)
-            for t, (h, lk), is_ov, lane, reason in done_raw
+            CardEvent(t, attribute(h, lk, bmap, known), category=category, lane=lane, overhead_reason=reason)
+            for t, (h, lk), category, lane, reason in done_raw
         ]
         return {
             "created": created_events,
             "done": done_events,
-            "product_created": [e for e in created_events if not e.is_overhead],
+            "product_created": [e for e in created_events if e.category == "product"],
             "overhead_created": [e for e in created_events if e.is_overhead],
-            "product_done": [e for e in done_events if not e.is_overhead],
+            "product_done": [e for e in done_events if e.category == "product"],
             "overhead_done": [e for e in done_events if e.is_overhead],
+            **{f"{category}_{kind}": [e for e in events if e.category == category]
+               for category in ("platform", "ceremony")
+               for kind, events in (("created", created_events), ("done", done_events))},
             "has_classification": has_classification,
             "boot_map": bmap,
         }
@@ -500,10 +527,13 @@ def per_minute(
     until: int,
     *,
     overhead: Optional[bool] = None,
+    category: Optional[str] = None,
 ) -> dict[str, dict[int, int]]:
     out: dict[str, dict[int, int]] = defaultdict(dict)
     for ev in events:
         t, gw, is_ov = _unpack_event(ev)
+        if category is not None and event_category(ev) != category:
+            continue
         if overhead is not None and is_ov is not overhead:
             continue
         if since <= t < until:

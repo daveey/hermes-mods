@@ -31,9 +31,7 @@ END = int(NOW) // 60 * 60
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"title": "Fix anything", "lane": "hermes"},
         {"title": "Cleanup task", "lane": "meta"},
-        {"title": "Infra maintenance", "lane": "system"},
         {"title": "Independent exact-head review PR #42 @abcdef"},
         {"title": "Independent exact-head re-review PR #42"},
         {"title": "Independent exact-head delta review PR #42"},
@@ -122,6 +120,88 @@ def test_classify_overhead_preserves_real_product_cards(kwargs):
     assert reason == ""
 
 
+@pytest.mark.parametrize("kwargs,expected", [
+    ({"title": "Fix worker restart race", "lane": lane}, "platform")
+    for lane in ("hermes", "ops", "infra", "maintenance", "system", " HERMES ")
+] + [
+    ({"title": "PR #42 review", "lane": "hermes"}, "ceremony"),
+    ({"title": "scout: audit failures", "lane": "hermes"}, "ceremony"),
+    ({"title": "Fix worker restart race", "lane": "hermes", "non_blocking": True}, "ceremony"),
+    ({"title": "Ship furnace batching", "lane": "craftmax"}, "product"),
+    ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["hermes", "hermes:runtime"]}, "platform"),
+    ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["pr-review"]}, "ceremony"),
+] + [
+    ({"title": "Routine pass", "lane": "hermes", "role": role}, "ceremony")
+    for role in OV.OVERHEAD_META_ROLES
+])
+def test_three_way_category_and_legacy_boolean(kwargs, expected):
+    category, reason = OV.classify_card_category(**kwargs)
+    assert category == expected
+    assert bool(reason) == (expected != "product")
+    assert OV.is_overhead_card(**kwargs) is (expected == "ceremony")
+    assert OV.classify_overhead_card(**kwargs)[0] is (expected == "ceremony")
+
+
+@pytest.mark.parametrize("extra", [{}, {"lane": None}, {"metadata": {}}, {"title": "", "body": ""}])
+def test_legacy_overhead_with_empty_optional_metadata(extra):
+    row = {"t": END - 60, "gw": "hub", "is_overhead": True, **extra}
+    event, _ = C._parse_aurora_row(row, END - 3600)
+    assert event.category == "ceremony"
+    assert C.event_category(event.to_dict()) == "ceremony"
+
+
+def test_nullable_top_level_non_blocking_does_not_mask_source_ceremony(tmp_path):
+    row = {"id": "t_nb", "t": END - 60, "gw": "hub", "lane": "hermes",
+           "title": "Fix restart race", "non_blocking": None,
+           "metadata": {"non_blocking": True}}
+    assert C.event_category(row) == "ceremony"
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    vs.set_card_categories([row])
+    assert vs.get_meta("card_category:card:t_nb") == "ceremony"
+
+
+def test_legacy_presplit_overhead_reason_is_not_source_taxonomy():
+    rows = [{"t": END - 60, "gw": "hub", "overhead_reason": "Overhead/meta card"}]
+    events = C._parse_presplit([], rows, END - 3600, None)
+    assert events[0].category == "ceremony"
+
+
+def test_three_way_source_metadata_survives_cards_series_and_value(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+    rows = [
+        {"id": "p", "t": END - 120, "gw": "hub", "title": "Ship furnace batching", "lane": "craftmax"},
+        {"id": "h", "t": END - 110, "gw": "hub", "title": "Fix worker restart race", "lane": "hermes", "is_overhead": True},
+        {"id": "r", "t": END - 100, "gw": "hub", "title": "PR #42 review", "lane": "hermes"},
+        {"id": "s", "t": END - 90, "gw": "hub", "title": "Routine pass", "lane": "hermes", "metadata": {"role": "scout"}},
+    ]
+    monkeypatch.setattr(C, "_cp_request", lambda *a, **k: {"created": rows, "done": rows})
+    events = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert [e.category for e in events["done"]] == ["product", "platform", "ceremony", "ceremony"]
+    assert len(events["product_done"]) == len(events["platform_done"]) == 1
+    assert len(events["ceremony_done"]) == len(events["overhead_done"]) == 2
+    ts = ST.Store(tmp_path / "series.sqlite")
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    vs.set_card_categories(rows)
+    for row in rows:
+        vs.upsert_item("card:" + row["id"], kind="card", title=row["title"], gateway="hub",
+                       created_at=END - 300, completed_at=row["t"], settled_value=0.0,
+                       status="settled", scorer_model="deterministic", now=NOW)
+    summaries = [
+        SE.build(ts, events, ["hub"], "hub", "1h", now=NOW)["product_summary"],
+        VSER.build(vs, "1h", now=NOW)["summary"],
+        VSER.chip_summary(vs, now=NOW),
+    ]
+    for summary in summaries:
+        assert summary["product_cards"] == summary["platform_cards"] == 1
+        assert summary["ceremony_cards"] == summary["overhead_cards"] == 2
+        assert summary["total_cards"] == 4
+        assert summary["ceremony_ratio_pct"] == summary["overhead_ratio_pct"] == 50.0
+    # A second process/store sees source taxonomy without rewriting old deterministic scores.
+    assert VST.ValueStore(vs.path).card_breakdown(END - 3600, END)["platform_cards"] == 1
+
+
 # ── 2. Cards, series.build, value_series separation ───────────────────────────────────────────────
 
 def _make_rich_replica(path: Path) -> sqlite3.Connection:
@@ -153,6 +233,32 @@ def _make_rich_replica(path: Path) -> sqlite3.Connection:
     return c
 
 
+def test_scorer_refreshes_taxonomy_of_already_settled_platform_without_llm(tmp_path):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    card = {"id": "t_platform", "title": "Fix restart race", "lane": "hermes",
+            "status": "done", "created_at": NOW - 600, "completed_at": NOW - 120,
+            "updated_at": NOW - 120}
+    vs.upsert_item("card:t_platform", kind="card", title=card["title"], gateway="hub",
+                   created_at=NOW - 600, completed_at=NOW - 120, settled_value=0.0,
+                   status="settled", scorer_model="deterministic", now=NOW)
+    def fetch(path, params=None):
+        return {"cards": [card]} if path == "/v1/cards" else {"sessions": []}
+    def no_llm(*args):
+        pytest.fail("Already-settled category refresh must not rescore")
+    scorer = VSCR.ValueScorer(tmp_path, store=vs, llm=no_llm, clock=lambda: NOW,
+                              aurora_fetcher=fetch, local_gateway=lambda: "hub")
+    scorer.tick(lookback_s=3600)
+    assert vs.card_breakdown(END - 3600, END)["platform_cards"] == 1
+    assert vs.get_item("card:t_platform")["scorer_model"] == "deterministic"
+    chip = VSER.chip_summary(vs, now=NOW)
+    payload = SE.build(ST.Store(tmp_path / "series.sqlite"),
+                       {"created": [], "done": [(END - 60, "hub")], "has_classification": False},
+                       ["hub"], "hub", "1h", now=NOW, value_summary=chip)
+    assert payload["product_summary"]["platform_cards"] == 1
+    assert payload["product_summary"]["total_cards"] == 1
+    assert payload["product_summary"]["ceremony_ratio_pct"] == 0.0
+
+
 def test_cards_and_series_separate_product_from_overhead(tmp_path):
     rep_dir = tmp_path / "sync-shadow"
     c = _make_rich_replica(rep_dir / "default.db")
@@ -171,6 +277,7 @@ def test_cards_and_series_separate_product_from_overhead(tmp_path):
         ("t_o7", "Housekeeping: clean worktrees", "", "hermes", "[]", "done", t_base + 40, "hub", t_base + 95),
         ("t_o8", "Guard check: pre-merge", "", None, "[]", "done", t_base + 45, "hub", t_base + 100),
     ]
+    rows.append(("t_platform", "Fix worker restart race", "", "hermes", "[]", "done", t_base, "hub", t_base + 60))
     c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", rows)
     for tid, *_ in rows:
         gw = "worker-1" if tid == "t_p2" else "hub"
@@ -184,7 +291,8 @@ def test_cards_and_series_separate_product_from_overhead(tmp_path):
     cards = C.Cards(tmp_path, known=lambda: {"hub", "worker-1"}, clock=lambda: NOW, replica_dir=rep_dir)
     ev = cards.events()
     assert ev["has_classification"] is True
-    assert len(ev["done"]) == 10
+    assert len(ev["done"]) == 11
+    assert len(ev["platform_done"]) == 1
     assert len(ev["product_done"]) == 2
     assert len(ev["overhead_done"]) == 8
     # Tuple unpacking compatibility + metadata attributes on CardEvent.
@@ -200,7 +308,7 @@ def test_cards_and_series_separate_product_from_overhead(tmp_path):
 
     # Preserve exact 6 legacy keys in payload["series"].
     assert set(payload["series"]) == {"tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out"}
-    assert sum(payload["series"]["cards_out"]["hub"]) + sum(payload["series"]["cards_out"]["worker-1"]) == 10
+    assert sum(payload["series"]["cards_out"]["hub"]) + sum(payload["series"]["cards_out"]["worker-1"]) == 11
     assert sum(payload["product_cards_out"]["hub"]) == 1
     assert sum(payload["product_cards_out"]["worker-1"]) == 1
     assert sum(payload["overhead_cards_out"]["hub"]) == 8
@@ -209,8 +317,9 @@ def test_cards_and_series_separate_product_from_overhead(tmp_path):
     ps = payload["product_summary"]
     assert ps["product_cards"] == 2
     assert ps["overhead_cards"] == 8
-    assert ps["total_cards"] == 10
-    assert ps["overhead_ratio_pct"] == pytest.approx(80.0)
+    assert ps["total_cards"] == 11
+    assert ps["platform_cards"] == 1
+    assert ps["overhead_ratio_pct"] == ps["ceremony_ratio_pct"] == pytest.approx(72.7)
     assert ps["product_cards_per_min"] == pytest.approx(2 / 60.0, rel=1e-3)
     assert ps["overhead_cards_per_min"] == pytest.approx(8 / 60.0, rel=1e-3)
     assert ps["net_value"] == pytest.approx(8.0)
@@ -319,7 +428,7 @@ def test_open_skipped_overhead_cards_do_not_inflate_completion_ratio_and_upgrade
     # While ov_card is still open ('skipped'), it must NOT count as a completed overhead card!
     assert vs.get_item("card:t_ov_lifecycle")["status"] == "skipped"
     bd1 = vs.card_breakdown(now - 3600, now + 60)
-    assert bd1 == {"product_cards": 1, "overhead_cards": 0, "total_cards": 1}
+    assert bd1 == {"product_cards": 1, "platform_cards": 0, "ceremony_cards": 0, "overhead_cards": 0, "total_cards": 1, "ceremony_ratio_pct": 0.0, "overhead_ratio_pct": 0.0}
 
     # Once ov_card completes, tick upgrades it from 'skipped' -> 'settled' with completed_at, and card_breakdown counts it!
     ov_card["status"] = "done"
@@ -328,7 +437,7 @@ def test_open_skipped_overhead_cards_do_not_inflate_completion_ratio_and_upgrade
     scorer.tick(lookback_s=3600)
     assert vs.get_item("card:t_ov_lifecycle")["status"] == "settled"
     bd2 = vs.card_breakdown(now - 3600, now + 60)
-    assert bd2 == {"product_cards": 1, "overhead_cards": 1, "total_cards": 2}
+    assert bd2 == {"product_cards": 1, "platform_cards": 0, "ceremony_cards": 1, "overhead_cards": 1, "total_cards": 2, "ceremony_ratio_pct": 50.0, "overhead_ratio_pct": 50.0}
 
 
 def test_aurora_enriched_cards_and_bare_fallback(tmp_path, monkeypatch):

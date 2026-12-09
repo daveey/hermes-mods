@@ -150,7 +150,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
                 out.append(ev)
             elif isinstance(ev, CardEvent):
                 out.append(CardEvent(ev[0], gw, is_overhead=ev.is_overhead, lane=ev.lane,
-                                     overhead_reason=ev.overhead_reason))
+                                     overhead_reason=ev.overhead_reason, category=ev.category))
             else:
                 out.append((ev[0], gw, *ev[2:]))
         return out
@@ -165,7 +165,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     def _split_pair(prod_key: str, over_key: str, raw: list):
         if prod_key in card_events or over_key in card_events:
             return per_minute(card_events.get(prod_key, []), win_start, until), per_minute(card_events.get(over_key, []), win_start, until)
-        return per_minute(raw, win_start, until, overhead=False), per_minute(raw, win_start, until, overhead=True)
+        return per_minute(raw, win_start, until, category="product"), per_minute(raw, win_start, until, overhead=True)
 
     has_explicit_split = any(
         k in card_events for k in ("product_created", "overhead_created", "product_done", "overhead_done")
@@ -178,6 +178,9 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         prod_done, over_done = _split_pair("product_done", "overhead_done", raw_done)
     else:
         prod_created = over_created = prod_done = over_done = {}
+
+    platform_created = per_minute(card_events.get("platform_created", raw_created), win_start, until, category="platform")
+    platform_done = per_minute(card_events.get("platform_done", raw_done), win_start, until, category="platform")
 
     def canonical_rows(rows):
         out = {}
@@ -198,6 +201,10 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         ("product_cards_out", prod_done),
         ("overhead_cards_in", over_created),
         ("overhead_cards_out", over_done),
+        ("platform_cards_in", platform_created),
+        ("platform_cards_out", platform_done),
+        ("ceremony_cards_in", over_created),
+        ("ceremony_cards_out", over_done),
     )
     split_series: dict[str, dict] = {
         k: {} for name, _ in split_sources for k in (name, f"recent_{name}")
@@ -223,7 +230,8 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     overhead_cards_out = split_series.get("overhead_cards_out", {})
     prod_total = int(sum(sum(v or 0 for v in arr) for arr in product_cards_out.values()))
     over_total = int(sum(sum(v or 0 for v in arr) for arr in overhead_cards_out.values()))
-    total_cards = prod_total + over_total
+    platform_total = int(sum(sum(v or 0 for v in arr) for arr in split_series.get("platform_cards_out", {}).values()))
+    total_cards = prod_total + platform_total + over_total
     overhead_ratio_pct = round(100.0 * over_total / total_cards, 1) if total_cards > 0 else None
     prod_per_min = round(prod_total / float(minutes), 4)
     over_per_min = round(over_total / float(minutes), 4)
@@ -241,10 +249,12 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         if card_events.get("has_classification") is False and over_total == 0:
             vs_ov = value_summary.get("overhead_cards")
             vs_pr = value_summary.get("product_cards")
-            if isinstance(vs_ov, int) and isinstance(vs_pr, int) and (vs_ov + vs_pr) > 0:
+            vs_pl = value_summary.get("platform_cards", 0)
+            if isinstance(vs_ov, int) and isinstance(vs_pr, int) and isinstance(vs_pl, int) and (vs_ov + vs_pr + vs_pl) > 0:
                 prod_total = vs_pr
                 over_total = vs_ov
-                total_cards = vs_pr + vs_ov
+                platform_total = vs_pl
+                total_cards = vs_pr + vs_pl + vs_ov
                 overhead_ratio_pct = round(100.0 * vs_ov / total_cards, 1)
                 win_m = float(value_summary.get("card_window_min") or value_summary.get("window_min") or minutes)
                 prod_per_min = round(vs_pr / win_m, 4)
@@ -252,6 +262,9 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
 
     product_summary = {
         "product_cards": prod_total,
+        "platform_cards": platform_total,
+        "ceremony_cards": over_total,
+        "ceremony_ratio_pct": overhead_ratio_pct,
         "overhead_cards": over_total,
         "total_cards": total_cards,
         "overhead_ratio_pct": overhead_ratio_pct,

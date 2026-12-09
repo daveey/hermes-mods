@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from . import cards as cards_mod
-from .overhead import is_overhead_card
+from .overhead import is_overhead_card, classify_card_category
 from .sampler import ro_connect
 from .series import RANGES, order_gateways
 from .store import Store, minute_of
@@ -100,31 +100,31 @@ def _merge_card_counts(
     window_events: list[dict[str, Any]],
     since: float,
     until: float,
-) -> tuple[int, int, Optional[float]]:
-    """Return ``(product_cards, overhead_cards, overhead_ratio_pct)`` for ``[since, until)``."""
+) -> dict[str, Any]:
+    """Three disjoint source categories; legacy overhead fields alias ceremony."""
     breakdown = value_store.card_breakdown(since, until)
-    product_cards = int(breakdown["product_cards"])
-    overhead_cards = int(breakdown["overhead_cards"])
-    if product_cards == 0 and overhead_cards == 0:
-        # Fallback when callers recorded events directly without value_items rows.
-        prod_ids: set[str] = set()
-        over_ids: set[str] = set()
-        for e in window_events:
-            if str(e.get("item_kind") or "") != "card":
-                continue
-            iid = str(e.get("item_id") or "")
-            if not iid:
-                continue
-            if _event_is_overhead(e):
-                over_ids.add(iid)
-            else:
-                prod_ids.add(iid)
-        over_ids -= prod_ids
-        product_cards = len(prod_ids)
-        overhead_cards = len(over_ids)
-    total = product_cards + overhead_cards
-    ratio = round(100.0 * overhead_cards / total, 1) if total > 0 else None
-    return product_cards, overhead_cards, ratio
+    if breakdown["total_cards"]:
+        return breakdown
+    # Direct-event callers lack source lane metadata; classify titles and dedupe
+    # per item, retaining the legacy penalty/override precedence over ceremony.
+    categories: dict[str, str] = {}
+    for event in window_events:
+        if str(event.get("item_kind") or "") != "card":
+            continue
+        iid = str(event.get("item_id") or "")
+        if not iid:
+            continue
+        category = "ceremony" if _event_is_overhead(event) else classify_card_category(str(event.get("title") or ""))[0]
+        if not _event_is_overhead(event) and category == "ceremony":
+            category = "product"
+        if iid not in categories or category != "ceremony":
+            categories[iid] = category
+    counts = {f"{category}_cards": sum(c == category for c in categories.values())
+              for category in ("product", "platform", "ceremony")}
+    total = sum(counts.values())
+    ratio = round(100.0 * counts["ceremony_cards"] / total, 1) if total else None
+    return {**counts, "overhead_cards": counts["ceremony_cards"], "total_cards": total,
+            "ceremony_ratio_pct": ratio, "overhead_ratio_pct": ratio}
 
 
 def build(
@@ -211,9 +211,7 @@ def build(
     tokens_io = _total_tokens_io(token_store, since, until)
     val_per_mtok = round(net_total / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
     stats = value_store.stats(since)
-    product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_window_events, since, until)
-    if overhead_ratio_pct is None and (stats["scored_items"] + stats["overhead_items"]) > 0:
-        overhead_ratio_pct = round(100.0 * stats["overhead_items"] / (stats["scored_items"] + stats["overhead_items"]), 1)
+    card_counts = _merge_card_counts(value_store, raw_window_events, since, until)
 
     return {
         "now": until,
@@ -239,9 +237,7 @@ def build(
             "window_min": roll_min,
             "tokens_io": None if tokens_io is None else round(tokens_io),
             "val_per_mtok": val_per_mtok,
-            "product_cards": product_cards,
-            "overhead_cards": overhead_cards,
-            "overhead_ratio_pct": overhead_ratio_pct,
+            **card_counts,
             **stats,
         },
     }
@@ -282,12 +278,12 @@ def chip_summary(
     tokens_io = _total_tokens_io(token_store, trailing_since, until)
     val_per_mtok = round(net_1h / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
     card_window_min = CHIP_WINDOW_MIN
-    product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_trailing, trailing_since, until)
-    if product_cards == 0 and overhead_cards == 0:
+    card_counts = _merge_card_counts(value_store, raw_trailing, trailing_since, until)
+    if card_counts["total_cards"] == 0:
         # Look across the exact 6h sparkline span (excluding pre-window lookback) when trailing 60m had none.
         raw_span = [e for e in raw_events if since <= float(e["created_at"]) < until]
-        product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_span, since, until)
-        if product_cards > 0 or overhead_cards > 0:
+        card_counts = _merge_card_counts(value_store, raw_span, since, until)
+        if card_counts["total_cards"] > 0:
             card_window_min = span_s // 60
     return {
         "has_data": has_data,
@@ -300,9 +296,7 @@ def chip_summary(
         "rate_per_min": rate_per_min,
         "rate_per_hour": rate_per_hour,
         "val_per_mtok": val_per_mtok,
-        "product_cards": product_cards,
-        "overhead_cards": overhead_cards,
-        "overhead_ratio_pct": overhead_ratio_pct,
+        **card_counts,
         "spark": spark,
     }
 

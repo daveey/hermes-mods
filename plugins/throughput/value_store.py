@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-from .overhead import is_overhead_card
+from .overhead import classify_card_category
 from .store import _load_helper_vars
 
 _PG = _load_helper_vars(Path(__file__).with_name('sqlite_cp.py'))
@@ -563,39 +563,79 @@ class ValueStore:
                 "calibration_count": int(calibrations or 0),
             }
 
-    def card_breakdown(self, since: float, until: Optional[float] = None) -> dict[str, int]:
-        """Count completed/settled product cards vs Hermes/meta overhead cards in ``[since, until)``."""
+    def set_card_categories(self, cards: Iterable[dict[str, Any]]) -> None:
+        """Retain source taxonomy in existing metadata (no schema migration or score rewrite).
+
+        Refresh even already-scored cards: old deterministic platform scores must not
+        masquerade as ceremony just because v1 classified an entire lane as overhead.
+        """
+        rows = []
+        for card in cards:
+            meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+            category, _ = classify_card_category(
+                str(card.get("title") or ""), str(card.get("body") or ""),
+                lane=card.get("lane") or meta.get("lane"),
+                tags=card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels"),
+                role=card.get("role") or meta.get("role") or meta.get("repopt_role"),
+                non_blocking=card["non_blocking"] if isinstance(card.get("non_blocking"), bool) else meta.get("non_blocking"),
+            )
+            iid = card.get("item_id") or make_item_id("card", str(card["id"]))
+            rows.append(("card_category:" + iid, category))
+        if not rows:
+            return
+        with self._lock, self._conn(single_shot=True) as c:
+            for start in range(0, len(rows), 200):
+                part = dict(rows[start:start + 200])
+                marks = ",".join("?" for _ in part)
+                existing = dict(c.execute(f"SELECT key, value FROM value_meta WHERE key IN ({marks})", tuple(part)).fetchall())
+                changed = [(key, value) for key, value in part.items() if existing.get(key) != value]
+                if changed:
+                    self._exec_idempotent(
+                        c, "INSERT INTO value_meta (key, value) VALUES " + ",".join("(?, ?)" for _ in changed) +
+                        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        tuple(v for row in changed for v in row),
+                    )
+
+    def card_breakdown(self, since: float, until: Optional[float] = None) -> dict[str, Any]:
+        """Count settled product, platform, and ceremony cards in ``[since, until)``."""
         with self._conn(read_only=True) as c:
             if until is None:
                 rows = c.execute(
-                    "SELECT item_id, title, status, settled_value, scorer_model "
-                    "FROM value_items WHERE kind='card' AND status='settled' "
+                    "SELECT item_id, title, status, settled_value, scorer_model, m.value AS category "
+                    "FROM value_items LEFT JOIN value_meta m ON m.key = 'card_category:' || value_items.item_id "
+                    "WHERE kind='card' AND status='settled' "
                     "AND COALESCE(completed_at, updated_at) >= ?",
                     (float(since),),
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "SELECT item_id, title, status, settled_value, scorer_model "
-                    "FROM value_items WHERE kind='card' AND status='settled' "
+                    "SELECT item_id, title, status, settled_value, scorer_model, m.value AS category "
+                    "FROM value_items LEFT JOIN value_meta m ON m.key = 'card_category:' || value_items.item_id "
+                    "WHERE kind='card' AND status='settled' "
                     "AND COALESCE(completed_at, updated_at) >= ? AND COALESCE(completed_at, updated_at) < ?",
                     (float(since), float(until)),
                 ).fetchall()
-        product = 0
-        overhead = 0
+        counts = {"product": 0, "platform": 0, "ceremony": 0}
         for row in rows:
-            model = str(row["scorer_model"] or "")
-            settled_val = row["settled_value"]
-            title = str(row["title"] or "")
-            if model == "human" and settled_val is not None and float(settled_val) > 0:
-                product += 1
-            elif model == "deterministic" or is_overhead_card(title):
-                overhead += 1
-            elif row["status"] == "settled":
-                product += 1
+            category = row["category"]
+            if category not in counts:
+                # Preserve legacy human-positive overrides and deterministic-only rows
+                # when the source metadata has not been refreshed yet.
+                if row["scorer_model"] == "human" and float(row["settled_value"] or 0) > 0:
+                    category = "product"
+                elif row["scorer_model"] == "deterministic":
+                    category = "ceremony"
+                else:
+                    category = classify_card_category(str(row["title"] or ""))[0]
+            counts[category] += 1
+        total = sum(counts.values())
+        ratio = round(100.0 * counts["ceremony"] / total, 1) if total else None
         return {
-            "product_cards": product,
-            "overhead_cards": overhead,
-            "total_cards": product + overhead,
+            **{f"{category}_cards": count for category, count in counts.items()},
+            "overhead_cards": counts["ceremony"],
+            "total_cards": total,
+            "ceremony_ratio_pct": ratio,
+            "overhead_ratio_pct": ratio,
         }
 
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -618,4 +658,10 @@ class ValueStore:
         item_cutoff = ts - ITEM_RETENTION_S
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM value_events WHERE created_at < ?", (event_cutoff,))
+            c.execute(
+                "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                "(SELECT 1 FROM value_items WHERE value_meta.key = 'card_category:' || item_id "
+                "AND COALESCE(completed_at, created_at) >= ?)",
+                (len("card_category:"), "card_category:", item_cutoff),
+            )
             c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))
