@@ -222,6 +222,15 @@ def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
     return (fn or _load_aurora_asks_mod().normalize_attention_ask)(ask)
 
 
+def _asks_configured() -> bool:
+    if not _aurora_allowed_in_items():
+        return False
+    try:
+        return bool(_aurora_asks().is_configured(home=_store()._home()))
+    except Exception:
+        return False
+
+
 def _all_asks(prof: str) -> tuple[list, bool]:
     if not _aurora_allowed_in_items():
         return [], True
@@ -513,6 +522,7 @@ def _gather_items_payload() -> Dict[str, Any]:
         "items": rows,
         "asks": asks_rows,
         "asks_ok": asks_ok,
+        "asks_configured": bool(asks_rows) or _asks_configured(),
         "social_sessions": social_rows,
         "discussions": discussions,
         "profile": prof,
