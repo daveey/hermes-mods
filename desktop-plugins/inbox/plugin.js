@@ -2085,7 +2085,7 @@ export function createStore(ctx) {
               profile: r && r.profile,
               items: r && r.items,
               asks,
-              asks_ok: isPrimary ? !!(r && r.asks_ok !== false) : true,
+              asks_ok: isPrimary ? !!(r && r.asks_ok !== false) : false,
               asks_configured: isPrimary
                 ? (r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined)
                 : false,
@@ -2116,12 +2116,12 @@ export function createStore(ctx) {
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
-        const finalize = (finalAnswers, authAns) => {
+        const finalize = (finalAnswers, authAns, fallbackFailed = false) => {
           const nextHealth = { ...curHealth }
           const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
           let discChanged = false
           for (const a of finalAnswers) {
-            nextHealth[a.gateway] = !a.failed && a.asks_ok !== false
+            nextHealth[a.gateway] = !a.failed && !a.asks_skipped && a.asks_ok !== false
             if (!a.failed && a.discussions) {
               nextDiscByGw[a.gateway] = a.discussions
               discChanged = true
@@ -2132,11 +2132,14 @@ export function createStore(ctx) {
           const askAnswers = authAns
             ? pruneStaleAuroraAsks(finalAnswers, { routed: authAns.gateway })
             : finalAnswers
+          const prevMeta = $asksMeta.get() || {}
+          const hadAsksFailure = fallbackFailed || finalAnswers.some(a => a.failed || (!a.asks_skipped && a.asks_ok === false))
           if (authAns) {
             $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway: authAns.gateway, reason: '' })
-          } else {
-            const prevMeta = $asksMeta.get() || {}
+          } else if (hadAsksFailure || prevMeta.lastSyncedAt > 0 || $asks.get().some(isAuroraAsk)) {
             $asksMeta.set({ ...prevMeta, stale: true, reason: 'Control plane unreachable' })
+          } else {
+            $asksMeta.set({ stale: false, lastSyncedAt: 0, gateway: '', reason: '' })
           }
           $asksHealthy.set(nextHealth)
           $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass, { prune: true, failedGateways }))
@@ -2147,14 +2150,16 @@ export function createStore(ctx) {
 
         const primaryAuth = answers.find(a => isAuthoritativeAuroraAnswer(a, routed)) || null
         if (primaryAuth || gws.length <= 1) {
-          finalize(answers, primaryAuth)
+          finalize(answers, primaryAuth, false)
           return
         }
         // Single-source fallback: only probe reachable secondary gateways for Aurora asks if primary failed or isn't configured.
         return (async () => {
           let authAns = null
+          let fallbackFailed = false
           for (const a of answers) {
             if (a.gateway === routed || a.failed) continue
+            const idx = answers.findIndex(x => x.gateway === a.gateway)
             try {
               const fb = await restWithTimeout(
                 ctx.rest('/items', { connectionId: a.gateway, timeoutMs: 8000 }),
@@ -2169,15 +2174,18 @@ export function createStore(ctx) {
                 asks_skipped: false,
                 failed: false
               }
+              if (idx >= 0) answers[idx] = fbAns
+              if (!fbAns.asks_ok) fallbackFailed = true
               if (fbAns.asks_ok && fbAns.asks_configured !== false) {
-                const idx = answers.findIndex(x => x.gateway === a.gateway)
-                if (idx >= 0) answers[idx] = fbAns
                 authAns = fbAns
                 break
               }
-            } catch {}
+            } catch {
+              fallbackFailed = true
+              if (idx >= 0) answers[idx] = { ...answers[idx], asks_ok: false, asks_skipped: false }
+            }
           }
-          finalize(answers, authAns)
+          finalize(answers, authAns, fallbackFailed)
         })()
       })
       .finally(() => {

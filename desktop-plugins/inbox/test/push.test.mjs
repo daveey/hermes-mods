@@ -351,5 +351,31 @@ test('single-source Aurora asks: secondary gateways use include_asks=0 and fallb
     await store.refresh()
     assert.equal(store.$asksMeta.get().stale, false)
     assert.deepEqual(store.$asks.get(), [])
+    // Skipped secondary gateway never falsely reports asksHealthy=true
+    assert.equal(store.$asksHealthy.get().local, true)
+    assert.equal(store.$asksHealthy.get().mini, false)
+  } finally { delete globalThis.document }
+})
+
+test('unconfigured Aurora setups never show stale banner, and failed fallback probes keep $asksHealthy false', async () => {
+  globalThis.document = fakeDocument()
+  try {
+    const { ctx, store } = setup()
+    // 1. Both gateways healthy but Aurora unconfigured -> stale stays false
+    ctx.rest = async () => ({ feed: 'f', asks_ok: true, asks_configured: false, items: [], asks: [] })
+    await store.refresh()
+    assert.equal(store.$asksMeta.get().stale, false, 'unconfigured Aurora must not trigger stale banner')
+
+    // 2. Primary fails and secondary's /items fallback throws -> $asksHealthy is false on ALL gateways and stale is true
+    ctx.rest = async (path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') throw new Error('hub down')
+      if (path === '/items?include_asks=0') return { feed: 'f-mini', asks_ok: true, items: [], asks: [] }
+      throw new Error('aurora down on mini too')
+    }
+    await store.refresh()
+    assert.equal(store.$asksMeta.get().stale, true)
+    assert.equal(store.$asksHealthy.get().local, false)
+    assert.equal(store.$asksHealthy.get().mini, false)
   } finally { delete globalThis.document }
 })
