@@ -243,7 +243,168 @@ def role_logs(bridge, home, lane, role, session_id=None, limit=80):
     return {"ok": True, "runs": runs, "session_id": sid, "entries": entries}
 
 
-def enrich_view(view, lane):
+_FIX_MAIN_TITLE_RE = re.compile(
+    r"(?:\[repopt:saturate:fix_main\]|\bfix[-_ ]main\b|\bfix\s*\(\s*main\s*\)|\brepair[-_ ]main\b|\brestore\s+green\s+main\b|\bgreen\s+main\b)",
+    re.IGNORECASE,
+)
+_RED_MAIN_REASON_PREFIX_RE = re.compile(r"^red_main_cap\s*[:=]?\s*", re.IGNORECASE)
+_RESTORE_CAP_TAG_RE = re.compile(r"\s*\[restore_cap=\d+\]\s*", re.IGNORECASE)
+
+
+def _is_fix_main_card(card: dict[str, Any]) -> bool:
+    if not isinstance(card, dict):
+        return False
+    role = str(card.get("role") or card.get("tier") or "").strip().lower()
+    if role in {"fix_main", "fix-main"}:
+        return True
+    meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+    if meta.get("fix_main") or str(meta.get("role") or meta.get("tier") or "").strip().lower() in {"fix_main", "fix-main"}:
+        return True
+    title = str(card.get("title") or "").strip()
+    return bool(title and _FIX_MAIN_TITLE_RE.search(title))
+
+
+def _project_fix_main_card(card: dict[str, Any]) -> dict[str, Any]:
+    lease = card.get("lease") if isinstance(card.get("lease"), dict) else {}
+    wip = card.get("wip") if isinstance(card.get("wip"), dict) else {}
+    pr = card.get("pr") if isinstance(card.get("pr"), dict) else None
+    ask = card.get("ask") if isinstance(card.get("ask"), dict) else None
+    raw_status = str(card.get("status") or card.get("state") or card.get("group") or "").strip().lower()
+    if raw_status in {"in_progress", "claimed"}:
+        status = "running"
+    elif raw_status in {"running", "ready", "blocked", "scheduled"}:
+        status = raw_status
+    elif lease.get("owner"):
+        status = "running"
+    else:
+        status = "ready"
+
+    progress = str(card.get("info") or "").strip() or None
+    if not progress and ask:
+        progress = str(ask.get("summary") or ask.get("question") or ask.get("prompt") or "Waiting on operator").strip() or None
+    if not progress and pr:
+        pr_num = pr.get("number")
+        pr_checks = str(pr.get("checks") or pr.get("state") or "").strip()
+        if pr_num is not None:
+            progress = f"PR #{pr_num}" + (f" ({pr_checks})" if pr_checks else "")
+
+    runs_val = card.get("runs")
+    if runs_val is None:
+        runs_val = card.get("run_count")
+    try:
+        runs_int = int(runs_val) if runs_val is not None else 0
+    except (TypeError, ValueError):
+        runs_int = 0
+    try:
+        consec_fail = int(card.get("consecutive_failures") or 0)
+    except (TypeError, ValueError):
+        consec_fail = 0
+
+    return {
+        "card_id": str(card.get("card_id") or card.get("id") or "").strip(),
+        "title": str(card.get("title") or "").strip(),
+        "status": status,
+        "phase": str(card.get("phase") or "").strip() or None,
+        "worker": str(lease.get("owner") or card.get("worker_id") or "").strip() or None,
+        "lease_health": str(lease.get("health") or "").strip() or None,
+        "last_heartbeat_at": lease.get("last_heartbeat_at") or None,
+        "started_at": card.get("claimed_at") or card.get("phase_since") or card.get("created_at") or None,
+        "runs": max(0, runs_int),
+        "consecutive_failures": max(0, consec_fail),
+        "high_pressure": bool(card.get("high_pressure")),
+        "pr": pr,
+        "wip_branch": str(wip.get("branch") or "").strip() or None,
+        "working_session_id": str(card.get("working_session_id") or "").strip() or None,
+        "progress": progress,
+    }
+
+
+def build_main_incident(
+    view: dict[str, Any],
+    lane: dict[str, Any],
+    wm_entry: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a structured red-main incident summary: why broken, since when, who is fixing it, and progress."""
+    wm = wm_entry if isinstance(wm_entry, dict) else (
+        ((view.get("loop") or {}).get("health") or {}).get("watch_main")
+        if isinstance(view.get("loop"), dict) else None
+    )
+    wm = wm if isinstance(wm, dict) else {}
+    sat = view.get("saturation") if isinstance(view.get("saturation"), dict) else {}
+    header = view.get("header") if isinstance(view.get("header"), dict) else {}
+    conc = header.get("concurrency") if isinstance(header.get("concurrency"), dict) else {}
+    header_main = header.get("main") if isinstance(header.get("main"), dict) else {}
+
+    main_state = str(
+        wm.get("main_state") or sat.get("main_state") or header_main.get("state") or ""
+    ).strip().lower()
+    reason = str(
+        lane.get("max_concurrent_runs_reason") or conc.get("reason") or sat.get("set_reason") or ""
+    ).strip()
+    set_by = str(
+        lane.get("max_concurrent_runs_set_by") or conc.get("set_by") or sat.get("set_by") or ""
+    ).strip()
+    is_red = main_state == "red" or "red_main_cap" in reason.lower()
+    if not is_red:
+        return None
+
+    trigger_reason = _RESTORE_CAP_TAG_RE.sub(" ", _RED_MAIN_REASON_PREFIX_RE.sub("", reason)).strip(" :-") or None
+    raw_sha = str(wm.get("sha") or header_main.get("sha") or "").strip()
+    short_sha = raw_sha[:8] if raw_sha else None
+
+    # Collect fix-main cards from active + working_soon + queue.next_up without N+1 CP calls.
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    sources = [
+        *(view.get("active") or []),
+        *(view.get("working_soon") or []),
+        *((view.get("queue") or {}).get("next_up") or []),
+    ]
+    for row in sources:
+        if not isinstance(row, dict) or not _is_fix_main_card(row):
+            continue
+        cid = str(row.get("card_id") or row.get("id") or "").strip()
+        if cid and cid in seen_ids:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        candidates.append(_project_fix_main_card(row))
+
+    status_rank = {"running": 0, "blocked": 1, "scheduled": 2, "ready": 3}
+    candidates.sort(key=lambda c: (status_rank.get(c["status"], 4), -c["runs"], c["card_id"]))
+
+    primary = candidates[0] if candidates else None
+    if primary is None:
+        fix_state = "unassigned"
+    elif primary["status"] == "running":
+        fix_state = "fixing"
+    elif primary["status"] == "blocked":
+        fix_state = "blocked"
+    else:
+        fix_state = "queued"
+
+    broken_since = wm.get("red_since") or None
+    if not broken_since and ("red_main_cap" in reason.lower() or set_by == "repopt:watch-main"):
+        broken_since = lane.get("max_concurrent_runs_set_at") or None
+    if not broken_since and primary:
+        broken_since = primary.get("started_at")
+
+    return {
+        "broken": True,
+        "main_state": "red",
+        "broken_since": broken_since,
+        "trigger_reason": trigger_reason,
+        "sha": short_sha,
+        "cap": lane.get("max_concurrent_runs") if lane.get("max_concurrent_runs") is not None else sat.get("cap"),
+        "restore_cap": sat.get("restore_cap"),
+        "fix_state": fix_state,
+        "primary_fixer": primary,
+        "fixers": candidates,
+        "queued_count": sum(1 for c in candidates[1:] if c["status"] in {"ready", "scheduled"}) if primary else 0,
+    }
+
+
+def enrich_view(view, lane, wm_entry=None):
     """Project existing unified-view and lane signals, without N+1 CP reads."""
     state = lane.get("guardian_state") or {}
     view.setdefault("role_timeline", [])
@@ -263,6 +424,15 @@ def enrich_view(view, lane):
     view["live_tokens_per_min"] = sum(measured) if measured else None
     view["throttle_attribution"] = {k: lane.get("max_concurrent_runs_" + k) for k in ("set_by", "set_at", "reason", "expires_at")}
     view["approval_overrides"] = lane.get("approval_overrides") or {}
+    if isinstance(wm_entry, dict) and wm_entry.get("main_state"):
+        header = view.get("header")
+        if isinstance(header, dict):
+            header_main = header.get("main")
+            if not isinstance(header_main, dict) or str(header_main.get("state") or "").lower() in {"", "unknown"}:
+                header["main"] = {**(header_main if isinstance(header_main, dict) else {}), "state": wm_entry.get("main_state")}
+                if wm_entry.get("sha"):
+                    header["main"]["sha"] = str(wm_entry["sha"])[:8]
+    view["main_incident"] = build_main_incident(view, lane, wm_entry=wm_entry)
     return view
 
 

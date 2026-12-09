@@ -219,6 +219,35 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
         return {
           lane: 'babybear',
           lane_summary: { live_tokens_per_min: 4850 },
+          main_incident: {
+            broken: true,
+            main_state: 'red',
+            broken_since: new Date(Date.now() - 3 * 3600_000 - 5 * 60_000).toISOString(),
+            trigger_reason: 'fabric-26-3-smoke on c43376f9',
+            sha: '43e32380',
+            cap: 4,
+            restore_cap: 12,
+            fix_state: 'fixing',
+            primary_fixer: {
+              card_id: 't_fix_main_1',
+              title: 'fix-main: restore green main CI on babybear [repopt:saturate:fix_main]',
+              status: 'running',
+              phase: 'working',
+              worker: 'worker-a1',
+              lease_health: 'ok',
+              started_at: new Date(Date.now() - 25 * 60_000).toISOString(),
+              runs: 7,
+              consecutive_failures: 0,
+              wip_branch: 'wip/t_fix_main_1',
+              working_session_id: 'card_sess_t_fix_main_1',
+              progress: 'gh run 48216804873 completed (failure)'
+            },
+            fixers: [
+              { card_id: 't_fix_main_1', title: 'fix-main: restore green main CI on babybear', status: 'running' },
+              { card_id: 't_fix_main_2', title: 'fix(main): secondary regression', status: 'ready' }
+            ],
+            queued_count: 1
+          },
           pending_idea_approvals: [
             {
               spec_file: 'docs/ideas/0042-fast-pod-sync.md',
@@ -325,6 +354,21 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /2/)
     assert.match(text(slot(deckTree, 'lane-kpi-burn')[0]), /4\.9k|4\.8k/)
     assert.match(text(slot(deckTree, 'lane-kpi-ci')[0]), /MAIN RED/)
+
+    // Red Main CI Incident Spotlight: broken status, duration, cause, active fixer, progress, and secondary queued count
+    const ciIncident = slot(deckTree, 'lane-deck-ci-incident')[0]
+    assert.ok(ciIncident, 'renders Main CI Broken spotlight card when lane main CI is red')
+    assert.equal(ciIncident.props['data-fix-state'], 'fixing')
+    assert.match(text(ciIncident), /Main CI Broken/)
+    assert.match(text(slot(deckTree, 'lane-ci-incident-duration')[0]), /for 3h 5m|for 3h 4m/)
+    assert.match(text(slot(deckTree, 'lane-ci-incident-cause')[0]), /fabric-26-3-smoke on c43376f9.*HEAD 43e32380/)
+    assert.equal(text(slot(deckTree, 'lane-ci-incident-fix-state')[0]), 'FIXING')
+    assert.equal(text(slot(deckTree, 'lane-ci-incident-worker')[0]), 'worker-a1')
+    assert.match(text(slot(deckTree, 'lane-ci-incident-fixer')[0]), /Run #7/)
+    assert.match(text(slot(deckTree, 'lane-ci-incident-progress')[0]), /wip\/t_fix_main_1/)
+    assert.match(text(slot(deckTree, 'lane-ci-incident-progress')[0]), /gh run 48216804873 completed \(failure\)/)
+    assert.match(text(slot(deckTree, 'lane-ci-incident-extra')[0]), /\+1 more fix card/)
+    assert.ok(all(ciIncident, n => n?.props?.['data-action'] === 'open-ci-fixer-session').length === 1, 'renders Session button for active fixer')
 
     // Meta-Operations numerical summaries (Accelerate Graph & Retro)
     const accelMetrics = text(slot(deckTree, 'meta-op-accelerate-metrics')[0])
