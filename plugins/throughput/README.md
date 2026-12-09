@@ -602,7 +602,7 @@ card or token identically (`value_store.py`, `value_scorer.py`, `value_series.py
   zero-axis tick line, and `summary` (including `val_per_mtok`). `GET /v1/value/item?id=<session_or_card_id>`
   returns a single session's or card's current score, events, rationale, and (for sessions) spawned Kanban cards.
   `POST /v1/value/override` records a human score override (`0..10`) and saves a calibration anchor.
-  `GET /v1/value/calibration-candidates?limit=12` (1–50) returns unique unanchored settlements
+  `GET /v1/value/calibration-candidates?limit=12` (1–50) returns unique unanchored card settlements
   round-robin across zero, regression, low (1–2), mid (5–6), and high (7–8) strata, plus the
   all-time `calibration_count`. Each stratum considers its 200 most recent eligible items;
   zero-score items prefer known higher token spend from one bounded recent-card CP read.

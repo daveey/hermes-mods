@@ -338,7 +338,7 @@ def _calibration_tokens(value_store: ValueStore) -> dict[str, int]:
 
 
 def calibration_candidates(value_store: ValueStore, limit: int = 12) -> list[dict[str, Any]]:
-    """Round-robin recent, unanchored settlements across five score strata.
+    """Round-robin recent, unanchored card settlements across five score strata.
 
     Each stratum reads at most 200 recent items from the active ValueStore backend.
     Zero-score cards with known token totals are ranked by spend first. Remaining
@@ -360,7 +360,7 @@ def calibration_candidates(value_store: ValueStore, limit: int = 12) -> list[dic
             rows = c.execute(
                 "SELECT v.item_id, v.kind, v.title, v.gateway, v.settled_value, "
                 "v.rationale, v.is_self_regression, COALESCE(v.completed_at, v.updated_at) AS settled_at "
-                "FROM value_items v WHERE v.status='settled' AND " + predicate +
+                "FROM value_items v WHERE v.kind='card' AND v.status='settled' AND " + predicate +
                 " AND NOT EXISTS (SELECT 1 FROM calibration_examples a WHERE a.item_id=v.item_id) "
                 "ORDER BY COALESCE(v.completed_at, v.updated_at) DESC, v.item_id LIMIT 200"
             ).fetchall()

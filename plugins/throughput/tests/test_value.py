@@ -139,8 +139,10 @@ def test_calibration_candidates_stratified_unique_and_exclude_all_anchors(tmp_pa
             created_at=100, completed_at=200 + i, settled_value=score, status="settled",
             is_self_regression=i in (1, 8), rationale="Delivered", now=300,
         )
-    vs.upsert_item("session:s_1", kind="session", title="Help", gateway="local",
-                   created_at=100, settled_value=5, status="settled", now=400)
+    # Newer sessions must not consume the bounded card pools.
+    for i in range(205):
+        vs.upsert_item(f"session:s_{i}", kind="session", title="Help", gateway="local",
+                       created_at=100, settled_value=5, status="settled", now=400 + i)
     vs.upsert_item("card:pending", kind="card", title="Pending", gateway="local",
                    created_at=100, settled_value=6, status="estimated", now=500)
     # More than the prompt's 12/50-example cap: exclusion must be a DB anti-join,
@@ -154,10 +156,11 @@ def test_calibration_candidates_stratified_unique_and_exclude_all_anchors(tmp_pa
     assert out[0]["item_id"] == "card:t_0"  # spend beats recency for zero-value items
     assert out[0]["tokens"] == 900_000
     assert out[1]["item_id"] == "card:t_8"  # score 9 still included as regression
-    assert out[3]["item_id"] == "session:s_1"
+    assert out[3]["item_id"] == "card:t_5"
     all_rows = value_series.calibration_candidates(vs, 50)
     ids = [r["item_id"] for r in all_rows]
-    assert len(ids) == len(set(ids)) == 9
+    assert len(ids) == len(set(ids)) == 8
+    assert all(row["kind"] == "card" for row in all_rows)
     assert "card:t_7" not in ids and "card:t_9" not in ids and "card:pending" not in ids
     assert not any(i.startswith("card:anchor_") for i in ids)
     vs.apply_override(out[0]["item_id"], 0, now=700)
