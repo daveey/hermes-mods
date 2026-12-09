@@ -255,6 +255,55 @@ class ValueStore:
                 ),
             )
 
+    def preserve_verified_merges(self, shipping: dict[str, dict[str, Any]]) -> None:
+        """Remember positive source verification; an outage/window miss is not an unmerge."""
+        ids = list(shipping)
+        if not ids:
+            return
+        with self._lock, self._conn() as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                keys = [f"verified_merge:card:{tid}" for tid in part]
+                marks = ','.join('?' for _ in keys)
+                known = {row[0] for row in c.execute(f"SELECT key FROM value_meta WHERE key IN ({marks})", keys)}
+                for tid, key in zip(part, keys):
+                    facts = shipping[tid]
+                    if facts.get('_cp_verified_merge') is True and key not in known:
+                        c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (key,))
+                    if key in known:
+                        facts['_cp_verified_merge'] = True
+                        facts['merged_pr_count'] = max(1, int(facts.get('merged_pr_count') or 0))
+
+    def delivery_display_deltas(self, item_ids: Iterable[str]) -> dict[str, float]:
+        """Current reconciled item balances, not chart deltas over retained history.
+
+        Current intrinsic score/factor replaces partial retained settlement adjustments.
+        Retained quality losses still apply; pruned revert credit is never restored.
+        Human overrides keep the existing display path and are not reconstructed here.
+        """
+        ids = list(dict.fromkeys(item_ids))
+        out = {}
+        with self._conn(read_only=True) as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                marks = ','.join('?' for _ in part)
+                rows = c.execute(
+                    "SELECT i.item_id, i.settled_value, i.delivery_factor, i.is_self_regression, "
+                    "COALESCE(SUM(CASE WHEN e.event_kind IN ('failure','rework','regression_clawback') "
+                    "THEN e.delta ELSE 0 END), 0) AS losses, "
+                    "SUM(CASE WHEN e.event_kind='regression_clawback' THEN 1 ELSE 0 END) AS clawbacks "
+                    "FROM value_items i JOIN value_meta m ON m.key='delivery_reconciled:' || i.item_id "
+                    "LEFT JOIN value_events e ON e.item_id=i.item_id "
+                    f"WHERE i.item_id IN ({marks}) AND i.status='settled' "
+                    "AND COALESCE(i.scorer_model, '') != 'human' "
+                    "GROUP BY i.item_id, i.settled_value, i.delivery_factor, i.is_self_regression", part)
+                for row in rows:
+                    credit = float(row['settled_value'] or 0) * (1 if row['delivery_factor'] is None else float(row['delivery_factor']))
+                    if row['is_self_regression'] and not row['clawbacks']:
+                        credit = 0
+                    out[row['item_id']] = round(credit + float(row['losses']), 2)
+        return out
+
     def reconcile_delivery(self, item_id: str, delivery: float, *, now: float) -> bool:
         """Atomically adjust delivered credit, preserving intrinsic score and human authority.
 
@@ -276,6 +325,8 @@ class ValueStore:
             )
             if cur.rowcount != 1:
                 return False
+            c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')",
+                      (f"delivery_reconciled:{item_id}",))
             # Factors, unlike 14-day event history, survive retention. Adjust only
             # the incremental credit; never resurrect a pruned original settlement.
             delta = round(float(row['settled_value'] or 0) * (target - old), 3)
@@ -795,4 +846,11 @@ class ValueStore:
                 "AND COALESCE(completed_at, created_at) >= ?)",
                 (len("clawback:"), "clawback:", item_cutoff),
             )
+            for prefix in ('verified_merge:', 'delivery_reconciled:'):
+                c.execute(
+                    "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                    "(SELECT 1 FROM value_items WHERE value_meta.key = ? || item_id "
+                    "AND COALESCE(completed_at, created_at) >= ?)",
+                    (len(prefix), prefix, prefix, item_cutoff),
+                )
             c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))

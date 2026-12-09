@@ -19,6 +19,12 @@ cards append one idempotent clawback at detection time without another judge cal
 Its atomic lifetime marker survives chart-event retention and expires with the item.
 Late merge/failed-completion evidence updates delivery through an atomic factor
 transition plus append-only credit adjustment, without rerunning impact scoring.
+Background and focused-session scoring share the same structured evidence hydration.
+Positive CP merge verification persists for the item lifetime: an unavailable ledger
+or a merge outside its current window cannot reverse a previously verified ship.
+For delivery-reconciled item/session details, current stored score × factor plus
+retained quality losses provides the displayed balance; chart deltas remain strictly
+incremental even when older settlement events have expired.
 
 Automatic clawbacks require `reverted: true`, a `fixup_of_pr` reference with
 `merged_at` (inside that object or `fixup_of_pr_merged_at`) less than 48 hours

@@ -247,6 +247,64 @@ def test_ondemand_settlement_uses_objective_evidence(tmp_path, facts, ledger, ex
         assert field in prompts[0]
 
 
+def test_verified_merge_survives_efficiency_outage_and_window_expiry(tmp_path):
+    state = {'ledger': {'cards_by_id': {'t_ship': {'merged_pr': True}}}}
+    def fetch(path, params=None):
+        if path == '/v1/cards/efficiency-ledger':
+            if state['ledger'] is None:
+                raise TimeoutError('fixture endpoint outage')
+            return state['ledger']
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_ship', title='Ship feature', status='done',
+                created_at=NOW-100, completed_at=NOW-1, result='Done', lease_owner='hub',
+                merged_pr=True)]}
+        return {}
+    path = tmp_path/'value.sqlite'
+    store = V.ValueStore(path)
+    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas',
+        aurora_fetcher=fetch, clock=lambda: NOW,
+        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'))
+    scorer.tick()
+    assert store.item_net_delta('card:t_ship') == 6
+    for unavailable in (None, {'cards_by_id': {}}):
+        state['ledger'] = unavailable
+        # New store proves merge provenance survives process restart, not just cache.
+        scorer.store = V.ValueStore(path)
+        scorer.tick()
+        assert scorer.store.get_item('card:t_ship')['delivery_factor'] == 1
+        assert scorer.store.item_net_delta('card:t_ship') == 6
+        assert len(scorer.store.item_events('card:t_ship')) == 1
+
+
+def test_retained_delivery_adjustments_use_current_item_balance(tmp_path, monkeypatch):
+    from throughput_under_test import value_series
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store,
+        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'))
+    item = dict(item_id='card:t_balance', kind='card', title='Ship feature', status='done',
+        gateway='hub', created_at=NOW-100, completed_at=NOW, pr_state='draft')
+    assert scorer._score_settle(item, [], NOW)
+    monkeypatch.setattr(value_series, '_linked_cards_for_session', lambda *a, **kw: [
+        {'item_id': item['item_id'], 'task_id': 't_balance', 'title': item['title'], 'task_status': 'done'}])
+    later = NOW + 15 * 86400
+    store.prune(later)
+    assert store.item_events(item['item_id']) == []
+    assert store.reconcile_delivery(item['item_id'], 1, now=later)
+    assert store.item_net_delta(item['item_id']) == 4.5  # Chart books only the increment.
+    assert value_series.item_detail(store, 'session:s_owner')['linked_net_delta'] == 6
+    assert value_series.item_detail(store, 'card:t_balance')['net_delta'] == 6
+    assert store.reconcile_delivery(item['item_id'], 0, now=later+1)
+    assert store.item_net_delta(item['item_id']) == -1.5
+    assert value_series.item_detail(store, 'session:s_owner')['linked_net_delta'] == 0
+    store.record_event('failure:balance', item_id=item['item_id'], item_kind='card',
+        event_kind='failure', delta=-1, raw_score=1, gateway='hub', title=item['title'],
+        rationale='Failed quality check', created_at=later+2)
+    assert value_series.item_detail(store, 'session:s_owner')['linked_net_delta'] == -1
+    store.apply_override(item['item_id'], 9, now=later+3)
+    # Human overrides use the original retained-event contract, not reconstruction.
+    assert store.delivery_display_deltas([item['item_id']]) == {}
+
+
 def test_aurora_card_evidence_reaches_settlement(tmp_path):
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':

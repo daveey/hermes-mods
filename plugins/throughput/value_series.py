@@ -431,6 +431,8 @@ def item_detail(
     item = value_store.get_item(item_id)
     events = value_store.item_events(item_id, limit=20)
     net_delta = round(sum(float(e["delta"]) for e in events), 2) if events else 0.0
+    if kind == "card":
+        net_delta = value_store.delivery_display_deltas([item_id]).get(item_id, net_delta)
 
     linked_cards: list[dict[str, Any]] = []
     linked_net = 0.0
@@ -444,6 +446,7 @@ def item_detail(
         card_ids = [c["item_id"] for c in raw_cards]
         card_items = value_store.get_items(card_ids)
         card_deltas = value_store.items_net_deltas(card_ids)
+        card_deltas.update(value_store.delivery_display_deltas(card_ids))
         for rc in raw_cards:
             iid = rc["item_id"]
             ci = card_items.get(iid)

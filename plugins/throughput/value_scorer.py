@@ -752,6 +752,7 @@ class ValueScorer:
         )
 
         shipping_by_id = card_shipping_context(list(raw_by_id.values()), evidence_by_id)
+        self.store.preserve_verified_merges(shipping_by_id)
 
         for tid, card in ordered_cards:
             status = str(card.get("status") or "")
@@ -1240,6 +1241,7 @@ class ValueScorer:
         existing = self.store.get_items(make_item_id("card", str(c["id"])) for c in cards if c.get("id"))
         ledger = self.store.efficiency_ledger(DEFAULT_LOOKBACK_S, fetcher=self._aurora_get) or {}
         shipping_by_id = card_shipping_context([c for c in cards if c.get("id")], ledger.get("cards_by_id") or {})
+        self.store.preserve_verified_merges(shipping_by_id)
         scored_any = False
         llm_calls = 0
 
