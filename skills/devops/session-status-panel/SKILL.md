@@ -35,6 +35,8 @@ Panel/Strip ownership: `references/progress-ownership.md`. For clock-only feed c
 
 Read [PanelModel v1](../../../plugins/session-panel/MODEL.md), the machine-readable schema and ownership notes. Inspect the current producer and renderer before changing a field: that document includes historical phase notes, not promises that every gateway has the same deployed version. Use `read_file` and `search_files` for source inspection; use `terminal` for the test commands below, from the worktree root.
 
+For sequenced reporter authority, expiry and client-seen integration, read `references/sequenced-agent-observations.md`.
+
 ## Contract and input map
 
 `dashboard/feed.py` publishes `bundle.model` through `POST /api/plugins/session-panel/changes` and `plugin.session-panel.changed`. Desktop caches by connection/profile/session, not session ID alone.
