@@ -241,13 +241,7 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
 
     let archivedOk = false
     if (archiveParent && !(runtime && (host.state.busyBySession.get() || {})[runtime])) {
-      archivedOk = await host
-        .request('session.archive', { session_id: parent, archived: true, profile: effProfile }, 30000)
-        .then(r => Boolean(r?.archived ?? true))
-        .catch(err => {
-          log('archive parent failed', err)
-          return false
-        })
+      archivedOk = await archiveParentSession(parent, effProfile)
     }
 
     busReport(parent, 'accepted')
@@ -268,12 +262,55 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
       void host.openSession?.(childStored)
     }
     host.notify({
-      kind: 'success',
-      message: `Rotated into ${nextTitle}${archivedOk ? ' (parent archived)' : ''}`
+      kind: archiveParent && !archivedOk ? 'warning' : 'success',
+      message: `Rotated into ${nextTitle}${archivedOk ? ' (parent archived)' : archiveParent ? ' (could not archive parent)' : ''}`
     })
     return true
   } catch (err) {
     patchBanner(parent, { phase: 'error', step: null, error: String(err?.message || err) })
+    return false
+  }
+}
+
+async function archiveParentSession(parent, effProfile) {
+  const rpcOk = await host
+    .request('session.archive', { session_id: parent, archived: true, profile: effProfile }, 30000)
+    .then(r => Boolean(r?.archived ?? true))
+    .catch(err => {
+      log('session.archive RPC failed, trying fenced HTTP archive', err)
+      return false
+    })
+  if (rpcOk) return true
+  const api = typeof ctxRef?.api === 'function' ? ctxRef.api : globalThis.window?.hermesDesktop?.api
+  if (typeof api !== 'function') return false
+  try {
+    const encodedId = encodeURIComponent(parent)
+    const encodedProfile = encodeURIComponent(effProfile || 'default')
+    const snap = await api({
+      path: `/api/sessions/${encodedId}/mutation-snapshot?profile=${encodedProfile}`,
+      timeoutMs: 15000
+    })
+    if (snap?.exists === false) return false
+    const expected_revision = snap?.runtime_revision ?? snap?.revision ?? snap?.expected_revision
+    const expected_generation = snap?.runtime_generation ?? snap?.generation ?? snap?.expected_generation
+    if (expected_revision == null) return false
+    const request_id = `session-rotate-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const body = {
+      archived: true,
+      profile: effProfile || 'default',
+      request_id,
+      expected_revision,
+      ...(expected_generation != null ? { expected_generation } : {})
+    }
+    const res = await api({
+      path: `/api/sessions/${encodedId}`,
+      method: 'PATCH',
+      body,
+      timeoutMs: 30000
+    })
+    return Boolean(res?.ok ?? res?.archived ?? true)
+  } catch (err) {
+    log('fenced HTTP archive parent failed', err)
     return false
   }
 }

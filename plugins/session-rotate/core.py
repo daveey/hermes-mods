@@ -37,6 +37,7 @@ OLDER_MSG_CHARS = 1000
 POOL_LLM_TIMEOUT = 45
 LINK_TIMEOUT = 45
 MAX_LINKS = 8
+MAX_HANDOVER_CARDS = 200
 ROTATED_KEEP = 200
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}(?:[0-9a-f]{8})?\b")
@@ -688,6 +689,8 @@ def parent_open_cards(
     parent_id: str,
     home: Optional[Path] = None,
     wanted: Optional[list[str]] = None,
+    *,
+    max_cards: int = MAX_LINKS,
 ) -> list[dict[str, str]]:
     """Return open ``[{task_id, board, status, title}]`` linked to ``parent_id`` (Aurora or SQLite)."""
     if not parent_id or _is_daemon_or_inbox_session(parent_id):
@@ -712,7 +715,7 @@ def parent_open_cards(
                         board_fn = lambda card: str(card.get("lane") or _ak._card_board_slug(card) or "default")
                     if hasattr(client, "list_cards"):
                         try:
-                            candidates.extend(client.list_cards(owning_session_id=parent_id, include_terminal=False, limit=50) or [])
+                            candidates.extend(client.list_cards(owning_session_id=parent_id, include_terminal=False, limit=max(50, max_cards)) or [])
                         except Exception:
                             pass
                     if hasattr(_ak, "_cached_open_cards"):
@@ -739,7 +742,7 @@ def parent_open_cards(
                 return []
             base_url, token = cfg
             try:
-                candidates.extend(cp["list_cards"](base_url, token, owning_session_id=parent_id, include_terminal=False, limit=50) or [])
+                candidates.extend(cp["list_cards"](base_url, token, owning_session_id=parent_id, include_terminal=False, limit=max(50, max_cards)) or [])
                 candidates.extend(cp["list_cards"](base_url, token, include_terminal=False, limit=200) or [])
                 if not candidates and wanted:
                     for tid in wanted[:MAX_LINKS]:
@@ -772,7 +775,7 @@ def parent_open_cards(
                 "status": st,
                 "title": str(card.get("title") or "")[:120],
             })
-            if len(out) >= MAX_LINKS:
+            if len(out) >= max_cards:
                 break
         return out
 
@@ -816,7 +819,7 @@ def parent_open_cards(
                     continue
                 seen.add(tid)
                 out.append({"task_id": tid, "board": board, "status": str(st or ""), "title": str(title or "")[:120]})
-                if len(out) >= MAX_LINKS:
+                if len(out) >= max_cards:
                     return out
         except sqlite3.Error:
             continue
@@ -887,7 +890,7 @@ def _link_rotated_cards_aurora(
                 "step": "",
                 "output": f"refusing card handover to synthetic/daemon session id {session_id}",
             }
-            for c in cards[:MAX_LINKS]
+            for c in cards[:MAX_HANDOVER_CARDS]
         ]
 
     try:
@@ -902,11 +905,11 @@ def _link_rotated_cards_aurora(
                 "step": "",
                 "output": f"Aurora card lookup unavailable: {type(exc).__name__}: {exc}"[:300],
             }
-            for c in cards[:MAX_LINKS]
+            for c in cards[:MAX_HANDOVER_CARDS]
         ]
 
     out: list[dict[str, Any]] = []
-    for c in cards[:MAX_LINKS]:
+    for c in cards[:MAX_HANDOVER_CARDS]:
         tid = c["task_id"]
         board = c.get("board") or "default"
         row: dict[str, Any] = {"task_id": tid, "board": board, "ok": False, "mode": "", "step": "", "output": ""}
@@ -941,7 +944,6 @@ def _link_rotated_cards_aurora(
             parent_owned = (
                 cobj.get("owning_session_id") == parent_id
                 and not _is_daemon_or_inbox_session(parent_id)
-                and not _is_synthetic_local_id(parent_id)
             )
             if parent_owned:
                 try:
@@ -1025,9 +1027,10 @@ def link_rotated_cards(
     if _is_daemon_or_inbox_session(parent_id):
         return []
     named = list(dict.fromkeys(CARD_ID.findall(body_head)))
-    cards = parent_open_cards(parent_id, home=home)
+    handover_cap = MAX_HANDOVER_CARDS if _use_aurora_kanban(home) else MAX_LINKS
+    cards = parent_open_cards(parent_id, home=home, max_cards=handover_cap)
     if named and not cards:
-        cards = parent_open_cards(parent_id, home=home, wanted=named)
+        cards = parent_open_cards(parent_id, home=home, wanted=named, max_cards=handover_cap)
     if named and cards:
         order = {tid: i for i, tid in enumerate(named)}
         cards.sort(key=lambda c: order.get(c["task_id"], len(order)))

@@ -33,7 +33,7 @@ function renderTree(node) {
   return `<${node.type}${slot}>${renderTree(children)}</${node.type}>`
 }
 
-async function mountPlugin({ restImpl, requestImpl, coachImpl } = {}) {
+async function mountPlugin({ restImpl, requestImpl, apiImpl, coachImpl } = {}) {
   const store = {}
   const calls = []
   const disposers = []
@@ -75,6 +75,16 @@ async function mountPlugin({ restImpl, requestImpl, coachImpl } = {}) {
         store[k] = String(v)
       }
     },
+    ...(apiImpl
+      ? {
+          hermesDesktop: {
+            api: async opts => {
+              calls.push(['api', opts.method || 'GET', opts.path, opts.body || null])
+              return apiImpl(opts)
+            }
+          }
+        }
+      : {}),
     ...(coachImpl ? { __coach: coachImpl } : {})
   }
 
@@ -235,5 +245,52 @@ test('aborts rotation cleanly if parent starts a new turn while /v1/handoff is i
   assert.ok(!env.calls.some(c => c[0] === 'request' && c[1] === 'session.create'))
   assert.ok(!env.calls.some(c => c[0] === 'request' && c[1] === 'session.archive'))
   assert.match(env.html(), /started a new turn during handoff/)
+  env.dispose()
+})
+
+test('falls back to fenced HTTP PATCH /api/sessions/{id} when session.archive RPC fails', async () => {
+  const env = await mountPlugin({
+    restImpl: async path => {
+      if (path === '/ping') return { ok: true, api: 1 }
+      if (path === '/v1/handoff') {
+        return {
+          ok: true,
+          session_id: 'S1',
+          profile: 'default',
+          title: 'repopt: Hermes',
+          next_title: 'repopt: Hermes (Cont.)',
+          message: 'brief'
+        }
+      }
+      return { ok: true }
+    },
+    requestImpl: async (method, params) => {
+      if (method === 'session.create') return { session_id: 'R_CONT', stored_session_id: 'S_CONT' }
+      if (method === 'prompt.submit') return { status: 'streaming' }
+      if (method === 'session.archive') throw new Error('unknown_method')
+      return {}
+    },
+    apiImpl: async opts => {
+      if (opts.path.includes('/mutation-snapshot')) return { session_id: 'S1', exists: true, runtime_revision: 5, runtime_generation: 5 }
+      if (opts.method === 'PATCH' && opts.path === '/api/sessions/S1') return { ok: true, archived: true }
+      return {}
+    }
+  })
+  await sleep(20)
+  const ok = await env.sr.rotateSession({ archiveParent: true })
+  assert.equal(ok, true)
+  assert.ok(env.calls.some(c => c[0] === 'api' && c[1] === 'GET' && c[2] === '/api/sessions/S1/mutation-snapshot?profile=default'))
+  assert.ok(
+    env.calls.some(
+      c =>
+        c[0] === 'api' &&
+        c[1] === 'PATCH' &&
+        c[2] === '/api/sessions/S1' &&
+        c[3]?.archived === true &&
+        c[3]?.expected_revision === 5 &&
+        c[3]?.expected_generation === 5
+    )
+  )
+  assert.ok(env.calls.some(c => c[0] === 'notify' && c[1] === 'success' && /parent archived/.test(c[2])))
   env.dispose()
 })

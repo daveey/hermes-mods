@@ -310,3 +310,74 @@ def test_explicit_non_default_home_isolates_aurora_env_and_os_environ(monkeypatc
     assert all(u == ("http://127.0.0.1:18888", "explicit-token") for u in seen_urls)
 
 
+def test_local_64hex_lane_parent_transfers_all_open_cards_beyond_max_links(monkeypatch, tmp_path: Path):
+    """Standing repopt lane chats use local-<64hex> IDs and can own > MAX_LINKS open cards.
+    Rotating one must transfer owning_session_id for every open card to the continuation chat."""
+    core = _load_core()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    (tmp_path / "config.yaml").write_text("compression:\n  threshold: 0.2\n", encoding="utf-8")
+
+    parent_id = "local-" + ("9" * 64)
+    cont_id = "20261209_090226_6b49f1"
+    cards_store = {
+        f"t_{i:016x}": {
+            "id": f"t_{i:016x}",
+            "title": f"Lane card {i}",
+            "status": "running",
+            "lane": "hermes",
+            "owning_session_id": parent_id,
+            "metadata": {"linked_sessions": []},
+        }
+        for i in range(15)
+    }
+
+    class FakeKanbanClient:
+        def __init__(self, **_kw):
+            pass
+
+        def list_cards(self, owning_session_id=None, include_terminal=False, limit=50):
+            return [
+                dict(c)
+                for c in cards_store.values()
+                if (owning_session_id is None or c.get("owning_session_id") == owning_session_id)
+            ][:limit]
+
+        def get_card(self, tid: str):
+            c = cards_store.get(tid)
+            return {"card": dict(c, metadata=dict(c["metadata"]))} if c else {}
+
+        def update_card(self, tid: str, payload: dict):
+            if "owning_session_id" in payload:
+                cards_store[tid]["owning_session_id"] = payload["owning_session_id"]
+            meta = payload.get("metadata") or {}
+            if "linked_sessions" in meta:
+                cards_store[tid]["metadata"]["linked_sessions"] = list(meta["linked_sessions"])
+            return {"ok": True, "card": cards_store[tid]}
+
+    ak_mod = types.ModuleType("hermes_cli.aurora_kanban")
+    ak_mod.is_primary = lambda: True  # type: ignore[attr-defined]
+    ak_mod.is_enabled = lambda: True  # type: ignore[attr-defined]
+    ak_mod.AuroraKanbanClient = FakeKanbanClient  # type: ignore[attr-defined]
+    ak_mod._cached_open_cards = lambda _cli: [dict(c) for c in cards_store.values()]  # type: ignore[attr-defined]
+    ak_mod._card_linked_sessions = lambda card: list(  # type: ignore[attr-defined]
+        dict.fromkeys(
+            ([card["owning_session_id"]] if card.get("owning_session_id") else [])
+            + list((card.get("metadata") or {}).get("linked_sessions") or [])
+        )
+    )
+    ak_mod._card_board_slug = lambda card: card.get("lane") or "default"  # type: ignore[attr-defined]
+
+    pkg = sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli")
+    monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+    monkeypatch.setattr(pkg, "aurora_kanban", ak_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_kanban", ak_mod)
+
+    msg = f"Continue work.\n---\nRotated from parent session @session:default/{parent_id}\n"
+    linked = core.link_rotated_cards(cont_id, msg, home=tmp_path)
+    assert len(linked) == 15
+    assert all(r["ok"] and r["mode"] == "owner" for r in linked)
+    assert all(c["owning_session_id"] == cont_id for c in cards_store.values())
+
+
+
