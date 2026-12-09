@@ -354,7 +354,28 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     assert inc["primary_fixer"]["wip_branch"] == "wip/t_fix_1"
     assert inc["primary_fixer"]["progress"] == "gh run 48216804873 completed (failure)"
 
-    # 3. Red main with no fix card -> unassigned
+    # 3. Red main with fix-main card in queue.waiting (scheduled on CI) -> fix_state == "waiting"
+    waiting_view = {
+        "header": {"main": {"state": "red"}},
+        "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12},
+        "active": [],
+        "queue": {
+            "waiting": [
+                {
+                    "card_id": "t_fix_wait",
+                    "title": "fix-main: restore green main CI on craftmax [repopt:saturate:fix_main]",
+                    "runs": 7,
+                    "info": "waiting on github_pr_checks",
+                }
+            ]
+        },
+    }
+    lane_controls.enrich_view(waiting_view, red_lane, wm_entry=wm)
+    assert waiting_view["main_incident"]["fix_state"] == "waiting"
+    assert waiting_view["main_incident"]["primary_fixer"]["card_id"] == "t_fix_wait"
+    assert waiting_view["main_incident"]["primary_fixer"]["status"] == "scheduled"
+
+    # 4. Red main with no fix card -> unassigned
     unassigned_view = {"header": {"main": {"state": "red"}}, "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12}, "active": []}
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
