@@ -142,6 +142,43 @@ def test_bad_password_raises():
         rfb.RFBClient("127.0.0.1", srv.port, user="alice", password="nope").connect()
 
 
+@pytest.mark.parametrize("action", ["click", "double_click", "right_click"])
+def test_static_click_reports_suspected_noop(tmp_path, monkeypatch, action):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    srv = FakeServer(password="fixture-password")
+    monkeypatch.setattr(rs, "resolve_host", lambda _: {"name": "fixture", "address": "127.0.0.1"})
+    monkeypatch.setattr(rs, "quiet_blocks", lambda _: None)
+    monkeypatch.setattr(rs, "connect", lambda _: rfb.RFBClient("127.0.0.1", srv.port, user="alice", password="fixture-password"))
+    result = rs.handle_input({"host": "fixture", "action": action, "x": 3, "y": 2, "screen_pixels": True})
+    assert isinstance(result, dict), result
+    payload = json.loads(result["text_summary"])
+    assert payload["suspected_noop"] is True
+    assert payload["changed_pixels"] == 0
+    assert payload["crop_zoom"] == 2
+    assert Path(payload["crop"]).is_file() and Path(payload["pixel_diff"]).is_file()
+    assert len([c for c in result["content"] if c["type"] == "image_url"]) == 3
+
+
+def test_changed_click_pixels_and_resize_are_not_noops(tmp_path, monkeypatch):
+    from PIL import Image
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    old = Image.new("RGB", (20, 20))
+    new = old.copy()
+    new.putpixel((3, 2), (1, 0, 0))
+    h = {"name": "fixture"}
+    frame = lambda img: SimpleNamespace(width=img.width, height=img.height, to_image=lambda: img.copy())
+    result = rs._click_result(h, frame(old), frame(new), 3, 2, "click")
+    payload = json.loads(result["text_summary"])
+    assert payload["suspected_noop"] is False and payload["changed_pixels"] == 1
+    assert payload["diff_bbox"] == [3, 2, 4, 3]
+    result = rs._click_result(h, frame(old), frame(Image.new("RGB", (21, 20))), 3, 2, "click")
+    payload = json.loads(result["text_summary"])
+    assert payload["suspected_noop"] is False and payload["screen_resized"] is True
+    assert payload["changed_pixels"] is None
+
+
 def test_parse_combo():
     assert rfb.parse_combo("cmd+shift+4") == [0xFFE7, 0xFFE1, ord("4")]
     assert rfb.parse_combo("return") == [0xFF0D]
