@@ -1,5 +1,33 @@
 # Account-usage quota telemetry
 
+## Passive observation (best-effort)
+
+The request-local observer and `post_api_request` hook capture identity in memory;
+no file writes, Desktop notifications or CP transactions run in these hooks.
+A lazy daemon coalesces the latest observation per home/provider and flushes every
+15 seconds: one atomic `account_usage_last.json` update per home, then a throttled
+Desktop notification. It never waits for credential-pool or buffer locks: contended
+observations are dropped rather than delaying a turn. Unknown/custom pool layouts
+without core's in-memory snapshot fields still trigger usage notifications, but
+cannot supply the last-used identity.
+
+The queue holds at most 256 home/provider keys and request deduplication retains
+at most 1024 request IDs. Failed writes get at most three attempts on successive
+15-second ticks; newer records supersede retries. Notifications are best-effort
+and are not retried. Unload drops pending records without joining external I/O;
+there is no exit flush, so short-lived processes may lose passive observations.
+These records are display hints, not authoritative accounting or selection state.
+
+Manual account selection is unchanged: ownership validation and one-shot consume
+remain atomic and fail-closed. A CP outage may still refuse explicit selection;
+that is intentional, not a passive-observation failure. Passive observation currently
+persists local JSON, not CP; disconnect/503 tests inject failures at sink/notification
+boundaries and are not evidence of a real CP outage.
+
+Tests: `tests/test_passive_batch.py` (batching, bounded retry/drop, disconnect/503,
+non-blocking slow I/O/locks, identity custody and unload), `tests/test_usage_push.py`
+(write-before-notify/throttling), and `tests/test_execution.py` (selection integration).
+
 ## Aurora-primary SQLite retirement
 
 On exact live default/profile paths, `PendingStore` uses the CP `account_usage`

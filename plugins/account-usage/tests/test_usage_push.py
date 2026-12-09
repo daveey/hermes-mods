@@ -3,6 +3,8 @@ import importlib.util
 import os
 import sys
 import types
+import threading
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +17,15 @@ def load_plugin():
     plugin = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plugin)
     return plugin
+
+
+@pytest.fixture(autouse=True)
+def no_background_workers(monkeypatch):
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+
+
+def pool_for(entry):
+    return SimpleNamespace(_lock=threading.Lock(), _entries=[entry], _current_id=entry.id)
 
 
 def fake_events(sent):
@@ -55,12 +66,14 @@ def test_post_api_request_hook_pushes():
     plugin = load_plugin()
     sent = []
     entry = SimpleNamespace(id='e1', label='A')
-    pool = SimpleNamespace(entries=lambda: [entry], current=lambda: entry)
+    pool = pool_for(entry)
     agent = SimpleNamespace(_credential_pool=pool, _credential_pool_entry_id='e1', provider='anthropic', session_id='s1')
     with patch.dict(sys.modules, fake_events(sent)), patch.object(plugin, '_find_agent', lambda sid: agent), \
             patch.object(plugin, '_state_path', lambda: str(Path(os.environ['HERMES_HOME']) / 'last.json')), \
             patch.object(plugin, '_wire_account_id', lambda p, e: None):
         plugin._on_api(session_id='s1', provider='anthropic')
+        assert sent == []
+        plugin._flush_pending()
     assert [d['provider'] for _, _, d in sent] == ['anthropic']
 
 
@@ -69,12 +82,14 @@ def test_push_comes_after_the_last_used_write(tmp_path):
     seen = []
     state = tmp_path / 'last.json'
     entry = SimpleNamespace(id='e1', label='A')
-    pool = SimpleNamespace(entries=lambda: [entry], current=lambda: entry)
+    pool = pool_for(entry)
     agent = SimpleNamespace(_credential_pool=pool, _credential_pool_entry_id='e1', provider='anthropic', session_id='s1')
     with patch.object(plugin, '_find_agent', lambda sid: agent), patch.object(plugin, '_state_path', lambda: str(state)), \
             patch.object(plugin, '_wire_account_id', lambda p, e: None), \
             patch.object(plugin, '_push_changed', lambda p: seen.append((p, state.exists()))):
         plugin._on_api(session_id='s1', provider='anthropic')
+        assert seen == [] and not state.exists()
+        plugin._flush_pending()
     assert seen == [('anthropic', True)]
 
 
@@ -84,6 +99,8 @@ def test_provider_without_a_pool_still_pushes():
     agent = SimpleNamespace(_credential_pool=None, provider='openrouter', session_id='s1')
     with patch.object(plugin, '_find_agent', lambda sid: agent), patch.object(plugin, '_push_changed', seen.append):
         plugin._on_api(session_id='s1', provider='OpenRouter')
+        assert seen == []
+        plugin._flush_pending()
     assert seen == ['openrouter']
 
 
@@ -91,12 +108,13 @@ def test_request_local_observer_pushes_and_the_hook_does_not_push_twice(tmp_path
     plugin = load_plugin()
     seen = []
     entry = SimpleNamespace(id='e2', label='B')
-    pool = SimpleNamespace(entries=lambda: [entry], current=lambda: entry)
+    pool = pool_for(entry)
     agent = SimpleNamespace(_credential_pool=pool, _account_usage_request_id='r1', provider='anthropic', session_id='s1')
     snapshot = SimpleNamespace(entry_id='e2', account_id='acct', provider='anthropic')
     with patch.object(plugin, '_state_path', lambda: str(tmp_path / 'last.json')), \
             patch.object(plugin, '_push_changed', seen.append), patch.object(plugin, '_find_agent', lambda sid: agent):
         plugin._observe_selected(agent, snapshot)
-        assert seen == ['anthropic'] and (tmp_path / 'last.json').exists()
+        assert seen == [] and not (tmp_path / 'last.json').exists()
         plugin._on_api(session_id='s1', provider='anthropic', api_request_id='r1')
+        plugin._flush_pending()
     assert seen == ['anthropic']

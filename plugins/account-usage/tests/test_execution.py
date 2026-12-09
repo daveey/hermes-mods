@@ -247,7 +247,7 @@ class Execution(unittest.TestCase):
         self.assertIn('llm_execution', middleware)
         self.assertIsNot(ClientLifecycleMixin._create_request_anthropic_client, original)
         a = self.agent
-        a._credential_pool = SimpleNamespace(entries=lambda: [entry('A'), entry('B')], current=lambda: entry('A'))
+        a._credential_pool = SimpleNamespace(_entries=[entry('A'), entry('B')], _current_id='A', _lock=__import__('threading').Lock())
         a._credential_pool_entry_id = 'A'
         snap = self.s.CredentialSnapshot(a.provider, a.model, 'account-B', 'B', a.base_url, 'fixture-B')
         a._account_usage_request_id = 'request-B'
@@ -258,34 +258,37 @@ class Execution(unittest.TestCase):
         unrelated.__dict__.pop('_account_usage_observed_request', None)
         with patch.object(plugin, '_find_agent', return_value=unrelated):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='request-B')
+        plugin._flush_pending()
         record = json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']
         self.assertEqual(record['entry_id'], 'B')
         self.assertEqual(record['account_id'], 'account-B')
         self.assertNotIn('fixture-B', json.dumps(record))
         with patch.object(plugin, '_find_agent', return_value=a):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='next-A')
+        plugin._flush_pending()
         self.assertEqual(json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']['entry_id'], 'A')
         # The ordinary observer names the wire account id too: the panel marks by it, not by label.
-        plugin._last.clear()
         with patch.object(plugin, '_find_agent', return_value=a), \
                 patch('agent.account_usage_cache._identity_id_for', lambda provider, e: f'wire-{e.id}'):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='named-A')
+        plugin._flush_pending()
         named = json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']
         self.assertEqual((named['entry_id'], named['account_id']), ('A', 'wire-A'))
-        # Inside the 20 s window: the same row and id is not rewritten, a changed id for the same row is.
+        # Coalescing is now at the 15 s batch boundary; the latest identity is retained.
         with patch.object(plugin, '_find_agent', return_value=a), \
                 patch('agent.account_usage_cache._identity_id_for', lambda provider, e: f'wire-{e.id}'):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='named-A-again')
-        self.assertEqual(json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']['at'], named['at'])
+        self.assertEqual(plugin._pending[(str(self.home / 'account_usage_last.json'), 'anthropic')][0]['account_id'], 'wire-A')
         with patch.object(plugin, '_find_agent', return_value=a), \
                 patch('agent.account_usage_cache._identity_id_for', lambda provider, e: f'renewed-{e.id}'):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='renewed-A')
+        plugin._flush_pending()
         renewed = json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']
         self.assertEqual((renewed['entry_id'], renewed['account_id']), ('A', 'renewed-A'))
-        plugin._last.clear()
         with patch.object(plugin, '_find_agent', return_value=a), \
                 patch('agent.account_usage_cache._identity_id_for', side_effect=RuntimeError('no identity')):
             hooks['post_api_request'](session_id=a.session_id, provider=a.provider, api_request_id='unnamed-A')
+        plugin._flush_pending()
         unnamed = json.loads((self.home / 'account_usage_last.json').read_text())['anthropic']
         self.assertEqual(unnamed['entry_id'], 'A')
         self.assertNotIn('account_id', unnamed)
