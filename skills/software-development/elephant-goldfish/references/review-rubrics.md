@@ -39,6 +39,9 @@ You are a capable engineer new to this project.
 Stress-test the design (this lens may request `class:deep`, with provider omitted and never mandatory).
 1. Problem, goals and non-goals: present and consistent with each other?
 2. Alternatives: were other viable designs considered, and rejected for stated reasons?
+   **Null alternative and limit cases:** would doing nothing or extending the existing mechanism meet
+   the goals? Check behavior at 0, 1 and 10–100× the stated scale, and with an adaptive adversary where
+   relevant. Can the success metric be met while the intent fails (Goodhart)? Report evidence, not speculation.
 3. Unbacked claims about external systems, data, performance or limits.
 4. Failure modes: for each external call, write, or message: what happens on timeout, partial failure, retry,
    duplicate delivery and concurrent execution? Is idempotency decided? Are ordering and at-least/at-most-once
@@ -48,6 +51,13 @@ Stress-test the design (this lens may request `class:deep`, with provider omitte
    Check that reconciliation edits only owned entries rather than deleting unrelated members to restore an invariant.
 5. Security, privacy, scale and operational risks introduced but not mitigated.
 6. Rollback: can the change be undone, and is data migration reversible?
+7. **Load-bearing assumptions:** report up to 7 must-be-true premises, tagged empirical, structural or
+   definitional; keep assumption trees at depth ≤2. For each, cite proof in the spec/source, or report the
+   uncertainty with the cheapest probe that would settle it. Prioritize cruxes; none is a valid result.
+
+Design items 2 and 7 adapted from Jordan Rubin's [FUTURE_TOKENS](https://github.com/jordanrubin/FUTURE_TOKENS)
+(excavate and antithesize, revision d3cf01f), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Changes: bounded to seven premises/depth two, evidence-or-probe requirements, neutral findings, engineering limit cases.
 
 ## Readiness
 

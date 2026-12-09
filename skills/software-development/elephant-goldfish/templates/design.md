@@ -11,6 +11,15 @@ What is wrong or missing today, for whom, and how we know (evidence).
 
 Hard limits: compatibility, performance, cost, security, policy, deadlines.
 
+## Assumptions
+
+Up to 7 load-bearing must-be-true premises (depth ≤2); none is valid. Tag empirical,
+structural or definitional; cite measured evidence or the cheapest probe for each crux.
+
+| Assumption | Type | Evidence or probe |
+|---|---|---|
+| | | |
+
 ## Design
 
 The chosen approach: components, data flow, interfaces. Stay at architecture altitude.

@@ -45,6 +45,7 @@ Depth (drawing the subject, CSS motion rules, voice-sync patterns, muted audio t
 ## Workflow
 1. **Facts first.** Pull 2–3 real sources (web_extract), keep only what they say, list them in `sources`. Kid
    phrasing may simplify, never invent. Note anything from general knowledge in the report.
+   Fetch one real reference image/diagram of the subject, keep its provenance in `sources`, and draw against it.
 2. **Outline** 4–7 chapters: hello/meet → body/parts (tap-to-explore hotspots) → how it lives/grows → behaviour →
    a game → people/fun fact. Each chapter = one visual idea that *moves*.
 3. **narration.json** (write it before the scenes, since scenes sync to it):
@@ -59,6 +60,8 @@ Depth (drawing the subject, CSS motion rules, voice-sync patterns, muted audio t
    boy/girl toggle), `set({title, body})` (rewrite the story card), `dur`.
    Sync pattern: in `enter`, poll `ctx.clock()` every 150 ms against `ctx.cue(...)` marks and switch visual state
    only when a key changes (see the katydid life-cycle chapter). Keep ambient motion in CSS (`explainer.css`).
+   For mechanisms/processes use one `MODEL` for poses, gauges and labels; cite numeric inputs and report one
+   tool-computed hand check. For capture, prefer pure `render(t, ctx)`; see the capture contract in the reference.
 5. **Narrate:** `GEMINI_API_KEY=… python3 scripts/tts.py <dir>`; re-run after editing a line (only changed lines are
    re-spoken). Verify the audio by transcribing each clip with a Gemini text model (inline `audio/mpeg`) and
    comparing to the script: no skipped words, no preamble.
@@ -68,12 +71,18 @@ Depth (drawing the subject, CSS motion rules, voice-sync patterns, muted audio t
    `HTMLMediaElement.prototype.play` to mute, click `#cover`, step chapters (`#next`, `#toc button`), set
    `audio.currentTime` to cue points and assert the scene state; check `document.documentElement.scrollWidth == 390`
    and no `error` events; repeat at `1440x900x1`. Look at every screenshot. `close_page` at the end.
+   For deterministic capture open `?render`, call `window.seek(t)` then screenshot; `window.DURATION` is seconds.
+   Review one contact-sheet tile per beat; scrub transitions at 0.2 s. Inspect the built/encoded output, not only
+   source frames; for published video also watch playback (a contact sheet cannot prove motion quality).
 8. **Deliver:** `::preview{file=".../dist/<slug>.html"}` plus `MEDIA:` of the file. If a publish command is
    configured (below), publish and give the link.
 
 ## Publishing (optional, per host)
 If `~/.hermes/explainers.json` exists, it is `{"publish": "<command>"}`; run `<command> <built html> --title "<title>"`
 and report the URL it prints. Without it, deliver the file only.
+For a public URL target HTML under about 1 MB: move heavy audio/assets to sibling files if needed (retain
+an offline build separately). Emit a 1200×630 cover `og:image` with an absolute URL. Verify actual Slack/X
+unfurling; the size target is a heuristic, not a proven crawler limit.
 
 ## Shell behaviour (so you don't re-implement it)
 Cover (full-screen poster on phones, overlay on desktop) → first tap starts audio (iOS needs a user gesture).
@@ -88,8 +97,6 @@ the stage, ←/→/space/m keys. Muted mode runs chapters on a timer sized to th
 - Gemini TTS sometimes reads the style instruction aloud; the transcription check catches it. Re-run that line.
 - Transcription check: use `gemini-flash-latest` (or `gemini-3-flash-preview`); plain `gemini-2.5-flash` can 404.
   A clip may come back `PROHIBITED_CONTENT` (false positive); split it with `ffmpeg -ss/-t` and transcribe the parts.
-- Headless Chrome may never load the inlined audio (readyState 0), so seeking `audio.currentTime` does nothing. To test
-  cue states, click the sound toggle (muted timer mode), then shift the clock: patch `performance.now` to add
-  `window.__off*1000`, open a chapter with `#toc button`, then set `__off` to the target second. Bring the tab to
-  the front first, or timers get throttled and the states look random.
+- Headless Chrome may never load inlined audio. Use `?render` and `window.seek(t)` for cue/capture tests,
+  not patched wall clocks; separately verify normal audio playback and auto-advance.
 - Don't put the narration in `body`: `body` is the readable English card; the caption already shows narration.

@@ -1,0 +1,14 @@
+skill: socratic-tutor
+should_load:
+  - ask: "Teach me linear algebra from scratch, one question at a time."
+    source: hand
+  - ask: "Quiz me on probability and track what I have mastered."
+    source: hand
+  - ask: "Drill me on SQL joins until I can solve them independently."
+    source: hand
+near_miss:
+  - ask: "Teach me how to use Hermes better based on my recent sessions."
+    instead: hermes-training
+  - ask: "What is a matrix? Give me a quick explanation, not a lesson."
+    instead: null
+reviewed: true
