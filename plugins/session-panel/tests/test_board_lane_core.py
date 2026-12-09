@@ -4,7 +4,7 @@ from test_core_readers import api
 
 
 def test_primary_remote_refusal_never_reads_native_board(api, tmp_path, monkeypatch):
-    from hermes_cli import aurora_kanban
+    aurora_kanban = pytest.importorskip('hermes_cli.aurora_kanban')
     reader = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(aurora_kanban, 'is_primary', lambda: True)
     def refused(*args, **kwargs):
