@@ -335,18 +335,41 @@ def ensure_lane_session(bridge, home, lane, payload=None):
         if candidate.is_dir():
             repo_path = str(candidate)
 
-    sess_res = bridge._cp_request(
-        *cfg,
-        "GET",
-        "/v1/sessions",
-        params={"limit": 200, "sources": "desktop,gui,local", "archived": "exclude"},
-    )
-    sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
-    existing = _match_existing_lane_session(
-        sessions if isinstance(sessions, list) else [],
-        lane_key,
-        repo_path,
-    )
+    base_params = {
+        "limit": 200,
+        "sources": "desktop,gui,local",
+        "local_created_sources": "desktop,gui,local",
+        "archived": "exclude",
+    }
+    existing = None
+    # Check cwd_prefix-scoped lookup first when repo_path is known so a quiet
+    # existing lane session is never pushed past the global LIMIT 200 cutoff.
+    if repo_path:
+        scoped_res = bridge._cp_request(
+            *cfg,
+            "GET",
+            "/v1/sessions",
+            params={**base_params, "cwd_prefix": repo_path},
+        )
+        scoped_sessions = scoped_res.get("sessions") if isinstance(scoped_res, dict) else scoped_res
+        existing = _match_existing_lane_session(
+            scoped_sessions if isinstance(scoped_sessions, list) else [],
+            lane_key,
+            repo_path,
+        )
+    if existing is None:
+        sess_res = bridge._cp_request(
+            *cfg,
+            "GET",
+            "/v1/sessions",
+            params=base_params,
+        )
+        sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
+        existing = _match_existing_lane_session(
+            sessions if isinstance(sessions, list) else [],
+            lane_key,
+            repo_path,
+        )
     if existing is not None:
         sid = str(existing.get("id") or existing.get("session_id") or "").strip()
         return {

@@ -224,6 +224,9 @@ def test_ensure_lane_session_reuses_existing_and_creates_when_missing(env):
         "cwd": "/home/ubuntu/code/relay",
     }
     assert all(call.args[2] != "POST" for call in bridge._cp_request.call_args_list)
+    first_get_params = bridge._cp_request.call_args_list[0].kwargs["params"]
+    assert first_get_params["local_created_sources"] == "desktop,gui,local"
+    assert first_get_params["cwd_prefix"] == "/home/ubuntu/code/relay"
 
     # 2. Missing repopt: Relay (only project_inbox_relay present) creates repopt: Relay, re-homes cards, and archives inbox
     calls = []
