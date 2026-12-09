@@ -3183,16 +3183,6 @@ export function createStore(ctx) {
       if (info?.primarySessionId === plain || info?.primarySessionId === clean) return lane
       if (Array.isArray(info?.threads) && info.threads.some(t => t.id === plain || t.id === clean)) return lane
     }
-    const views = $loopViewByLane.get() || {}
-    for (const [lane, vw] of Object.entries(views)) {
-      const candidates = [
-        ...(Array.isArray(vw?.waiting_on_you) ? vw.waiting_on_you : []),
-        ...(Array.isArray(vw?.active) ? vw.active : [])
-      ]
-      if (candidates.some(c => str(c?.owning_session_id) === plain || str(c?.working_session_id) === plain)) {
-        return lane
-      }
-    }
     return ''
   }
 

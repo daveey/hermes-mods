@@ -263,7 +263,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
             }
           ],
           active: [
-            { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', lease: { worker_id: 'worker-a1' }, working_session_id: 'card_sess_t_run_1' }
+            { card_id: 't_run_1', title: 'Fixguarded quota authority on pool workers', status: 'running', phase: 'running', lease: { worker_id: 'worker-a1' }, owning_session_id: 'direct-nonlane-chat', working_session_id: 'card_sess_t_run_1' }
           ],
           working_soon: [
             { card_id: 't_soon_1', title: 'BB native CI skip-baseline qualification', state: 'UNBLOCKING_SOON', downstream_fanout: 4 },
@@ -430,8 +430,11 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     )
 
     // Vet & P1 review guards:
-    // (a) __hermesLaneDeckCoversSession returns false for non-lane, cross-gateway, and portfolio sessions
-    assert.equal(fakeWin.__hermesLaneDeckCoversSession('direct-nonlane-chat'), false, 'never blanks Session Panel on non-lane session')
+    // (a) __hermesLaneDeckCoversSession returns false for non-lane (even when owning an active lane card), worker, cross-gateway, and portfolio sessions
+    assert.equal(store.matchLaneForSessionId('direct-nonlane-chat'), '', 'non-lane session owning an active lane card is never misclassified as a lane chat')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('direct-nonlane-chat'), false, 'never blanks Session Panel on non-lane session that owns an active lane card')
+    assert.equal(store.matchLaneForSessionId('card_sess_t_run_1'), '', 'worker session on an active lane card is never misclassified as a lane chat')
+    assert.equal(fakeWin.__hermesLaneDeckCoversSession('card_sess_t_run_1'), false, 'never blanks Session Panel on a card worker session')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear', 'other-mac-gateway'), false, 'never blanks Session Panel on cross-gateway session')
     store.$laneDeckMode.set('portfolio')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), false, 'never blanks Session Panel in portfolio mode')
