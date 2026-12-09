@@ -2635,13 +2635,14 @@ test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar 
     const colHdrs = slot(lanesTree, 'lanes-column-headers')[0]
     assert.ok(colHdrs, 'renders fixed-column header strip')
     assert.equal(colHdrs.props.style.gridTemplateColumns, m.LANES_GRID_COLS)
-    assert.equal(text(colHdrs), 'lanerunmaxaskstok/m')
+    assert.equal(text(colHdrs), 'lanerunmaxtotaskstok/m')
     const laneRows = slot(lanesTree, 'lane-table-row')
     assert.equal(laneRows.length, 1)
     assert.equal(laneRows[0].props.style.gridTemplateColumns, m.LANES_GRID_COLS, 'rows share exact gridTemplateColumns with header strip')
     assert.match(text(slot(laneRows[0], 'lane-col-name')[0]), /babybear/)
     assert.equal(slot(laneRows[0], 'lane-row-needs-you').length, 0, 'row omits duplicate inline ask badge')
     assert.equal(text(slot(laneRows[0], 'lane-col-run')[0]), '12')
+    assert.equal(slot(laneRows[0], 'lane-col-total').length, 1)
     assert.equal(text(slot(laneRows[0], 'lane-col-asks')[0]), '1')
     laneRows[0].props.onClick()
     assert.equal(fakeWin.location.hash, '#/', '3-column lane click opens/focuses chat in middle column instead of hijacking middle pane to #/loops')
@@ -3227,27 +3228,30 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
 
     const secTree = render(m.LanesSidebarSection({ store }))
     assert.equal(text(slot(secTree, 'lanes-header-running')[0]), '6/7↻ +3', 'header separates capped running/slots from uncapped running')
+    assert.equal(text(slot(secTree, 'lanes-header-total-tasks')[0]), '· 75', 'header shows total open tasks across all lanes')
     assert.equal(slot(secTree, 'lanes-header-blocked').length, 0, 'header omits blocked count in favor of asks')
     assert.equal(text(slot(secTree, 'lanes-header-throttled')[0]), '1 throt', 'header flags throttled lanes')
     assert.equal(text(slot(secTree, 'lanes-header-needs-you')[0]), '2 asks', 'header flags lanes needing attention')
 
     const rows = slot(secTree, 'lane-table-row')
     assert.deepEqual(rows.map(r => r.props['data-lane']), ['default', 'chromax', 'hermes'], 'sorts lanes needing input first, then by running/throttled/velocity')
-    // Row 0: default (uncapped max -> '—', 1 human ask, 45 tok/s * 60 = 2.7k tok/m)
+    // Row 0: default (uncapped max -> '—', 10 open tasks, 1 human ask, 45 tok/s * 60 = 2.7k tok/m)
     assert.equal(slot(rows[0], 'lane-row-needs-you').length, 0)
     assert.equal(text(slot(rows[0], 'lane-col-run')[0]), '3')
     assert.equal(text(slot(rows[0], 'lane-col-max')[0]), '—')
+    assert.equal(text(slot(rows[0], 'lane-col-total')[0]), '10')
     assert.equal(text(slot(rows[0], 'lane-col-asks')[0]), '1')
     assert.equal(text(slot(rows[0], 'lane-col-tpm')[0]), '2.7k')
-    // Row 1: chromax (1/6 running, 1 human ask, 8.2k tok/m)
+    // Row 1: chromax (1/6 running, 7 open tasks, 1 human ask, 8.2k tok/m)
     assert.equal(slot(rows[1], 'lane-row-needs-you').length, 0)
     assert.equal(rows[1].props['data-ci-red'], undefined)
     assert.equal(slot(rows[1], 'lane-row-ci-red').length, 0)
     assert.equal(text(slot(rows[1], 'lane-col-run')[0]), '1')
     assert.equal(text(slot(rows[1], 'lane-col-max')[0]), '6')
+    assert.equal(text(slot(rows[1], 'lane-col-total')[0]), '7')
     assert.equal(text(slot(rows[1], 'lane-col-asks')[0]), '1')
     assert.equal(text(slot(rows[1], 'lane-col-tpm')[0]), '8.2k')
-    // Row 2: hermes (5/1 throttled by repopt:watch-main -> red CI indicator + throt badge, 0 human asks -> '—', 65.8k tok/m)
+    // Row 2: hermes (5/1 throttled by repopt:watch-main -> red CI indicator + throt badge, 58 open tasks, 0 human asks -> '—', 65.8k tok/m)
     assert.equal(rows[2].props['data-ci-red'], 'true')
     assert.equal(slot(rows[2], 'lane-row-dot')[0].props.style.background, '#ef4444', 'red-CI lane shows red status dot')
     assert.equal(text(slot(rows[2], 'lane-row-ci-red')[0]), 'CI', 'red-CI lane renders red CI indicator badge')
@@ -3257,6 +3261,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(text(slot(rows[2], 'lane-row-throttled')[0]), 'throt')
     assert.equal(text(slot(rows[2], 'lane-col-run')[0]), '5')
     assert.equal(text(slot(rows[2], 'lane-col-max')[0]), '1')
+    assert.equal(text(slot(rows[2], 'lane-col-total')[0]), '58')
     assert.equal(text(slot(rows[2], 'lane-col-asks')[0]), '—')
     assert.equal(text(slot(rows[2], 'lane-col-tpm')[0]), '65.8k')
     assert.equal(text(slot(rows[2], 'lane-col-tpm')[0]).includes('tok'), false, 'row velocity cell omits repeated unit text')
@@ -3278,11 +3283,12 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(slot(collapsedSec, 'lanes-column-headers').length, 0)
 
     // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy, owner/repo slugs strip owner/, and watch-main green restore is NOT marked throttled
+    // Also verifies openTasks does not double-count in_ci_mq on top of scheduled + blocked / remaining
     const mgRows = m.buildSidebarLaneRows({
       loopsData: {
         loops: [
           { lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 },
-          { lane: 'babybear', title: 'babybear', running: 4, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false },
+          { lane: 'babybear', title: 'babybear', running: 2, ready: 1, scheduled: 5, blocked: 2, in_ci_mq: 3, remaining: 10, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false },
           { lane: 'craftmax', title: 'craftmax', running: 2, max_concurrent_runs: 12, max_concurrent_runs_set_by: 'david', health: { watch_main: { main_state: 'red' } } }
         ]
       },
@@ -3293,6 +3299,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(mgRows[0].needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
     assert.equal(mgRows[0].title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
     const bbRestored = mgRows.find(r => r.lane === 'babybear')
+    assert.equal(bbRestored.openTasks, 10, 'openTasks must not double-count in_ci_mq on top of scheduled + blocked / remaining')
     assert.equal(bbRestored.isThrottled, false, 'watch-main main_green_restore must not falsely mark lane as throttled')
     assert.equal(bbRestored.isCiRed, false, 'watch-main main_green_restore must not falsely mark lane CI as red')
     const cmRed = mgRows.find(r => r.lane === 'craftmax')

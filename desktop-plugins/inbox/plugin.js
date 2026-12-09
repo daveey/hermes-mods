@@ -8560,7 +8560,7 @@ export function AttentionLoopProvenance({ store, entry }) {
 
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
-export const LANES_GRID_COLS = 'minmax(0, 1fr) 26px 26px 32px 38px'
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 24px 28px 26px 36px'
 
 /** Compact unitless tok/m cell value (column header carries the `tok/m` unit). */
 export function fmtLaneTokensPerMin(v) {
@@ -8653,6 +8653,11 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
     const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? pm?.scheduled ?? 0) || 0
     const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
+    const rawOpenSum = running + ready + scheduled + blocked
+    const explicitRem = lp?.remaining ?? al?.remaining ?? pm?.remaining
+    const openTasks = explicitRem != null && Number.isFinite(Number(explicitRem)) && Number(explicitRem) >= 0
+      ? Math.max(Number(explicitRem), rawOpenSum)
+      : rawOpenSum
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
     const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
@@ -8733,6 +8738,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       running,
       ready,
       scheduled,
+      openTasks,
       maxSlots,
       blocked,
       cbTripped,
@@ -8799,6 +8805,7 @@ export function LanesSidebarSection({ store }) {
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const deckVisible = Boolean(laneDeckOpen && !laneDeckAutoHidden)
   const totalRunning = rows.reduce((s, r) => s + r.running, 0)
+  const totalOpenTasks = rows.reduce((s, r) => s + r.openTasks, 0)
   const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
   const cappedRunning = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.running : 0), 0)
   const uncappedRunning = rowMaxSum > 0 ? Math.max(0, totalRunning - cappedRunning) : 0
@@ -8871,6 +8878,20 @@ export function LanesSidebarSection({ store }) {
                           whiteSpace: 'nowrap'
                         },
                         children: headerRunText
+                      })
+                    : null,
+                  totalOpenTasks > 0
+                    ? jsx('span', {
+                        'data-slot': 'lanes-header-total-tasks',
+                        title: `${totalOpenTasks} total open task${totalOpenTasks === 1 ? '' : 's'} across all lanes`,
+                        style: {
+                          fontSize: '0.62rem',
+                          fontWeight: 600,
+                          color: C.muted,
+                          fontVariantNumeric: 'tabular-nums',
+                          whiteSpace: 'nowrap'
+                        },
+                        children: `· ${totalOpenTasks}`
                       })
                     : null,
                   throttledCount > 0
@@ -8979,7 +9000,7 @@ export function LanesSidebarSection({ store }) {
                 style: {
                   display: 'grid',
                   gridTemplateColumns: LANES_GRID_COLS,
-                  columnGap: 6,
+                  columnGap: 5,
                   alignItems: 'center',
                   padding: '1px 8px 3px'
                 },
@@ -8987,6 +9008,7 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: { ...colHdrStyle('left'), paddingLeft: 14 }, children: 'lane' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Running processes now', children: 'run' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Max concurrent slots', children: 'max' }),
+                  jsx('span', { style: colHdrStyle('right'), title: 'Total open tasks (running + ready + scheduled + blocked)', children: 'tot' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Cards waiting for human input', children: 'asks' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
@@ -9017,6 +9039,7 @@ export function LanesSidebarSection({ store }) {
                   row.maxSlots != null
                     ? `${row.running}/${row.maxSlots} running${utilPct !== null ? ` (${utilPct}%)` : ''}`
                     : `${row.running} running`,
+                  row.openTasks > 0 ? `${row.openTasks} total open task${row.openTasks === 1 ? '' : 's'}` : null,
                   (!row.isPaused && row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0) ? 'no tasks running or scheduled' : null,
                   row.floorVal !== null ? `floor ${row.floorVal} (${row.running}+${row.ready})` : null,
                   row.tier ? `tier: ${row.tier}` : null,
@@ -9060,7 +9083,7 @@ export function LanesSidebarSection({ store }) {
                     style: {
                       display: 'grid',
                       gridTemplateColumns: LANES_GRID_COLS,
-                      columnGap: 6,
+                      columnGap: 5,
                       alignItems: 'center',
                       border: 0,
                       ...(active
@@ -9174,6 +9197,13 @@ export function LanesSidebarSection({ store }) {
                             ? cellNumStyle('#06b6d4', 700, 1)
                             : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
                         children: row.maxSlots != null ? String(row.maxSlots) : '—'
+                      }),
+                      jsx('span', {
+                        'data-slot': 'lane-col-total',
+                        style: row.openTasks > 0
+                          ? cellNumStyle('var(--ui-text-secondary, var(--foreground))', 500, 0.92)
+                          : cellNumStyle(C.muted, 400, 0.4),
+                        children: String(row.openTasks)
                       }),
                       jsx('span', {
                         'data-slot': 'lane-col-asks',
