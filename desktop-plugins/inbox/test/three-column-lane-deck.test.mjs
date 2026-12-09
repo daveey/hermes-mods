@@ -1062,3 +1062,117 @@ test('buildLaneMilestoneRows & buildLaneInFlightRows: handles UTC naive timestam
   assert.equal(inf[1].nowLabel, '10m')
   assert.equal(inf[1].totalLabel, '10m')
 })
+
+test('LaneDeckRightPane: surfaces circuit-breaker tripped cards even when block_kind != human, hides misleading Adjust button, and ignores stale portfolio counts', () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = {
+    location: { hash: '#/local-craftmax', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: { api: async () => ({ sessions: [] }) }
+  }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  const store = m.createStore({ rest: async () => ({}) })
+  const opened = []
+  const discussed = []
+  store.openCardWorkingSession = arg => opened.push(arg)
+  store.discussInLaneChat = arg => discussed.push(arg)
+  try {
+    store.$loopsData.set({
+      loops: [
+        {
+          lane: 'craftmax',
+          title: 'craftmax',
+          running: 20,
+          ready: 1,
+          scheduled: 0,
+          blocked: 1,
+          cb_tripped: 1,
+          max_concurrent_runs: 32
+        }
+      ]
+    })
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        active: [],
+        working_soon: [],
+        waiting_on_you: [],
+        specs: [],
+        telemetry: {
+          metrics: { cbTrippedCount: 1 },
+          cards: [
+            {
+              id: 't_cb_1',
+              title: 'craftmax: server write-boundary custody monitor',
+              st: 'blocked',
+              blockKind: 'owning_session',
+              blockReason: 'consecutive_noop_releases',
+              cbTripped: true,
+              rc: 51,
+              mr: 52,
+              cc: 53,
+              mc: 65,
+              wait: { kind: 'system_condition', target: 'infra:github_quota' }
+            },
+            // Terminal done card with stale cbTripped must be excluded
+            { id: 't_cb_done', title: 'Done CB card', st: 'done', cbTripped: true, rc: 10, mr: 10 },
+            // Raw rc >= mr without cbTripped === true must NOT be inferred as tripped
+            { id: 't_not_cb', title: 'High-run non-CB card', st: 'blocked', cbTripped: false, rc: 20, mr: 20 }
+          ]
+        }
+      }
+    })
+    store.$selectedLoopLane.set('craftmax')
+
+    const deck = render(m.LaneDeckRightPane({ store }))
+    const healthStrip = slot(deck, 'lane-deck-health-strip')[0]
+    assert.match(text(healthStrip), /1 circuit-breaker card tripped/)
+    // No throttle/pause/CI alert active -> should NOT render misleading Adjust button
+    assert.equal(all(healthStrip, n => n.props?.['data-action'] === 'lane-health-adjust').length, 0)
+
+    const cbSection = slot(deck, 'lane-deck-cb-tripped')[0]
+    assert.ok(cbSection, 'renders dedicated Circuit-Breaker Tripped section')
+    assert.match(text(cbSection), /Circuit-Breaker Tripped \(1\)/)
+    const cbCards = slot(cbSection, 'lane-cb-tripped-card')
+    assert.equal(cbCards.length, 1, 'shows only active tripped card, excluding done and non-CB cards')
+    assert.equal(cbCards[0].props['data-card-id'], 't_cb_1')
+    assert.match(text(cbCards[0]), /server write-boundary custody monitor/)
+    assert.match(text(cbCards[0]), /Vetter \/ Owning Session/)
+    assert.match(text(cbCards[0]), /consecutive_noop_releases/)
+    assert.match(text(cbCards[0]), /wait: system_condition infra:github_quota/)
+    assert.match(text(cbCards[0]), /51\/52 runs/)
+
+    const openBtn = all(cbCards[0], n => n.props?.['data-action'] === 'lane-cb-open-session')[0]
+    const discussBtn = all(cbCards[0], n => n.props?.['data-action'] === 'lane-cb-discuss')[0]
+    openBtn.props.onClick()
+    discussBtn.props.onClick()
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0].cardId, 't_cb_1')
+    assert.equal(discussed.length, 1)
+    assert.equal(discussed[0].card_id, 't_cb_1')
+    assert.equal(discussed[0].lane, 'craftmax')
+
+    // When view telemetry reports cbTrippedCount: 0 and no tripped cards, stale portfolio cb_tripped: 1 must not trigger alert
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        active: [],
+        working_soon: [],
+        waiting_on_you: [],
+        specs: [],
+        telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] }
+      }
+    })
+    const clearedDeck = render(m.LaneDeckRightPane({ store }))
+    assert.doesNotMatch(text(slot(clearedDeck, 'lane-deck-health-strip')[0]), /circuit-breaker/i)
+    assert.equal(slot(clearedDeck, 'lane-deck-cb-tripped').length, 0)
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})

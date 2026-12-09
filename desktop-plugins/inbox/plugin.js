@@ -15517,12 +15517,25 @@ export function LaneDeckRightPane({ store }) {
     `${activeRoleCount}/${CANONICAL_DECK_ROLES.length} roles active`,
     activePresetLabel
   ].filter(Boolean).join(' · ')
+  // Circuit-breaker tripped cards (strictly from Aurora CP's circuit_breaker.tripped flag)
+  const viewTelemetryCards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
+  const cbTrippedCards = viewTelemetryCards.filter(c => {
+    if (!c || !(c.cbTripped === true || c.cb_tripped === true || c.circuit_breaker?.tripped === true)) return false
+    const st = str(c.st ?? c.status).toLowerCase()
+    return st !== 'done' && st !== 'archived' && st !== 'cancelled'
+  })
+  const viewCbCount = view?.telemetry?.metrics?.cbTrippedCount ?? view?.telemetry?.metrics?.cb_tripped
+  const effectiveCbTripped = viewCbCount != null
+    ? Math.max(cbTrippedCards.length, Number(viewCbCount) || 0)
+    : Math.max(cbTrippedCards.length, row.cbTripped || 0)
+
   // Health / Error / Throttle messages
   const healthAlerts = []
+  const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
   if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
-  if (row.cbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${row.cbTripped} circuit-breaker card${row.cbTripped === 1 ? '' : 's'} tripped` })
+  if (effectiveCbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 
@@ -15753,13 +15766,16 @@ export function LaneDeckRightPane({ store }) {
                     style: { color: healthAlerts[0].tone, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                     children: `⚠ ${healthAlerts.map(a => a.text).join(' · ')}`
                   }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
-                    style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
-                    children: throttleOpen ? 'Hide' : 'Adjust'
-                  })
+                  hasThrottleAlert
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'lane-health-adjust',
+                        onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+                        style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
+                        children: throttleOpen ? 'Hide' : 'Adjust'
+                      })
+                    : null
                 ]
               })
             : jsx('div', {
@@ -16352,6 +16368,128 @@ export function LaneDeckRightPane({ store }) {
               })
             ]
           }),
+
+          // ── 3b. Circuit-Breaker Tripped Cards (visible even when block_kind != 'human') ─
+          cbTrippedCards.length > 0
+            ? jsxs('div', {
+                'data-slot': 'lane-deck-cb-tripped',
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 7,
+                  padding: 10,
+                  borderRadius: 9,
+                  border: '1px solid color-mix(in srgb, #ef4444 45%, var(--border))',
+                  background: 'color-mix(in srgb, #ef4444 6%, transparent)'
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                    children: [
+                      jsx('strong', {
+                        style: { fontSize: '0.76rem', color: '#ef4444' },
+                        children: `Circuit-Breaker Tripped (${cbTrippedCards.length})`
+                      }),
+                      cbTrippedCards.length > 6
+                        ? jsx('span', { style: { fontSize: '0.62rem', color: C.muted }, children: `showing 6 of ${cbTrippedCards.length}` })
+                        : null
+                    ]
+                  }),
+                  ...cbTrippedCards.slice(0, 6).map(card => {
+                    const cid = str(card.id || card.card_id)
+                    const blockKind = str(card.blockKind ?? card.block_kind).trim()
+                    const st = str(card.st ?? card.status).trim()
+                    const ownerLabel = blockKind === 'human'
+                      ? 'Waiting on You'
+                      : blockKind === 'owning_session'
+                        ? 'Vetter / Owning Session'
+                        : (blockKind || st || 'blocked')
+                    const cbReason = str(card.circuit_breaker?.reason ?? card.blockReason ?? card.block_reason).trim()
+                    const waitKind = str(card.wait?.kind || '').trim()
+                    const waitTarget = str(card.wait?.target || '').trim()
+                    const waitLabel = waitKind ? `wait: ${waitTarget ? `${waitKind} ${waitTarget}` : waitKind}` : ''
+                    const rc = card.rc ?? card.run_count
+                    const mr = card.mr ?? card.max_runs
+                    const cc = card.cc ?? card.comment_count
+                    const mc = card.mc ?? card.max_comments
+                    const metaParts = [
+                      cbReason,
+                      waitLabel,
+                      rc != null && mr != null ? `${rc}/${mr} runs` : '',
+                      cc != null && mc != null ? `${cc}/${mc} comments` : ''
+                    ].filter(Boolean)
+                    return jsxs('div', {
+                      'data-slot': 'lane-cb-tripped-card',
+                      'data-card-id': cid,
+                      style: {
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5,
+                        padding: '8px 9px',
+                        borderRadius: 7,
+                        border: `1px solid ${C.border}`,
+                        background: 'var(--background)'
+                      },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.74rem', lineHeight: 1.3 }, children: str(card.title || cid) }),
+                            jsx('span', {
+                              style: {
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                background: 'color-mix(in srgb, #ef4444 14%, transparent)',
+                                color: '#ef4444',
+                                fontSize: '0.6rem',
+                                fontWeight: 700,
+                                flexShrink: 0
+                              },
+                              children: ownerLabel
+                            })
+                          ]
+                        }),
+                        metaParts.length > 0
+                          ? jsx('div', {
+                              style: { fontSize: '0.67rem', color: C.muted, lineHeight: 1.35, fontVariantNumeric: 'tabular-nums' },
+                              children: metaParts.join(' · ')
+                            })
+                          : null,
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 2 },
+                          children: [
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'lane-cb-open-session',
+                              onClick: () => void store.openCardWorkingSession?.({
+                                cardId: cid,
+                                workerSessionId: str(card.worker_session_id || card.working_session_id || '')
+                              }),
+                              style: { height: 22, padding: '0 7px', fontSize: '0.65rem' },
+                              children: '← Open in Chat'
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'lane-cb-discuss',
+                              onClick: () => void store.discussInLaneChat?.({
+                                card_id: cid,
+                                title: str(card.title || cid),
+                                lane: laneKey,
+                                block_kind: blockKind
+                              }),
+                              style: { height: 22, padding: '0 7px', fontSize: '0.65rem' },
+                              children: 'Discuss in Lane Chat'
+                            })
+                          ]
+                        })
+                      ]
+                    }, cid)
+                  })
+                ]
+              })
+            : null,
 
           // ── 4. Pinned Waiting on You (Blocked Cards + Pending Idea Approvals) ─
           waitingTotal === 0
