@@ -8428,22 +8428,20 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
     const wm = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
-    const setBy = str(lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? pm?.max_concurrent_runs_set_by).trim()
     const throttleReason = str(lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? pm?.max_concurrent_runs_reason).trim()
-    const isThrottled = !missingLane && !isPaused && (
-      Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
-      || lp?.limiter?.kind === 'concurrency'
-      || (setBy.toLowerCase() === 'repopt:watch-main' && /red_main_cap/i.test(throttleReason))
-      || str(wm?.main_state).toLowerCase() === 'red'
-      || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
-    )
-    const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const concAttr = describeConcurrencyAttribution({
       max_concurrent_runs: pm?.max_concurrent_runs ?? lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? maxSlots,
       max_concurrent_runs_set_by: pm?.max_concurrent_runs_set_by ?? lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? null,
       max_concurrent_runs_reason: pm?.max_concurrent_runs_reason ?? lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? null,
       max_concurrent_runs_expires_at: pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
     }, saturation)
+    const isThrottled = !missingLane && !isPaused && (
+      Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
+      || lp?.limiter?.kind === 'concurrency'
+      || concAttr.kind === 'throttle'
+      || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
+    )
+    const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const isStarved = Boolean(saturation?.starved)
     const isBurstActive = concAttr.kind === 'burst'
     const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, saturation, concAttr })
