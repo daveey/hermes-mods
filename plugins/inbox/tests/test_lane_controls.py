@@ -205,3 +205,81 @@ def test_frequency_real_cron_profile_isolation(env):
         assert actual["attach_to_session"] is False
         assert actual["deliver"] == actual["failure_deliver"] == "local"
 
+
+def test_ensure_lane_session_reuses_existing_and_creates_when_missing(env):
+    bridge, home = env
+    # 1. Existing repopt: Relay session is reused without POST /v1/sessions
+    bridge._cp_request.return_value = {
+        "sessions": [
+            {"id": "project_inbox_relay", "title": "Relay background tasks", "cwd": "/home/ubuntu/code/relay", "source": "desktop"},
+            {"id": "local-existing-relay", "title": "repopt: Relay", "cwd": "/home/ubuntu/code/relay", "source": "desktop", "metadata": {"created_source": "desktop"}},
+        ]
+    }
+    res = bridge.ensure_lane_session(home, "relay", {"repo_path": "/home/ubuntu/code/relay"})
+    assert res == {
+        "ok": True,
+        "created": False,
+        "session_id": "local-existing-relay",
+        "title": "repopt: Relay",
+        "cwd": "/home/ubuntu/code/relay",
+    }
+    assert all(call.args[2] != "POST" for call in bridge._cp_request.call_args_list)
+    first_get_params = bridge._cp_request.call_args_list[0].kwargs["params"]
+    assert first_get_params["local_created_sources"] == "desktop,gui,local"
+    assert first_get_params["cwd_prefix"] == "/home/ubuntu/code/relay"
+
+    # 2. Missing repopt: Relay (only project_inbox_relay present) creates repopt: Relay, re-homes cards, and archives inbox
+    calls = []
+
+    def fake_cp(url, tok, method, path, body=None, params=None, timeout=None):
+        calls.append((method, path, body, params))
+        if method == "GET" and path == "/v1/sessions":
+            return {"sessions": [{"id": "project_inbox_relay", "title": "Relay background tasks", "cwd": "/home/ubuntu/code/relay", "source": "desktop"}]}
+        if method == "POST" and path == "/v1/sessions":
+            return {"session": {"id": body["id"], "title": body["title"]}}
+        if method == "GET" and path == "/v1/cards":
+            return {"cards": [
+                {"id": "t_r0", "owning_session_id": "project_inbox_relay"},
+                {"id": "t_other", "owning_session_id": "local-someone"},
+            ]}
+        return {"ok": True}
+
+    bridge._cp_request.side_effect = fake_cp
+    created = bridge.ensure_lane_session(home, "relay", {"repo_path": "/home/ubuntu/code/relay", "title": "relay"})
+    assert created["ok"] is True
+    assert created["created"] is True
+    assert created["session_id"].startswith("local-")
+    assert created["title"] == "repopt: Relay"
+    assert created["cwd"] == "/home/ubuntu/code/relay"
+    assert created["rehomed_cards"] == 1
+
+    post_sessions = [c for c in calls if c[0] == "POST" and c[1] == "/v1/sessions"]
+    assert len(post_sessions) == 1
+    post_body = post_sessions[0][2]
+    assert post_body["source"] == "desktop"
+    assert post_body["metadata"]["created_source"] == "desktop"
+    assert post_body["pinned"] is False
+    assert post_body["cwd"] == "/home/ubuntu/code/relay"
+
+    assert any(c[0] == "PATCH" and c[1] == "/v1/cards/t_r0" and c[2] == {"owning_session_id": created["session_id"]} for c in calls)
+    assert any(c[0] == "POST" and c[1] == f"/v1/sessions/{created['session_id']}/refresh-outcome" for c in calls)
+    assert any(c[0] == "PATCH" and c[1] == "/v1/sessions/project_inbox_relay" and c[2] == {"archived": True, "hidden": True} for c in calls)
+
+
+def test_ensure_lane_session_route(env):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    bridge, home = env
+    api = load("_lane_controls_ensure_api_test", HERE / "dashboard" / "plugin_api.py")
+    app = fastapi.FastAPI()
+    app.include_router(api.router)
+    bridge._cp_request.return_value = {
+        "sessions": [{"id": "local-relay-1", "title": "repopt: Relay", "cwd": "/home/ubuntu/code/relay", "source": "desktop"}]
+    }
+    with patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)), patch.object(api, "_repopt", return_value=bridge):
+        client = TestClient(app)
+        resp = client.post("/lanes/relay/ensure-session", json={"repo_path": "/home/ubuntu/code/relay"})
+        assert resp.status_code == 200
+        assert resp.json()["session_id"] == "local-relay-1"
+        assert resp.json()["created"] is False
+

@@ -431,6 +431,38 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await sleep(5)
     assert.equal(fakeWin.location.hash, '#/local-repopt-babybear', 'Back to Human Chat restores the lane human chat in Middle Column')
 
+    // Selecting a brand-new lane with no existing repopt: <Lane> session lazily calls POST /lanes/<lane>/ensure-session and opens it
+    const loopsWithRelay = store.$loopsData.get()
+    store.$loopsData.set({
+      ...loopsWithRelay,
+      loops: [
+        ...(loopsWithRelay.loops || []),
+        { lane: 'relay', title: 'relay', repo_path: '/home/ubuntu/code/relay', running: 1, max_concurrent_runs: 3, blocked: 1, ready: 1, needs_you: 1 }
+      ]
+    })
+    const prevRest = ctx.rest
+    const prevOpenCount = openedSessions.length
+    ctx.rest = async (path, opts = {}) => {
+      if (path === '/lanes/relay/ensure-session' && opts.method === 'POST') {
+        restCalls.push({ path, method: opts.method, body: opts.body })
+        return { ok: true, created: true, session_id: 'local-repopt-relay-new', title: 'repopt: Relay', cwd: '/home/ubuntu/code/relay' }
+      }
+      return prevRest(path, opts)
+    }
+    store.selectSidebarLane('relay')
+    await sleep(30)
+    assert.ok(
+      restCalls.some(c => c.path === '/lanes/relay/ensure-session' && c.method === 'POST' && c.body?.repo_path === '/home/ubuntu/code/relay'),
+      'clicking a lane without a repopt: <Lane> session calls POST /lanes/<lane>/ensure-session'
+    )
+    assert.equal(openedSessions.length, prevOpenCount + 1, 'opens the newly ensured lane session in Middle Column')
+    assert.equal(openedSessions[openedSessions.length - 1], 'local-repopt-relay-new')
+    assert.equal(store.$laneSessionsByLane.get()?.relay?.primarySessionId, 'local-repopt-relay-new', 'caches newly ensured session in $laneSessionsByLane')
+    ctx.rest = prevRest
+    store.$loopsData.set(loopsWithRelay)
+    store.selectSidebarLane('babybear')
+    await sleep(10)
+
     // Waiting on You: single Ideas to Approve header (no per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
     assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 1, 'renders single compact Ideas to Approve section header')
     assert.doesNotMatch(text(deckWithLogs), /IDEA APPROVAL/, 'removes wasteful per-card IDEA APPROVAL badge')

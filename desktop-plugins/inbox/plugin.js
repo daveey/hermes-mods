@@ -3208,7 +3208,62 @@ export function createStore(ctx) {
     return false
   }
 
-  const resolvePrimaryLaneSessionId = async laneKey => {
+  const ensureLaneSessionInflight = new Map()
+  const ensureLaneHumanSession = async laneKey => {
+    const key = str(laneKey).trim()
+    if (!key) return ''
+    if (ensureLaneSessionInflight.has(key)) return ensureLaneSessionInflight.get(key)
+    const job = (async () => {
+      try {
+        const spec = knownLaneSpecs().find(sp => sp.lane === key) || null
+        const res = await ctx.rest(`/lanes/${encodeURIComponent(key)}/ensure-session`, loopsRestOpts({
+          method: 'POST',
+          timeoutMs: 15_000,
+          body: {
+            ...(spec?.repoPath ? { repo_path: spec.repoPath } : {}),
+            ...(spec?.title ? { title: spec.title } : {})
+          }
+        }))
+        const sid = str(res?.session_id || '').trim()
+        if (!sid) return ''
+        const title = str(res?.title || '').trim() || `repopt: ${key}`
+        const prev = $laneSessionsByLane.get() || {}
+        const prevBucket = prev[key] || { primarySessionId: '', primaryTitle: '', threads: [] }
+        const threadRow = {
+          id: sid,
+          title,
+          isRepoptPrimary: /^repopt:/i.test(title),
+          lastActive: Date.now() / 1000,
+          unread: false,
+          running: false
+        }
+        const nextThreads = [
+          threadRow,
+          ...(Array.isArray(prevBucket.threads) ? prevBucket.threads.filter(t => t.id !== sid) : [])
+        ]
+        $laneSessionsByLane.set({
+          ...prev,
+          [key]: {
+            primarySessionId: sid,
+            primaryTitle: title,
+            threads: nextThreads
+          }
+        })
+        probedLaneThreads.set(sid, { lane: key, threadRow })
+        emitLaneDeckChanged()
+        return sid
+      } catch (e) {
+        log('ensureLaneHumanSession error', key, str(e?.message || e))
+        return ''
+      } finally {
+        ensureLaneSessionInflight.delete(key)
+      }
+    })()
+    ensureLaneSessionInflight.set(key, job)
+    return job
+  }
+
+  const resolvePrimaryLaneSessionId = async (laneKey, { autoCreate = false } = {}) => {
     let map = $laneSessionsByLane.get() || {}
     if (str(map[laneKey]?.primarySessionId).trim()) return str(map[laneKey].primarySessionId).trim()
     const vw = $loopViewByLane.get()?.[laneKey]
@@ -3217,7 +3272,10 @@ export function createStore(ctx) {
       .find(id => id && !id.startsWith('project_inbox_') && id !== 'needs_you_inbox')
     if (fromView) return fromView
     map = await fetchLaneSessions({ silent: true })
-    return str(map?.[laneKey]?.primarySessionId || '').trim()
+    const fetched = str(map?.[laneKey]?.primarySessionId || '').trim()
+    if (fetched) return fetched
+    if (autoCreate) return ensureLaneHumanSession(laneKey)
+    return ''
   }
 
   /** Three-Column Lane Selection: focuses/opens human Lane Chat in Middle Column + opens Lane Deck in Right Column. */
@@ -3236,12 +3294,12 @@ export function createStore(ctx) {
       if (cachedSid) {
         void openLaneHumanSession(cachedSid)
       } else {
-        // Immediately exit /loops, /attention, or /role-log back to chat, then open resolved repopt: <Repo> session once fetched
+        // Immediately exit /loops, /attention, or /role-log back to chat, then open (or lazily create) repopt: <Repo> session
         const curPath = currentHashPath()
         if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
           host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
         }
-        void resolvePrimaryLaneSessionId(laneKey).then(sid => {
+        void resolvePrimaryLaneSessionId(laneKey, { autoCreate: true }).then(sid => {
           if (sid && $selectedLoopLane.get() === laneKey) void openLaneHumanSession(sid, { fallbackExitRoute: false })
         })
       }

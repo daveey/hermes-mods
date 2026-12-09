@@ -2809,8 +2809,19 @@ def _lane_controls():
         return hit[1]
 
 
+def _find_lane_repo_path(home: Path, lane: str) -> str:
+    repopt = _load_repopt()
+    if repopt is None:
+        return ""
+    for item in _discover_loops(home, repopt):
+        if str(item.get("lane") or "").strip() == lane:
+            return str(item.get("repo_path") or "").strip()
+    return ""
+
+
 def _controls_bridge():
     return SimpleNamespace(_cp_config=_cp_config, _cp_request=_cp_request,
+                           _find_lane_repo_path=_find_lane_repo_path,
                            invalidate_cache=invalidate_cache)
 
 
@@ -2832,6 +2843,11 @@ def trigger_role(home, lane, payload):
 
 def get_role_logs(home, lane, role, session_id=None, limit=80):
     return _lane_controls().role_logs(_controls_bridge(), home, lane, role, session_id, limit)
+
+
+def ensure_lane_session(home, lane, payload=None):
+    with _key_lock(_LANE_CONTROL_LOCKS, str(home) + ":ensure-session:" + str(lane or "").strip()):
+        return _lane_controls().ensure_lane_session(_controls_bridge(), home, lane, payload or {})
 
 
 def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
