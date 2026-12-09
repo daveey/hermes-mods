@@ -717,6 +717,38 @@ export function askDedupeKey(ask) {
   return realAsk || cardId || reqId
 }
 
+/** True when an ask originates from the shared Aurora CP feed (global across gateways). */
+export function isAuroraAsk(ask) {
+  if (!ask || typeof ask !== 'object') return false
+  const src = str(ask.source || ask.target).trim().toLowerCase()
+  return !src || src === 'aurora'
+}
+
+function isAuthoritativeAuroraAnswer(ans, routed) {
+  if (!ans || ans.failed || ans.asks_ok === false) return false
+  if (ans.asks_configured === true) return true
+  if (ans.asks_configured === false) return false
+  return ans.gateway === routed || (Array.isArray(ans.asks) && ans.asks.some(isAuroraAsk))
+}
+
+/**
+ * When at least one gateway in `answers` returned a live authoritative Aurora CP
+ * ask list, drop stale cached Aurora asks carried by failed, unhealthy, or
+ * not-yet-resolved gateway snapshots so resolved cards are never pinned alive by
+ * an offline/timed-out secondary gateway.
+ */
+export function pruneStaleAuroraAsks(answers, { routed = LOCAL, liveGateways = null } = {}) {
+  const list = Array.isArray(answers) ? answers : []
+  const isLive = a => (!liveGateways || liveGateways.has(a.gateway)) && !a.failed && a.asks_ok !== false
+  const hasAuthoritative = list.some(a => isLive(a) && isAuthoritativeAuroraAnswer(a, routed))
+  if (!hasAuthoritative) return list
+  return list.map(a => {
+    if (isLive(a)) return a
+    const asks = Array.isArray(a.asks) ? a.asks.filter(x => !isAuroraAsk(x)) : []
+    return { ...a, asks }
+  })
+}
+
 /** Flatten per-gateway Aurora asks, deduplicating globally by ask_id || card_id || requestId. */
 export function mergeAsks(answers) {
   return mergeByKey(
@@ -1976,8 +2008,9 @@ export function createStore(ctx) {
           partial.push(snapshotAnswer(gw))
         }
       }
+      const askAnswers = pruneStaleAuroraAsks(partial, { routed, liveGateways: resolvedByGw })
       $asksHealthy.set(nextHealth)
-      $asks.set(filterPendingAsks(mergeAsks(partial), pass))
+      $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass))
       $socialSessions.set(mergeSocialSessions(partial))
       $items.set(mergeItems(partial))
     }
@@ -1996,6 +2029,7 @@ export function createStore(ctx) {
               items: r && r.items,
               asks: Array.isArray(r && r.asks) ? r.asks : [],
               asks_ok: !!(r && r.asks_ok !== false),
+              asks_configured: r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
               social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
               discussions: r && typeof r.discussions === 'object' && r.discussions ? r.discussions : null,
               failed: false
@@ -2034,8 +2068,9 @@ export function createStore(ctx) {
         }
         if (discChanged) $discussionsByGw.set(nextDiscByGw)
         const failedGateways = new Set(answers.filter(a => a.failed).map(a => a.gateway))
+        const askAnswers = pruneStaleAuroraAsks(answers, { routed })
         $asksHealthy.set(nextHealth)
-        $asks.set(filterPendingAsks(mergeAsks(answers), pass, { prune: true, failedGateways }))
+        $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass, { prune: true, failedGateways }))
         $socialSessions.set(mergeSocialSessions(answers))
         $items.set(mergeItems(answers))
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
@@ -2067,9 +2102,18 @@ export function createStore(ctx) {
         const others = $items.get().filter(i => i.gateway !== gateway)
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
 
-        const otherAsks = $asks.get().filter(a => a.gateway !== gateway)
+        const liveAns = {
+          gateway,
+          profile: r.profile,
+          asks: Array.isArray(r.asks) ? r.asks : [],
+          asks_ok: r.asks_ok !== false,
+          asks_configured: typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
+          failed: false
+        }
+        const dropOtherAurora = isAuthoritativeAuroraAnswer(liveAns, routed)
+        const otherAsks = $asks.get().filter(a => a.gateway !== gateway && !(dropOtherAurora && isAuroraAsk(a)))
         const nextAsks = mergeAsks([
-          { gateway, profile: r.profile, asks: Array.isArray(r.asks) ? r.asks : [] },
+          liveAns,
           ...otherAsks.map(a => ({ gateway: a.gateway, profile: a.profile, asks: [a] }))
         ])
         const otherSocial = $socialSessions.get().filter(s => s.gateway !== gateway)
