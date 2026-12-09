@@ -476,6 +476,7 @@ def focus(match: str | None = None, require_login: bool = False, kinds: tuple[st
         _record_reveal(tab, reason=reason)
     return {"focused": focused, "app_activated": app, "pid": pid, "shown_on_main_display": shown,
             "visible_to_user": focused and _visible(pid, shown, app, base),
+            "live_pane_requested": focused,
             "held_for_user": bool(held),
             "tab": {"title": tab.get("title"), "url": str(tab.get("url", ""))[:200]} if tab else None}
 
@@ -495,10 +496,11 @@ def _visible(pid: int, shown: bool, app: bool, base: str) -> bool:
     return bool(host) and host not in _LOOPBACK
 
 
-NOT_VISIBLE = ("the agent Chrome is not in front of the user: it runs on a display they can't see (a virtual "
-               "display or another host); only the tab was switched. Never say it is in front or open on their "
-               "screen. Give them a way to reach it (a live view/tunnel to that Chrome, or the URL to open in "
-               "their own browser) and say which.")
+NOT_VISIBLE = ("the agent Chrome is not in front of the user: it runs on a display they can't see directly "
+               "(a virtual display or remote host), so only the tab was switched and Hermes Desktop's "
+               "Live Chrome pane was requested to open on it. Never claim a local Chrome window popped in "
+               "front; tell the user to interact in the Live Chrome pane in Hermes Desktop (or click the "
+               "Live Chrome chip in the status bar), or give them the URL if they prefer their own browser.")
 
 
 def _throttled(key: str) -> bool:
