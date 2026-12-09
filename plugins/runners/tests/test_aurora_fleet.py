@@ -63,6 +63,13 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
 
     running_cards = [
         {
+            'id': 't_unregistered',
+            'title': 'Old lease after worker removal',
+            'lane': 'default',
+            'status': 'running',
+            'lease_owner': 'unregistered-worker',
+        },
+        {
             'id': 't_aaa',
             'title': 'Fix fleet panel',
             'lane': 'hermes',
@@ -125,6 +132,7 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
     assert section['parked'] == 2
 
     by_name = {m['name']: m for m in section['machines']}
+    assert set(by_name) == {'worker-a1', 'macbook'}
     w1 = by_name['worker-a1']
     assert w1['state'] == 'active'
     assert w1['slots'] == 16
@@ -142,6 +150,30 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
     assert mbp['hold_reason'] == 'manual drain'
     assert mbp['hold_owner'] == 'david'
     assert mbp['hold_at'] == real_cp['parse_ts']('2026-12-08T09:00:00+00:00') * 1000.0
+
+
+def test_cp_fleet_timeline_does_not_invent_unregistered_machines(monkeypatch):
+    api = _load_plugin_api()
+    events = [dict(worker='new-worker', kind='launched', at=100, instance=None),
+              dict(worker='registered', kind='launched', at=90, instance=None)]
+    machines = [dict(name='registered', state='draining', slots=3, running=[],
+                     hold_reason='worker-scaler: enrolling node')]
+    section = dict(state='ready', machines=machines)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setattr(api, '_fleet', lambda: fleet_mod)
+    monkeypatch.setattr(api, '_aurora_cp_gateway_section', lambda *_a: section)
+    monkeypatch.setattr(fleet_mod, 'worker_events', lambda *_a: events)
+
+    result = api._gateway_section()
+    assert [m['name'] for m in result['machines']] == ['registered']
+    assert result['machines'][0]['slots'] == 3
+    assert result['machines'][0]['launched_at'] == 90
+    assert result['events'] == events
+    assert machines == [dict(name='registered', state='draining', slots=3, running=[],
+                             hold_reason='worker-scaler: enrolling node')]
+    # Legacy consumers still show booting machines before registration.
+    legacy = fleet_mod.with_worker_events(section, 'unused', 200)
+    assert {m['name'] for m in legacy['machines']} == {'registered', 'new-worker'}
 
 
 def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch, caplog):

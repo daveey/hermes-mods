@@ -161,7 +161,7 @@ def visible_gateways(section, now_ms):
                 hidden_stopped=section.get('hidden_stopped', 0) + stopped)
 
 
-def with_worker_events(section, ledger_path, now_s):
+def with_worker_events(section, ledger_path, now_s, *, include_launching=True):
     """The gateway section plus ``events`` (last EVENTS_WINDOW_S) and ``events_since`` (epoch seconds)."""
     since = now_s - EVENTS_WINDOW_S
     events = worker_events(ledger_path, since, now_s)
@@ -175,7 +175,7 @@ def with_worker_events(section, ledger_path, now_s):
         enrolling = m.get('state') == 'draining' and str(m.get('hold_reason', '')).startswith('worker-scaler: enrolling ')
         machines.append(dict(m, launched_at=event['at'])
                         if enrolling and event.get('kind') == 'launched' else m)
-    return visible_gateways(dict(section, machines=[*machines, *launching],
+    return visible_gateways(dict(section, machines=[*machines, *(launching if include_launching else [])],
                 events=[e for e in events if not is_probe(e['worker'])],
                 events_since=since, launch_ready_s=typical), now_s * 1000)
 
