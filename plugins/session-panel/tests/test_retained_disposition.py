@@ -15,10 +15,11 @@ def one(b):
 
 
 @pytest.mark.parametrize('normal_reader', [False, True], ids=['direct-fallback', 'normal-reader'])
-def test_historical_retention_does_not_end_current_spend_review(fake_cp, tmp_path, monkeypatch, normal_reader):
+@pytest.mark.parametrize('wire_dates', [False, True], ids=['epoch', 'iso-wire'])
+def test_historical_retention_does_not_end_current_spend_review(fake_cp, tmp_path, monkeypatch, normal_reader, wire_dates):
     api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
     reader = _make_reader(api, tmp_path)
-    value = retained_bundle(api, fake_cp, reader, normal_reader=normal_reader)
+    value = retained_bundle(api, fake_cp, reader, normal_reader=normal_reader, wire_dates=wire_dates)
     row = one(value)
     assert 'owner has not decided' in row['detail']
     assert 'retained_disposition' not in row
@@ -69,3 +70,16 @@ def test_normal_reader_preserves_bounded_cp_events_without_second_read(fake_cp, 
     # The core transport may serve this repeat from its bounded read cache.
     assert len([req for req in fake_cp.requests_log
                 if req['path'] == '/v1/cards/retained-card']) <= 2
+
+
+@pytest.mark.parametrize('stamp,expected', [
+    ('2026-01-01T00:00:00Z', 1767225600),
+    ('2026-01-01T01:00:00+01:00', 1767225600),
+    ('2026-01-01T00:00:00', 1767225600),
+    ('not-a-timestamp', None), ('', None),
+])
+def test_cp_event_wire_dates_are_normalized_without_mutating_source(stamp, expected):
+    api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
+    events = [{'kind': 'spend_review_escalated', 'created_at': stamp}]
+    assert api.CoreReaders._cp_card_events(events)[0]['created_at'] == expected
+    assert events[0]['created_at'] == stamp

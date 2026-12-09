@@ -1102,6 +1102,20 @@ class CoreReaders:
     _MAX_TEXT_CHARS = 500
 
     @classmethod
+    def _cp_card_events(cls, events):
+        """Bound wire history and adapt ISO event times to the reducer's epoch contract."""
+        from datetime import datetime, timezone
+        result = copy.deepcopy(events[-cls._MAX_CARD_EVENTS:])
+        for event in result:
+            if isinstance(event, dict) and isinstance(event.get('created_at'), str):
+                try:
+                    stamp = datetime.fromisoformat(event['created_at'].replace('Z', '+00:00'))
+                    event['created_at'] = stamp.replace(tzinfo=timezone.utc).timestamp() if stamp.tzinfo is None else stamp.timestamp()
+                except (ValueError, OverflowError, OSError):
+                    event['created_at'] = None  # unreadable time cannot establish an overdue decision
+        return result
+
+    @classmethod
     def _trim_card_detail(cls, rec):
         """Bound unused/large history and text fields on hydrated card details so high-churn cards do not bloat feed bundles."""
         if not isinstance(rec, dict):
@@ -1223,7 +1237,7 @@ class CoreReaders:
             'task': task_d,
             'runs': runs,
             'comments': comments,
-            'events': events,
+            'events': self._cp_card_events(events),
             'parents': [{'id': d} for d in deps],
             'children': [],
             'attachments': [],
@@ -1249,7 +1263,7 @@ class CoreReaders:
             client = shared or (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
             captured = {}
             captured_detail = {}
-            max_events = self._MAX_CARD_EVENTS
+            normalize_events = self._cp_card_events
 
             class CaptureClient:
                 def __getattr__(self, name):
@@ -1260,7 +1274,7 @@ class CoreReaders:
                     if cid == card_id and isinstance(raw, dict):
                         captured.update(raw.get('card') or {})
                         if isinstance(raw.get('events'), list):
-                            captured_detail['events'] = copy.deepcopy(raw['events'][-max_events:])
+                            captured_detail['events'] = normalize_events(raw['events'])
                     return raw
 
             rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
