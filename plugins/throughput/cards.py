@@ -109,7 +109,7 @@ def event_category(ev: Any) -> str:
             return classify_card_category(
                 str(ev.get("title") or ""), str(ev.get("body") or ""),
                 lane=ev.get("lane"), tags=ev.get("tags") or ev.get("labels"),
-                role=ev.get("role") or role, non_blocking=ev.get("non_blocking", nb),
+                role=ev.get("role") or role, non_blocking=ev["non_blocking"] if isinstance(ev.get("non_blocking"), bool) else nb,
             )[0]
         return "ceremony" if ev.get("is_overhead") else "product"
     is_ov = bool(getattr(ev, "is_overhead", False))

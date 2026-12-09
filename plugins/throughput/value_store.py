@@ -577,7 +577,7 @@ class ValueStore:
                 lane=card.get("lane") or meta.get("lane"),
                 tags=card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels"),
                 role=card.get("role") or meta.get("role") or meta.get("repopt_role"),
-                non_blocking=card.get("non_blocking", meta.get("non_blocking")),
+                non_blocking=card["non_blocking"] if isinstance(card.get("non_blocking"), bool) else meta.get("non_blocking"),
             )
             iid = card.get("item_id") or make_item_id("card", str(card["id"]))
             rows.append(("card_category:" + iid, category))

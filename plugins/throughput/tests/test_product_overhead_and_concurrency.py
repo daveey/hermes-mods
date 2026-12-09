@@ -150,6 +150,16 @@ def test_legacy_overhead_with_empty_optional_metadata(extra):
     assert C.event_category(event.to_dict()) == "ceremony"
 
 
+def test_nullable_top_level_non_blocking_does_not_mask_source_ceremony(tmp_path):
+    row = {"id": "t_nb", "t": END - 60, "gw": "hub", "lane": "hermes",
+           "title": "Fix restart race", "non_blocking": None,
+           "metadata": {"non_blocking": True}}
+    assert C.event_category(row) == "ceremony"
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    vs.set_card_categories([row])
+    assert vs.get_meta("card_category:card:t_nb") == "ceremony"
+
+
 def test_legacy_presplit_overhead_reason_is_not_source_taxonomy():
     rows = [{"t": END - 60, "gw": "hub", "overhead_reason": "Overhead/meta card"}]
     events = C._parse_presplit([], rows, END - 3600, None)
