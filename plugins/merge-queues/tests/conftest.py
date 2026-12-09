@@ -36,8 +36,18 @@ def _sqlite_test_backend(request, monkeypatch):
         return
     from merge_queues_under_test.store import Store
 
+    class TestConnection(sqlite3.Connection):
+        def __exit__(self, *args):
+            # Like CPConnection, finish the transaction AND close the handle.
+            # sqlite3.Connection.__exit__ alone leaves WAL checkpoint/cleanup
+            # to GC, which can otherwise write old data after an Aurora switch.
+            try:
+                return super().__exit__(*args)
+            finally:
+                self.close()
+
     def connect(path):
-        c = sqlite3.connect(str(path), timeout=10)
+        c = sqlite3.connect(str(path), timeout=10, factory=TestConnection)
         c.execute('PRAGMA journal_mode=WAL').fetchone()
         c.execute('PRAGMA busy_timeout=10000')
         return c
