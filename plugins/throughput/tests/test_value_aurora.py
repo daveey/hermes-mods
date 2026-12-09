@@ -257,6 +257,32 @@ def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch)
         conn._post('/tx/tx_stale_123/exec', {'sql': 'SELECT 1'})
     assert conn._tx_id is None
 
+    # Idempotent single-shot writes (ValueStore.upsert_item/record_event/set_meta) retry transient timeouts once.
+    attempts = 0
+
+    class _OkResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return _json.dumps({'results': [{'columns': [], 'rows': [], 'rowcount': 1}]}).encode('utf-8')
+
+    def _flaky_once(req, timeout=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError('timed out during CP rollover')
+        return _OkResp()
+
+    monkeypatch.setattr(urllib.request, 'urlopen', _flaky_once)
+    monkeypatch.setattr('time.sleep', lambda _s: None)
+    cur = conn.execute('INSERT INTO value_meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ('k', 'v'), idempotent=True)
+    assert cur.rowcount == 1
+    assert attempts == 2
+
 
 def test_value_store_avoids_write_tx_for_reads_and_single_shot_writes(tmp_path, monkeypatch):
     from contextlib import contextmanager

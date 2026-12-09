@@ -43,6 +43,7 @@ from typing import Any, Callable, Optional
 from . import cards as cards_mod
 from .overhead import classify_overhead_card
 from .sampler import hermes_root, ro_connect, state_dbs
+from .store import _load_helper_vars
 from .value_store import (
     MAX_CALIBRATION_PROMPT,
     ValueStore,
@@ -51,33 +52,6 @@ from .value_store import (
     make_item_id,
     value_path,
 )
-
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
-
-    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
-    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
-    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
-    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
-    """
-    import importlib.util
-    import os
-    import sys
-    import uuid
-
-    path = os.fspath(path)
-    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load helper %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.modules.pop(name, None)
-    return vars(module)
-
 
 _AURORA_CP = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
 
@@ -759,81 +733,129 @@ class ValueScorer:
                 "consecutive_failures": cons_fail,
             })
 
-            # Non-converging replan card -> rework penalty on referenced card.
-            m_nc = _NONCONVERGING_RE.search(title)
-            if m_nc:
-                ref_tid = m_nc.group(1)
-                pending_penalty_events.append((
-                    f"rework:card:{ref_tid}:nonconverging:{tid}",
-                    dict(
-                        item_id=make_item_id("card", ref_tid),
-                        item_kind="card",
-                        event_kind="rework",
-                        delta=-1.5,
-                        raw_score=1.5,
-                        gateway=gw,
-                        title=title,
-                        rationale=f"Non-converging card triggered replan ({tid})",
-                        created_at=created_at,
-                    ),
-                ))
-
-            # Abandoned failed card.
-            if status == "archived" and cons_fail >= 2 and completed_at is not None and not is_ov:
-                base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
-                pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
-                pending_penalty_events.append((
-                    f"failure:card:{tid}:abandoned",
-                    dict(
-                        item_id=item_id,
-                        item_kind="card",
-                        event_kind="failure",
-                        delta=pen,
-                        raw_score=abs(pen),
-                        gateway=gw,
-                        title=title,
-                        rationale=f"Archived after {cons_fail} consecutive failures",
-                        created_at=completed_at,
-                    ),
-                ))
-
-            # Run-level failure/rework penalties from card detail runs.
+            self._append_card_level_penalties(
+                pending_penalty_events,
+                tid=tid,
+                item_id=item_id,
+                title=title,
+                status=status,
+                cons_fail=cons_fail,
+                created_at=created_at,
+                completed_at=completed_at,
+                gw=gw,
+                is_ov=is_ov,
+                existing_item=ex,
+            )
             if runs and not is_ov:
                 for run in runs:
                     rid = str(run.get("id") or "")
                     rts = parse_ts(run.get("ended_at")) or parse_ts(run.get("started_at")) or updated_at
                     if not rid or rts < since:
                         continue
-                    classified = classify_run_penalty(run)
-                    if classified is None:
-                        continue
-                    ev_kind, why = classified
-                    rgw = _classify_aurora_gw(run.get("worker_id") or gw_raw, known)
-                    if ev_kind == "failure":
-                        base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
-                        pen = card_run_failure_penalty(base)
-                    else:
-                        pen = -1.5
-                    pending_penalty_events.append((
-                        f"{ev_kind}:card:{tid}:run:{rid}",
-                        dict(
-                            item_id=item_id,
-                            item_kind="card",
-                            event_kind=ev_kind,
-                            delta=pen,
-                            raw_score=abs(pen),
-                            gateway=rgw,
-                            title=title,
-                            rationale=why,
-                            created_at=rts,
-                        ),
-                    ))
+                    self._append_run_penalty(
+                        pending_penalty_events,
+                        tid=tid,
+                        item_id=item_id,
+                        rid=rid,
+                        run=run,
+                        rts=rts,
+                        rgw=_classify_aurora_gw(run.get("worker_id") or gw_raw, known),
+                        title=title,
+                        existing_item=ex,
+                    )
 
         if pending_penalty_events:
             penalties_recorded += self._record_capped_penalties(pending_penalty_events, existing_items)
 
         overhead_only_sessions = any_card_sessions - delegated_sessions
         return cards_out, delegated_sessions, penalties_recorded, overhead_only_sessions, card_hints
+
+    @staticmethod
+    def _append_card_level_penalties(
+        out: list[tuple[str, dict[str, Any]]],
+        *,
+        tid: str,
+        item_id: str,
+        title: str,
+        status: str,
+        cons_fail: int,
+        created_at: float,
+        completed_at: Optional[float],
+        gw: str,
+        is_ov: bool,
+        existing_item: Optional[dict[str, Any]],
+    ) -> None:
+        m_nc = _NONCONVERGING_RE.search(title)
+        if m_nc:
+            ref_tid = m_nc.group(1)
+            out.append((
+                f"rework:card:{ref_tid}:nonconverging:{tid}",
+                dict(
+                    item_id=make_item_id("card", ref_tid),
+                    item_kind="card",
+                    event_kind="rework",
+                    delta=-1.5,
+                    raw_score=1.5,
+                    gateway=gw,
+                    title=title,
+                    rationale=f"Non-converging card triggered replan ({tid})",
+                    created_at=created_at,
+                ),
+            ))
+        if status == "archived" and cons_fail >= 2 and completed_at is not None and not is_ov:
+            base = float(existing_item["est_value"]) if (existing_item and existing_item.get("est_value") is not None) else 3.0
+            pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
+            out.append((
+                f"failure:card:{tid}:abandoned",
+                dict(
+                    item_id=item_id,
+                    item_kind="card",
+                    event_kind="failure",
+                    delta=pen,
+                    raw_score=abs(pen),
+                    gateway=gw,
+                    title=title,
+                    rationale=f"Archived after {cons_fail} consecutive failures",
+                    created_at=completed_at,
+                ),
+            ))
+
+    @staticmethod
+    def _append_run_penalty(
+        out: list[tuple[str, dict[str, Any]]],
+        *,
+        tid: str,
+        item_id: str,
+        rid: str,
+        run: dict[str, Any],
+        rts: float,
+        rgw: str,
+        title: str,
+        existing_item: Optional[dict[str, Any]],
+    ) -> None:
+        classified = classify_run_penalty(run)
+        if classified is None:
+            return
+        ev_kind, why = classified
+        if ev_kind == "failure":
+            base = float(existing_item["est_value"]) if (existing_item and existing_item.get("est_value") is not None) else 3.0
+            pen = card_run_failure_penalty(base)
+        else:
+            pen = -1.5
+        out.append((
+            f"{ev_kind}:card:{tid}:run:{rid}",
+            dict(
+                item_id=item_id,
+                item_kind="card",
+                event_kind=ev_kind,
+                delta=pen,
+                raw_score=abs(pen),
+                gateway=rgw,
+                title=title,
+                rationale=why,
+                created_at=rts,
+            ),
+        ))
 
     def _record_capped_penalties(
         self,
@@ -1279,8 +1301,8 @@ class ValueScorer:
             except Exception as exc:
                 log.debug("value_scorer: on-demand aurora lookup failed for %s: %s", sid_str, exc)
 
-        # Fallback: look up in local SQLite state.db files.
-        if item is None:
+        # Fallback: look up in local SQLite state.db files (non-Aurora-primary hosts only).
+        if item is None and not (self._aurora_enabled() and cards_mod._is_aurora_primary(self.root)):
             if ex and ex["status"] == "delegated":
                 return False
             for db in state_dbs(self.root):
@@ -1445,46 +1467,20 @@ class ValueScorer:
                         "consecutive_failures": int(cons_fail or 0),
                     })
 
-                    # Non-converging replan card signals rework on the referenced task.
-                    m_nc = _NONCONVERGING_RE.search(str(title or ""))
-                    if m_nc:
-                        ref_tid = m_nc.group(1)
-                        rep_penalties.append((
-                            f"rework:card:{ref_tid}:nonconverging:{tid}",
-                            dict(
-                                item_id=make_item_id("card", ref_tid),
-                                item_kind="card",
-                                event_kind="rework",
-                                delta=-1.5,
-                                raw_score=1.5,
-                                gateway=gw,
-                                title=str(title or ""),
-                                rationale=f"Non-converging card triggered replan ({tid})",
-                                created_at=float(created_at or now),
-                            ),
-                        ))
-
-                    # Abandoned card after repeated failures.
-                    if status == "archived" and int(cons_fail or 0) >= 2 and completed_at is not None:
-                        is_ov, _ = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                        if not is_ov:
-                            ex = existing_items.get(item_id)
-                            base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
-                            pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
-                            rep_penalties.append((
-                                f"failure:card:{tid}:abandoned",
-                                dict(
-                                    item_id=item_id,
-                                    item_kind="card",
-                                    event_kind="failure",
-                                    delta=pen,
-                                    raw_score=abs(pen),
-                                    gateway=gw,
-                                    title=str(title or ""),
-                                    rationale=f"Archived after {int(cons_fail)} consecutive failures",
-                                    created_at=float(completed_at),
-                                ),
-                            ))
+                    is_ov, _ = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
+                    self._append_card_level_penalties(
+                        rep_penalties,
+                        tid=str(tid),
+                        item_id=item_id,
+                        title=str(title or ""),
+                        status=str(status or ""),
+                        cons_fail=int(cons_fail or 0),
+                        created_at=float(created_at or now),
+                        completed_at=None if completed_at is None else float(completed_at),
+                        gw=gw,
+                        is_ov=is_ov,
+                        existing_item=existing_items.get(item_id),
+                    )
 
                 # Deterministic run-level failures and review rejections.
                 if "task_runs" in tables:
@@ -1503,35 +1499,20 @@ class ValueScorer:
                             (*all_statuses, since),
                         ).fetchall()
                         for rid, tid, rstat, rts, title, created_on, lock, r_lane, r_tags in run_rows:
-                            is_ov, _ = classify_overhead_card(str(title or ""), lane=r_lane, tags=r_tags)
-                            if is_ov:
+                            if classify_overhead_card(str(title or ""), lane=r_lane, tags=r_tags)[0]:
                                 continue
-                            classified = classify_run_penalty({"status": rstat})
-                            if classified is None:
-                                continue
-                            ev_kind, why = classified
                             item_id = make_item_id("card", tid)
-                            ex = existing_items.get(item_id)
-                            gw = cards_mod.attribute(None, lock, bmap, known) if lock else cards_mod.classify(created_on, known)
-                            if ev_kind == "failure":
-                                base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
-                                pen = card_run_failure_penalty(base)
-                            else:
-                                pen = -1.5
-                            rep_penalties.append((
-                                f"{ev_kind}:card:{tid}:run:{rid}",
-                                dict(
-                                    item_id=item_id,
-                                    item_kind="card",
-                                    event_kind=ev_kind,
-                                    delta=pen,
-                                    raw_score=abs(pen),
-                                    gateway=gw,
-                                    title=str(title or ""),
-                                    rationale=why,
-                                    created_at=float(rts or now),
-                                ),
-                            ))
+                            self._append_run_penalty(
+                                rep_penalties,
+                                tid=str(tid),
+                                item_id=item_id,
+                                rid=str(rid),
+                                run={"status": rstat},
+                                rts=float(rts or now),
+                                rgw=cards_mod.attribute(None, lock, bmap, known) if lock else cards_mod.classify(created_on, known),
+                                title=str(title or ""),
+                                existing_item=existing_items.get(item_id),
+                            )
 
                 if rep_penalties:
                     penalties_recorded += self._record_capped_penalties(rep_penalties, existing_items)
@@ -1544,6 +1525,8 @@ class ValueScorer:
 
     def _read_sessions_and_penalties(self, since: float, now: float, delegated: set[str]) -> tuple[list[dict[str, Any]], int]:
         """Read interactive sessions and rewind rework penalties from local ``state.db`` files."""
+        if self._aurora_enabled() and self.replica_dir is None and cards_mod._is_aurora_primary(self.root):
+            return [], 0
         gw = self.local_gateway()
         sessions_out: list[dict[str, Any]] = []
         penalties_recorded = 0
@@ -1721,21 +1704,25 @@ class ValueScorer:
             )
             return False
 
-        self.store.upsert_item(
-            item["item_id"],
-            kind=item["kind"],
-            title=item["title"],
-            gateway=item["gateway"],
-            parent_id=item.get("parent_id"),
-            created_at=item["created_at"],
-            est_value=score,
-            rationale=rationale,
-            status="estimated",
-            scorer_model=model,
-            retry_after=0.0,
-            attempts=0,
-            now=now,
-        )
+        try:
+            self.store.upsert_item(
+                item["item_id"],
+                kind=item["kind"],
+                title=item["title"],
+                gateway=item["gateway"],
+                parent_id=item.get("parent_id"),
+                created_at=item["created_at"],
+                est_value=score,
+                rationale=rationale,
+                status="estimated",
+                scorer_model=model,
+                retry_after=0.0,
+                attempts=0,
+                now=now,
+            )
+        except sqlite3.Error as exc:
+            _warn_llm_failure(item["item_id"], "estimate_persist", exc)
+            return False
         return True
 
     def _score_settle(self, item: dict[str, Any], calibrations: list[dict[str, Any]], now: float) -> bool:
@@ -1786,59 +1773,63 @@ class ValueScorer:
             return False
 
         completed_at = float(item.get("completed_at") or now)
-        self.store.upsert_item(
-            item["item_id"],
-            kind=item["kind"],
-            title=item["title"],
-            gateway=item["gateway"],
-            parent_id=item.get("parent_id"),
-            created_at=item["created_at"],
-            completed_at=completed_at,
-            est_value=ex["est_value"] if (ex and ex.get("est_value") is not None) else score,
-            settled_value=score,
-            delivery_factor=delivery,
-            is_self_regression=is_reg,
-            caused_by=caused_by,
-            rationale=rationale,
-            status="settled",
-            scorer_model=model,
-            retry_after=0.0,
-            attempts=0,
-            now=now,
-        )
-
-        # Self-inflicted regression: book a negative clawback at discovery time (created_at),
-        # so introducing + fixing one's own bug dips red on discovery and nets ~0 overall.
-        if is_reg and score > 0:
-            clawback = -max(2.0, round(score, 1))
-            why_reg = f"Self-regression discovered{f' (from {caused_by})' if caused_by else ''}: {rationale}"
-            self.store.record_event(
-                f"clawback:{item['item_id']}",
-                item_id=item["item_id"],
-                item_kind=item["kind"],
-                event_kind="regression_clawback",
-                delta=clawback,
-                raw_score=abs(clawback),
-                gateway=item["gateway"],
+        try:
+            self.store.upsert_item(
+                item["item_id"],
+                kind=item["kind"],
                 title=item["title"],
-                rationale=why_reg[:400],
-                created_at=float(item["created_at"]),
+                gateway=item["gateway"],
+                parent_id=item.get("parent_id"),
+                created_at=item["created_at"],
+                completed_at=completed_at,
+                est_value=ex["est_value"] if (ex and ex.get("est_value") is not None) else score,
+                settled_value=score,
+                delivery_factor=delivery,
+                is_self_regression=is_reg,
+                caused_by=caused_by,
+                rationale=rationale,
+                status="settled",
+                scorer_model=model,
+                retry_after=0.0,
+                attempts=0,
+                now=now,
             )
 
-        credit = round(score * delivery, 2)
-        if credit > 0:
-            self.store.record_event(
-                f"settled:{item['item_id']}",
-                item_id=item["item_id"],
-                item_kind=item["kind"],
-                event_kind="settled",
-                delta=credit,
-                raw_score=score,
-                gateway=item["gateway"],
-                title=item["title"],
-                rationale=rationale or f"Settled {score}/10 (x{delivery})",
-                created_at=completed_at,
-            )
+            # Self-inflicted regression: book a negative clawback at discovery time (created_at),
+            # so introducing + fixing one's own bug dips red on discovery and nets ~0 overall.
+            if is_reg and score > 0:
+                clawback = -max(2.0, round(score, 1))
+                why_reg = f"Self-regression discovered{f' (from {caused_by})' if caused_by else ''}: {rationale}"
+                self.store.record_event(
+                    f"clawback:{item['item_id']}",
+                    item_id=item["item_id"],
+                    item_kind=item["kind"],
+                    event_kind="regression_clawback",
+                    delta=clawback,
+                    raw_score=abs(clawback),
+                    gateway=item["gateway"],
+                    title=item["title"],
+                    rationale=why_reg[:400],
+                    created_at=float(item["created_at"]),
+                )
+
+            credit = round(score * delivery, 2)
+            if credit > 0:
+                self.store.record_event(
+                    f"settled:{item['item_id']}",
+                    item_id=item["item_id"],
+                    item_kind=item["kind"],
+                    event_kind="settled",
+                    delta=credit,
+                    raw_score=score,
+                    gateway=item["gateway"],
+                    title=item["title"],
+                    rationale=rationale or f"Settled {score}/10 (x{delivery})",
+                    created_at=completed_at,
+                )
+        except sqlite3.Error as exc:
+            _warn_llm_failure(item["item_id"], "settle_persist", exc)
+            return False
         return True
 
     def tick(

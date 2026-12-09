@@ -205,7 +205,7 @@ class CPPostgresConnection:
         elif "into operations" in low and len(params) >= 3 and isinstance(params[2], str):
             self.touched_sessions.add(params[2])
 
-    def execute(self, sql: str, parameters: Iterable[Any] = ()) -> PGCursor:
+    def execute(self, sql: str, parameters: Iterable[Any] = (), *, idempotent: bool = False) -> PGCursor:
         if _BEGIN_RE.match(sql):
             if not self.read_only:
                 self.begin(read_only=False)
@@ -236,7 +236,7 @@ class CPPostgresConnection:
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params": params}]},
-            retry_transient=self.read_only,
+            retry_transient=self.read_only or idempotent,
         )
         first = (res.get("results") or [{}])[0]
         return PGCursor(first.get("columns", []), first.get("rows", []), first.get("rowcount", -1), self._use_row_factory())

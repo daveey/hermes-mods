@@ -597,10 +597,17 @@ def list_cards(
     status: Optional[str] = None,
     include_terminal: Optional[bool] = None,
     owning_session_id: Optional[str] = None,
+    order: Optional[str] = None,
+    view: Optional[str] = None,
     limit: int = 500,
     timeout: float = 5.0,
 ) -> list[dict[str, Any]]:
-    """Fetch a page of cards from ``GET /v1/cards``."""
+    """Fetch a page of cards from ``GET /v1/cards``.
+
+    Defaults ``order='updated_desc'`` when scanning terminal states (``done``, ``archived``,
+    ``cancelled``, or ``include_terminal=True``) so historical high-priority cards cannot
+    starve recent lower-priority completions behind Aurora CP's queue-order default.
+    """
     params: dict[str, Any] = {"limit": int(limit)}
     if status is not None:
         params["status"] = status
@@ -608,6 +615,13 @@ def list_cards(
         params["include_terminal"] = "true" if include_terminal else "false"
     if owning_session_id is not None:
         params["owning_session_id"] = owning_session_id
+    eff_order = order
+    if eff_order is None and (include_terminal or status in {"done", "archived", "cancelled"}):
+        eff_order = "updated_desc"
+    if eff_order is not None:
+        params["order"] = eff_order
+    if view is not None:
+        params["view"] = view
     resp = get(base_url, token, "/v1/cards", params=params, timeout=timeout)
     return [c for c in (resp.get("cards") or []) if isinstance(c, dict)]
 

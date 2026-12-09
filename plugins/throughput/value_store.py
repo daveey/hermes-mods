@@ -154,6 +154,14 @@ class ValueStore:
         finally:
             c.close()
 
+    @staticmethod
+    def _exec_idempotent(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        """Execute an idempotent single-shot write, enabling transient CP retry on ``CPPostgresConnection``."""
+        try:
+            return conn.execute(sql, params, idempotent=True)
+        except TypeError:
+            return conn.execute(sql, params)
+
     # --- items --------------------------------------------------------------------------------------
 
     def get_item(self, item_id: str) -> Optional[dict[str, Any]]:
@@ -206,7 +214,8 @@ class ValueStore:
         settled = None if settled_value is None else clamp_score(settled_value)
         df = None if delivery_factor is None else clamp_delivery(delivery_factor)
         with self._lock, self._conn(single_shot=True) as c:
-            c.execute(
+            self._exec_idempotent(
+                c,
                 """INSERT INTO value_items (
                     item_id, kind, title, gateway, parent_id, created_at, completed_at,
                     est_value, settled_value, delivery_factor, is_self_regression, caused_by,
@@ -295,7 +304,8 @@ class ValueStore:
             "VALUES (?,?,?,?,?,?,?,?,?,?)"
         )
         with self._lock, self._conn(single_shot=True) as c:
-            cur = c.execute(
+            cur = self._exec_idempotent(
+                c,
                 sql,
                 (
                     str(event_id), str(item_id), item_kind, event_kind, d,
@@ -595,7 +605,8 @@ class ValueStore:
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock, self._conn(single_shot=True) as c:
-            c.execute(
+            self._exec_idempotent(
+                c,
                 "INSERT INTO value_meta(key, value) VALUES (?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, str(value)),
