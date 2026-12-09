@@ -1235,10 +1235,11 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
     clock = () => Date.now()
   } = options
   const backoff = new Map()
-  const recordFailure = (connectionId) => {
+  const recordFailure = (connectionId, error) => {
     const failures = (backoff.get(connectionId)?.failures || 0) + 1
     backoff.set(connectionId, {
       failures,
+      lastError: error,
       nextAt: clock() + Math.min(POLL_OPEN_MS * 2 ** (failures - 1), BACKOFF_MAX_MS)
     })
   }
@@ -1255,6 +1256,7 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
       const allRoutes = [...routes.values()]
       const now = clock()
       const eligible = allRoutes.filter((r) => (backoff.get(r.connectionId)?.nextAt || 0) <= now)
+      const skipped = eligible.length ? allRoutes.filter((r) => (backoff.get(r.connectionId)?.nextAt || 0) > now) : []
       const targets = eligible.length ? eligible : allRoutes
       let peerTimer = null
       const peerWaiters = new Set()
@@ -1277,8 +1279,9 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
             resolve(outcome)
           }
           const onTimeout = () => {
-            recordFailure(route.connectionId)
-            finish({ error: Error(`Scaler read timed out for ${route.connectionId}`) })
+            const err = Error(`Scaler read timed out for ${route.connectionId}`)
+            recordFailure(route.connectionId, err)
+            finish({ error: err })
           }
           const readTimer = setTimeout(onTimeout, readTimeoutMs)
           peerWaiters.add(onTimeout)
@@ -1296,7 +1299,7 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
                 backoff.delete(route.connectionId)
                 finish(null)
               } else {
-                recordFailure(route.connectionId)
+                recordFailure(route.connectionId, e)
                 finish({ error: e })
               }
             }
@@ -1307,7 +1310,10 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
       }
       const supported = results.filter((r) => r?.limits)
       if (supported.length > 1) throw Error('Multiple autoscalers connected; limits not changed')
-      if (!supported.length && results.some((r) => r?.error)) throw results.find((r) => r?.error).error
+      if (!supported.length) {
+        const err = results.find((r) => r?.error)?.error || skipped.map((r) => backoff.get(r.connectionId)?.lastError).find(Boolean)
+        if (err) throw err
+      }
       return supported[0] || null
     },
     async write(source, limits) {

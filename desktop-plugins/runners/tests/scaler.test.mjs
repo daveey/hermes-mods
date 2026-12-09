@@ -282,6 +282,20 @@ test('single hanging scaler times out at readTimeoutMs instead of hanging foreve
   await assert.rejects(client.read(), /Scaler read timed out/)
 })
 
+test('backed-off unreachable scaler still throws its error when only 404 peers are eligible', async () => {
+  let now = 1000
+  const other = { connectionId: 'local', targetProfile: 'default' }
+  const client = P.createScalerClient({
+    rest: async (_, opts) => {
+      if (opts.connectionId === 'local') throw Object.assign(Error('unsupported'), { status: 404 })
+      throw Error('hub unreachable')
+    }
+  }, { profileRoutes: async () => [other, route] }, undefined, undefined, { clock: () => now })
+  await assert.rejects(client.read(), /hub unreachable/)
+  now += 5000 // hub is in backoff, local returns 404
+  await assert.rejects(client.read(), /hub unreachable/)
+})
+
 test('slow poll completion is accepted even after a newer poll starts (no poll starvation)', async (t) => {
   let poll
   t.mock.method(globalThis, 'setInterval', (callback) => { poll = callback; return 0 })
