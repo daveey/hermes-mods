@@ -9,8 +9,9 @@ export async function resolve(spec, ctx, next) {
   if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
     'export const host = globalThis.__host = { state: {} };' +
     'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
+    'export const PANES_AREA = "panes";' +
     'export const STATUSBAR_AREAS = { right: "statusbar.right" }; export const useValue = a => a.get();'), shortCircuit: true }
-  if (spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useRef=v=>({current:v});export const useEffect=()=>{};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
   return next(spec, ctx)
 }`))
 const m = await import('../plugin.js')

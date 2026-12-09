@@ -6320,14 +6320,13 @@ export function AttentionDiscussSection({ store, entry }) {
   const discussThreadsMap = useValue(store.$discussThreads)
   const discussDraftsMap = useValue(store.$discussDrafts)
 
-  if (!entry) return null
-  const tkey = discussTargetKey(entry)
-  const sk = discussScopeKey(entry)
-  const gw = str(entry.gateway || LOCAL)
+  const tkey = entry ? discussTargetKey(entry) : ''
+  const sk = entry ? discussScopeKey(entry) : ''
+  const gw = entry ? str(entry.gateway || LOCAL) : LOCAL
   const thread = (sk && discussThreadsMap[sk]) || null
-  const knownSid = str(thread?.sessionId || discussionsByGw?.[gw]?.[tkey] || '').trim()
-  const isOpen = discussOpenMap[entry.uid] !== undefined ? Boolean(discussOpenMap[entry.uid]) : true
-  const draftValue = str(discussDraftsMap[entry.uid] || '')
+  const knownSid = entry ? str(thread?.sessionId || discussionsByGw?.[gw]?.[tkey] || '').trim() : ''
+  const isOpen = entry ? (discussOpenMap[entry.uid] !== undefined ? Boolean(discussOpenMap[entry.uid]) : true) : false
+  const draftValue = entry ? str(discussDraftsMap[entry.uid] || '') : ''
   const messages = Array.isArray(thread?.messages) ? thread.messages : []
   const running = Boolean(thread?.running)
   const reconnecting = Boolean(thread?.reconnecting)
@@ -6336,11 +6335,27 @@ export function AttentionDiscussSection({ store, entry }) {
   const errorText = str(thread?.error || '').trim()
 
   useEffect(() => {
-    if (!isOpen || !knownSid) return
+    if (!entry || !isOpen || !knownSid) return
     if (!thread || (!thread.loaded && !thread.loading)) {
       void store.fetchDiscuss(entry)
     }
-  }, [entry.uid, knownSid, isOpen])
+  }, [entry?.uid, knownSid, isOpen])
+
+  useEffect(() => {
+    if (!entry || !isOpen) return
+    const reg = host.registerHostedSession
+    if (typeof reg !== 'function') return
+    const storedSessionId = str(knownSid || '').trim() || null
+    const runtimeId = str(thread?.runtimeId || '').trim() || null
+    if (!storedSessionId && !runtimeId) return
+    return reg({
+      runtimeId,
+      storedSessionId,
+      profile: str(entry?.profile || '').trim() || 'default'
+    })
+  }, [entry?.uid, isOpen, knownSid, thread?.runtimeId, entry?.profile])
+
+  if (!entry) return null
 
   const draftLines = draftValue.includes('\n') ? Math.min(5, draftValue.split('\n').length) : 1
   const hasThreadActivity =
