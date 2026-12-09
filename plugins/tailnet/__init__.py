@@ -205,12 +205,13 @@ def requester(inv: Inventory, extra_owners: frozenset = frozenset()) -> dict:
 
 
 def local_auto(req: dict, host: str) -> bool:
-    """True when this profile's ``tailnet.auto_hosts`` lists the host and the turn has no chat user behind it: no
-    identity at all (CLI, cron) or the gateway's local peer in a local chat (Desktop). Read per profile, so it never
-    reaches a profile that faces Slack, and a Slack id or channel never matches."""
+    """True when this profile's ``tailnet.auto_hosts`` lists the host (or ``*`` for all inventory hosts) and the turn
+    has no chat user behind it: no identity at all (CLI, cron) or the gateway's local peer in a local chat (Desktop).
+    Read per profile, so it never reaches a profile that faces Slack, and a Slack id or channel never matches."""
     hosts = {str(h).strip().lower() for h in settings().get("auto_hosts") or []}
     user, chat = req.get("user") or "", req.get("channel") or ""
-    return host in hosts and ((not user and not chat) or bool(LOCAL_USER_RE.match(user) and chat.startswith("local-")))
+    return (host in hosts or "*" in hosts) and (
+        (not user and not chat) or bool(LOCAL_USER_RE.match(user) and chat.startswith("local-")))
 
 
 def _kanban_card_id() -> str:
@@ -560,8 +561,7 @@ def _gate(inv: Inventory, req: dict, kind: str, host: str, what: str, why: str, 
                                "message": "Not approved yet (or denied). Nothing was run. Tell the requester it is "
                                           "waiting on the owner, and do not retry in a loop.",
                                "detail": res.get("detail")})
-        return _finish(p["kind"], p["host"], p["what"], {"owner": False, "user": req["user"], "channel": req["channel"],
-                                                         "thread": req["thread"]}, p["why"], inv.approval_scope, res,
+        return _finish(p["kind"], p["host"], p["what"], dict(req, owner=False), p["why"], inv.approval_scope, res,
                        approval=rid)
     fp = fingerprint(payload)
     reason = _reason(kind, host, what, req, why, fp, extra)
