@@ -786,6 +786,119 @@ def test_fleet_route_builds_once_per_cache_window(disk_api, monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize('expired', ['gateway', 'profile', 'both'])
+def test_fleet_expired_gateway_failure_refreshes_inline_at_both_cache_layers(api, monkeypatch, expired):
+    """A recovered CP must not keep looking unavailable through healthy-data SWR."""
+    module, _, _ = api
+    module._fleet_invalidate()
+    monkeypatch.setattr(module, 'active_profile', lambda: 'default')
+    monkeypatch.setattr(module, '_ci_section', lambda: dict(state='not_configured', machines=[]))
+    unavailable = [True]
+    calls = []
+    def gateway():
+        calls.append(1)
+        if unavailable[0]:
+            raise RuntimeError('temporary upstream outage')
+        return dict(state='ready', machines=[dict(name='example-worker', slots=4)])
+    monkeypatch.setattr(module, '_gateway_section', gateway)
+    assert module.fleet_view()['gateways']['state'] == 'unavailable'
+    assert len(calls) == 1
+    unavailable[0] = False
+    # Fresh negatives retain the existing bounded five-second cache, not a hot retry loop.
+    assert module.fleet_view()['gateways']['state'] == 'unavailable'
+    assert len(calls) == 1
+    def no_background(*args):
+        raise AssertionError('expired negative must refresh inline, not serve stale failure')
+    monkeypatch.setattr(module, '_rebuild_in_background', no_background)
+    profile = module._fleet_cache['default']
+    shared = module._gateway_cache
+    if expired in ('gateway', 'both'):
+        shared['at'] -= module.FLEET_CACHE_S + 1
+    if expired in ('profile', 'both'):
+        profile['at'] -= module.FLEET_CACHE_S + 1
+    if expired == 'gateway':
+        assert module._shared_gateway_section()['state'] == 'ready'
+        profile['at'] -= module.FLEET_CACHE_S + 1
+    elif expired == 'profile':
+        # The inner negative is still within its own TTL: do not fabricate readiness.
+        assert module.fleet_view()['gateways']['state'] == 'unavailable'
+        shared['at'] -= module.FLEET_CACHE_S + 1
+        profile['at'] -= module.FLEET_CACHE_S + 1
+    result = module.fleet_view()
+    assert result['gateways']['state'] == 'ready'
+    assert result['gateways']['machines'] == [dict(name='example-worker', slots=4)]
+    assert result['ci']['state'] == 'not_configured'
+    assert len(calls) == 2
+
+
+def test_fleet_expired_negative_continued_outage_stays_unavailable(api, monkeypatch):
+    module, _, _ = api
+    module._fleet_invalidate()
+    monkeypatch.setattr(module, 'active_profile', lambda: 'default')
+    monkeypatch.setattr(module, '_ci_section', lambda: dict(state='not_configured', machines=[]))
+    calls = []
+    def gateway():
+        calls.append(1)
+        raise RuntimeError('upstream still down')
+    monkeypatch.setattr(module, '_gateway_section', gateway)
+    assert module.fleet_view()['gateways']['state'] == 'unavailable'
+    for entry in [module._fleet_cache['default'], module._gateway_cache]:
+        entry['at'] -= module.FLEET_CACHE_S + 1
+    assert module.fleet_view()['gateways']['state'] == 'unavailable'
+    module._join_rebuilds(5)
+    assert len(calls) == 2
+    assert module._gateway_cache['value']['machines'] == []
+
+
+@pytest.mark.parametrize('envelope', [False, True])
+def test_fleet_negative_refresh_is_single_flight_and_generation_fenced(api, monkeypatch, envelope):
+    import threading
+    module, _, _ = api
+    entry = dict(at=0, value=None, lock=threading.Lock(), gen=0)
+    def value(state):
+        section = dict(state=state, machines=[])
+        return dict(gateways=section) if envelope else section
+    calls, results = [], []
+    entered, release = threading.Event(), threading.Event()
+    def build():
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return value('ready')
+    module._store(entry, 0, value('unavailable'))
+    entry['at'] -= module.FLEET_CACHE_S + 1
+    def poll():
+        results.append(module._cached(entry, build))
+    threads = [threading.Thread(target=poll) for _ in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        assert entered.wait(5)
+        assert not results  # never return an expired failure while refresh is running
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(5)
+    assert results == [value('ready')] * 4
+    assert len(calls) == 1
+    # A rebuild begun before invalidation must not repopulate the cache.
+    entered.clear(); release.clear(); results.clear()
+    module._store(entry, 0, value('unavailable'))
+    entry['at'] -= module.FLEET_CACHE_S + 1
+    thread = threading.Thread(target=poll)
+    try:
+        thread.start()
+        assert entered.wait(5)
+        with module._fleet_guard:
+            entry.update(at=None, value=None, gen=1)
+    finally:
+        release.set()
+        thread.join(5)
+    assert entry['value'] is None and entry['at'] is None
+    assert module._cached(entry, build) == value('ready')
+    assert len(calls) == 3
+
+
 PROFILES = 'default alpha alpha-askeve alpha-follow askeve-builder bb-tuner ci-sweeper coach goal-disposition-check mac-ops'.split()
 
 

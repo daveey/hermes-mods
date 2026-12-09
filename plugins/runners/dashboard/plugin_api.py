@@ -749,6 +749,14 @@ def _join_rebuilds(timeout=None):
         t.join(timeout)
 
 
+def _gateway_unavailable(value):
+    """Recognize a negative gateway section and the profile envelope containing it."""
+    return (isinstance(value, dict) and
+            (value.get('state') == 'unavailable' or
+             isinstance(value.get('gateways'), dict) and
+             value['gateways'].get('state') == 'unavailable'))
+
+
 def _cached(entry, build):
     """``entry``'s value while younger than FLEET_CACHE_S; else one build at a time (single-flight).
 
@@ -761,6 +769,9 @@ def _cached(entry, build):
     parking AnyIO workers on the lock (t_01a18b4b710b722e). A cold entry (first poll, after
     ``_fleet_invalidate``) or one past FLEET_STALE_MAX_S still waits, so a create is read back; a rebuild
     that was running across an invalidation does not store its value (``gen``).
+    Gateway-unavailable sections and envelopes keep only the ordinary five-second
+    negative TTL; after it they refresh inline. Applying healthy-data SWR to
+    errors made a completed upstream restart look unavailable for another poll.
     """
     import time
     at, value = entry['at'], entry['value']
@@ -768,7 +779,8 @@ def _cached(entry, build):
     if age is not None and age < FLEET_CACHE_S:
         return value
     lock = entry['lock']
-    if age is not None and age < FLEET_STALE_MAX_S and not getattr(_rebuild_local, 'active', False):
+    if (age is not None and age < FLEET_STALE_MAX_S and not _gateway_unavailable(value)
+            and not getattr(_rebuild_local, 'active', False)):
         if lock.acquire(blocking=False):
             _rebuild_in_background(entry, build, entry.get('gen', 0))
         return value
