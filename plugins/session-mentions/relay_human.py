@@ -174,12 +174,27 @@ def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int
             or data.get('session_id', session_id) != session_id
             or not isinstance(data.get('messages'), list) or len(data['messages']) > limit):
         raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    messages = []
     for row in data['messages']:
         if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= 0
-                or row.get('session_id', session_id) != session_id):
+                or row.get('session_id', session_id) != session_id
+                or not isinstance(row.get('role'), str) or not row['role'].strip()
+                or not isinstance(row.get('created_at'), str)
+                or not isinstance(row.get('metadata'), dict)):
             raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
-    return dict(session_id=session_id, messages=[
-        sessions.aurora_message_to_desktop_row(row, session_id=session_id) for row in data['messages']])
+        meta = row['metadata']
+        for key in ('active', 'compacted', '_compressed_summary'):
+            if key in meta and not (type(meta[key]) in (bool, int) and meta[key] in (0, 1)):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        if meta.get('display_kind') is not None and not isinstance(meta['display_kind'], str):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        message = sessions.aurora_message_to_desktop_row(row, session_id=session_id)
+        # The display adapter defaults an unparseable/missing timestamp to zero.
+        # That is useful for rendering, but cannot establish relay provenance.
+        if not math.isfinite(message['timestamp']) or message['timestamp'] <= 0:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        messages.append(message)
+    return dict(session_id=session_id, messages=messages)
 
 
 def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tuple[Optional[tuple[int, float, str]], bool]:

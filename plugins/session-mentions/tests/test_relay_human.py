@@ -585,7 +585,7 @@ def test_raw_cp_ids_are_checked_before_desktop_normalization(tmp_path, monkeypat
     def respond(request):
         calls.append(request)
         return httpx.Response(200, json={'session_id': 'chat/1', 'messages': [
-            dict(id=raw_id, role='user', created_at='1970-01-01T00:30:00Z', content='reply')]})
+            dict(id=raw_id, role='user', created_at='1970-01-01T00:30:00Z', metadata={}, content='reply')]})
 
     with httpx.Client(transport=httpx.MockTransport(respond), base_url='http://cp.test') as client:
         monkeypatch.setattr(sessions, '_get_client', lambda: client)
@@ -599,6 +599,30 @@ def test_raw_cp_ids_are_checked_before_desktop_normalization(tmp_path, monkeypat
         assert stamp == dict(session='chat/1', message_id=1, at=1800) and refusal is None
     else:
         assert stamp is None and refusal == sm.rh.UNAVAILABLE_REFUSAL
+
+
+@pytest.mark.parametrize('bad', [
+    {'role': None}, {'role': ''}, {'role': 1}, {'created_at': 'invalid'},
+    {'created_at': None}, {'created_at': True}, {'metadata': []}, {'metadata': None},
+    {'metadata': {'active': 'false'}}, {'metadata': {'compacted': '0'}},
+    {'metadata': {'_compressed_summary': []}}, {'metadata': {'display_kind': 1}},
+])
+def test_raw_cp_provenance_cannot_be_repaired_by_display_defaults(tmp_path, monkeypatch, bad):
+    sessions = pytest.importorskip('hermes_cli.aurora_sessions')
+    import httpx
+
+    monkeypatch.delenv('HERMES_KANBAN_TASK', raising=False)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setattr(sm.rh, '_delegated_child', lambda: False)
+    monkeypatch.setattr(sm.rh, '_core', lambda: None)
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: {})
+    row = dict(id=1, role='user', created_at='1970-01-01T00:30:00Z', metadata={}, content='reply')
+    row.update(bad)
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200,
+            json={'session_id': 'chat-1', 'messages': [row]})), base_url='http://cp.test') as client:
+        monkeypatch.setattr(sessions, '_get_client', lambda: client)
+        assert sm.rh.stamp(TARGET, 'chat-1', base=tmp_path,
+            state_db=tmp_path / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
 
 
 @pytest.mark.parametrize("mode", ["optout", "physical-optout", "offline", "loop-outage", "transcript-outage", "empty"])
