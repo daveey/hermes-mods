@@ -1113,6 +1113,7 @@ class ValueScorer:
         """Score up to ``MAX_ONDEMAND_CARDS`` pending cards linked to a focused session."""
         known = self.known_machines()
         calibrations = self.store.calibration_examples()
+        self.store.set_card_categories(c for c in cards if c.get("id"))
         existing = self.store.get_items(make_item_id("card", str(c["id"])) for c in cards if c.get("id"))
         scored_any = False
         llm_calls = 0
@@ -1873,6 +1874,7 @@ class ValueScorer:
             sessions_list = list(merged_sess.values())
 
         all_items = sessions_list if sessions_only else (cards_list + sessions_list)
+        self.store.set_card_categories(it for it in all_items if it["kind"] == "card")
         existing = self.store.get_items(it["item_id"] for it in all_items)
 
         to_settle: list[dict[str, Any]] = []
