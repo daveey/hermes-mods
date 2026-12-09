@@ -478,3 +478,16 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
     assert unassigned_view["main_incident"]["primary_fixer"] is None
+
+
+def test_match_existing_lane_session_prefers_higher_continuation_generation():
+    lane_controls = load("_lane_controls_cont_gen_test", HERE / "lane_controls.py")
+    sessions = [
+        {"id": "parent", "title": "repopt: Hermes", "source": "desktop", "last_activity_at": "2026-12-09T09:35:00+00:00"},
+        {"id": "cont1", "title": "repopt: Hermes (Cont.)", "source": "desktop", "last_activity_at": "2026-12-09T09:12:00+00:00"},
+        {"id": "cont2", "title": "repopt: Hermes (Cont. 2)", "source": "desktop", "last_activity_at": "2026-12-09T09:05:00+00:00"},
+    ]
+    matched = lane_controls._match_existing_lane_session(sessions, "hermes", "/home/ubuntu/code/hermes", "Hermes")
+    assert matched is not None
+    assert matched["id"] == "cont2"
+

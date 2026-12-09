@@ -488,6 +488,13 @@ def _lane_title_key(value: str) -> str:
     return re.sub(r"[^a-z0-9_-]", "", value.lower())
 
 
+def _lane_cont_generation(title: str) -> int:
+    m = re.search(r"\s+\(cont\.(?:\s+(\d+))?\)$", str(title or "").strip(), flags=re.IGNORECASE)
+    if not m:
+        return 0
+    return max(1, int(m.group(1))) if m.group(1) else 1
+
+
 def _lane_session_activity(row: dict[str, Any]) -> float:
     for field in ("last_active", "last_activity_at", "started_at"):
         value = row.get(field)
@@ -529,7 +536,11 @@ def _match_existing_lane_session(
             if _lane_title_key(m.group(1)) in targets:
                 matches.append(row)
     # A cwd-only thread is not the standing lane chat: never overwrite its draft.
-    return max(matches, key=_lane_session_activity, default=None)
+    return max(
+        matches,
+        key=lambda row: (_lane_cont_generation(str(row.get("title") or "")), _lane_session_activity(row)),
+        default=None,
+    )
 
 
 def ensure_lane_session(bridge, home, lane, payload=None):

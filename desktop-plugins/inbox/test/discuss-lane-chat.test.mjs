@@ -95,6 +95,22 @@ test('lane deck chooses newest active primary regardless of list order and ignor
   }
 })
 
+test('lane deck prefers higher continuation generation over an unarchived parent even if parent has newer activity', async () => {
+  const rows = [
+    { id: 'parent', title: 'repopt: Example', last_active: 9999999999, source: 'desktop' },
+    { id: 'cont1', title: 'repopt: Example (Cont.)', last_active: 500, source: 'desktop' },
+    { id: 'cont2', title: 'repopt: Example (Cont. 2)', last_active: 100, source: 'desktop' }
+  ]
+  for (const sessions of [rows, [...rows].reverse()]) {
+    const f = fixture()
+    globalThis.window = { hermesDesktop: { api: async () => ({ sessions }) } }
+    try {
+      const lanes = await f.store.fetchLaneSessions()
+      assert.equal(lanes.example.primarySessionId, 'cont2')
+    } finally { delete globalThis.window }
+  }
+})
+
 test('Cont in the middle is not a lane title', async () => {
   for (const title of ['repopt: Example (Cont.) notes', 'Example Cont discussion', 'repopt: Example Cont work']) {
     const f = fixture({ owner: { id: 'owner', title, source: 'desktop' } })

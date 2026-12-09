@@ -2943,6 +2943,12 @@ export function createStore(ctx) {
     .replace(/\s+\(cont\.(?:\s+\d+)?\)$/i, '')
     .toLowerCase().replace(/[^a-z0-9_-]/g, '')
 
+  const laneContGeneration = value => {
+    const m = str(value).trim().match(/\s+\(cont\.(?:\s+(\d+))?\)$/i)
+    if (!m) return 0
+    return m[1] ? Math.max(1, Number(m[1]) || 1) : 1
+  }
+
   const laneSessionActivity = row => {
     for (const value of [row.last_active, row.last_activity_at, row.started_at]) {
       if (value === null || value === undefined || value === '') continue
@@ -2956,6 +2962,8 @@ export function createStore(ctx) {
 
   const sortLaneThreads = threads => threads.sort((x, y) => {
     if (x.isRepoptPrimary !== y.isRepoptPrimary) return x.isRepoptPrimary ? -1 : 1
+    const genDiff = (Number(y.contGen) || 0) - (Number(x.contGen) || 0)
+    if (genDiff !== 0) return genDiff
     return y.lastActive - x.lastActive
   })
 
@@ -2991,6 +2999,7 @@ export function createStore(ctx) {
         id: sid,
         title: title || `Chat · ${matchedLane}`,
         isRepoptPrimary: Boolean(repoptMatch),
+        contGen: repoptMatch ? laneContGeneration(repoptMatch[1]) : 0,
         lastActive: laneSessionActivity(s),
         unread: Boolean(s.unread),
         running: outcomeKind === 'running' || Boolean(s.is_active)
