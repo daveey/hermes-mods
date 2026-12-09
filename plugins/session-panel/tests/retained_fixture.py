@@ -1,23 +1,22 @@
-"""Historical local event evidence alongside the active spend review."""
-from hermes_cli import kanban_db
+"""CP event evidence alongside an active spend review (no SQLite fixture)."""
 from test_model import NOW, bundle, task
 
 
-def retained_bundle(api, conn, readers, *, pending=False, newer=False):
-    title = 'Incomplete work with evidence retained'
-    card_id = kanban_db.create_task(conn, title=title, initial_status='running')
-    conn.execute("UPDATE tasks SET status='triage',created_at=? WHERE id=?", (NOW - 9000, card_id))
-    retained = {'disposition': {'reason': 'decision_pending' if pending else 'scope_stopped'}}
-    conn.execute('INSERT INTO task_events(task_id,kind,created_at,payload) VALUES (?,?,?,?)',
-                 (card_id, 'decision_retained', NOW - 8000, api.json.dumps(retained)))
-    escalation = {'reason': 'Original acceptance unmet'}
-    conn.execute('INSERT INTO task_events(task_id,kind,created_at,payload) VALUES (?,?,?,?)',
-                 (card_id, 'spend_review_escalated', NOW - 7000, api.json.dumps(escalation)))
+def retained_bundle(api, cp, readers, *, pending=False, newer=False):
+    card_id = 'retained-card'
+    events = [
+        {'id': 'old', 'kind': 'decision_retained', 'created_at': NOW - 8000,
+         'payload': {'disposition': {'reason': 'decision_pending' if pending else 'scope_stopped'}}},
+        {'id': 'review', 'kind': 'spend_review_escalated', 'created_at': NOW - 7000,
+         'payload': {'reason': 'Original acceptance unmet'}},
+    ]
     if newer:
-        conn.execute('INSERT INTO task_events(task_id,kind,created_at,payload) VALUES (?,?,?,?)',
-                     (card_id, 'claimed', NOW - 6000, '{}'))
-    conn.commit()
-    detail = readers._detail(conn, card_id, 'default', False)
+        events.append({'id': 'new', 'kind': 'claimed', 'created_at': NOW - 6000, 'payload': {}})
+    cp.cards[card_id] = {'card': {'id': card_id, 'title': 'Incomplete work with evidence retained',
+                                'status': 'triage', 'lane': 'default', 'created_at': NOW - 9000},
+                         'events': events}
+    detail = readers._aurora_cp_card_detail(card_id, 'default')['detail']
+    assert detail['events'] == events
     row = task(card_id, status='triage', gateway='hub')
     row.pop('wait', None)
     return bundle(row, cards={card_id: {'board': 'default', 'detail': detail}},
