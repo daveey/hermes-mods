@@ -602,6 +602,14 @@ card or token identically (`value_store.py`, `value_scorer.py`, `value_series.py
   zero-axis tick line, and `summary` (including `val_per_mtok`). `GET /v1/value/item?id=<session_or_card_id>`
   returns a single session's or card's current score, events, rationale, and (for sessions) spawned Kanban cards.
   `POST /v1/value/override` records a human score override (`0..10`) and saves a calibration anchor.
+  `GET /v1/value/calibration-candidates?limit=12` (1–50) returns unique unanchored settlements
+  round-robin across zero, regression, low (1–2), mid (5–6), and high (7–8) strata, plus the
+  all-time `calibration_count`. Each stratum considers its 200 most recent eligible items;
+  zero-score items prefer known higher token spend from one bounded recent-card CP read.
+  If token metadata is unavailable, zero-score items fall back to recency with unknown token totals.
+  In Overview → Value, **Calibrate (N/12)** opens an on-demand quick-rate strip: optionally type
+  a short reason, then click 0–10 to save and advance. Failed saves retain the candidate and reason;
+  the pill disappears at 12 anchors. No queue polling, LLM calls, or automatic human ratings.
   `GET /v1/series` includes a compact `value_summary` for the titlebar chip, and `plugin.throughput.snapshot`
   pushes watched value views.
 - **CLI**: `hermes value [status|backfill|override|history]`.

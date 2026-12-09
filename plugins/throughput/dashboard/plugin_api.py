@@ -666,6 +666,22 @@ async def get_value_item(id: str = Query(...)) -> Dict[str, Any]:  # noqa: A002
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def calibration_candidates_payload(limit: int) -> Dict[str, Any]:
+    _services()
+    import importlib
+    vseries = importlib.import_module(pkg().__name__ + ".value_series")
+    vs = _state["value_store"]
+    return {
+        "candidates": vseries.calibration_candidates(vs, limit),
+        "calibration_count": vs.stats(0)["calibration_count"],
+    }
+
+
+@router.get("/v1/value/calibration-candidates")
+async def get_calibration_candidates(limit: int = Query(12, ge=1, le=50)) -> Dict[str, Any]:
+    return await asyncio.to_thread(calibration_candidates_payload, limit)
+
+
 @router.post("/v1/value/override")
 async def post_value_override(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:

@@ -131,6 +131,57 @@ def test_store_override_and_calibration_survive_prune(tmp_path):
     assert len(cals) == 1 and cals[0]["new_score"] == 4.0
 
 
+def test_calibration_candidates_stratified_unique_and_exclude_all_anchors(tmp_path, monkeypatch):
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    for i, score in enumerate([0, 0, 1, 2, 5, 6, 7, 8, 9, 3]):
+        vs.upsert_item(
+            f"card:t_{i}", kind="card", title=f"Deliver feature {i}", gateway="worker",
+            created_at=100, completed_at=200 + i, settled_value=score, status="settled",
+            is_self_regression=i in (1, 8), rationale="Delivered", now=300,
+        )
+    vs.upsert_item("session:s_1", kind="session", title="Help", gateway="local",
+                   created_at=100, settled_value=5, status="settled", now=400)
+    vs.upsert_item("card:pending", kind="card", title="Pending", gateway="local",
+                   created_at=100, settled_value=6, status="estimated", now=500)
+    # More than the prompt's 12/50-example cap: exclusion must be a DB anti-join,
+    # not membership in calibration_examples()'s truncated sample.
+    vs.apply_override("card:t_7", 8, now=1)
+    for i in range(60):
+        vs.apply_override(f"card:anchor_{i}", 5, now=500 + i)
+    monkeypatch.setattr(value_series, "_calibration_tokens", lambda _: {"card:t_0": 900_000, "card:t_1": 10})
+    out = value_series.calibration_candidates(vs, 5)
+    assert [r["stratum"] for r in out] == ["zero", "regression", "low", "mid", "high"]
+    assert out[0]["item_id"] == "card:t_0"  # spend beats recency for zero-value items
+    assert out[0]["tokens"] == 900_000
+    assert out[1]["item_id"] == "card:t_8"  # score 9 still included as regression
+    assert out[3]["item_id"] == "session:s_1"
+    all_rows = value_series.calibration_candidates(vs, 50)
+    ids = [r["item_id"] for r in all_rows]
+    assert len(ids) == len(set(ids)) == 9
+    assert "card:t_7" not in ids and "card:t_9" not in ids and "card:pending" not in ids
+    assert not any(i.startswith("card:anchor_") for i in ids)
+    vs.apply_override(out[0]["item_id"], 0, now=700)
+    assert out[0]["item_id"] not in {r["item_id"] for r in value_series.calibration_candidates(vs)}
+    for limit in (0, -1, 51, True, 1.5, "12"):
+        with pytest.raises(ValueError, match="limit"):
+            value_series.calibration_candidates(vs, limit)
+    assert value_series.calibration_candidates(value_store.ValueStore(tmp_path / "empty.sqlite")) == []
+
+
+def test_calibration_token_metadata_is_bounded_and_optional(tmp_path, monkeypatch):
+    vs = types.SimpleNamespace(path=tmp_path / "cache/throughput/value.sqlite")
+    calls = []
+    monkeypatch.setattr(value_scorer, "aurora_config", lambda root: ("http://example.test", "fixture"))
+    def get(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"cards": [{"id": "t_1", "spent_tokens": 1234}, {"id": "t_2"}]}
+    monkeypatch.setattr(value_scorer, "aurora_get", get)
+    assert value_series._calibration_tokens(vs) == {"card:t_1": 1234}
+    assert len(calls) == 1 and calls[0][1]["params"]["limit"] == 200
+    monkeypatch.setattr(value_scorer, "aurora_get", lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")))
+    assert value_series._calibration_tokens(vs) == {}
+
+
 def test_is_human_message_strips_runtime_notices():
     assert value_scorer.is_human_message("Fix the login race", None) == (True, "Fix the login race")
     assert value_scorer.is_human_message("\U0001f44d yes", None) == (True, "\U0001f44d yes")
@@ -338,6 +389,20 @@ def test_value_api_and_cli(tmp_path, monkeypatch, local_api_stores):
     r_after = client.get("/api/plugins/throughput/v1/value?range=6h")
     assert r_after.json()["summary"]["net"] == pytest.approx(7.5)
     assert len(r_after.json()["ticks"]) == 1
+
+    # Queue reads the active store; saving via the existing endpoint removes it.
+    vs = api._state["value_store"]
+    vs.upsert_item("card:t_rate", kind="card", title="Rate this", gateway="worker",
+                   created_at=1, completed_at=2, settled_value=6, status="settled", now=3)
+    route = "/api/plugins/throughput/v1/value/calibration-candidates"
+    candidates = client.get(route + "?limit=1")
+    assert candidates.status_code == 200
+    assert candidates.json()["calibration_count"] == 1
+    assert candidates.json()["candidates"][0]["item_id"] == "card:t_rate"
+    assert client.post("/api/plugins/throughput/v1/value/override", json={"item_id": "card:t_rate", "score": 0}).status_code == 200
+    assert client.get(route).json() == {"candidates": [], "calibration_count": 2}
+    for invalid in ("0", "51", "-1", "oops", "1.5"):
+        assert client.get(route + "?limit=" + invalid).status_code == 422
 
     # Invalid score rejected with 400
     assert client.post("/api/plugins/throughput/v1/value/override", json={"item_id": "t_abc", "score": "nope"}).status_code == 400
