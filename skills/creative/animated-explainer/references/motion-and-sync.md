@@ -31,7 +31,13 @@ is the sum of chapter cue durations plus the existing 1.2 s interchapter holds (
 `window.seek(t)` synchronously clamps finite seconds to `[0, DURATION]`, rebuilds the selected chapter,
 replays scene-owned `ctx.every`/`ctx.later` callbacks and samples CSS animations at local chapter time.
 Capture frame i by calling `seek(i / fps)` before a screenshot. Seek backwards and repeat the same time;
-the pixels must match after a wall-clock wait. Raw `setTimeout`, `Date`, unseeded random, network side effects,
+the pixels must match after a wall-clock wait. Launch headless Chromium with `--disable-lcd-text`
+and `--disable-partial-raster` for byte-exact capture: LCD text can retain old glyph fringes
+after replacement even in a static heading, and partial raster reuse can retain fractional
+progress-edge pixels. Keep browser version, viewport and device scale fixed; these flags select
+fresh grayscale rasterization, not a tolerance or masked comparison. The capture tests also
+exercise repeated end-to-start seeks and same-task chapter changes with strict screenshot equality.
+Raw `setTimeout`, `Date`, unseeded random, network side effects,
 CSS transitions and external state in scene code are outside this contract. Use pure `scene.render(t, ctx)`
 for continuous poses; it must derive the whole pose from local time, not integrate deltas. `ctx.clock()`
 is the cue clock. Timer replay has a 100,000 callback bound and throws rather than silently dropping work.
