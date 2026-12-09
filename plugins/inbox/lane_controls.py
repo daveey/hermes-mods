@@ -6,8 +6,10 @@ retrying the same desired frequency reconciles cron (not a distributed commit).
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -480,15 +482,38 @@ def _is_synthetic_or_automated_session(row: dict[str, Any]) -> bool:
     return False
 
 
+def _lane_title_key(value: str) -> str:
+    value = re.sub(r"^repopt:\s*", "", value.strip(), flags=re.IGNORECASE)
+    value = re.sub(r"\s+\(cont\.(?:\s+\d+)?\)$", "", value, flags=re.IGNORECASE)
+    return re.sub(r"[^a-z0-9_-]", "", value.lower())
+
+
+def _lane_session_activity(row: dict[str, Any]) -> float:
+    for field in ("last_active", "last_activity_at", "started_at"):
+        value = row.get(field)
+        if value is None or value == "":
+            continue
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError):
+            try:
+                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                timestamp = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+            except (ValueError, OverflowError):
+                continue
+        if math.isfinite(timestamp):
+            return timestamp
+    return 0.0
+
+
 def _match_existing_lane_session(
     sessions: list[dict[str, Any]],
     lane_key: str,
     repo_path: str,
     display_title: str = '',
 ) -> dict[str, Any] | None:
-    ln_low = lane_key.lower()
-    ln_norm = re.sub(r"[^a-z0-9_-]", "", ln_low)
-    display_norm = re.sub(r"[^a-z0-9_-]", "", re.sub(r"^repopt:\s*", "", display_title, flags=re.IGNORECASE).lower())
+    targets = {_lane_title_key(lane_key), _lane_title_key(display_title)} - {""}
+    matches = []
     for row in sessions:
         if _is_synthetic_or_automated_session(row):
             continue
@@ -501,11 +526,10 @@ def _match_existing_lane_session(
         title = str(row.get("title") or "").strip()
         m = re.match(r"^repopt:\s*(.+)$", title, re.IGNORECASE)
         if m:
-            target = re.sub(r"[^a-z0-9_-]", "", m.group(1).strip().lower())
-            if target in {ln_low, ln_norm, display_norm}:
-                return row
+            if _lane_title_key(m.group(1)) in targets:
+                matches.append(row)
     # A cwd-only thread is not the standing lane chat: never overwrite its draft.
-    return None
+    return max(matches, key=_lane_session_activity, default=None)
 
 
 def ensure_lane_session(bridge, home, lane, payload=None):
@@ -549,20 +573,21 @@ def ensure_lane_session(bridge, home, lane, payload=None):
             repo_path,
             str(body_in.get('title') or ''),
         )
-    if existing is None:
-        sess_res = bridge._cp_request(
-            *cfg,
-            "GET",
-            "/v1/sessions",
-            params=base_params,
-        )
-        sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
-        existing = _match_existing_lane_session(
-            sessions if isinstance(sessions, list) else [],
-            lane_key,
-            repo_path,
-            str(body_in.get('title') or ''),
-        )
+    # A continuation may have moved cwd. Compare the scoped candidate with the
+    # recent global match rather than letting an older scoped chat win early.
+    sess_res = bridge._cp_request(
+        *cfg,
+        "GET",
+        "/v1/sessions",
+        params=base_params,
+    )
+    sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
+    existing = _match_existing_lane_session(
+        ([existing] if existing else []) + (sessions if isinstance(sessions, list) else []),
+        lane_key,
+        repo_path,
+        str(body_in.get('title') or ''),
+    )
     if existing is not None:
         sid = str(existing.get("id") or existing.get("session_id") or "").strip()
         return {

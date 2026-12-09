@@ -56,6 +56,53 @@ test('discussion uses verified owning repopt Desktop chat and prefills context w
   assert.equal(f.calls.filter(c => c.method === 'POST').length, 0)
 })
 
+for (const suffix of [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)']) {
+  test(`discussion reuses rotated owner ${suffix} without ensure/create`, async () => {
+    const f = fixture({ owner: { id: 'owner', title: 'repopt: Example' + suffix, source: 'desktop' } })
+    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+    assert.equal(f.opened[0][0], 'owner')
+    assert.equal(f.calls.some(c => c.method === 'POST'), false)
+  })
+  test(`lane deck classifies title-only continuation ${suffix}`, async () => {
+    const f = fixture()
+    f.store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example' }] })
+    // No cwd: classification must use the title, not a repository fallback.
+    const row = { id: 'rotated', title: 'repopt: Example' + suffix, source: 'desktop' }
+    // The core API is injected through the existing window boundary.
+    globalThis.window = { hermesDesktop: { api: async () => ({ sessions: [row] }) } }
+    try {
+      const lanes = await f.store.fetchLaneSessions()
+      assert.equal(lanes.example.primarySessionId, 'rotated')
+    } finally { delete globalThis.window }
+  })
+}
+
+test('lane deck chooses newest active primary regardless of list order and ignores archived', async () => {
+  const rows = [
+    { id: 'old', title: 'repopt: Example', last_active: 100 },
+    { id: 'new', title: 'repopt: Example', last_activity_at: '2026-01-02T00:00:00Z' },
+    { id: 'archived', title: 'repopt: Example', last_active: 9999999999, archived: true },
+    { id: 'middle', title: 'repopt: Example', started_at: '2026-01-01T00:00:00Z' }
+  ].map(r => ({ ...r, source: 'desktop' }))
+  for (const sessions of [rows, [...rows].reverse()]) {
+    const f = fixture()
+    globalThis.window = { hermesDesktop: { api: async () => ({ sessions }) } }
+    try {
+      const lanes = await f.store.fetchLaneSessions()
+      assert.equal(lanes.example.primarySessionId, 'new')
+      assert.equal(lanes.example.threads.some(t => t.id === 'archived'), false)
+    } finally { delete globalThis.window }
+  }
+})
+
+test('Cont in the middle is not a lane title', async () => {
+  for (const title of ['repopt: Example (Cont.) notes', 'Example Cont discussion', 'repopt: Example Cont work']) {
+    const f = fixture({ owner: { id: 'owner', title, source: 'desktop' } })
+    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+    assert.equal(f.opened[0][0], 'standing')
+  }
+})
+
 test('synthetic worker owner resolves standing lane session, never opens card_sess', async () => {
   const f = fixture()
   assert.equal(await f.store.discussInLaneChat(entry), true)
