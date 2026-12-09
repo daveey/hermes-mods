@@ -2898,6 +2898,12 @@ class LaneControlBody(BaseModel):
     reason: str = Field(default='', max_length=4096)
 
 
+class SteerCardBody(BaseModel):
+    card_id: str = Field(min_length=1, max_length=256, strict=True)
+    text: str = Field(min_length=1, max_length=16384, strict=True)
+    actor: str = Field(default='human:desktop', min_length=1, max_length=256, strict=True)
+
+
 class DirectiveBody(BaseModel):
     card_id: str = Field(min_length=1, max_length=256)
     body: str = Field(min_length=1, max_length=16384)
@@ -2935,6 +2941,19 @@ async def post_lane_control(body: LaneControlBody):
         try:
             return json_safe(aa.default_client().lane_control(
                 body.lane, action=body.action, expected_epoch=body.expected_epoch, reason=body.reason))
+        except aa.AuroraAsksError as exc:
+            raise _cp_http_error(exc) from exc
+
+    return await _on_decision(_submit)
+
+
+@router.post('/steer-card')
+async def post_steer_card(body: SteerCardBody):
+    aa = _aurora_asks_module()
+
+    def _submit():
+        try:
+            return json_safe(aa.default_client().steer_card(body.card_id, body.text, actor=body.actor))
         except aa.AuroraAsksError as exc:
             raise _cp_http_error(exc) from exc
 

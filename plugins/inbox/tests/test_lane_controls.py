@@ -284,6 +284,43 @@ def test_ensure_lane_session_route(env):
         assert resp.json()["created"] is False
 
 
+@pytest.mark.parametrize('row', [
+    {'id': 'unrelated', 'title': 'Fix a test', 'source': 'desktop'},
+    {'id': 'cli', 'title': 'repopt: Relay', 'source': 'local', 'created_source': 'cli'},
+    {'id': 'legacy', 'title': 'repopt: Relay', 'source': 'local'},
+    {'id': 'wrong-lane', 'title': 'repopt: Other', 'source': 'desktop'},
+])
+def test_ensure_lane_session_never_reuses_unrelated_cwd_thread(env, row):
+    bridge, home = env
+    row = {**row, 'cwd': '/code/relay'}
+    def cp(url, token, method, path, **kw):
+        if method == 'GET' and path == '/v1/sessions':
+            return {'sessions': [row]}
+        return {'ok': True}
+    bridge._cp_request.side_effect = cp
+    result = bridge.ensure_lane_session(home, 'relay', {'repo_path': '/code/relay'})
+    assert result['created'] is True
+    assert result['session_id'] != row['id']
+    created = [c.kwargs['body'] for c in bridge._cp_request.call_args_list
+               if c.args[2:] == ('POST', '/v1/sessions')]
+    assert len(created) == 1
+    assert created[0]['source'] == 'desktop'
+    assert created[0]['title'] == 'repopt: Relay'
+
+
+def test_ensure_lane_session_reuses_display_title_and_peer_refreshed_desktop(env):
+    bridge, home = env
+    bridge._cp_request.return_value = {'sessions': [{
+        'id': 'standing', 'title': 'repopt: Example Repo', 'source': 'local',
+        'metadata': {'created_source': 'desktop'}, 'cwd': '/code/example',
+    }]}
+    result = bridge.ensure_lane_session(home, 'example', {
+        'repo_path': '/code/example', 'title': 'Example Repo'})
+    assert result['session_id'] == 'standing'
+    assert result['created'] is False
+    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
+
+
 def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     bridge, _ = env
     lane_controls = bridge._lane_controls()
@@ -394,5 +431,3 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
     assert unassigned_view["main_incident"]["primary_fixer"] is None
-
-

@@ -1457,6 +1457,54 @@ class AuroraAsksClient:
                              body={'actor': 'human:desktop', 'expected_epoch': expected_epoch,
                                    'reason': reason.strip() or 'Desktop operator request'})
 
+    def steer_card(self, card_id: str, text: str, *, actor: str = 'human:desktop') -> dict[str, Any]:
+        """Answer a card's open ask, or leave steering and clear only human holds."""
+        cid, message, actor = card_id.strip(), text.strip(), actor.strip()
+        if not cid or not message or not actor:
+            raise AuroraAsksError(400, 'card_id, text and actor must not be blank')
+        path = f'/v1/cards/{urllib.parse.quote(cid, safe="")}'
+
+        def read_card():
+            data = self._request('GET', path)
+            card = data.get('card') if isinstance(data, dict) else None
+            if not isinstance(card, dict) or not card.get('status'):
+                raise AuroraAsksError(502, 'Aurora CP returned an invalid card')
+            return card
+
+        card = read_card()
+        owner = card.get('owning_session_id')
+        if owner:
+            data = self._request('GET', f'/v1/sessions/{urllib.parse.quote(owner, safe="")}/asks')
+        else:
+            # Ownerless legacy cards still appear in the unified ask feed. Never
+            # infer absence from a truncated feed and accidentally release a hold.
+            data = self._request('GET', '/v1/asks', query={'limit': 500, 'lane': card.get('lane')})
+        if not isinstance(data, dict) or not isinstance(data.get('asks'), list):
+            raise AuroraAsksError(502, 'Aurora CP returned an invalid ask list')
+        asks = data['asks']
+        ask = next((a for a in asks if isinstance(a, dict)
+                    and a.get('card_id') == cid and a.get('state', 'open') == 'open'
+                    and (a.get('ask_id') or a.get('id'))
+                    # CP projects human holds as card:<id> asks even when no
+                    # persisted ask exists. Those must take the hold fallback.
+                    and not str(a.get('ask_id') or a.get('id')).startswith('card:')), None)
+        if ask is None and not owner and len(asks) >= 500:
+            raise AuroraAsksError(409, 'Ask feed truncated; cannot safely steer ownerless card')
+        aid = (ask.get('ask_id') or ask.get('id')) if ask else None
+        if aid:
+            self.resolve_ask(aid, answer_text=message, choice_action='release', actor=actor)
+        else:
+            self._request('POST', path + '/comments', body={
+                'author': actor, 'author_kind': 'human', 'body': message})
+            if card['status'] == 'blocked':
+                for hold in card.get('holds', []):
+                    if hold.get('clear_authority') == 'human' and hold.get('state', 'active') == 'active':
+                        self._request('POST', f'/v1/holds/{urllib.parse.quote(hold["id"], safe="")}/clear',
+                                      body={'actor': actor, 'note': message})
+        current = read_card()
+        return {'ok': True, 'mode': 'ask_resolved' if aid else 'comment_steered',
+                'card_id': cid, 'ask_id': aid, 'card_status': current['status']}
+
     def send_directive(self, card_id: str, body: str) -> dict[str, Any]:
         cid, message = str(card_id or '').strip(), str(body or '').strip()
         if not cid or not message:

@@ -476,27 +476,28 @@ def _match_existing_lane_session(
     sessions: list[dict[str, Any]],
     lane_key: str,
     repo_path: str,
+    display_title: str = '',
 ) -> dict[str, Any] | None:
     ln_low = lane_key.lower()
     ln_norm = re.sub(r"[^a-z0-9_-]", "", ln_low)
-    clean_repo = repo_path.rstrip("/") if repo_path else ""
-    secondary: dict[str, Any] | None = None
+    display_norm = re.sub(r"[^a-z0-9_-]", "", re.sub(r"^repopt:\s*", "", display_title, flags=re.IGNORECASE).lower())
     for row in sessions:
         if _is_synthetic_or_automated_session(row):
             continue
+        meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+        source = str(row.get('source') or '').strip().lower()
+        if source in ('', 'local'):
+            source = str(row.get('created_source') or meta.get('created_source') or '').strip().lower()
+        if source != 'desktop':
+            continue
         title = str(row.get("title") or "").strip()
-        cwd = str(row.get("cwd") or "").strip().rstrip("/")
         m = re.match(r"^repopt:\s*(.+)$", title, re.IGNORECASE)
         if m:
             target = re.sub(r"[^a-z0-9_-]", "", m.group(1).strip().lower())
-            if target in {ln_low, ln_norm}:
+            if target in {ln_low, ln_norm, display_norm}:
                 return row
-        if secondary is None and cwd:
-            if clean_repo and (cwd == clean_repo or cwd.startswith(clean_repo + "/")):
-                secondary = row
-            elif cwd.endswith(f"/code/{lane_key}") or cwd.endswith(f"/{lane_key}"):
-                secondary = row
-    return secondary
+    # A cwd-only thread is not the standing lane chat: never overwrite its draft.
+    return None
 
 
 def ensure_lane_session(bridge, home, lane, payload=None):
@@ -538,6 +539,7 @@ def ensure_lane_session(bridge, home, lane, payload=None):
             scoped_sessions if isinstance(scoped_sessions, list) else [],
             lane_key,
             repo_path,
+            str(body_in.get('title') or ''),
         )
     if existing is None:
         sess_res = bridge._cp_request(
@@ -551,6 +553,7 @@ def ensure_lane_session(bridge, home, lane, payload=None):
             sessions if isinstance(sessions, list) else [],
             lane_key,
             repo_path,
+            str(body_in.get('title') or ''),
         )
     if existing is not None:
         sid = str(existing.get("id") or existing.get("session_id") or "").strip()
