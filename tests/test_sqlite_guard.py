@@ -14,6 +14,21 @@ SPEC.loader.exec_module(guard)
 
 
 class SQLiteGuardTests(unittest.TestCase):
+    def test_test_allowlist_stars_do_not_cross_path_components(self):
+        policy = {'files': {}, 'test_patterns': ['plugins/*/conftest.py', 'plugins/*/tests/**']}
+        self.assertTrue(guard.allowed('plugins/example/conftest.py', policy))
+        self.assertTrue(guard.allowed('plugins/example/tests/helpers/fixture.py', policy))
+        for path in ('plugins/example/runtime/conftest.py',
+                     'plugins/example/runtime/tests/fixture.py'):
+            self.assertFalse(guard.allowed(path, policy))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = 'plugins/example/runtime/conftest.py'
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_text('import sqlite3\n')
+            self.assertEqual(len(guard.scan(root, [path], policy)), 1)
+
     def test_committed_repository_is_guarded_from_another_cwd(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([sys.executable, str(ROOT / 'scripts/check_sqlite.py')],

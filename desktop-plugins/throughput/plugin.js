@@ -731,7 +731,7 @@ export function scopeText(throttle) {
 }
 
 export function scopeTitle(throttle) {
-  if (!throttle?.fleet) return 'This host has no hub link, so the level stays on this gateway.'
+  if (!throttle?.fleet) return 'The level applies only to this gateway; legacy fleet propagation is retired.'
   const waiting = (throttle.gateways || []).filter((g) => !g.seen).map((g) => g.name)
   const by = throttle.set_by ? `Set on ${throttle.set_by}. ` : ''
   const lag = 'A new level reaches each gateway through the hub link within a few minutes.'

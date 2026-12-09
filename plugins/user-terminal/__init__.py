@@ -967,19 +967,12 @@ def _kanban_root() -> Path:
 
 
 def board_db_path(board: str) -> str:
-    """The board's kanban.db: core ``hermes_cli.kanban_db.kanban_db_path`` when importable (honours the
-    HERMES_KANBAN_DB pin, HERMES_KANBAN_HOME and named boards), else the same layout by hand."""
+    """Legacy path label only; never import or open the retired board engine."""
     # This is the creating caller's board, not a cross-board navigation request.
     # Preserve its DB pin even for worker-terminal callers whose TASK was scrubbed.
     pinned = (os.environ.get("HERMES_KANBAN_DB") or "").strip()
     if pinned:
         return str(Path(pinned).expanduser())
-    try:
-        from hermes_cli.kanban_db import kanban_db_path  # type: ignore
-
-        return str(kanban_db_path(board))
-    except Exception:
-        pass
     root = _kanban_root()
     return str(root / "kanban.db") if board == "default" else str(root / "kanban" / "boards" / board / "kanban.db")
 
@@ -988,12 +981,9 @@ def _current_board() -> str:
     board = (os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
     if board:
         return board
-    try:
-        from hermes_cli.kanban_db import get_current_board  # type: ignore
-
-        return str(get_current_board() or "default")
-    except Exception:
-        return "default"
+    # CP task/run/store IDs carry authority. Retired local board selection must
+    # neither import an engine nor determine a CP card's identity.
+    return "default"
 
 
 def job_owner(session_id: str | None = None) -> dict:

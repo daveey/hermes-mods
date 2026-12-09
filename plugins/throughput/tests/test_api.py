@@ -264,6 +264,12 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
     throttle = importlib.import_module(api.pkg().__name__ + '.throttle')
     monkeypatch.setattr(throttle, 'hub_db_path', lambda: stale_hub)
     assert c.get('/p/v1/throttle').json()['fleet'] is False
+    import socket
+    store.set_meta('me', 'stale-peer')
+    store.set_meta('me:' + socket.gethostname().split('.')[0], 'hub')
+    with monkeypatch.context() as outage:
+        outage.setattr(api, '_registry', lambda: None)
+        assert c.get('/p/v1/throttle').json()['scope'] == 'hub'
     assert got["set_at"] is None and got["set_by"] is None
     assert got["reference_per_s"] == pytest.approx(1000.0) and got["rate_per_s"] == pytest.approx(800.0)
     (pool,) = got["pools"]

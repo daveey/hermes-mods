@@ -197,6 +197,13 @@ def default_registry(root: Optional[Path] = None) -> Optional[Mapping]:
     return kanban_worker_node.registry()
 
 
+def local_name(store, reg: Optional[Mapping]) -> str:
+    """Read this host's identity without consulting the retired fleet-global key."""
+    host = socket.gethostname().split('.')[0]
+    name = (reg or {}).get('me') or (store.get_meta('me:' + host) if store is not None else None)
+    return str(name) if name else (host[len('hermes-'):] if host.startswith('hermes-') else host)
+
+
 class Sampler:
     def __init__(self, root: Path, store: Optional[Store] = None, *,
                  registry: Callable[[], Optional[Mapping]] = default_registry,
@@ -222,10 +229,7 @@ class Sampler:
         if name:
             self.store.set_meta(key, name)
             return str(name)
-        name = self.store.get_meta(key)
-        if name:
-            return name
-        return host[len("hermes-"):] if host.startswith("hermes-") else host
+        return local_name(self.store, reg)
 
 
 

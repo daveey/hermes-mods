@@ -428,7 +428,7 @@ test('throttle scope: the fleet with an acknowledgement count, or this gateway a
   assert.doesNotMatch(P.scopeTitle(fleet({ set_at: null })), /Not acknowledged/)
   assert.doesNotMatch(P.scopeTitle(fleet({ gateways: [{ name: 'hub', seen: true }] })), /Not acknowledged/)
   assert.equal(P.scopeText(throttle()), 'applies to hub only')  // an older backend, or a host without the link
-  assert.match(P.scopeTitle(throttle()), /no hub link/)
+  assert.match(P.scopeTitle(throttle()), /only to this gateway; legacy fleet propagation is retired/)
   assert.equal(P.scopeText(throttle({ fleet: false, scope: undefined })), '')
   assert.equal(P.scopeText(null), '')
 })

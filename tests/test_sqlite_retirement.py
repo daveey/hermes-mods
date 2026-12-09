@@ -127,7 +127,11 @@ import tempfile
 from types import ModuleType, SimpleNamespace
 root = Path(sys.argv[1])
 real_import = builtins.__import__
+board_imports = []
 def veto(name, *args, **kwargs):
+    if name.startswith('hermes_cli.kanban_db'):
+        board_imports.append(name)
+        raise AssertionError('retired board imported: ' + name)
     if name.split('.')[0] in {'sqlite3', '_sqlite3', 'aiosqlite', 'apsw'}:
         raise AssertionError('engine import: ' + name)
     return real_import(name, *args, **kwargs)
@@ -180,6 +184,15 @@ with tempfile.TemporaryDirectory() as home:
         assert not opens
     assert existing.read_bytes() == b'unchanged'
     assert not (Path(home) / 'state.db').exists()
+    os.environ.pop('HERMES_KANBAN_BOARD', None)
+    os.environ.pop('HERMES_KANBAN_DB', None)
+    for key in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK'):
+        os.environ.pop(key, None)
+    os.environ['HERMES_CONTROL_PLANE_CARD_ID'] = 't_cp_card'
+    os.environ['HERMES_CONTROL_PLANE_RUN_ID'] = '00000000-0000-4000-8000-000000000001'
+    assert ut.job_owner('s1')['task_id'] == 't_cp_card'
+    ut.board_db_path('default')  # compatibility label, not an engine lookup
+    assert not board_imports
 '''
         result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT)],
                                 capture_output=True, text=True, timeout=30)

@@ -184,8 +184,15 @@ def sqlite_lines(path: str, text: str) -> list[int]:
 
 
 def allowed(path: str, policy: dict) -> bool:
+    def matches(parts, pattern):
+        if not pattern:
+            return not parts
+        if pattern[0] == '**':
+            return matches(parts, pattern[1:]) or bool(parts and matches(parts[1:], pattern))
+        return bool(parts and fnmatch.fnmatchcase(parts[0], pattern[0])
+                    and matches(parts[1:], pattern[1:]))
     return path in policy['files'] or any(
-        fnmatch.fnmatchcase(path, pattern) for pattern in policy['test_patterns'])
+        matches(path.split('/'), pattern.split('/')) for pattern in policy['test_patterns'])
 
 
 def scan(root: Path, paths: list[str], policy: dict) -> list[str]:

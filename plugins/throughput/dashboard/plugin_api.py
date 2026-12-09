@@ -206,6 +206,12 @@ def _aurora_workers():
         return names
 
 
+def _local_gateway(reg):
+    import importlib
+    sampler = importlib.import_module(pkg().__name__ + '.sampler')
+    return sampler.local_name(_state.get('store'), reg)
+
+
 def _known_machines():
     """Real gateways: the Board machine registry, Aurora workers and this gateway, probes excluded. None when
     neither registry can be read (then only the actor/probe/card-id rules apply, nobody is hidden for it)."""
@@ -219,7 +225,7 @@ def _known_machines():
     names |= workers or set()
     local = (reg or {}).get('me')
     if not local and _state.get('store') is not None:
-        local = _state['store'].get_meta('me')
+        local = _local_gateway(reg)
     if local:
         names.add(local)
     return names
@@ -362,7 +368,7 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     )
     reg = _registry()
     machines = _series_machines(reg)
-    local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+    local = _local_gateway(reg)
     value_summary = None
     try:
         import importlib
@@ -415,7 +421,7 @@ def value_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
     vseries = importlib.import_module(pkg().__name__ + ".value_series")
     reg = _registry()
     machines = list(((reg or {}).get("machines") or {}).keys())
-    local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+    local = _local_gateway(reg)
     out = vseries.build(
         _state["value_store"],
         range_key,
@@ -668,7 +674,7 @@ def value_item_payload(raw_id: str) -> Dict[str, Any]:
             try:
                 vscorer = importlib.import_module(pkg().__name__ + ".value_scorer")
                 reg = _registry()
-                local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+                local = _local_gateway(reg)
                 vscorer.request_score_session(_state["root"], raw_id, local_gw=local)
             except Exception:
                 pass
@@ -718,7 +724,7 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
     now = time.time() if now is None else now
     hub_db = throttle.hub_db_path()
     reg = _registry()
-    scope = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+    scope = _local_gateway(reg)
     out = throttle.status(root, sampler.series_path(root), now, hub_db, me=scope)
     out["scope"] = scope
     out["fleet"] = False
