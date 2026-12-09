@@ -696,7 +696,7 @@ class ValueScorer:
         pending_penalty_events: list[tuple[str, dict[str, Any]]] = []
         existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
         detail_fetches = 0
-        known_clawbacks = self.store.existing_event_ids(
+        known_clawbacks = self.store.existing_clawback_ids(
             f"clawback:{iid}" for iid, row in existing_items.items() if row.get("status") == "settled"
         )
 
@@ -1844,7 +1844,7 @@ class ValueScorer:
         if score <= 0:
             return False
         clawback = -max(2.0, round(score, 1))
-        return self.store.record_event(
+        return self.store.record_clawback_once(
             f"clawback:{item['item_id']}", item_id=item["item_id"], item_kind=item["kind"],
             event_kind="regression_clawback", delta=clawback, raw_score=abs(clawback),
             gateway=item["gateway"], title=item["title"],

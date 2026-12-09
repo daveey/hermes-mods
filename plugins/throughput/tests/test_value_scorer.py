@@ -91,6 +91,11 @@ def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path):
     assert store.item_net_delta('card:t_ship') == 0
     assert len(calls) == 1
     assert len([e for e in store.item_events('card:t_ship') if e['event_kind'] == 'regression_clawback']) == 1
+    # Chart retention must not erase lifetime penalty idempotency.
+    store.prune(NOW + 15 * 86400)
+    assert store.item_events('card:t_ship') == []
+    scorer.tick()
+    assert store.item_events('card:t_ship') == []
 
 
 @pytest.mark.parametrize('status', ['done', 'archived'])

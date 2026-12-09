@@ -353,6 +353,35 @@ class ValueStore:
             )
             return cur.rowcount > 0
 
+    def record_clawback_once(self, event_id: str, **event: Any) -> bool:
+        """Keep penalty idempotency for the item's lifetime, not chart retention."""
+        if event.get('event_kind') != 'regression_clawback':
+            raise ValueError('objective clawback event required')
+        with self._lock, self._conn() as c:
+            marker = c.execute("INSERT OR IGNORE INTO value_meta (key, value) VALUES (?, '1')", (event_id,))
+            if marker.rowcount != 1:
+                return False
+            cur = c.execute(
+                "INSERT OR IGNORE INTO value_events (event_id, item_id, item_kind, event_kind, delta, "
+                "raw_score, gateway, title, rationale, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (event_id, event['item_id'], event['item_kind'], event['event_kind'], event['delta'],
+                 event['raw_score'], event['gateway'], event['title'], event['rationale'], event['created_at']),
+            )
+            return cur.rowcount == 1
+
+    def existing_clawback_ids(self, event_ids: Iterable[str]) -> set[str]:
+        ids = list(dict.fromkeys(event_ids))
+        found: set[str] = set()
+        with self._conn(read_only=True) as c:
+            for start in range(0, len(ids), 400):
+                part = ids[start:start+400]
+                marks = ','.join('?' for _ in part)
+                # Existing pre-v2 chart events are adopted by record_clawback_once;
+                # do not skip that one-time durable marker merely because an event exists.
+                rows = c.execute(f"SELECT key FROM value_meta WHERE key IN ({marks})", part)
+                found.update(row[0] for row in rows)
+        return found
+
     def existing_event_ids(self, event_ids: Iterable[str]) -> set[str]:
         ids = [str(e) for e in event_ids if e]
         if not ids:
@@ -750,5 +779,11 @@ class ValueStore:
                 "(SELECT 1 FROM value_items WHERE value_meta.key = 'card_lane:' || item_id "
                 "AND COALESCE(completed_at, created_at) >= ?)",
                 (len("card_lane:"), "card_lane:", item_cutoff),
+            )
+            c.execute(
+                "DELETE FROM value_meta WHERE SUBSTR(key, 1, ?) = ? AND NOT EXISTS "
+                "(SELECT 1 FROM value_items WHERE value_meta.key = 'clawback:' || item_id "
+                "AND COALESCE(completed_at, created_at) >= ?)",
+                (len("clawback:"), "clawback:", item_cutoff),
             )
             c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))
