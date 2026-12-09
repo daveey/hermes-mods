@@ -1212,6 +1212,8 @@ function StoppedNote({ machines, now, hiddenProbes = 0, hiddenStopped = 0 }) {
 
 export const RUNNERS_VERSION = '1.1.0'
 export const SCALER_COMMIT_MS = 200
+export const SCALER_READ_TIMEOUT_MS = REQUEST_TIMEOUT_MS
+export const SCALER_PEER_WAIT_MS = 1500
 const SCALER_PATH = '/v1/scaler/limits'
 
 function validLimits(body) {
@@ -1223,10 +1225,26 @@ function validLimits(body) {
 
 // Discover once per connection (limits are machine-wide), then pin every write to the answering route.
 // Never retry a POST on another host: a failed response may still have applied the change.
-export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, validate = validLimits) {
-  const request = async (route, options = {}) => validate(await ctx.rest(
+// Bound GET reads client-side and back off failing peer routes so a wedged non-scaler gateway (e.g.
+// local) never hides the hub's worker/slot sliders behind a 20-60s IPC deadline.
+export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, validate = validLimits, options = {}) {
+  const {
+    readTimeoutMs = SCALER_READ_TIMEOUT_MS,
+    writeTimeoutMs = 60000,
+    peerWaitMs = SCALER_PEER_WAIT_MS,
+    clock = () => Date.now()
+  } = options
+  const backoff = new Map()
+  const recordFailure = (connectionId) => {
+    const failures = (backoff.get(connectionId)?.failures || 0) + 1
+    backoff.set(connectionId, {
+      failures,
+      nextAt: clock() + Math.min(POLL_OPEN_MS * 2 ** (failures - 1), BACKOFF_MAX_MS)
+    })
+  }
+  const request = async (route, opts = {}) => validate(await ctx.rest(
     `${path}?profile=${encodeURIComponent(route.targetProfile)}`,
-    { connectionId: route.connectionId, timeoutMs: 60000, ...options }))
+    { connectionId: route.connectionId, timeoutMs: writeTimeoutMs, ...opts }))
   return {
     async read() {
       const routes = new Map()
@@ -1234,13 +1252,59 @@ export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, vali
         const prev = routes.get(route.connectionId)
         if (!prev || route.targetProfile === 'default') routes.set(route.connectionId, route)
       }
-      const results = await Promise.all([...routes.values()].map(async (route) => {
-        try { return { route, limits: await request(route) } }
-        catch (e) {
-          // Desktop's expected-404 bridge preserves only the message, not status.
-          return (e?.status ?? e?.statusCode) === 404 || /^404:/.test(e?.message || '') ? null : { error: e }
-        }
-      }))
+      const allRoutes = [...routes.values()]
+      const now = clock()
+      const eligible = allRoutes.filter((r) => (backoff.get(r.connectionId)?.nextAt || 0) <= now)
+      const targets = eligible.length ? eligible : allRoutes
+      let peerTimer = null
+      const peerWaiters = new Set()
+      const armPeerDeadline = () => {
+        if (peerTimer !== null || !peerWaiters.size) return
+        peerTimer = setTimeout(() => {
+          peerTimer = null
+          for (const abort of [...peerWaiters]) abort()
+        }, peerWaitMs)
+      }
+      let results
+      try {
+        results = await Promise.all(targets.map((route) => new Promise((resolve) => {
+          let done = false
+          const finish = (outcome) => {
+            if (done) return
+            done = true
+            clearTimeout(readTimer)
+            peerWaiters.delete(onTimeout)
+            resolve(outcome)
+          }
+          const onTimeout = () => {
+            recordFailure(route.connectionId)
+            finish({ error: Error(`Scaler read timed out for ${route.connectionId}`) })
+          }
+          const readTimer = setTimeout(onTimeout, readTimeoutMs)
+          peerWaiters.add(onTimeout)
+          request(route, { timeoutMs: readTimeoutMs }).then(
+            (limits) => {
+              if (done) return
+              backoff.delete(route.connectionId)
+              finish({ route, limits })
+              armPeerDeadline()
+            },
+            (e) => {
+              if (done) return
+              // Desktop's expected-404 bridge preserves only the message, not status.
+              if ((e?.status ?? e?.statusCode) === 404 || /^404:/.test(e?.message || '')) {
+                backoff.delete(route.connectionId)
+                finish(null)
+              } else {
+                recordFailure(route.connectionId)
+                finish({ error: e })
+              }
+            }
+          )
+        })))
+      } finally {
+        clearTimeout(peerTimer)
+      }
       const supported = results.filter((r) => r?.limits)
       if (supported.length > 1) throw Error('Multiple autoscalers connected; limits not changed')
       if (!supported.length && results.some((r) => r?.error)) throw results.find((r) => r?.error).error
@@ -1266,9 +1330,8 @@ function validCaps(body) {
 }
 const CAPS_TIMEOUT_MS = 20000
 // Both methods return confirmed saved desire. Delivery/adoption are independent per-slot observations.
-export function createCapsClient(ctx, hostRef = host) {
-  return createScalerClient({ ...ctx, rest: (path, options) => ctx.rest(path,
-    { ...options, timeoutMs: CAPS_TIMEOUT_MS }) }, hostRef, '/v1/scaler/caps', validCaps)
+export function createCapsClient(ctx, hostRef = host, options = {}) {
+  return createScalerClient(ctx, hostRef, '/v1/scaler/caps', validCaps, { writeTimeoutMs: CAPS_TIMEOUT_MS, ...options })
 }
 
 // One normal fleet-cadence poll. Starts allocate order; only accepted completions supersede reads.
@@ -1395,17 +1458,20 @@ export function ScalerControls({ client }) {
     generation.current++
     busy.current = false; pending.current = null; current.current = null
     setSaving(false); setDraft(null); setSource(null); setError(null)
-    let disposed = false, readSequence = 0
+    let disposed = false, readSequence = 0, acceptedRead = 0
+    const acceptRead = (rev, read) => {
+      if (disposed || rev !== revision.current || read <= acceptedRead) return false
+      acceptedRead = read
+      return true
+    }
     const load = async () => {
       if (busy.current || pending.current || document.visibilityState === 'hidden') return
       const rev = revision.current, read = ++readSequence
-      // Fence both overlapping polls and reads from a replaced effect/client.
-      const isCurrent = () => !disposed && read === readSequence && rev === revision.current
       try {
         const next = await client.read()
-        if (isCurrent()) { current.current = next; setSource(next); setError(null) }
+        if (acceptRead(rev, read)) { current.current = next; setSource(next); setError(null) }
       } catch (e) {
-        if (isCurrent()) { setError(text(e?.message || e)); current.current = null; setSource(null) }
+        if (acceptRead(rev, read)) { setError(text(e?.message || e)); current.current = null; setSource(null) }
       }
     }
     load()
