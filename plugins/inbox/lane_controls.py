@@ -352,25 +352,35 @@ def build_main_incident(
     raw_sha = str(wm.get("sha") or header_main.get("sha") or "").strip()
     short_sha = raw_sha[:8] if raw_sha else None
 
-    # Collect fix-main cards from active + working_soon + queue.next_up without N+1 CP calls.
+    # Collect fix-main cards from active + working_soon + queue buckets (next_up, parked.rows,
+    # waiting, gated) without N+1 CP calls so scheduled/waiting-on-CI fixers never vanish between runs.
     candidates: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    sources = [
-        *(view.get("active") or []),
-        *(view.get("working_soon") or []),
-        *((view.get("queue") or {}).get("next_up") or []),
+    queue = view.get("queue") if isinstance(view.get("queue"), dict) else {}
+    parked = queue.get("parked") if isinstance(queue.get("parked"), dict) else {}
+    parked_rows = parked.get("rows") if isinstance(parked.get("rows"), list) else []
+    bucket_sources: list[tuple[Optional[str], list[Any]]] = [
+        (None, list(view.get("active") or [])),
+        (None, list(view.get("working_soon") or [])),
+        ("ready", list(queue.get("next_up") or [])),
+        ("scheduled", list(parked_rows)),
+        ("blocked", list(queue.get("waiting") or [])),
+        ("blocked", list(queue.get("gated") or [])),
     ]
-    for row in sources:
-        if not isinstance(row, dict) or not _is_fix_main_card(row):
-            continue
-        cid = str(row.get("card_id") or row.get("id") or "").strip()
-        if cid and cid in seen_ids:
-            continue
-        if cid:
-            seen_ids.add(cid)
-        candidates.append(_project_fix_main_card(row))
+    for default_status, rows in bucket_sources:
+        for row in rows:
+            if not isinstance(row, dict) or not _is_fix_main_card(row):
+                continue
+            cid = str(row.get("card_id") or row.get("id") or "").strip()
+            if cid and cid in seen_ids:
+                continue
+            if cid:
+                seen_ids.add(cid)
+            if default_status and not (row.get("status") or row.get("state") or row.get("group")):
+                row = {**row, "status": default_status}
+            candidates.append(_project_fix_main_card(row))
 
-    status_rank = {"running": 0, "blocked": 1, "scheduled": 2, "ready": 3}
+    status_rank = {"running": 0, "scheduled": 1, "blocked": 2, "ready": 3}
     candidates.sort(key=lambda c: (status_rank.get(c["status"], 4), -c["runs"], c["card_id"]))
 
     primary = candidates[0] if candidates else None
@@ -378,6 +388,8 @@ def build_main_incident(
         fix_state = "unassigned"
     elif primary["status"] == "running":
         fix_state = "fixing"
+    elif primary["status"] == "scheduled":
+        fix_state = "waiting"
     elif primary["status"] == "blocked":
         fix_state = "blocked"
     else:

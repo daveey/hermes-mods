@@ -14464,9 +14464,7 @@ function fmtDurationCompact(ts, nowMs = Date.now()) {
   return remHr > 0 ? `${days}d ${remHr}h` : `${days}d`
 }
 
-const FIX_MAIN_CARD_RE = /(?:\[repopt:saturate:fix_main\]|\bfix[-_ ]main\b|\bfix\s*\(\s*main\s*\)|\brepair[-_ ]main\b|\brestore\s+green\s+main\b|\bgreen\s+main\b)/i
-
-function resolveLaneMainIncident({ view, loop, wm, concAttr, activeNowCards, workingSoonCards, isCiRed, effectiveCap }) {
+function resolveLaneMainIncident({ view, loop, wm, concAttr, isCiRed, effectiveCap }) {
   if (!isCiRed) return null
   const srv = view?.main_incident
   if (srv && typeof srv === 'object' && srv.broken) return srv
@@ -14478,70 +14476,22 @@ function resolveLaneMainIncident({ view, loop, wm, concAttr, activeNowCards, wor
     .replace(/\s*\[restore_cap=\d+\]\s*/gi, ' ')
     .replace(/^[\s:-]+|[\s:-]+$/g, '') || null
   const rawSha = str(wm?.sha || view?.header?.main?.sha || '').trim()
-  const sha = rawSha ? rawSha.slice(0, 8) : null
-
-  const seen = new Set()
-  const candidates = []
-  const sources = [
-    ...(Array.isArray(activeNowCards) ? activeNowCards : []),
-    ...(Array.isArray(workingSoonCards) ? workingSoonCards : [])
-  ]
-  for (const c of sources) {
-    if (!c || typeof c !== 'object') continue
-    const role = str(c.role || c.tier || c.metadata?.role || c.metadata?.tier).toLowerCase()
-    const title = str(c.title).trim()
-    if (!(role === 'fix_main' || role === 'fix-main' || c.metadata?.fix_main || FIX_MAIN_CARD_RE.test(title))) continue
-    const cid = str(c.card_id || c.id).trim()
-    if (cid && seen.has(cid)) continue
-    if (cid) seen.add(cid)
-    const rawSt = str(c.status || c.state || c.group).toLowerCase()
-    const status = (rawSt === 'in_progress' || rawSt === 'claimed')
-      ? 'running'
-      : (['running', 'ready', 'blocked', 'scheduled'].includes(rawSt) ? rawSt : (c.lease?.owner ? 'running' : 'ready'))
-    const progress = str(c.info || c.ask?.summary || c.ask?.question || (c.pr?.number != null ? `PR #${c.pr.number}` : '')).trim() || null
-    candidates.push({
-      card_id: cid,
-      title,
-      status,
-      phase: str(c.phase).trim() || null,
-      worker: str(c.lease?.owner || c.worker_id).trim() || null,
-      lease_health: str(c.lease?.health).trim() || null,
-      last_heartbeat_at: c.lease?.last_heartbeat_at || null,
-      started_at: c.claimed_at || c.phase_since || c.created_at || null,
-      runs: Math.max(0, Number(c.runs ?? c.run_count ?? 0) || 0),
-      consecutive_failures: Math.max(0, Number(c.consecutive_failures ?? 0) || 0),
-      high_pressure: Boolean(c.high_pressure),
-      pr: c.pr && typeof c.pr === 'object' ? c.pr : null,
-      wip_branch: str(c.wip?.branch).trim() || null,
-      working_session_id: str(c.working_session_id).trim() || null,
-      progress
-    })
-  }
-  const rank = { running: 0, blocked: 1, scheduled: 2, ready: 3 }
-  candidates.sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || b.runs - a.runs)
-  const primary = candidates[0] || null
-  const fixState = !primary
-    ? 'unassigned'
-    : (primary.status === 'running' ? 'fixing' : (primary.status === 'blocked' ? 'blocked' : 'queued'))
   const brokenSince = wm?.red_since
     || ((/red_main_cap/i.test(reason) || setBy === 'repopt:watch-main')
       ? (view?.throttle_attribution?.set_at || loop?.max_concurrent_runs_set_at || null)
       : null)
-    || primary?.started_at
-    || null
-
   return {
     broken: true,
     main_state: 'red',
     broken_since: brokenSince,
     trigger_reason: triggerReason,
-    sha,
+    sha: rawSha ? rawSha.slice(0, 8) : null,
     cap: effectiveCap ?? null,
     restore_cap: concAttr?.restoreCap ?? view?.saturation?.restore_cap ?? null,
-    fix_state: fixState,
-    primary_fixer: primary,
-    fixers: candidates,
-    queued_count: primary ? candidates.slice(1).filter(c => c.status === 'ready' || c.status === 'scheduled').length : 0
+    fix_state: 'unassigned',
+    primary_fixer: null,
+    fixers: [],
+    queued_count: 0
   }
 }
 
@@ -15018,8 +14968,6 @@ export function LaneDeckRightPane({ store }) {
     loop,
     wm,
     concAttr,
-    activeNowCards,
-    workingSoonCards,
     isCiRed,
     effectiveCap
   })
@@ -15452,11 +15400,13 @@ export function LaneDeckRightPane({ store }) {
                 const fixState = str(mainIncident.fix_state || (fixer ? 'fixing' : 'unassigned')).toLowerCase()
                 const fixStateMeta = fixState === 'fixing'
                   ? { label: 'FIXING', color: '#3b82f6' }
-                  : fixState === 'queued'
-                    ? { label: 'QUEUED', color: '#f59e0b' }
-                    : fixState === 'blocked'
-                      ? { label: 'BLOCKED', color: '#ef4444' }
-                      : { label: 'NO FIXER', color: '#ef4444' }
+                  : fixState === 'waiting'
+                    ? { label: 'WAITING CI', color: '#06b6d4' }
+                    : fixState === 'queued'
+                      ? { label: 'QUEUED', color: '#f59e0b' }
+                      : fixState === 'blocked'
+                        ? { label: 'BLOCKED', color: '#ef4444' }
+                        : { label: 'NO FIXER', color: '#ef4444' }
                 const runDur = fixer?.started_at ? fmtDurationCompact(fixer.started_at) : null
                 const capSummary = mainIncident.cap != null && mainIncident.restore_cap != null
                   ? `Cap ${mainIncident.cap}→${mainIncident.restore_cap}`
@@ -15562,7 +15512,7 @@ export function LaneDeckRightPane({ store }) {
                                         })
                                       : jsx('span', {
                                           style: { fontSize: '0.67rem', color: C.muted },
-                                          children: fixState === 'queued' ? 'Waiting for worker' : 'Unassigned'
+                                          children: fixState === 'waiting' ? 'Waiting on CI' : (fixState === 'queued' ? 'Waiting for worker' : 'Unassigned')
                                         }),
                                     fixer.runs > 0
                                       ? jsx('span', {
