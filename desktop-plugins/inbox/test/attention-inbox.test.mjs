@@ -3297,6 +3297,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(bbRestored.isCiRed, false, 'watch-main main_green_restore must not falsely mark lane CI as red')
     const cmRed = mgRows.find(r => r.lane === 'craftmax')
     assert.equal(cmRed.isCiRed, true, 'watch_main main_state=red marks lane CI red even when human-pinned')
+    assert.equal(cmRed.isThrottled, false, 'red main CI on a human-pinned non-throttled lane must not falsely mark lane throttled')
 
     // Concurrent fetchLoops calls for the same window coalesce into a single REST request and upgrade loading state
     let loopsRestCalls = 0
