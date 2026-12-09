@@ -1,0 +1,35 @@
+{
+ "disabled": false,
+ "disabled_reason": null,
+ "entries": {
+  "perf/inbox-observations": {
+   "enqueued_at": "2026-12-09T07:56:56Z",
+   "files": [
+    "plugins/inbox/dashboard/plugin_api.py",
+    "plugins/inbox/dbapi.py",
+    "plugins/inbox/pg_bridge.py",
+    "plugins/inbox/tests/test_observation_routes.py"
+   ],
+   "head": "4f6bbfb9d9f7ffbaa30a95a4e9c2de4bedc8a996",
+   "host": "hermes-worker-a1",
+   "owner_board": null,
+   "pr": 975,
+   "renewed_at": "2026-12-09T07:56:56Z",
+   "task": null,
+   "ticket": 1,
+   "turn_at": "2026-12-09T07:56:56Z",
+   "turn_head": null,
+   "yielded_at": null,
+   "yielded_why": null
+  }
+ },
+ "last": {
+  "action": "turn",
+  "at": "2026-12-09T07:56:56Z",
+  "branch": "perf/inbox-observations",
+  "host": "hermes-worker-a1"
+ },
+ "next_ticket": 2,
+ "version": 1,
+ "writer_version": 2
+}
