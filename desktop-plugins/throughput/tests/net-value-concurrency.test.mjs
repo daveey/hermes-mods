@@ -7,6 +7,24 @@ import { loadPlugin, mount, React } from './sdk-mock.mjs'
 const P = await loadPlugin()
 const END = 1_800_000_000 - (1_800_000_000 % 60)
 
+test('modern chip prefers ceremony including zero and exposes three-way counts plus 1h waste', async () => {
+  for (const ceremony of [25, 0]) {
+    localStorage.clear()
+    const sp = makeSplitSeries()
+    sp.product_summary = { ...sp.product_summary, product_cards: 20, platform_cards: 10, ceremony_cards: 10, ceremony_ratio_pct: ceremony }
+    sp.value_summary = { ...sp.value_summary, waste_token_share_pct: 12.5 }
+    const ctx = { rest: async (path) => path.startsWith('/v1/series') ? { ...sp, range: /range=([^&]+)/.exec(path)?.[1] || '6h' } : {} }
+    const ui = await mount(React.createElement(P.Throughput, { ctx, placement: 'titlebar' }))
+    try {
+      const chip = ui.container.querySelector('[data-slot="throughput-chip"]')
+      assert.match(chip.querySelector('[data-chip-overhead]').textContent, new RegExp(`ceremony ${ceremony}%`))
+      assert.doesNotMatch(chip.textContent, /meta/)
+      assert.match(chip.title, /product \/ platform \/ ceremony: 20 \/ 10 \/ 10 cards/)
+      assert.match(chip.title, /waste 13% \(1h tokens\)/)
+    } finally { await ui.close(); localStorage.clear() }
+  }
+})
+
 function makeSplitSeries(over = {}) {
   const n = 60
   const arr = (v) => new Array(n).fill(v)

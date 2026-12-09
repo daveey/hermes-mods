@@ -7,6 +7,66 @@ import { loadPlugin, mount, button, React } from './sdk-mock.mjs'
 const P = await loadPlugin()
 const END = 1_800_000_000 - (1_800_000_000 % 60)
 
+test('breakdowns lazily loads fixed 24h sinks, renders fleet lane efficiency, and overrides a sink without scored ticks', async () => {
+  localStorage.clear()
+  const calls = [], posts = []
+  const sink = { card_id: 't_sink', item_id: 'card:t_sink', title: 'Wedged build', lane: 'example', total_tokens: 4_000_000, run_count: 7, failed_runs: 6, net_value: -2, status: 'running' }
+  const lane = { lane: 'example', tokens: 4_000_000, waste_token_share_pct: 80, merged_prs: 0, net_value: -2, val_per_mtok: -0.5 }
+  const ctx = { rest: async (path, opts) => {
+    calls.push(path)
+    if (path === '/v1/value/override') { posts.push(opts.body); return { ok: true } }
+    const range = /range=([^&]+)/.exec(path)?.[1] || '6h'
+    if (path.startsWith('/v1/value')) return { ...valuePayload(), range, ticks: [], waste_token_share_pct: 80, merged_prs_per_mtok: 0, by_lane: [lane], top_token_sinks: range === '24h' ? [sink] : [{ ...sink, card_id: 'wrong_window' }] }
+    if (path.startsWith('/v1/series')) return { ...seriesPayload(), range }
+    if (path.startsWith('/v1/throttle')) return { percent: 0, mode: 'manual', pools: [] }
+    return {}
+  } }
+  const ui = await mount(React.createElement(P.Throughput, { ctx }))
+  try {
+    await ui.click(ui.container.querySelector('[data-slot="throughput-chip"]'))
+    assert.equal(calls.filter(p => p === '/v1/value?range=24h').length, 0)
+    await ui.click(document.querySelector('[data-tab="breakdowns"]'))
+    assert.equal(calls.filter(p => p === '/v1/value?range=24h').length, 1)
+    const lanes = document.querySelector('[data-table="lanes"]')
+    assert.deepEqual([...lanes.querySelectorAll('th')].map(el => el.textContent), ['Lane', 'Tokens', 'Waste %', 'Merged PRs', 'Net Val', 'Val/Mtok'])
+    assert.match(lanes.textContent, /Fleet · 6h/)
+    assert.match(lanes.querySelector('[data-lane-row="example"]').textContent, /80%0-2.0-0.50/)
+    const sinks = document.querySelector('[data-table="token-sinks"]')
+    assert.deepEqual([...sinks.querySelectorAll('th')].map(el => el.textContent), ['Card', 'Lane', 'Tokens', 'Runs', 'Net Val', 'Status'])
+    assert.equal(sinks.querySelector('[data-sink-row="wrong_window"]'), null)
+    assert.match(sinks.textContent, /Wedged buildexample4.0M7.0-2.0running/)
+    await ui.click(sinks.querySelector('[data-sink-row="t_sink"] button'))
+    const form = document.querySelector('[data-table="events"] form')
+    assert.ok(form, 'sink opens inspector even with no scored events')
+    assert.match(form.textContent, /card:t_sink/)
+    const input = form.querySelector('input[type="number"]')
+    assert.equal(input.value, '', 'net delta must not be mistaken for a raw 0–10 score')
+    assert.equal(document.activeElement, input)
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, '0')
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    await ui.click(form.querySelector('button[type="submit"]'))
+    assert.equal(posts.length, 1)
+    assert.equal(posts[0].item_id, 'card:t_sink')
+    assert.equal(posts[0].score, 0)
+    assert.equal(posts[0].gateway, undefined, 'never invent gateway attribution from lane')
+    assert.equal(document.querySelector('[data-table="events"] form'), null)
+  } finally { await ui.close(); localStorage.clear() }
+})
+
+test('breakdowns keeps old-backend and missing-ledger states explicit, never showing non-24h sinks', async () => {
+  const ui = await mount(React.createElement(P.BreakdownsView, {
+    payload: seriesPayload(), valuePayload: valuePayload(), sinkPayload: { range: '6h', top_token_sinks: [{ card_id: 'wrong' }] },
+    view: { range: '1h', unit: 'm', cache: false }, filter: { solo: null, hidden: [] }, colors: {}, modelColors: {}, setFilter: () => {}
+  }))
+  try {
+    assert.match(ui.container.querySelector('[data-table="lanes"]').textContent, /unavailable/)
+    assert.match(ui.container.querySelector('[data-table="token-sinks"]').textContent, /unavailable/)
+    assert.equal(ui.container.querySelector('[data-sink-row]'), null)
+  } finally { await ui.close() }
+})
+
 function valuePayload(over = {}) {
   const n = 60
   const zeros = () => new Array(n).fill(0)

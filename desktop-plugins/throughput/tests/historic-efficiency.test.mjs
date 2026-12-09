@@ -8,6 +8,28 @@ const END = 1764700000
 const BUCKET_S = 300
 const LEN = 24 // 2h of 5m buckets (or 6h shape)
 
+test('objective scorecard metrics preserve zero and unknown values without sampled/cache denominators', async () => {
+  const s = { ...makeSeries(), waste_token_share_pct: 40, merged_prs_per_mtok: 2 }
+  const v = { ...makeValue(s), waste_token_share_pct: 0, merged_prs_per_mtok: 0 }
+  const view = { range: '6h', unit: 'm', cache: true }
+  const sc = P.computeWindowScorecard(s, v, s.gateways, view)
+  assert.equal(sc.wasteTokenSharePct, 0)
+  assert.equal(sc.mergedPrsPerMtok, 0)
+  const ui = await mount(React.createElement(P.Scorecard, { scorecard: sc }))
+  try {
+    assert.match(ui.container.querySelector('[data-kpi="waste"]').textContent, /Waste Token Share %↓0%/)
+    assert.match(ui.container.querySelector('[data-kpi="merged-prs"]').textContent, /Merged PRs \/ Mtok↑0/)
+    assert.equal(ui.container.querySelector('[data-kpi="waste"] .is-pos').textContent, '↓')
+    assert.equal(ui.container.querySelector('[data-kpi="merged-prs"] .is-pos').textContent, '↑')
+  } finally { await ui.close() }
+  const unavailable = { ...v, waste_token_share_pct: null, merged_prs_per_mtok: NaN }
+  assert.equal(P.computeWindowScorecard(s, unavailable, s.gateways, view).wasteTokenSharePct, null)
+  assert.equal(P.computeWindowScorecard(s, unavailable, s.gateways, view).mergedPrsPerMtok, null)
+  assert.equal(P.computeWindowScorecard(s, v, ['hub'], view).wasteTokenSharePct, null)
+  assert.equal(P.computeWindowScorecard(s, null, s.gateways, view).wasteTokenSharePct, 40)
+  assert.equal(P.computeWindowScorecard(makeSeries(), null, s.gateways, view).mergedPrsPerMtok, null)
+})
+
 function makeSeries(overrides = {}) {
   const since = END - LEN * BUCKET_S
   // First half: 1M tok/bucket, 1 prod card, 1 meta card.
@@ -183,7 +205,7 @@ test('redesigned panel: Overview scorecard + EfficiencyChart, Breakdowns tables 
     // Overview tab: 4 KPI scorecard cards + EfficiencyChart + ValueChart + Tokens + Cards + Sessions.
     const sc = document.querySelector('[data-slot="scorecard"]')
     assert.ok(sc, 'Scorecard rendered')
-    assert.equal(sc.querySelectorAll('[data-kpi]').length, 4)
+    assert.equal(sc.querySelectorAll('[data-kpi]').length, 6)
     assert.match(sc.querySelector('[data-trend="efficiency"]')?.textContent || '', /↑ \+/)
     const effChart = document.querySelector('[data-chart="efficiency"]')
     assert.ok(effChart, 'Historic Efficiency chart rendered')
