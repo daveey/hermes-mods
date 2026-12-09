@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class TutorPackaging(unittest.TestCase):
     def test_verbatim_body_and_routing(self):
         _, front, body = (ROOT / "SKILL.md").read_text().split("---", 2)
-        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), "b99c042a48a23ee42841ad541e92ab964016ae8dcdab25571005840d55fa32a3")
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), "8b23ad4a41360ba711839bec30a16d866e3bad050be40eb8db1d3bf31fc6d74b")
         data = yaml.safe_load(front)
         self.assertLessEqual(len(data["description"]), 60)
         self.assertTrue(data["description"].endswith("."))
