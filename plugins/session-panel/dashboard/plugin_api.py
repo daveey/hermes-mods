@@ -27,7 +27,7 @@ import logging
 import os
 import re
 import socket
-import sqlite3
+
 import sys
 import threading
 import time
@@ -541,7 +541,7 @@ class CoreReaders:
         for c, _ in (getattr(self._local, 'conns', None) or {}).values():
             try:
                 c.close()
-            except sqlite3.Error:
+            except RuntimeError:
                 pass
         self._local.conns = {}
 
@@ -549,45 +549,8 @@ class CoreReaders:
         """This readers object is replaced and never used again: close this thread's connections."""
         self.release()
 
-    def conn(self, path: Path) -> Optional[sqlite3.Connection]:
-        if self._env_aurora_primary() and Path(path).name in ('state.db', 'shared-state.db'):
-            return None
-        if self._is_legacy_kanban_sqlite_path(path):
-            if self._aurora_kanban_active():
-                return None
-        try:
-            from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
-            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
-                return None
-        except Exception:
-            pass
-        conns = getattr(self._local, 'conns', None)
-        if conns is None:
-            conns = self._local.conns = {}
-        key = str(path)
-        try:
-            ino = os.stat(path).st_ino
-        except OSError:
-            old = conns.pop(key, None)
-            if old:
-                old[0].close()
-            return None
-        hit = conns.get(key)
-        if hit and hit[1] == ino:
-            return hit[0]
-        if hit:
-            hit[0].close()
-        try:
-            # mode=rw + query_only, never a ro URI: SQLite cannot open a WAL database read-only while its -wal / -shm
-            # are absent, and Hermes writers delete them on each last-close checkpoint (tests/test_sqlite_ro_guard.py).
-            # mode=rw never creates a missing file; query_only refuses every write.
-            c = sqlite3.connect(f'file:{path}?mode=rw', uri=True, timeout=2)
-            c.execute('PRAGMA query_only=ON')
-            c.row_factory = sqlite3.Row
-        except sqlite3.Error:
-            return None
-        conns[key] = (c, ino)
-        return c
+    def conn(self, path: Path) -> Optional[object]:
+        raise RuntimeError('Local panel SQL readers are retired; Aurora CP is required')
 
     # feed readers
     def stamps(self):
@@ -722,7 +685,7 @@ class CoreReaders:
                 # Heartbeats change nothing a bundle shows (the full refresh renews run evidence every FULL_EVERY_S).
                 rows = c.execute("SELECT e.id, e.task_id, e.kind, t.session_id FROM task_events e LEFT JOIN tasks t "
                                  "ON t.id = e.task_id WHERE e.id > ? ORDER BY e.id LIMIT 20000", (cursor[key],)).fetchall()
-            except sqlite3.Error:
+            except RuntimeError:
                 continue
             for r in rows:
                 if r['kind'] != 'heartbeat':
@@ -934,60 +897,10 @@ class CoreReaders:
         return out
 
     def local_task_rows(self, conn, board, sessions, statuses):
-        """Read current SQLite creator and local TUI membership for display."""
-        from hermes_cli.kanban_db import Task
-
-        profile_home = self.state_db().parent
-        profile = profile_home.name if profile_home.parent.name == 'profiles' else 'default'
-        rows = conn.execute(
-            """
-            WITH wanted(id) AS (SELECT value FROM json_each(?)),
-            membership(task_id, member, role) AS (
-                SELECT id, session_id, 0 FROM tasks WHERE session_id IN wanted
-                UNION ALL
-                SELECT task_id, chat_id, 1 FROM kanban_notify_subs
-                WHERE platform = 'tui' AND chat_id IN wanted
-                  AND COALESCE(NULLIF(notifier_profile, ''), ?) = ?
-            ),
-            scoped AS (SELECT task_id, member, min(role) AS role FROM membership GROUP BY task_id, member)
-            SELECT tasks.*, scoped.member, scoped.role
-            FROM scoped JOIN tasks ON tasks.id = scoped.task_id
-            WHERE tasks.status IN (SELECT value FROM json_each(?))
-            ORDER BY scoped.role, tasks.created_at, tasks.id, scoped.member
-            """,
-            (json.dumps(list(sessions)), profile, profile, json.dumps(list(statuses))),
-        )
-        result = []
-        for row in rows:
-            task = dataclasses.asdict(Task.from_row(row))
-            task.pop('last_heartbeat_at', None)
-            result.append({**task, 'board': board, 'key': f'{board}/{row["id"]}',
-                           'session': row['member'], 'via': 'subscribed' if row['role'] else 'created',
-                           'source': 'local-board'})
-        return result
+        raise RuntimeError('Local card SQL membership reader retired')
 
     def _local_session_tasks(self, ids, statuses):
-        self.require_scope('local_card_scope')
-        requested = set(ids)
-        if not requested:
-            return []
-        scope = self._batch_scope()
-        shared_ids = scope['ids'] if scope is not None and requested <= set(scope['ids']) else ids
-        result = []
-        for slug, path in self.boards():
-            conn = self.conn(path)
-            if conn is None:
-                continue
-            cache = scope['local'] if scope is not None and shared_ids is scope['ids'] else {}
-            key = (path, tuple(statuses))
-            if key not in cache:
-                cache[key] = self.local_task_rows(conn, slug, shared_ids, statuses)
-            scoped = {}
-            for row in cache[key]:
-                if row['session'] in requested:
-                    scoped.setdefault(row['id'], row)
-            result.extend(copy.deepcopy(list(scoped.values())))
-        return result
+        raise RuntimeError('Aurora card membership is required; local reader retired')
 
     def _session_tasks(self, ids, statuses):
         primary = self._aurora_primary()
@@ -1724,20 +1637,9 @@ class CoreReaders:
                 log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
                 raise
             log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
-        paths = dict(self.boards())
-        for slug in dict.fromkeys([board or 'default', 'default']):
-            path = paths.get(slug)
-            if path is None:
-                continue
-            c = self.conn(Path(path))
-            if c is None:
-                raise RuntimeError('local board unavailable')
-            detail = self._detail(c, card_id, slug, False)
-            if detail is not None:
-                return {'detail': detail, 'board': slug}
-        return None
+        raise RuntimeError('Aurora CP card detail is required; local fallback retired')
 
-    def _detail(self, c: sqlite3.Connection, card_id: str, board: str, replica: bool,
+    def _detail(self, c: object, card_id: str, board: str, replica: bool,
                 *, snapshot_at=None, parent_connection=...):
         if replica:
             return None
@@ -1754,7 +1656,7 @@ class CoreReaders:
             row = c.execute('SELECT ready_since FROM tasks WHERE id = ?', (card_id,)).fetchone() \
                 if 'ready_since' in _task_columns(c) else None
             d['ready_since'] = row[0] if row else None
-        except sqlite3.Error:
+        except RuntimeError:
             d['ready_since'] = None
         parents = [r[0] for r in c.execute('SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id', (card_id,))]
         link_tasks = _parent_summaries(c, parents)
@@ -1769,7 +1671,7 @@ class CoreReaders:
             marks = ','.join('?' for _ in FAILED_RUN_OUTCOMES)
             d['failed_runs'] = int(c.execute(f'SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND outcome IN ({marks})',
                                              (card_id, *FAILED_RUN_OUTCOMES)).fetchone()[0])
-        except sqlite3.Error:
+        except RuntimeError:
             d['failed_runs'] = None
         out = {'task': d, 'events': events, 'runs': runs, 'links': {'parents': parents, 'children': []},
                'link_tasks': link_tasks, 'source': 'live', 'slim': True,
@@ -1833,12 +1735,12 @@ def _diagnostic_refs(detail):
 _TABLE_COLUMNS = None  # core's one-row column reader, or False once this process found it missing
 
 
-def _task_columns(c: sqlite3.Connection) -> frozenset:
+def _task_columns(c: object) -> frozenset:
     """`tasks` column names."""
     return frozenset(r[1] for r in c.execute('PRAGMA table_info(tasks)'))
 
 
-def _newest_events(c: sqlite3.Connection, card_id: str) -> list:
+def _newest_events(c: object, card_id: str) -> list:
     """Canonical newest bounded non-heartbeat tail, oldest first."""
     from hermes_cli.kanban_db import Event
     rows = c.execute("SELECT * FROM task_events WHERE task_id = ? AND kind != 'heartbeat' "
@@ -2052,8 +1954,6 @@ def write_timing(f, path: Optional[Path] = None) -> bool:
     except Exception:
         log.debug('session-panel timing write failed', exc_info=True)
         return False
-
-
 def _snapshot_path() -> Path:
     try:
         from hermes_constants import get_hermes_home

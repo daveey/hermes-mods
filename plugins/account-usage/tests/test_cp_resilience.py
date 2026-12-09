@@ -210,9 +210,11 @@ def test_permanent_cp_errors_fail_fast_without_retry(tmp_path):
     assert attempts['n'] == 1
 
 
-def test_consume_or_invalidate_invalidates_mismatched_route_atomically(tmp_path):
+def test_consume_or_invalidate_invalidates_mismatched_route_atomically(tmp_path, monkeypatch, cp_store):
     sel = _load_selection('cp_resilience_invalidate')
-    store = sel.PendingStore(tmp_path / 'fixture.sqlite')
+    cp = cp_store
+    monkeypatch.setattr(sel._storage, 'open_store', cp.open_store)
+    store = sel.PendingStore(tmp_path / 'account_usage_selection.sqlite3')
     key = ('default', '["r","c"]', 'anthropic')
     store.replace(key, expected_revision=0, model='old-model', account_id='acct-1')
     status, row = store.consume_or_invalidate(key, model='new-model')

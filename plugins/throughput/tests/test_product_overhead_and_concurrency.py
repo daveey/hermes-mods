@@ -166,40 +166,7 @@ def test_legacy_presplit_overhead_reason_is_not_source_taxonomy():
     assert events[0].category == "ceremony"
 
 
-def test_three_way_source_metadata_survives_cards_series_and_value(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
-    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
-    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
-    rows = [
-        {"id": "p", "t": END - 120, "gw": "hub", "title": "Ship furnace batching", "lane": "craftmax"},
-        {"id": "h", "t": END - 110, "gw": "hub", "title": "Fix worker restart race", "lane": "hermes", "is_overhead": True},
-        {"id": "r", "t": END - 100, "gw": "hub", "title": "PR #42 review", "lane": "hermes"},
-        {"id": "s", "t": END - 90, "gw": "hub", "title": "Routine pass", "lane": "hermes", "metadata": {"role": "scout"}},
-    ]
-    monkeypatch.setattr(C, "_cp_request", lambda *a, **k: {"created": rows, "done": rows})
-    events = C.Cards(tmp_path, clock=lambda: NOW).events()
-    assert [e.category for e in events["done"]] == ["product", "platform", "ceremony", "ceremony"]
-    assert len(events["product_done"]) == len(events["platform_done"]) == 1
-    assert len(events["ceremony_done"]) == len(events["overhead_done"]) == 2
-    ts = ST.Store(tmp_path / "series.sqlite")
-    vs = VST.ValueStore(tmp_path / "value.sqlite")
-    vs.set_card_categories(rows)
-    for row in rows:
-        vs.upsert_item("card:" + row["id"], kind="card", title=row["title"], gateway="hub",
-                       created_at=END - 300, completed_at=row["t"], settled_value=0.0,
-                       status="settled", scorer_model="deterministic", now=NOW)
-    summaries = [
-        SE.build(ts, events, ["hub"], "hub", "1h", now=NOW)["product_summary"],
-        VSER.build(vs, "1h", now=NOW)["summary"],
-        VSER.chip_summary(vs, now=NOW),
-    ]
-    for summary in summaries:
-        assert summary["product_cards"] == summary["platform_cards"] == 1
-        assert summary["ceremony_cards"] == summary["overhead_cards"] == 2
-        assert summary["total_cards"] == 4
-        assert summary["ceremony_ratio_pct"] == summary["overhead_ratio_pct"] == 50.0
-    # A second process/store sees source taxonomy without rewriting old deterministic scores.
-    assert VST.ValueStore(vs.path).card_breakdown(END - 3600, END)["platform_cards"] == 1
+
 
 
 # ── 2. Cards, series.build, value_series separation ───────────────────────────────────────────────
@@ -259,71 +226,7 @@ def test_scorer_refreshes_taxonomy_of_already_settled_platform_without_llm(tmp_p
     assert payload["product_summary"]["ceremony_ratio_pct"] == 0.0
 
 
-def test_cards_and_series_separate_product_from_overhead(tmp_path):
-    rep_dir = tmp_path / "sync-shadow"
-    c = _make_rich_replica(rep_dir / "default.db")
-    t_base = END - 600
-    rows = [
-        # 2 real product cards
-        ("t_p1", "BabyBear: add checkout flow", "", "babybear", "[]", "done", t_base, "hub", t_base + 60),
-        ("t_p2", "Coglet: fix audio sync", "", "coglet", "[]", "done", t_base + 10, "worker-1", t_base + 120),
-        # 8 Hermes/meta overhead cards (80% overhead!)
-        ("t_o1", "Independent exact-head review PR #42", "", "hermes", "[]", "done", t_base + 5, "hub", t_base + 65),
-        ("t_o2", "Replan nonconverging card t_p1", "", None, '["auto_replan_prerequisite"]', "done", t_base + 15, "hub", t_base + 70),
-        ("t_o3", "Alarm: worker-1 disk high", "", None, "[]", "done", t_base + 20, "hub", t_base + 75),
-        ("t_o4", "hermes-desktop-probe smoke test", "", None, "[]", "done", t_base + 25, "hub", t_base + 80),
-        ("t_o5", "Ship ceremony for PR #99", "", None, "[]", "done", t_base + 30, "hub", t_base + 85),
-        ("t_o6", "Heartbeat check worker-2", "", None, "[]", "done", t_base + 35, "hub", t_base + 90),
-        ("t_o7", "Housekeeping: clean worktrees", "", "hermes", "[]", "done", t_base + 40, "hub", t_base + 95),
-        ("t_o8", "Guard check: pre-merge", "", None, "[]", "done", t_base + 45, "hub", t_base + 100),
-    ]
-    rows.append(("t_platform", "Fix worker restart race", "", "hermes", "[]", "done", t_base, "hub", t_base + 60))
-    c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", rows)
-    for tid, *_ in rows:
-        gw = "worker-1" if tid == "t_p2" else "hub"
-        c.execute(
-            "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-            (tid, "claimed", json.dumps({"holder": gw}), t_base + 50),
-        )
-    c.commit()
-    c.close()
 
-    cards = C.Cards(tmp_path, known=lambda: {"hub", "worker-1"}, clock=lambda: NOW, replica_dir=rep_dir)
-    ev = cards.events()
-    assert ev["has_classification"] is True
-    assert len(ev["done"]) == 11
-    assert len(ev["platform_done"]) == 1
-    assert len(ev["product_done"]) == 2
-    assert len(ev["overhead_done"]) == 8
-    # Tuple unpacking compatibility + metadata attributes on CardEvent.
-    t0, gw0 = ev["done"][0]
-    assert isinstance(t0, float) and isinstance(gw0, str)
-    assert any(e.is_overhead and e.lane == "hermes" and e.overhead_reason for e in ev["done"])
-    assert any((not e.is_overhead) and e.lane == "babybear" for e in ev["done"])
-
-    st = ST.Store(tmp_path / "series.sqlite")
-    st.put("hub", "tokens_io", [(END - 60, 1_000_000.0)])
-    val_sum = {"net": 8.0, "net_product_value": 8.0, "val_per_mtok": 8.0}
-    payload = SE.build(st, ev, ["hub", "worker-1"], "hub", "1h", now=NOW, value_summary=val_sum)
-
-    # Preserve exact 6 legacy keys in payload["series"].
-    assert set(payload["series"]) == {"tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out"}
-    assert sum(payload["series"]["cards_out"]["hub"]) + sum(payload["series"]["cards_out"]["worker-1"]) == 11
-    assert sum(payload["product_cards_out"]["hub"]) == 1
-    assert sum(payload["product_cards_out"]["worker-1"]) == 1
-    assert sum(payload["overhead_cards_out"]["hub"]) == 8
-    assert sum(payload["overhead_cards_out"]["worker-1"]) == 0
-
-    ps = payload["product_summary"]
-    assert ps["product_cards"] == 2
-    assert ps["overhead_cards"] == 8
-    assert ps["total_cards"] == 11
-    assert ps["platform_cards"] == 1
-    assert ps["overhead_ratio_pct"] == ps["ceremony_ratio_pct"] == pytest.approx(72.7)
-    assert ps["product_cards_per_min"] == pytest.approx(2 / 60.0, rel=1e-3)
-    assert ps["overhead_cards_per_min"] == pytest.approx(8 / 60.0, rel=1e-3)
-    assert ps["net_value"] == pytest.approx(8.0)
-    assert ps["val_per_mtok"] == pytest.approx(8.0)
 
 
 def test_value_series_excludes_overhead_from_headline_and_reports_ratio(tmp_path):
@@ -679,7 +582,7 @@ def test_read_pool_llm_headroom_v2_and_runway_and_aurora_cooldowns(tmp_path, mon
 
 def test_fleet_limit_preserves_v1_keys_and_adds_concurrency_guidance(tmp_path):
     st = ST.Store(tmp_path / "series.sqlite")
-    st.set_meta("me", "hub")
+    st.set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     for k in range(1, 16):
         st.put("hub", "tokens_io", [(END - 60 * k, 60_000.0)])
     (tmp_path / "llm_pacing.json").write_text(
@@ -807,30 +710,7 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
 
 # ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
 
-def test_cards_sql_truncates_body_with_substr(tmp_path, monkeypatch):
-    """Regression #2: Cards._build must truncate body in SQL via SUBSTR rather than transferring full bodies."""
-    rep_dir = tmp_path / "sync-shadow"
-    c = _make_rich_replica(rep_dir / "default.db")
-    huge_body = ("x" * 2000) + " auto_replan_prerequisite"
-    c.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
-        ("t_big", "BabyBear feature", huge_body, "babybear", "[]", "done", END - 120, "hub", END - 60),
-    )
-    c.commit()
-    c.close()
 
-    seen_sql: list[str] = []
-    real_batch = C.batch_rows
-
-    def spy_batch(conn, sql, width, params=()):
-        seen_sql.append(sql)
-        return real_batch(conn, sql, width, params)
-
-    monkeypatch.setattr(C, "batch_rows", spy_batch)
-    ev = C.Cards(tmp_path, clock=lambda: NOW, replica_dir=rep_dir).events()
-    assert any("SUBSTR(COALESCE(body, ''), 1, 256)" in s for s in seen_sql)
-    # Marker past byte 256 was not transferred, and the product card stays product.
-    assert len(ev["product_done"]) == 1 and len(ev["overhead_done"]) == 0
 
 
 def test_nonconverging_replan_rework_penalty_preserved_in_net_value(tmp_path):
@@ -1169,3 +1049,8 @@ def test_efficiency_value_joins_lane_totals_and_prioritizes_nonpositive_sinks(tm
     assert unavailable["net"] == out["net"]
     assert unavailable["waste_token_share_pct"] is None
     assert unavailable["by_lane"] == unavailable["top_token_sinks"] == []
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")
+

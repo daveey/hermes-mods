@@ -33,7 +33,6 @@ def test_registration_defers_store_access(tmp_path, monkeypatch, primary):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
     # Model production selection, not the fixture-only SQLite escape hatch.
     bridge = core.Store._pg_bridge()
-    monkeypatch.setattr(bridge, 'test_sqlite_allowed', lambda: False)
     monkeypatch.setattr(bridge.Connection, '_post', lambda *a, **kw: pytest.fail('network during registration'))
     ctx = types.SimpleNamespace()
     calls = []
@@ -46,7 +45,7 @@ def test_registration_defers_store_access(tmp_path, monkeypatch, primary):
     assert state.standalone_token() == ''
     assert not (tmp_path / 'slack-workspace' / 'observed.sqlite').exists()
     if primary == '0':
-        with pytest.raises(sqlite3.OperationalError, match='Aurora primary is required'):
+        with pytest.raises(core.storage.OperationalError, match='Aurora primary is required'):
             state.store.kv_get('example')
         assert not (tmp_path / 'slack-workspace' / 'observed.sqlite').exists()
 

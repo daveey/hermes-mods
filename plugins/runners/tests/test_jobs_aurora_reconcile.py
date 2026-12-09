@@ -8,6 +8,8 @@ import urllib.parse
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners import jobs as J
 from plugins.runners.pg_client import CPHTTPError
 from plugins.runners.tests.test_jobs import Env, PRINCIPAL  # noqa: F401
@@ -18,10 +20,15 @@ class FakeJobsCP:
 
     def __init__(self, domain, *, stale='zero', racer=None):
         self.domain, self.stale, self.racer, self.puts = domain, stale, racer, []
+        self.backend = domain._cp
 
     def request(self, method, endpoint, *, payload=None, params=None, timeout=None):
         job_id = urllib.parse.unquote(endpoint.rsplit('/', 1)[1])
-        sqlite_db = self.domain._db
+        from contextlib import contextmanager
+        @contextmanager
+        def sqlite_db():
+            with self.backend.adapter.database(self.backend.namespace) as (_, db):
+                yield db
         if method == 'GET':
             with sqlite_db() as db:
                 row = db.execute('SELECT payload, state, updated_at FROM jobs_domain_requests WHERE id=?',

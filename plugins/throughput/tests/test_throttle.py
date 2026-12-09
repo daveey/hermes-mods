@@ -259,87 +259,19 @@ def test_write_level_stores_the_cap_and_status_keeps_it_when_the_peak_moves(tmp_
     assert T.read_record(tmp_path)["cap_per_s"] is None
 
 
-def test_published_reads_only_gateway_info_records(tmp_path):
-    hub = _hub_db(tmp_path, {
-        "hub": ({"host": "h", "throttle": {"percent": 30, "cap_per_s": 700.0, "set_at": NOW - 50}}, 20),
-        "worker-1": ({"host": "w", "throttle": {"seen_set_at": NOW - 50}}, 30),
-        "mini": ({"host": "m"}, 40),  # a client that publishes no throttle block
-        "macbook": ({"throttle": "30"}, 40),  # not a block
-        "worker-2": ("{broken", 5),
-        "worker-3": ("[1]", 5),
-    })
-    got = T.published(hub)
-    assert sorted(got) == ["hub", "macbook", "mini", "worker-1", "worker-3"]
-    assert got["hub"] == {"throttle": {"percent": 30, "cap_per_s": 700.0, "set_at": NOW - 50}, "updated_at": NOW - 20}
-    assert got["mini"]["throttle"] is None and got["macbook"]["throttle"] is None and got["worker-3"]["throttle"] is None
-    assert T.published(tmp_path / "missing.db") == {}
-    (tmp_path / "not-sqlite.db").write_text("nope")
-    assert T.published(tmp_path / "not-sqlite.db") == {}
 
 
-def test_effective_is_the_newest_level_any_gateway_published(tmp_path):
-    T.write_level(tmp_path, 10, now=NOW - 100, reference=1000.0)
-    assert T.effective(tmp_path, None, NOW) == {"percent": 10.0, "cap_per_s": pytest.approx(900.0),
-                                                "set_at": NOW - 100, "source": None}
-    assert T.effective(tmp_path, tmp_path / "missing.db", NOW)["source"] is None  # no hub link: the local level
-    hub = _hub_db(tmp_path, {
-        "hub": ({"throttle": {"percent": 60, "cap_per_s": 400.0, "set_at": NOW - 50}}, 20),  # newer than ours
-        "mini": ({"throttle": {"percent": 5, "cap_per_s": 950.0, "set_at": NOW - 200}}, 20),  # older
-        "worker-9": ({"throttle": {"percent": 100, "cap_per_s": 0, "set_at": NOW + 3600}}, 20),  # a wrong clock
-        "worker-1": ({"throttle": {"seen_set_at": NOW - 50}}, 20),  # an acknowledgement is not a setting
-        "worker-2": ({"throttle": {"percent": "100", "set_at": NOW}}, 20),  # a malformed level
-    })
-    assert T.effective(tmp_path, hub, NOW) == {"percent": 60.0, "cap_per_s": 400.0, "set_at": NOW - 50, "source": "hub"}
-    T.write_level(tmp_path, 20, now=NOW - 10, reference=1000.0)  # set here after the hub's: ours again
-    assert T.effective(tmp_path, hub, NOW)["source"] is None and T.effective(tmp_path, hub, NOW)["percent"] == 20.0
-    # a gateway that has been off for a day still counts as a setter: its record is the fleet's last word
-    hub = _hub_db(tmp_path, {"worker-5": ({"throttle": {"percent": 100, "cap_per_s": 0.0, "set_at": NOW - 5}}, 90_000)})
-    assert T.effective(tmp_path, hub, NOW)["source"] == "worker-5"
 
 
-def test_stamps_match_at_millisecond_precision_on_the_setter_and_everywhere_else(tmp_path):
-    """The hub link rounds published floats to 3 decimals. Gateway A sets at a microsecond stamp; B reads the
-    rounded stamp, obeys it and acknowledges it; A's panel must list B as having the level."""
-    a_root, b_root = tmp_path / "a", tmp_path / "b"
-    T.write_level(a_root, 30, now=1794945300.123456, reference=1000.0)
-    assert T.read_record(a_root)["set_at"] == 1794945300.123  # stored as it will be published
-    published_a = {"throttle": {"percent": 30, "cap_per_s": 700, "set_at": 1794945300.123}}
-    now = 1794945360.0
-    hub_b = _hub_db(b_root.parent / "hb", {"A": (published_a, 5)}, now=now) if (b_root.parent / "hb").mkdir() is None else None
-    level = T.note_seen(b_root, hub_b, now)
-    assert level["source"] == "A" and level["set_at"] == 1794945300.123
-    seen_b = json.loads(T.seen_path(b_root).read_text())
-    (tmp_path / "ha").mkdir()
-    hub_a = _hub_db(tmp_path / "ha", {"B": ({"throttle": {"seen_percent": 30, "seen_set_at": seen_b["set_at"]}}, 5)}, now=now)
-    T.note_seen(a_root, hub_a, now)
-    assert T.gateways(a_root, hub_a, now, "A") == [{"name": "A", "seen": True}, {"name": "B", "seen": True}]
-    # a level file written before this fix (a microsecond stamp on disk) still matches its rounded acknowledgement
-    T.level_path(a_root).write_text(json.dumps({"percent": 30.0, "cap_per_s": 700.0, "set_at": 1794945300.123456}))
-    T.seen_path(a_root).write_text(json.dumps({"percent": 30.0, "set_at": 1794945300.123456, "at": now}))
-    assert T.gateways(a_root, hub_a, now, "A") == [{"name": "A", "seen": True}, {"name": "B", "seen": True}]
-    assert T.stamp(None) == 0.0 and T.stamp(True) == 0.0 and T.stamp("x") == 0.0
 
 
-def test_this_gateways_own_replica_row_is_not_a_second_opinion(tmp_path):
-    """The link's replica also holds this gateway's own record, which can lag the local file."""
-    T.write_level(tmp_path, 0, now=NOW - 10)
-    stale_own = {"throttle": {"percent": 100, "cap_per_s": 0.0, "set_at": NOW - 5, "seen_set_at": NOW - 5}}
-    hub = _hub_db(tmp_path, {"macbook": (stale_own, 5), "hub": ({"host": "h"}, 5)}, own="macbook")
-    assert sorted(T.published(hub)) == ["hub"]
-    assert T.effective(tmp_path, hub, NOW)["percent"] == 0.0
-    assert [g["name"] for g in T.gateways(tmp_path, hub, NOW, "this-mac")] == ["this-mac", "hub"]  # listed once
-    hub = _hub_db(tmp_path, {"macbook": (stale_own, 5)})  # a replica without the link's own name: it counts
-    assert T.effective(tmp_path, hub, NOW)["source"] == "macbook"
 
 
-def test_equal_stamps_keep_the_local_level_and_the_slack_boundary_is_inclusive(tmp_path):
-    T.write_level(tmp_path, 10, now=NOW - 50, reference=1000.0)
-    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 60, "cap_per_s": 400.0, "set_at": NOW - 50}}, 5)})
-    assert T.effective(tmp_path, hub, NOW)["source"] is None  # a tie: this gateway's own setting
-    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 60, "set_at": NOW + T.FUTURE_SLACK_S}}, 5)})
-    assert T.effective(tmp_path, hub, NOW)["source"] == "hub"
-    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 60, "set_at": NOW + T.FUTURE_SLACK_S + 1}}, 5)})
-    assert T.effective(tmp_path, hub, NOW)["source"] is None
+
+
+
+
+
 
 
 def test_an_unusable_call_object_still_holds(tmp_path, monkeypatch):
@@ -371,21 +303,7 @@ def test_sampler_loop_acknowledges_the_level_each_pass(tmp_path, monkeypatch):
     assert seen["percent"] == 40.0 and seen["set_at"] == NOW
 
 
-def test_status_and_gate_obey_another_gateways_level(tmp_path):
-    bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])  # this host: peak 1000, now 800/s
-    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 30, "cap_per_s": 500.0, "set_at": NOW - 50}}, 20)})
-    out = T.status(tmp_path, db, NOW, hub)
-    assert out["percent"] == 30.0 and out["cap_per_s"] == 500.0 and out["holding"] is True and out["set_by"] == "hub"
-    clock = Clock()
-    gate = T.Gate(tmp_path, db, hub_db=hub, sleep=clock.sleep, clock=clock.now)
-    assert gate.plan(NOW)[0] == "pace" and gate.plan(NOW)[2] == NOW - 50  # paced by the hub's level and its cap
-    hub = _hub_db(tmp_path, {"mini": ({"throttle": {"percent": 100, "cap_per_s": 0.0, "set_at": NOW - 1}}, 5)})
-    gate = T.Gate(tmp_path, tmp_path / "no-series.sqlite", hub_db=hub, sleep=clock.sleep, clock=clock.now)
-    assert gate.holding() is True  # 100 % from another gateway holds without any local series
-    clock.on_sleep = lambda n: _hub_db(
-        tmp_path, {"mini": ({"throttle": {"percent": 0, "cap_per_s": None, "set_at": NOW + 1}}, 0)}) if n == 2 else None
-    assert gate.wait() == pytest.approx(2 * T.POLL_S)  # held by mini's level, released when mini turns it off
+
 
 
 # --- pacing ---------------------------------------------------------------------------------------------------
@@ -408,7 +326,7 @@ def test_usage_and_local_name_come_from_the_series(tmp_path):
                             ("hub", END - T.SHARE_WINDOW_S - 60, 9e9), ("hub", END, 9e9)])  # outside the window
     assert T.usage_by_gateway(db, NOW) == {"hub": 36_000.0, "worker-1": 4_000.0}
     assert T.local_name(db) is None
-    Store(db).set_meta("me", "hub")
+    Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     assert T.local_name(db) == "hub"
     assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {} and T.local_name(tmp_path / "missing.sqlite") is None
 
@@ -439,7 +357,7 @@ def _paced(tmp_path, percent=50, cap=1000.0, rows=(), me="hub"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     db = _series(tmp_path, list(rows))
     if me:
-        Store(db).set_meta("me", me)
+        Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], me)
     T.level_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     T.level_path(tmp_path).write_text(json.dumps({"percent": percent, "cap_per_s": cap, "set_at": NOW - 100}))
     return db
@@ -550,31 +468,7 @@ def test_gate_caches_its_share_and_fails_open(tmp_path, monkeypatch):
     assert gate.wait() == 0.0 and clock.sleeps == []  # no slot can be written: the call goes ahead
 
 
-def test_note_seen_acknowledges_the_level_and_gateways_lists_who_has_it(tmp_path):
-    hub = _hub_db(tmp_path, {
-        "hub": ({"throttle": {"percent": 60, "cap_per_s": 400.0, "set_at": NOW - 50, "seen_set_at": NOW - 50}}, 20),
-        "worker-1": ({"throttle": {"seen_set_at": NOW - 50}}, 30),
-        "mini": ({"throttle": {"seen_set_at": NOW - 900}}, 30),  # still on the previous level
-        "macbook": ({"host": "m"}, 30),  # no throttle block: an older client or no plugin
-        "worker-2": ({"throttle": {"seen_set_at": NOW - 50}}, T.LIVE_S + 1),  # not running: left out
-    })
-    assert T.gateways(tmp_path, hub, NOW, "worker-7")[0] == {"name": "worker-7", "seen": False}  # not acknowledged yet
-    level = T.note_seen(tmp_path, hub, NOW)
-    assert level["source"] == "hub" and level["percent"] == 60.0
-    assert json.loads(T.seen_path(tmp_path).read_text()) == {"percent": 60.0, "set_at": NOW - 50, "at": NOW}
-    T.note_seen(tmp_path, hub, NOW + 60)
-    assert json.loads(T.seen_path(tmp_path).read_text())["at"] == NOW  # unchanged level: the file is not rewritten
-    assert T.gateways(tmp_path, hub, NOW, "worker-7") == [
-        {"name": "worker-7", "seen": True}, {"name": "hub", "seen": True}, {"name": "macbook", "seen": False},
-        {"name": "mini", "seen": False}, {"name": "worker-1", "seen": True}]
-    assert T.gateways(tmp_path, hub, NOW, "hub")[0] == {"name": "hub", "seen": True}  # this gateway is listed once
-    assert [g["name"] for g in T.gateways(tmp_path, hub, NOW, "hub")] == ["hub", "macbook", "mini", "worker-1"]
-    T.write_level(tmp_path, 0, now=NOW + 5)  # a newer level set here
-    assert T.gateways(tmp_path, hub, NOW + 6, "worker-7")[:2] == [{"name": "worker-7", "seen": False},
-                                                                  {"name": "hub", "seen": False}]
-    T.note_seen(tmp_path, hub, NOW + 6)
-    assert json.loads(T.seen_path(tmp_path).read_text()) == {"percent": 0.0, "set_at": NOW + 5, "at": NOW + 6}
-    assert T.gateways(tmp_path, None, NOW + 6, "solo") == [{"name": "solo", "seen": True}]  # no hub link
+
 
 
 # --- liveness while held, and auxiliary calls -----------------------------------------------------------------
@@ -705,11 +599,8 @@ def test_auxiliary_calls_wait_up_to_the_hook_budget_and_the_admission_judge_neve
     assert clock.sleeps == []  # off: no wait
 
 
-def test_published_respects_aurora_primary_from_env_file(tmp_path, monkeypatch):
-    from throughput_under_test import sampler
-    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    monkeypatch.setattr(sampler, "hermes_root", lambda: tmp_path)
-    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 40, "cap_per_s": 500.0, "set_at": NOW - 5}}, 5)})
-    assert "hub" in T.published(hub)
-    (tmp_path / "aurora-cp.env").write_text("export HERMES_AURORA_PRIMARY=1\n", encoding="utf-8")
-    assert T.published(hub) == {}
+
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

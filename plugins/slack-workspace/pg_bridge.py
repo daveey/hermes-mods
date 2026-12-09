@@ -1,7 +1,7 @@
 """Namespaced Slack workspace store over the restricted Control Plane SQL bridge.
 
-Only canonical root/profile homes are eligible. Explicit fixture homes retain
-SQLite, and a selected CP failure is never converted into a SQLite fallback.
+Only canonical root/profile homes are eligible. Missing Aurora configuration
+and transport failures fail closed; there is no local database backend.
 """
 from __future__ import annotations
 import importlib.util
@@ -10,17 +10,24 @@ import os
 import re
 from pathlib import Path
 import socket
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import subprocess
 import sys
 
 TRUTHY = {'1', 'true', 'yes', 'on'}
-
-
-def test_sqlite_allowed():
-    # Some unittest fixtures deliberately clear os.environ while running under
-    # pytest, so environment markers alone are not an accurate test boundary.
-    return 'pytest' in sys.modules or _guard.pytest_live_aurora_blocked()
 
 
 def _load(path, name):
@@ -46,9 +53,7 @@ def config(home):
     canonical = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
     roots = {_root(canonical), (Path.home() / '.hermes').resolve()}
     if not any(home == r or (home.parent == r / 'profiles') for r in roots):
-        if test_sqlite_allowed():
-            return None
-        raise sqlite3.OperationalError('Aurora canonical home is required for the live Slack workspace store')
+        raise storage.OperationalError('Aurora canonical home is required for the live Slack workspace store')
     root = _root(home)
     sources = [os.environ, _guard.read_root_env(home)]
     if root != home:
@@ -58,11 +63,11 @@ def config(home):
         return next((s[k].strip() for s in sources for k in keys if s.get(k, '').strip()), '')
 
     if value('HERMES_AURORA_PRIMARY').lower() not in TRUTHY:
-        if test_sqlite_allowed():
-            return None  # disposable test homes only; never a live runtime fallback
-        raise sqlite3.OperationalError('Aurora primary is required for the live Slack workspace store')
+        raise storage.OperationalError('Aurora primary is required for the live Slack workspace store')
     url = (value(*_guard.URL_KEYS) or _guard.DEFAULT_CP_URL).rstrip('/')
     token = value(*_guard.TOKEN_KEYS)
+    if not token:
+        raise storage.OperationalError('Aurora CP token is required for the live Slack workspace store')
     return url, token
 
 
@@ -90,9 +95,9 @@ class Connection(_base.CPPostgresConnection):
         # Belt-and-suspenders test isolation even if a fixture inherits PRIMARY
         # and production credentials. Only a disposable loopback endpoint passes.
         if _guard.pytest_live_aurora_blocked() and _guard.is_live_control_plane_url(self.base_url):
-            raise sqlite3.OperationalError('live Aurora access blocked under tests')
+            raise storage.OperationalError('live Aurora access blocked under tests')
         result = super()._post(path, dict(payload, namespace=self.namespace))
-        # The implicit partition key is not part of sqlite3.Row / SELECT *.
+        # The implicit partition key is not part of storage.Row / SELECT *.
         for item in result.get('results', [result]):
             for hidden in ('store_namespace',):
                 cols = item.get('columns', [])
@@ -133,4 +138,4 @@ class Connection(_base.CPPostgresConnection):
 
 def open_connection(home):
     cfg = config(home)
-    return Connection(*cfg, namespace(home)) if cfg is not None else None
+    return Connection(*cfg, namespace(home))

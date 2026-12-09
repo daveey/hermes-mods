@@ -1,4 +1,9 @@
 """Count real maintenance transport and bounded Collector sweeps, offline."""
+from plugins.runners.tests.cp_reference import reference_database
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import urlsplit, parse_qs
@@ -56,9 +61,9 @@ def test_full_day_discovery_debt_deletion_and_revision_churn(tmp_path, monkeypat
         now[0] = 100000 + hour * 3600
         # Shared durable collector debt denies three hourly maintenance cycles.
         if hour in (4, 11, 18):
-            with Store(tmp_path / 'state.sqlite') as store:
+            with Store(tmp_path / 'state.sqlite') as store, reference_database(store.path) as (_, db):
                 Collector(store, source.load(), Inventory())
-                store.connection.execute("INSERT OR REPLACE INTO collector_cache VALUES ('provider_budget',?)",
+                db.execute("INSERT OR REPLACE INTO collector_cache VALUES ('provider_budget',?)",
                     (json.dumps({'shared': {'next_at': now[0] + 60}}),))
         before = len(calls)
         report = cli._run(args, source, source.load(), runtime, broker, [('example', ref)])
@@ -70,7 +75,7 @@ def test_full_day_discovery_debt_deletion_and_revision_churn(tmp_path, monkeypat
             assert report['apply_hold']['deferred']
             assert source.load()['config_revision'] == config['config_revision']
         # Real Collector generates persisted current-revision scope_results.
-        with Store(tmp_path / 'state.sqlite') as store:
+        with Store(tmp_path / 'state.sqlite') as store, reference_database(store.path) as (_, db):
             collector = Collector(store, source.load(), Inventory(), clock=lambda: now[0], max_scopes=16)
             for tick in range(6):
                 now[0] = 100000 + hour * 3600 + (tick + 1) * 500

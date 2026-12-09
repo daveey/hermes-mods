@@ -12,7 +12,6 @@ import pickle
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-import sqlite3
 import threading
 import time
 
@@ -51,20 +50,7 @@ INCIDENT_HISTORY_SQL = ("SELECT payload FROM runner_records WHERE kind='Incident
 
 
 def connect(path, *, write=False):
-    uri = Path(path).resolve().as_uri()
-    if write:
-        return sqlite3.connect(uri+'?mode=rw', uri=True, timeout=1)
-    try:
-        db=sqlite3.connect(uri+'?mode=ro',uri=True,timeout=1)
-        db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
-    except sqlite3.OperationalError:
-        try:
-            db.close()
-        except UnboundLocalError:
-            pass
-        db=sqlite3.connect(uri+'?mode=rw',uri=True,timeout=1)
-    db.execute('PRAGMA query_only=ON')
-    return db
+    raise RuntimeError('Aurora runners service is required; SQLite access retired')
 
 
 # Change-keyed reads (design t_01a1d563324d7e8e card L). Each dashboard and tool read decoded the 2.4 MB snapshot
@@ -490,32 +476,7 @@ class Service:
                     _RESULTS.pop(oldest, None)
                 _READS[path] = fresh
             return fresh
-        key = _file_key(path)  # before the read: a write racing it moves the key again
-        with _MEMO_LOCK:
-            memo = _READS.get(path)
-        if memo is not None and memo.key == key and 0 <= now - memo.read_at < REUSE_MAX_S:
-            return memo
-        db=connect(self.path)
-        try:
-            row=db.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
-            overlay=None
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_maintenance'").fetchone():
-                overlay=tuple(db.execute('SELECT entity_id,payload FROM repair_domain_maintenance ORDER BY entity_id'))
-        finally:
-            db.close()
-        text = row[0] if row else None
-        if memo is not None and memo.text == text:
-            snapshot, generation = memo.snapshot, memo.generation  # rewritten, not changed: no decode
-        else:
-            snapshot, generation = (_decode_snapshot(text) if text else None), next(_GENERATION)
-        fresh = _Read(key, now, text, snapshot, generation, overlay)
-        with _MEMO_LOCK:
-            if path not in _READS and len(_READS) >= MEMO_PATHS_MAX:
-                oldest = next(iter(_READS))
-                del _READS[oldest]
-                _RESULTS.pop(oldest, None)
-            _READS[path] = fresh
-        return fresh
+        raise RuntimeError('Aurora runners route is required; local cache retired')
 
     def _meta(self,snapshot,*,shared=False,cache_epochs=None):
         # shared=True (a memoized build): coverage and source errors stay the shared snapshot's own (never mutated
@@ -801,17 +762,7 @@ class Service:
                 )
                 repairs = [json.loads(p) for p in qres.get("rows", [])]
         else:
-            db=connect(self.path)
-            try:
-                # JSON filtering occurs before LIMIT; do not silently lose older matching rows.
-                observations=[json.loads(r[0]) for r in db.execute(OBSERVATION_HISTORY_SQL,(runner_id,history_limit))]
-                incidents=[json.loads(r[0]) for r in db.execute(INCIDENT_HISTORY_SQL,(runner_id,100))]
-                repairs=[]
-                if principal and self.config['features']['repair_sessions'] and db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_records'").fetchone():
-                    scope='host:'+runner['host_id'] if runner.get('host_id') else 'runner:'+runner_id
-                    owner=json.dumps(inventory['meta']['owner'],sort_keys=True,separators=(',',':'),ensure_ascii=True)
-                    repairs=[json.loads(r[0]) for r in db.execute('SELECT payload FROM repair_domain_records WHERE scope=? AND principal=? AND owner=? ORDER BY rowid DESC LIMIT 100',(scope,principal,owner))]
-            finally: db.close()
+            raise RuntimeError('Aurora runners route is required; local history retired')
         monitoring, jobs = self._job_evidence(snap, runner, history_limit)
         return dict(meta=inventory['meta'],data=dict(runner=runner,observations=observations,incidents=incidents,repairs=repairs,jobs=[],job_monitoring=monitoring,observed_jobs=jobs))
 
@@ -845,30 +796,12 @@ class Service:
         return monitoring, rows if limit else []
 
     def supports_refresh(self):
-        return aurora_runners_config(self.path) is None
+        # CP is the only production store; it cannot atomically finish refreshes.
+        # Absent configuration must not advertise the retired local API. Keep
+        # live-profile routing/credential failures visible to enrollment callers.
+        aurora_runners_config(self.path)
+        return False
 
     def refresh(self,request):
-        request=validate('RefreshRequest',request)
-        if not self.supports_refresh():
-            # Refuse before even a CP read: the atomic completion is unsupported.
-            raise RuntimeError('aurora_transaction_refresh_unsupported')
-        inv=self.inventory(); c=self.config
-        allowed={s['id'] for s in c['scopes']}|{h['resource_id'] for h in c['hosts']}|{r['id'] for r in inv['data']['runners']}
-        if not set(request['target_ids'])<=allowed: raise ValueError('unsafe_target')
-        targets=json.dumps(sorted(request['target_ids'])); now=self.clock()
-        db=connect(self.path,write=True)
-        try:
-            db.execute('BEGIN IMMEDIATE')
-            old=db.execute('SELECT targets,collection_id FROM collector_request_keys WHERE key=?',(request['idempotency_key'],)).fetchone()
-            if old and old[0]!=targets: raise ValueError('idempotency_conflict')
-            row=db.execute('SELECT id,state FROM collector_refresh WHERE id=?',(old[1],)).fetchone() if old else db.execute("SELECT id,state FROM collector_refresh WHERE targets=? AND state IN ('pending','running') ORDER BY created LIMIT 1",(targets,)).fetchone()
-            if row is None:
-                if db.execute("SELECT count(*) FROM collector_refresh WHERE state IN ('pending','running')").fetchone()[0]>=100: raise RuntimeError('rate_limited')
-                row=(ident('collection'),'pending')
-                db.execute('INSERT INTO collector_refresh VALUES (?,?,?,?)',(row[0],targets,row[1],now))
-            if not old:
-                if db.execute('SELECT count(*) FROM collector_request_keys').fetchone()[0]>=10000: raise RuntimeError('rate_limited')
-                db.execute('INSERT INTO collector_request_keys VALUES (?,?,?,?)',(request['idempotency_key'],targets,row[0],now))
-            db.commit()
-            return dict(meta=inv['meta'],data=dict(id=row[0],state=row[1],target_ids=request['target_ids']))
-        finally: db.close()
+        validate('RefreshRequest', request)
+        raise RuntimeError('aurora_transaction_refresh_unsupported')

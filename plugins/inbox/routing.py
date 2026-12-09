@@ -15,7 +15,6 @@ import os
 import importlib.util
 import sys
 import re
-import sqlite3
 from pathlib import Path
 from typing import Optional
 
@@ -62,17 +61,6 @@ def is_social(*, key: Optional[str] = None, type: Optional[str] = None, title: s
     return bool(_PLATFORM.search(head) and _ACTION.search(head))
 
 
-def _ro(path: Path) -> sqlite3.Connection:
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-        return conn
-    except sqlite3.Error:
-        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
-        conn.execute("PRAGMA query_only=ON")
-        return conn
-
-
 def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
     """Primary folder of project *slug* in *home*'s own projects.db (None when absent/archived)."""
     import threading
@@ -110,30 +98,6 @@ def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
             return (folder[0] if folder else None) or row[1] or None
         finally:
             remote.close()
-    # Explicit isolated tests only. Production config() fails closed, including
-    # missing PRIMARY; project-store quarantine must never change live routing.
-    db = home / "projects.db"
-    if not db.exists() and home.parent.name == "profiles":  # a named profile with no projects of its own
-        db = home.parent.parent / "projects.db"
-    if not db.exists():
-        return None
-    try:
-        conn = _ro(db)
-    except sqlite3.Error:
-        return None
-    try:
-        row = conn.execute("SELECT id, primary_path FROM projects WHERE slug=? AND archived=0", (slug,)).fetchone()
-        if not row:
-            return None
-        pid, primary = row
-        folder = conn.execute(
-            "SELECT path FROM project_folders WHERE project_id=? ORDER BY is_primary DESC, added_at LIMIT 1",
-            (pid,)).fetchone()
-        return (folder[0] if folder else None) or primary or None
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
 
 
 def within(path: Optional[str], folder: Optional[str]) -> bool:

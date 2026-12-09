@@ -1,4 +1,8 @@
 """Snapshot/result retention is bounded without changing freshness semantics."""
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 import shutil
 from plugins.runners import service as S
 from test_inventory_memo import env, svc, comparable

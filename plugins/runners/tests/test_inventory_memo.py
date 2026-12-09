@@ -4,9 +4,12 @@ snapshot, a time-threshold crossing and the REUSE_MAX_S ceiling compute it again
 import json
 import shutil
 import sqlite3
+from plugins.runners.tests.cp_reference import reference_path
 from copy import deepcopy
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 
 from plugins.runners import service as S
 from plugins.runners.collector import Collector
@@ -16,7 +19,8 @@ from test_collector import F, Adapter, config
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, runners_cp):
+    runners_cp.expire_reads = False
     cfg = config(); cfg['hosts'] = [deepcopy(F['Host'])]
     path = tmp_path / 'state.sqlite'
     with Store(path) as store:
@@ -65,7 +69,8 @@ def test_callers_get_independent_copies(env):
     assert comparable(shared) == comparable(b) and len(builds) == 1
 
 
-def test_a_collector_write_is_picked_up(env):
+def test_a_collector_write_is_picked_up(env, runners_cp):
+    runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
     before = svc(cfg, path, 1001).inventory()
     with Store(path) as store:
@@ -78,7 +83,7 @@ def test_a_rewrite_with_the_same_snapshot_skips_the_decode(env):
     cfg, path, builds, decodes = env
     svc(cfg, path, 1001).inventory()
     n = len(decodes)
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         c.execute("UPDATE collector_cache SET payload=payload WHERE key='snapshot'")
     svc(cfg, path, 1001).inventory()
     assert len(decodes) == n and len(builds) == 1  # the key moved, the text did not
@@ -103,7 +108,7 @@ def test_the_ceiling_recomputes_without_any_change(env, monkeypatch):
     assert len(builds) == 2
 
 
-@pytest.mark.parametrize('elapsed', [5.0, 5.1])
+@pytest.mark.parametrize('elapsed', [2.0, 2.1])
 def test_decoded_read_ceiling_finds_a_write_with_unchanged_file_key(env, monkeypatch, elapsed):
     cfg, path, builds, decodes = env
     monkeypatch.setattr(S, 'REUSE_MAX_S', 5.0)
@@ -114,13 +119,13 @@ def test_decoded_read_ceiling_finds_a_write_with_unchanged_file_key(env, monkeyp
     monkeypatch.setattr(S, '_file_key', lambda _: key)
     service = svc(cfg, path, 1001)
     before = service._read()
-    with sqlite3.connect(path) as db:
+    with sqlite3.connect(reference_path(path)) as db:
         snapshot = json.loads(db.execute(
             "SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()[0])
         snapshot['at'] = 999
         db.execute("UPDATE collector_cache SET payload=? WHERE key='snapshot'", (json.dumps(snapshot),))
     n = len(decodes)
-    monotonic[0] = 104.9
+    monotonic[0] = 101.9
     assert service._read() is before
     assert len(decodes) == n
     monotonic[0] = 100.0 + elapsed
@@ -165,33 +170,35 @@ def test_a_config_change_recomputes(env):
     assert len(builds) == 2
 
 
-def test_a_deleted_snapshot_falls_back(env):
+def test_a_deleted_snapshot_falls_back(env, runners_cp):
+    runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
     svc(cfg, path, 1001).inventory()
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         c.execute("DELETE FROM collector_cache WHERE key='snapshot'")
     assert svc(cfg, path, 1001).inventory()['data']['state'] == 'loading'
 
 
-def test_a_rewound_state_file_falls_back(env, tmp_path):
+def test_a_rewound_state_file_falls_back(env, tmp_path, runners_cp):
+    runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
-    shutil.copy(path, tmp_path / 'older.sqlite')
+    cp = Store(path).cp
+    older_payload = cp.get_cache('snapshot')['payload']
     with Store(path) as store:
         Collector(store, cfg, Adapter(), clock=lambda: 1030, host_probe=lambda host: {}).tick()
     newer = svc(cfg, path, 1031).inventory()
-    for suffix in ('-wal', '-shm'):
-        (tmp_path / ('state.sqlite' + suffix)).unlink(missing_ok=True)
-    (tmp_path / 'older.sqlite').replace(path)  # a restored backup: another inode, an older snapshot
+    cp.put_cache('snapshot', older_payload)  # canonical generation rewound, no local file
     older = svc(cfg, path, 1031).inventory()
     assert older['meta']['observed_at'] != newer['meta']['observed_at']
 
 
-def test_a_maintenance_write_is_picked_up(env):
+def test_a_maintenance_write_is_picked_up(env, runners_cp):
+    runners_cp.expire_reads = True
     cfg, path, builds, decodes = env
     host = cfg['hosts'][0]
     assert svc(cfg, path, 1001).inventory()['data']['hosts'][0]['maintenance']['state'] == host['maintenance']['state']
     active = dict(state='active', reason='test', expires_at='1970-01-01T00:20:00Z')
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         c.execute('CREATE TABLE IF NOT EXISTS repair_domain_maintenance (entity_id TEXT PRIMARY KEY, payload TEXT)')
         c.execute('INSERT OR REPLACE INTO repair_domain_maintenance VALUES (?,?)', (host['resource_id'], json.dumps(active)))
     assert svc(cfg, path, 1001).inventory()['data']['hosts'][0]['maintenance']['state'] == 'active'

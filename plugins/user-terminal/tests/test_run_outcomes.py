@@ -25,24 +25,32 @@ def end(db, outcome, run=8):
 @pytest.mark.parametrize("outcome", GRACE_OUTCOMES)
 @pytest.mark.parametrize("unblock", [True, False])
 def test_infra_end_retains_earliest_grace_across_retries(tmp_path, monkeypatch, outcome, unblock):
-    db = _board(tmp_path)
-    job = _owned_job(tmp_path, monkeypatch, db)
-    _block(db)
+    # Lifetime policy is transport-independent; exercise the actual CP reducer
+    # on a complete canonical observation, not the removed local-board reader.
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from types import SimpleNamespace
+    lifecycle = ut._load_helper_module(Path(ut.__file__).with_name('card_lifecycle.py'))
+    now = time.time()
+    stamp = lambda value: datetime.fromtimestamp(value, timezone.utc).isoformat()
+    owner = {'task_id': 't_card', 'run_id': '7', 'event_cursor': 1}
+    snap = SimpleNamespace(card={'status': 'ready'}, runs=[
+        {'id': '7', 'started_at': stamp(now-1200), 'ended_at': stamp(now-600), 'outcome': 'blocked'},
+        {'id': '8', 'started_at': stamp(now-GRACE_S+90), 'ended_at': stamp(now), 'outcome': outcome},
+    ], events=[])
     if unblock:
-        _unblock(db, ago=GRACE_S - 120)
-    _claim(db, 8, ago=GRACE_S - 90)
-    end(db, outcome)
-    assert ut.watch_once(job, {}) is None
-    _claim(db, 9)
-    end(db, outcome, run=9)
-    assert ut.watch_once(job, {}) is None
-    # Expire only the EARLIEST event, leaving the later retry fresh.
+        snap.events.append({'id': 2, 'kind': 'card.human_unblock', 'created_at': stamp(now-GRACE_S+120)})
+    check = lambda: lifecycle.reason(snap, owner, now-1200, None, GRACE_S/60, now)
+    assert check() is None
+    snap.runs.append({'id': '9', 'started_at': stamp(now), 'ended_at': stamp(now), 'outcome': outcome})
+    assert check() is None
+    # Expire only the earliest observation; a later fresh retry cannot reset it.
     if unblock:
-        _sql(db, "UPDATE task_events SET created_at=? WHERE kind='unblocked'", int(time.time()-GRACE_S-5))
+        snap.events[0]['created_at'] = stamp(now-GRACE_S-5)
     else:
-        _sql(db, "UPDATE task_runs SET started_at=? WHERE id=8", int(time.time()-GRACE_S-5))
-    st = ut.watch_once(job, {})
-    assert st and st["status"] == "withdrawn" and "grace" in st["reason"], st
+        snap.runs[1]['started_at'] = stamp(now-GRACE_S-5)
+    why = check()
+    assert why and 'grace' in why
 
 
 @needs_bsd_script

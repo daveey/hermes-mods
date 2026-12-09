@@ -6,12 +6,12 @@ references, overlaps, stale skills and weak descriptions.
   skill_audit.py --signal [--days 7]   stable lines only; empty when nothing needs attention (daily monitor)
   skill_audit.py --outcomes [--days 7] [--cp-url URL]   read-only run/load correlation only
 
-Stdlib only. Reads $HERMES_HOME (default ~/.hermes): skills/, skills/.usage.json, skills/.bundled_manifest,
-state.db, and every dir in config.yaml skills.external_dirs. Writes the arguments of each lost write to
-$HERMES_HOME/cache/skill-audit/lost-<tool_call_id>.json so an agent can re-apply the note. After handling one
-(re-applied, or judged superseded), append "<tool_call_id> <note>" to $HERMES_HOME/cache/skill-audit/acked.txt.
+Stdlib only. Reads skill files/usage/manifests under $HERMES_HOME and configured
+external directories. Outcome observations use Aurora CP GETs only. Local lost-write
+mining is retired and reports unavailable; existing recovery artifacts can still be
+handled manually, without reopening a local session engine.
 """
-import argparse, glob, json, math, os, re, sqlite3, time
+import argparse, glob, json, math, os, re, time
 import subprocess
 import sys
 from collections import defaultdict
@@ -127,20 +127,15 @@ def _session_provider():
 
 
 class OutcomeReader:
-    """Bounded GET-only CP and mode=ro SQLite readers; no runtime/config writes."""
+    """Bounded GET-only CP reads; no local store or runtime/config writes."""
     def __init__(self, *, cp_url=None, max_rows=10000, max_requests=100, timeout=3):
         self.env = _outcomes_env()
-        truthy = {"1", "true", "yes", "on"}
-        enabled = lambda key: str(self.env.get(key, "")).strip().lower() in truthy
         token = next((self.env[k] for k in ("HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN",
                                           "HERMES_CONTROL_PLANE_TOKEN") if self.env.get(k)), "")
-        self.kanban_aurora = bool(cp_url) or enabled("HERMES_AURORA_PRIMARY") or (
-            enabled("HERMES_AURORA_KANBAN") if self.env.get("HERMES_AURORA_KANBAN")
-            else bool(token))
-        self.sessions_aurora = (bool(cp_url) or enabled("HERMES_AURORA_PRIMARY") or
-                               enabled("HERMES_AURORA_SESSIONS") or _session_provider() == "aurora")
+        # No feature/provider spelling can restore a local observation source.
+        self.kanban_aurora = self.sessions_aurora = True
         self.url = cp_url or self.env.get("HERMES_AURORA_CP_URL") or self.env.get("HERMES_CONTROL_PLANE_URL")
-        if (self.kanban_aurora or self.sessions_aurora) and not self.url:
+        if not self.url:
             raise OutcomesUnavailable("Aurora selected but CP URL unavailable; legacy SQLite not used")
         if self.url:
             try:
@@ -194,30 +189,7 @@ class OutcomeReader:
         if self.rows_remaining < 0 or time.monotonic() >= self.deadline:
             raise OutcomesUnavailable("Row/time safety limit reached; sample incomplete")
 
-    def sql(self, path, query, params=()):
-        if not Path(path).is_file():
-            raise OutcomesUnavailable("SQLite source unavailable")
-        until = min(self.deadline, time.monotonic() + self.timeout)
-        try:
-            with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
-                                         timeout=self.timeout)) as con:
-                con.row_factory = sqlite3.Row
-                con.execute("PRAGMA query_only=ON")
-                con.set_progress_handler(lambda: int(time.monotonic() >= until), 1000)
-                rows = con.execute(query, (*params, self.max_rows + 1)).fetchall()
-        except sqlite3.Error:
-            raise OutcomesUnavailable("SQLite source unreadable or unsupported schema") from None
-        if len(rows) > self.max_rows:
-            raise OutcomesUnavailable("SQLite row safety limit reached; sample incomplete")
-        self.consume(len(rows))
-        return [dict(row) for row in rows]
-
     def runs(self, since, lane=None):
-        if not self.kanban_aurora:
-            if lane:
-                raise OutcomesUnavailable("Lane filtering requires Aurora")
-            path = self.env.get("HERMES_KANBAN_DB") or os.path.join(HOME, "kanban.db")
-            return self.sql(path, "SELECT * FROM task_runs WHERE ended_at>=? ORDER BY ended_at,id LIMIT ?", (since,))
         runs, cards, offset = [], set(), 0
         while True:
             params = dict(include_terminal="true", limit=100, offset=offset)
@@ -258,13 +230,6 @@ class OutcomeReader:
                 raise OutcomesUnavailable("Incomplete CP card pagination")
 
     def loads(self, sid):
-        if not self.sessions_aurora:
-            db = os.path.join(HOME, "state.db")
-            if not self.sql(db, "SELECT id FROM sessions WHERE id=? LIMIT ?", (sid,)):
-                raise OutcomesUnavailable("Explicit worker session telemetry unavailable")
-            return self.sql(db,
-                            "SELECT session_id,timestamp,tool_name,role,content FROM messages "
-                            "WHERE session_id=? AND tool_name='skill_view' ORDER BY timestamp LIMIT ?", (sid,))
         rows, after = [], 0
         while True:
             page = self.get("/v1/sessions/" + quote(sid, safe="") + "/messages", limit=100,
@@ -463,71 +428,8 @@ def acked():
         return set()
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
-    try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
-        c.execute("select 1 from sqlite_master limit 1")
-        return c
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
-        c.execute("PRAGMA query_only=ON")
-        return c
-
-
 def lost_writes(days):
-    """Failed skill_manage calls with no later successful write to the same skill in that session."""
-    db = os.path.join(HOME, "state.db")
-    if not os.path.exists(db):
-        return []
-    con = _ro_connect(db, timeout=5)
-    since = time.time() - days * 86400
-    rows = con.execute(
-        "select session_id, timestamp, tool_call_id, content from messages "
-        "where tool_name='skill_manage' and timestamp>? order by timestamp", (since,)).fetchall()
-    calls = {}
-    for sid, tc in con.execute(
-            "select session_id, tool_calls from messages where timestamp>? and tool_calls like '%skill_manage%'",
-            (since - 3600,)):
-        try:
-            for c in json.loads(tc):
-                calls[c.get("id")] = c.get("function", {}).get("arguments", "")
-        except (ValueError, TypeError):
-            pass
-    events = []  # (sid, ts, tcid, ok, skills, error)
-    for sid, ts, tcid, content in rows:
-        args = calls.get(tcid, "")
-        try:
-            a = json.loads(args)
-            ops = a.get("operations") or [a]
-            names = sorted({o.get("name") for o in ops if o.get("name")})
-            noop = all(o.get("old_string") is not None and o.get("old_string") == o.get("new_string") for o in ops)
-        except (ValueError, AttributeError):
-            names, noop = [], False
-        ok = '"success": true' in (content or "")
-        err = ""
-        if not ok:
-            m = re.search(r'"error":\s*"(.{0,160})', content or "")
-            err = m.group(1) if m else (content or "")[:160]
-        if noop:
-            continue  # probes like identical old/new strings are not lost notes
-        events.append((sid, ts, tcid, ok, names, err, args))
-    lost = []
-    corpus = corpus_text()
-    done = acked()
-    for i, (sid, ts, tcid, ok, names, err, args) in enumerate(events):
-        if ok or not names:
-            continue
-        recovered = any(s == sid and t > ts and o and set(names) & set(n) for s, t, _, o, n, _, _ in events[i + 1:])
-        if tcid in done:
-            continue
-        if not recovered and not landed(args, corpus):
-            os.makedirs(OUT, exist_ok=True)
-            with open(os.path.join(OUT, f"lost-{tcid}.json"), "w") as f:
-                json.dump(dict(session=sid, time=ts, skills=names, error=err, arguments=args), f, indent=1)
-            lost.append(dict(session=sid, time=ts, tcid=tcid, skills=names, error=err))
-    return lost
+    raise RuntimeError('Local session audit retired; Aurora CP evidence is required')
 
 
 def ref_issues(skills, custom):
@@ -622,10 +524,16 @@ def main():
 
     skills, man, use = load_skills(), bundled(), usage()
     custom = {n: s for n, s in skills.items() if n not in man}
-    lost = lost_writes(a.days)
+    lost_error = None
+    try:
+        lost = lost_writes(a.days)
+    except RuntimeError as exc:
+        lost, lost_error = [], str(exc)
     oversize = sorted((s["size"] / CAP, n) for n, s in custom.items() if s["size"] >= WARN * CAP)
 
     if a.signal:
+        if lost_error:
+            print('lost-writes-unavailable ' + lost_error)
         for frac, n in oversize:
             if frac >= CRIT:
                 print(f"oversize {n}")
@@ -651,6 +559,8 @@ def main():
         s = skills[n]
         print(f"- {n}: {s['size']:,} ({frac:.0%}) {'BUNDLED' if n in man else s['root']} {s['path']}")
     print(f"\n## Lost skill writes, last {a.days} days (failed, never retried in that session)\n")
+    if lost_error:
+        print('Unavailable: ' + lost_error)
     for l in lost:
         print(f"- {time.strftime('%m-%d %H:%M', time.localtime(l['time']))} {','.join(l['skills'])} "
               f"session {l['session']}: {l['error'][:120]}  -> {OUT}/lost-{l['tcid']}.json")

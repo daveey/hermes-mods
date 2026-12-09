@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
+
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -107,115 +107,80 @@ def is_probe(content: object) -> bool:
     return str(content or "").lstrip().lower().startswith(PROBE_PREFIX)
 
 
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
-
-    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
-    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
-    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
-    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
-    """
-    import importlib.util
-    import os
-    import sys
-    import uuid
-
-    path = os.fspath(path)
-    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load helper %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.modules.pop(name, None)
-    return vars(module)
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
 
 
-def _connect(state_db: Path) -> Optional[sqlite3.Connection]:
-    if not state_db.is_file():
-        return None
-    try:
-        return _sqlite_ro_connect(state_db, timeout=2.0)
-    except sqlite3.Error:
-        return None
 
 
-def _slash_loop_tick_since(con: sqlite3.Connection, session_id: str) -> Optional[float]:
-    """Core ``_slash_loop_tick_since``: when this session's slash-command ``/loop`` tick (``/loop 10m /recap``)
-    fired, while it is in flight (``awaiting_response``); its prompt is stored as an untyped row, the loop's, not a
-    reply. A wakeup-framed loop's row is caught by its frame instead. ``None`` otherwise."""
-    fn = getattr(_core(), "_slash_loop_tick_since", None)
-    if callable(fn):
-        try:
-            return fn(con, session_id)
-        except Exception:
-            pass
-    try:
-        row = con.execute("SELECT value FROM state_meta WHERE key = ?", (f"loop:{session_id}",)).fetchone()
-        state = json.loads(row[0]) if row and row[0] else None
-        if not isinstance(state, dict) or not state.get("awaiting_response"):
-            return None
-        if not str(state.get("prompt") or "").lstrip().startswith("/"):
-            return None
-        return float(state.get("last_fired_at") or 0) or None
-    except (sqlite3.Error, TypeError, ValueError):
-        return None
 
 
-def _slash_loop_tick_row(con: sqlite3.Connection, session_id: str, prefixes: tuple[str, ...]) -> Optional[int]:
-    """Id of an in-flight slash ``/loop`` tick's own prompt row, picked as core picks it: the OLDEST untyped,
-    uncompressed, non-synthetic row at/after the fire. ``awaiting_response`` outlives an interrupted tick, so every
-    later untyped row is the person's."""
-    since = _slash_loop_tick_since(con, session_id)
-    if since is None:
-        return None
-    for row_id, content in con.execute(
-            "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' "
-            "AND COALESCE(display_kind, '') = '' AND COALESCE(_compressed_summary, 0) = 0 "
-            "AND timestamp >= ? ORDER BY id ASC", (session_id, since - 1)):
-        if not str(content or "").lstrip().startswith(prefixes):
-            return int(row_id)
-    return None
 
 
-def _user_rows(con: sqlite3.Connection, session_id: str):
-    """Untyped/steer, uncompressed ``role='user'`` rows newest first: ``(id, timestamp, content, kind)``."""
-    kinds = ", ".join("?" for _ in _TYPED_KINDS)
-    return con.execute("SELECT id, timestamp, content, COALESCE(display_kind, '') FROM messages WHERE session_id = ? "
-                       f"AND role = 'user' AND (COALESCE(display_kind, '') = '' OR display_kind IN ({kinds})) "
-                       "AND COALESCE(_compressed_summary, 0) = 0 ORDER BY id DESC", (session_id, *_TYPED_KINDS))
+
+
+def _loop_state(state_db: Path, session_id: str) -> dict:
+    """Read loop provenance from the canonical CP store, never local SQL."""
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    scope = profile_scope(home=state_db.parent.resolve())
+    if store_location(scope) is not None:
+        raise RuntimeError('human relay requires Aurora CP')
+    with open_persistence_reader(scope.profile_dir) as store:
+        value = store.state_meta.get(f'loop:{session_id}')
+    state = json.loads(value) if value else {}
+    if not isinstance(state, dict):
+        raise ValueError('malformed loop provenance')
+    return state
 
 
 def latest_user_row(state_db: Path, session_id: str, *, mods: bool = True) -> Optional[tuple[int, float, str]]:
-    """``(id, timestamp, content)`` of the session's newest row a person typed, by core's filter
-    (``kanban_relayed_human._latest_user_message``: its synthetic openings and in-flight slash ``/loop`` tick
-    row, from core when importable) plus, with ``mods``, the hermes-mods rows core does not know
-    (``is_mods_synthetic``). ``mods=False`` is exactly core's pick (the row core ``verify()`` would name)."""
-    con = _connect(state_db)
-    if con is None:
-        return None
-    prefixes = core_synthetic_prefixes()
+    """Classify canonical CP rows; core's legacy SQL helper is never called.
+
+    Keep synthetic/coach filtering and slash-loop custody independent of the
+    transport. Failed loop observations refuse rather than guessing a human row.
+    """
     try:
-        tick_id = _slash_loop_tick_row(con, session_id, prefixes)
-        for message_id, at, content, _kind in _user_rows(con, session_id):
-            text = str(content or "")
-            if text.lstrip().startswith(prefixes):
+        from hermes_cli import aurora_sessions as sessions
+        if not sessions.is_aurora_primary_enabled():
+            return None
+        state = _loop_state(state_db, session_id)
+        prefixes = core_synthetic_prefixes()
+        # Load the full session: a long synthetic tail must not hide the last
+        # human message or the slash tick's original row.
+        rows = []
+        offset = 0
+        while True:
+            page = sessions.get_messages(session_id,
+                profile_name=sessions.profile_name_for_state_path(state_db),
+                limit=1000, offset=offset, order='oldest', include_ancestors=False) or {}
+            batch = page.get('messages', [])
+            rows.extend(batch)
+            if len(batch) < 1000:
+                break
+            offset += len(batch)
+        candidates = [r for r in rows if r.get('role') == 'user'
+            and not r.get('_compressed_summary')
+            and r.get('display_kind') in (None, '', *_TYPED_KINDS)]
+        tick_id = None
+        if state.get('awaiting_response') and str(state.get('prompt') or '').lstrip().startswith('/'):
+            since = float(state.get('last_fired_at') or 0)
+            typed_tick = any(r.get('role') == 'user' and r.get('display_kind') == 'loop_tick'
+                and float(r.get('timestamp') or 0) >= since - 1 for r in rows)
+            if since and not typed_tick:
+                ticks = [r for r in candidates if not r.get('display_kind')
+                    and float(r.get('timestamp') or 0) >= since - 1
+                    and not str(r.get('content') or '').lstrip().startswith(prefixes)]
+                if ticks:
+                    tick_id = min(int(r['id']) for r in ticks)
+        for row in sorted(candidates, key=lambda r: int(r['id']), reverse=True):
+            text = str(row.get('content') or '')
+            if int(row['id']) == tick_id or text.lstrip().startswith(prefixes):
                 continue
-            if tick_id is not None and int(message_id) == tick_id:
-                continue  # an in-flight slash /loop tick's own prompt row
             if mods and is_mods_synthetic(text):
                 continue
-            return int(message_id), float(at), text
-    except sqlite3.Error:
+            return int(row['id']), float(row['timestamp']), text
+    except Exception:
         return None
-    finally:
-        con.close()
     return None
 
 
@@ -225,19 +190,17 @@ def latest_user_message(state_db: Path, session_id: str) -> Optional[tuple[int, 
 
 
 def probe_session(state_db: Path, session_id: str) -> bool:
-    """True for a ``[selfheal-probe]`` session: its first user prompt opens with the tag (its later turns are
-    scripted too, coach self_heal.PROBE_RE)."""
-    con = _connect(state_db)
-    if con is None:
-        return False
     try:
-        row = con.execute("SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
-                          (session_id,)).fetchone()
-    except sqlite3.Error:
-        return False
-    finally:
-        con.close()
-    return bool(row) and is_probe(row[0])
+        from hermes_cli import aurora_sessions as sessions
+        page = sessions.get_messages(session_id,
+            profile_name=sessions.profile_name_for_state_path(state_db),
+            limit=1000, order='oldest', include_ancestors=False) or {}
+        for row in page.get('messages', []):
+            if row.get('role') == 'user':
+                return is_probe(row.get('content'))
+    except Exception:
+        return True  # Unknown provenance cannot authorize a claimed human relay.
+    return False
 
 
 def _probe_refusal(sid: str, row: Optional[tuple[int, float, str]], state_db: Path) -> Optional[str]:
@@ -248,27 +211,7 @@ def _probe_refusal(sid: str, row: Optional[tuple[int, float, str]], state_db: Pa
 
 
 def core_pick(state_db: Path, session_id: str) -> Optional[tuple[int, float, str]]:
-    """The row core ``verify()`` would name: core's own ``_latest_user_message`` when importable, else the mirror
-    (``latest_user_row(mods=False)``); ``(id, timestamp, content)``."""
-    fn = getattr(_core(), "_latest_user_message", None)
-    if not callable(fn):
-        return latest_user_row(state_db, session_id, mods=False)
-    try:
-        got = fn(session_id, str(state_db))
-    except Exception:
-        return latest_user_row(state_db, session_id, mods=False)
-    if not got:
-        return None
-    con = _connect(state_db)
-    if con is None:
-        return None
-    try:
-        row = con.execute("SELECT content FROM messages WHERE id = ?", (int(got[0]),)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    return int(got[0]), float(got[1]), str((row or ("",))[0] or "")
+    return latest_user_row(state_db, session_id, mods=False)
 
 
 def core_relay_refusal(state_db: Path, session_id: Optional[str]) -> Optional[str]:

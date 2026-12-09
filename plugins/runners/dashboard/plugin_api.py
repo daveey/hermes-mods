@@ -16,7 +16,7 @@ and registered service tokens can omit Origin, but never send a foreign Origin.
 from copy import deepcopy
 import importlib.util
 from pathlib import Path
-import sqlite3
+
 import sys
 import threading
 import time
@@ -184,7 +184,7 @@ def invoke(operation, *args, **kwargs):
         raise HTTPException(404, 'not_found') from None
     except ValueError:
         raise HTTPException(400, 'invalid_request') from None
-    except (RuntimeError, OSError, sqlite3.Error, ImportError):
+    except (RuntimeError, OSError, RuntimeError, ImportError):
         raise HTTPException(503, 'unavailable') from None
 
 
@@ -203,7 +203,7 @@ def enrollment(request: Request = None):
     enabled = backend.config['features']['repair_sessions'] and optional_principal(request) is not None
     try:
         refresh = getattr(backend, 'supports_refresh', lambda: True)()
-    except (ValueError, RuntimeError, OSError, sqlite3.Error, ImportError):
+    except (ValueError, RuntimeError, OSError, ImportError):
         raise HTTPException(503, 'configuration_unavailable') from None
     capabilities = ['inventory', 'inspect'] + (['refresh'] if refresh else [])
     if enabled:
@@ -694,7 +694,7 @@ def _fleet_invalidate():
 def _section(build):
     try:
         return build()
-    except (RuntimeError, OSError, sqlite3.Error, ImportError, ValueError, KeyError) as exc:
+    except (RuntimeError, OSError, RuntimeError, ImportError, ValueError, KeyError) as exc:
         return dict(state='unavailable', reason=type(exc).__name__, machines=[])
 
 
@@ -1103,7 +1103,7 @@ def repair_invoke(request, operation, payload):
         raise HTTPException(404, 'not_found') from None
     except ValueError:
         raise HTTPException(409, 'invalid_or_conflicting_request') from None
-    except (RuntimeError, OSError, sqlite3.Error, ImportError, NotImplementedError):
+    except (RuntimeError, OSError, RuntimeError, ImportError, NotImplementedError):
         raise HTTPException(503, 'repair_runtime_unavailable') from None
 
 
@@ -1179,7 +1179,7 @@ def jobs_invoke(operation, *args, request=None, **kwargs):
             raise HTTPException(exc.status, exc.error(), headers=headers) from None
         if isinstance(exc, (ValueError, KeyError)):
             raise HTTPException(422, dict(code='invalid_request', retryable=False, reason_code='invalid_request')) from None
-        if isinstance(exc, (RuntimeError, OSError, sqlite3.Error, ImportError)):
+        if isinstance(exc, (RuntimeError, OSError, RuntimeError, ImportError)):
             raise HTTPException(503, 'unavailable') from None
         raise
 

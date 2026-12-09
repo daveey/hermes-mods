@@ -25,7 +25,7 @@ def test_live_auxiliary_never_selects_sqlite(tmp_path, monkeypatch, relative, fe
     # None would tell the caller to use its legacy SQLite implementation.
     try:
         cfg = sqlite_cp.config(tmp_path / relative, relative, feature)
-    except sqlite3.OperationalError:
+    except RuntimeError:
         return
     assert cfg is not None
 
@@ -41,7 +41,7 @@ def test_live_value_cannot_open_sqlite_with_legacy_flags_disabled(tmp_path, monk
         pytest.fail('live path reached sqlite3.connect')
     monkeypatch.setattr(sqlite3, 'connect', forbidden)
     path = tmp_path / 'cache/throughput/value.sqlite'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(RuntimeError):
         ValueStore(path)
     assert not path.exists()
 
@@ -68,7 +68,7 @@ def test_live_series_never_selects_sqlite(tmp_path, monkeypatch, enabled):
     monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'fixture')
     try:
         cfg = _aurora_throughput_config(tmp_path / 'cache/throughput/series.sqlite')
-    except sqlite3.OperationalError:
+    except RuntimeError:
         return
     assert cfg is not None
 
@@ -121,7 +121,7 @@ def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
         raise http.client.RemoteDisconnected('mid-tx disconnect')
 
     monkeypatch.setattr(urllib.request, 'urlopen', fail_once)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(RuntimeError):
         conn.execute('SELECT 1')
     assert len(exec_calls) == 1
 

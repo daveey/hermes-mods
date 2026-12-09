@@ -114,3 +114,7 @@ def test_build_7d_hourly(tmp_path):
     p = SE.build(st, {"created": [(END - 3600 * 24 * 6 - 1, "hub")]}, ["hub"], "hub", "7d", now=NOW)
     assert p["bucket_s"] == 3600 and len(p["series"]["cards_in"]["hub"]) == 168
     assert sum(p["series"]["cards_in"]["hub"]) == 1
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

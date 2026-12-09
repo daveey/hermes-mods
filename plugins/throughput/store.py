@@ -1,4 +1,4 @@
-"""Per-minute throughput series: ``<hermes root>/cache/throughput/series.sqlite``.
+"""Aurora-only per-minute throughput series (the path identifies the home/namespace).
 
 One row per (gateway, metric, minute). ``value`` is the count in that minute; NULL means the minute was
 not sampled (gateway offline, sampler down, a gap too long to spread). A gateway "reports" a metric when it
@@ -10,11 +10,8 @@ covered instead of being lost.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import math
-import sqlite3
-import threading
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -67,9 +64,9 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
     if _B5_CONFIG_HELPER is None:
         _B5_CONFIG_HELPER = _load_helper_vars(Path(__file__).with_name("sqlite_cp.py"))
     relative = "cache/throughput/series.sqlite"
-    cfg = _B5_CONFIG_HELPER["config"](path, relative, "HERMES_AURORA_THROUGHPUT", require_token=False)
+    cfg = _B5_CONFIG_HELPER["config"](path, relative, "HERMES_AURORA_THROUGHPUT", require_token=True)
     if cfg is None:
-        return None
+        raise RuntimeError("Aurora throughput configuration required")
     namespace = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip() or _B5_CONFIG_HELPER["namespace"](path, relative)
     return cfg[0], cfg[1], namespace
 
@@ -86,104 +83,6 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
 
 RETENTION_S = 8 * 24 * 3600
 SPREAD_MAX_MIN = 5  # a gap of up to this many minutes is spread evenly; longer gaps are stored as missing
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS minutes (
-    gateway TEXT NOT NULL, metric TEXT NOT NULL, minute INTEGER NOT NULL, value REAL,
-    PRIMARY KEY (gateway, metric, minute)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS minutes_by_time ON minutes(minute);
-CREATE TABLE IF NOT EXISTS counters (
-    gateway TEXT NOT NULL, metric TEXT NOT NULL, minute INTEGER NOT NULL, value REAL NOT NULL, at REAL,
-    PRIMARY KEY (gateway, metric)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-"""
-
-# Power-of-two scales tried for a REAL (see batch_rows). A double x with 2**e <= |x| < 2**(e+1) has 53 significant
-# bits, so x * 2**K is an integer below 2**63 for every K in [52 - e, 62 - e]: steps of 10 always hit one for
-# 2**-38 <= |x| < 2**63 (timestamps, percentages, token sums); smaller values fit when they have fewer low bits.
-REAL_SCALES = tuple(range(0, 100, 10))
-
-
-def _scaled(col: str, k: int) -> str:
-    """SQL for ``col * 2**k`` as products of exact integer literals (each power of two, at most 2**60)."""
-    return f"({col} * {2 ** min(k, 60)}" + (f" * {2 ** (k - 60)})" if k > 60 else ")")
-
-
-def _real_sql(col: str) -> str:
-    """``'K:m'`` with ``col == m * 2**-K`` exactly, or NULL when no ``REAL_SCALES`` K makes it an int64."""
-    tries = ", ".join(f"CASE WHEN {_scaled(col, k)} = CAST({_scaled(col, k)} AS INTEGER) "
-                      f"THEN '{k}:' || CAST({_scaled(col, k)} AS INTEGER) END" for k in REAL_SCALES)
-    return f"COALESCE({tries})"
-
-
-def batch_query(sql: str, width: int) -> str:
-    """The single-row query ``batch_rows`` runs for ``sql`` (``decode_batch`` reads its value)."""
-    columns = ','.join(f'c{i}' for i in range(width))
-    # One flag per column: '1' REAL (sent as 'K:m'), '2' BLOB (never handed to a JSON function: SQLite 3.45+ reads
-    # some BLOBs as JSONB, so x'00' would come back as null; any BLOB sends the whole result row by row), '0' other.
-    flags = "''||" + '||'.join(f"(CASE typeof(c{i}) WHEN 'real' THEN '1' WHEN 'blob' THEN '2' ELSE '0' END)"
-                               for i in range(width))
-    values = ','.join(f"CASE typeof(c{i}) WHEN 'real' THEN {_real_sql(f'c{i}')} WHEN 'blob' THEN NULL ELSE c{i} END"
-                      for i in range(width))
-    unsent = ' OR '.join(f"substr(f, {i + 1}, 1) = '2' OR (substr(f, {i + 1}, 1) = '1' AND v{i} IS NULL)"
-                         for i in range(width))
-    # Keep enc as a coroutine rather than letting SQLite flatten it into the
-    # aggregate: each fallback predicate would otherwise inline the entire flags
-    # expression again (quadratic source work in width). OFFSET 0 prevents that
-    # flattening on older JSON-capable SQLite too, without an eager temp table.
-    return (f"WITH data({columns}) AS ({sql}), "
-            f"enc(f, {','.join(f'v{i}' for i in range(width))}) AS (SELECT {flags}, {values} FROM data LIMIT -1 OFFSET 0) "
-            f"SELECT CASE WHEN MAX({unsent}) THEN NULL ELSE "
-            f"json_group_array(json_array(f, {','.join(f'v{i}' for i in range(width))})) END FROM enc")
-
-
-def decode_batch(encoded: str) -> list:
-    """Rows of ``batch_query``'s value; raises ValueError/TypeError on anything it did not produce."""
-    out = []
-    for flags, *values in json.loads(encoded):
-        if '1' in flags:
-            values = [v if f != '1' else _real(v) for f, v in zip(flags, values)]
-        out.append(values)
-    return out
-
-
-def _real(text: str) -> float:
-    k, m = text.split(':')
-    return math.ldexp(float(int(m)), -int(k))  # m has at most 53 significant bits: both steps are exact
-
-
-def batch_rows(c: sqlite3.Connection, sql: str, width: int, parameters=()) -> list:
-    """``c.execute(sql, parameters).fetchall()``'s values, transferred as ONE SQLite row.
-
-    Every SQLite row a cursor returns releases and re-takes the GIL. Inside the busy Desktop backend (one process,
-    ~190 threads) each re-take can wait a whole switch interval (5 ms), so a read of a few thousand rows that takes
-    40 ms standalone takes seconds there. Here the original SELECT (filtering, aggregation and NULL semantics
-    unchanged) runs inside ``json_group_array`` and Python decodes one JSON text without releasing the GIL per row.
-
-    Values keep their Python types and values: INTEGER (any size; json.loads keeps integer precision) -> int,
-    TEXT -> str, NULL -> None, REAL -> float. No decimal text carries a REAL (JSON keeps 15 digits, and SQLite's
-    printf/quote are not correctly rounded on every build: 3.50.4 misrenders ~10 % of random doubles): a REAL x
-    travels as integers ``K:m`` with ``x == m * 2**-K``, found in SQL with exact operations only (scaling by a
-    power of two, integer CAST, SQLite's exact INTEGER/REAL comparison). If some REAL fits no ``REAL_SCALES`` K
-    (|x| >= 2**63, infinities, values with bits below 2**-90) the whole result takes the row path. A REAL -0.0
-    comes back as 0.0: callers read REAL-affinity columns (SQLite stores -0.0 there as integer 0) or sums of them,
-    which never produce -0.0. Any BLOB in the result, SQLite without JSON functions, and a batch that cannot be read
-    back (an encoding or decode error) also use the row path, which then answers (or fails) exactly as a plain
-    fetchall; other SQLite errors (locked, I/O) propagate without a retry. Rows come back in the statement's order,
-    as lists (tuples on the row path)."""
-    try:
-        encoded = c.execute(batch_query(sql, width), parameters).fetchone()[0]
-        if encoded is not None:
-            return decode_batch(encoded)
-    except sqlite3.OperationalError as exc:
-        message = str(exc).lower()
-        if not (message.startswith('no such function: json_') or 'json cannot hold blob values' in message
-                or 'could not decode to utf-8' in message or 'malformed json' in message):
-            raise
-    except (ValueError, TypeError):  # json.loads / decode of an unexpected batch value
-        pass
-    return c.execute(sql, parameters).fetchall()
-
 
 def minute_of(t: float) -> int:
     return int(t // 60) * 60
@@ -239,44 +138,14 @@ def counter_delta(prev: float, cur: float) -> float:
     return d if d > 0 else 0.0
 
 
-_COUNTER_UPSERT_SQL = (
-    "INSERT INTO counters(gateway, metric, minute, value, at) VALUES (?,?,?,?,?) "
-    "ON CONFLICT(gateway, metric) DO UPDATE SET minute=excluded.minute, value=excluded.value, at=excluded.at"
-)
-
-
-def _is_stale_counter(row: Optional[tuple], minute: int, at: Optional[float]) -> bool:
-    if row is None:
-        return False
-    if at is not None and row[2] is not None and float(at) == float(row[2]):
-        return True
-    return minute <= row[0]
-
-
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._lock = threading.Lock()
         self._aurora = _aurora_throughput_config(self.path)
-        if self._aurora is not None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._conn() as c:
-            # WAL is persistent in the db file: set it once, and read the row it returns. An unread row leaves the
-            # statement active until its cursor is freed, and a COMMIT on that connection then fails with
-            # "SQL statements in progress".
-            c.execute("PRAGMA journal_mode=WAL").fetchone()
-            c.executescript(SCHEMA)
+        if self._aurora is None:
+            raise RuntimeError("Aurora throughput configuration required")
 
-    @contextlib.contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        """A fresh connection for one transaction: committed (or rolled back) and closed on exit."""
-        c = sqlite3.connect(str(self.path), timeout=10)
-        try:
-            with c:
-                yield c
-        finally:
-            c.close()
+
 
     def _cp(self, method: str, endpoint: str, *, payload: Optional[dict[str, Any]] = None,
             params: Optional[dict[str, Any]] = None):
@@ -297,19 +166,13 @@ class Store:
         rows = list(rows)
         if not rows:
             return
-        if self._aurora is not None:
-            self._cp("POST", "/v1/stores/throughput/put", payload={
-                "gateway": gateway,
-                "metric": metric,
-                "rows": [[int(m), v] for m, v in rows],
-                "replace": bool(replace),
-            })
-            return
-        sql = ("INSERT INTO minutes(gateway, metric, minute, value) VALUES (?,?,?,?) "
-               "ON CONFLICT(gateway, metric, minute) DO UPDATE SET value=excluded.value"
-               + ("" if replace else " WHERE minutes.value IS NULL"))
-        with self._lock, self._conn() as c:
-            c.executemany(sql, [(gateway, metric, int(m), v) for m, v in rows])
+        self._cp("POST", "/v1/stores/throughput/put", payload={
+            "gateway": gateway,
+            "metric": metric,
+            "rows": [[int(m), v] for m, v in rows],
+            "replace": bool(replace),
+        })
+        return
 
     def record_delta(self, gateway: str, metric: str, m_prev: int, m_now: int, delta: Optional[float]):
         rows = spread(m_prev, m_now, delta)
@@ -341,107 +204,47 @@ class Store:
         None/empty when the machine reports no model map). A model baseline is used only when taken at the scalar's
         previous baseline minute, so a model that is new, came back after being absent, or follows a period without
         a map starts from a baseline (its tokens stay in ``unreported``) instead of a stale cumulative."""
-        if self._aurora is not None:
-            self._cp("POST", "/v1/stores/throughput/observe-token-counter", payload={
-                "gateway": gateway,
-                "kind": kind,
-                "minute": int(minute),
-                "value": float(value),
-                "at": at,
-                "models": dict(models) if models else None,
-            })
-            return
-        normalized = {}
-        for key, cumulative in list((models or {}).items())[:MAX_MODELS]:
-            name = model_name(key)
-            normalized[name] = normalized.get(name, 0.0) + float(cumulative)
-        models = normalized
-        marker = f"model_sampling:{gateway}:{kind}"
-        with self._lock, self._conn() as c:
-            model_started = c.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone() is not None
-            row = c.execute("SELECT minute, value, at FROM counters WHERE gateway=? AND metric=?",
-                            (gateway, kind)).fetchone()
-            if _is_stale_counter(row, minute, at):
-                return
-            base = {}
-            if row is not None and models:
-                prefix = kind + ":"
-                for metric, bmin, bval in c.execute(
-                        "SELECT metric, minute, value FROM counters WHERE gateway=? AND substr(metric,1,?)=?",
-                        (gateway, len(prefix), prefix)):
-                    if int(bmin) == int(row[0]):
-                        base[metric[len(prefix):]] = float(bval)
-        if row is not None:
-            deltas = {m: counter_delta(base[m], v) for m, v in models.items() if m in base}
-            scalar = counter_delta(float(row[1]), float(value))
-            self.record_delta(gateway, kind, int(row[0]), int(minute), scalar)
-            if model_started:
-                self.record_models(gateway, kind, int(row[0]), int(minute), scalar, deltas)
-            # An existing scalar baseline may predate this feature. Preserve its scalar gap, but never
-            # create model (even unreported) rows before our first model-aware observation.
-        with self._lock, self._conn() as c:
-            c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '1')", (marker,))
-            c.execute(_COUNTER_UPSERT_SQL, (gateway, kind, int(minute), float(value), at))
-            c.executemany(_COUNTER_UPSERT_SQL, [(gateway, f"{kind}:{m}", int(minute), v, at) for m, v in models.items()])
-            c.execute("DELETE FROM counters WHERE gateway=? AND metric GLOB ? AND minute < ?",
-                      (gateway, kind + ":*", int(minute) - RETENTION_S))
+        self._cp("POST", "/v1/stores/throughput/observe-token-counter", payload={
+            "gateway": gateway,
+            "kind": kind,
+            "minute": int(minute),
+            "value": float(value),
+            "at": at,
+            "models": dict(models) if models else None,
+        })
+        return
 
     def observe_counter(self, gateway: str, metric: str, minute: int, value: float, at: Optional[float] = None):
         """Feed one cumulative counter reading. The first reading is only a baseline (no row). A reading whose
         report time ``at`` equals the baseline's is stale (the machine stopped reporting): nothing is written now,
         and the gap logic decides on the next fresh reading."""
-        if self._aurora is not None:
-            self._cp("POST", "/v1/stores/throughput/observe-counter", payload={
-                "gateway": gateway,
-                "metric": metric,
-                "minute": int(minute),
-                "value": float(value),
-                "at": at,
-            })
-            return
-        with self._lock, self._conn() as c:
-            row = c.execute("SELECT minute, value, at FROM counters WHERE gateway=? AND metric=?",
-                            (gateway, metric)).fetchone()
-        if _is_stale_counter(row, minute, at):
-            return
-        if row is not None:
-            self.record_delta(gateway, metric, int(row[0]), int(minute), counter_delta(float(row[1]), float(value)))
-        with self._lock, self._conn() as c:
-            c.execute(_COUNTER_UPSERT_SQL, (gateway, metric, int(minute), float(value), at))
+        self._cp("POST", "/v1/stores/throughput/observe-counter", payload={
+            "gateway": gateway,
+            "metric": metric,
+            "minute": int(minute),
+            "value": float(value),
+            "at": at,
+        })
+        return
 
     def get_meta(self, key: str) -> Optional[str]:
-        if self._aurora is not None:
-            res = self._cp("GET", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}", params={})
-            return res.get("value")
-        with self._conn() as c:
-            row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row[0] if row else None
+        res = self._cp("GET", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}", params={})
+        return res.get("value")
 
     def set_meta(self, key: str, value: str):
-        if self._aurora is not None:
-            self._cp("PUT", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
-                     payload={"value": str(value)})
-            return
-        with self._lock, self._conn() as c:
-            c.execute("INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                      (key, str(value)))
+        self._cp("PUT", f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
+                 payload={"value": str(value)})
+        return
 
     def prune(self, now: float):
-        if self._aurora is not None:
-            self._cp("POST", "/v1/stores/throughput/prune", payload={"cutoff": int(now) - RETENTION_S})
-            return
-        with self._lock, self._conn() as c:
-            c.execute("DELETE FROM minutes WHERE minute < ?", (int(now) - RETENTION_S,))
+        self._cp("POST", "/v1/stores/throughput/prune", payload={"cutoff": int(now) - RETENTION_S})
+        return
 
     # --- reads --------------------------------------------------------------------------------------
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
-        if self._aurora is not None:
-            res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
-            return {(g, m) for g, m in res.get("reporters", [])}
-        with self._conn() as c:
-            return {(g, m) for g, m in c.execute(
-                "SELECT DISTINCT gateway, metric FROM minutes WHERE minute >= ?", (int(now) - RETENTION_S,))}
+        res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
+        return {(g, m) for g, m in res.get("reporters", [])}
 
     def bucketed(self, since: int, until: int, bucket_s: int) -> dict[tuple[str, str], list[Optional[float]]]:
         """``{(gateway, metric): [sum per bucket]}`` over ``[since, until)``; a bucket with no sampled minute is
@@ -452,21 +255,13 @@ class Store:
         """``(sums, sampled)``: ``bucketed`` plus ``{(gateway, metric): [sampled minutes per bucket]}``, so a
         partly sampled bucket's rate can be its sum over the sampled minutes, not over the whole bucket.
 
-        One (gateway, metric, bucket) group per result row: thousands of rows (7d: ~4.6k, 1h: ~1.9k on the hub),
-        so they cross into Python as one ``batch_rows`` row."""
+        Aggregation is performed by the control plane, not a local SQL reader."""
         n = (until - since) // bucket_s
         out: dict[tuple[str, str], list[Optional[float]]] = {}
         cover: dict[tuple[str, str], list[int]] = {}
-        if self._aurora is not None:
-            res = self._cp("GET", "/v1/stores/throughput/bucketed-sampled",
-                           params={"since": int(since), "until": int(until), "bucket_s": int(bucket_s)})
-            rows = res.get("rows", [])
-        else:
-            with self._conn() as c:
-                rows = batch_rows(
-                    c, "SELECT gateway, metric, (minute - ?) / ?, SUM(value), COUNT(value) FROM minutes "
-                    "WHERE minute >= ? AND minute < ? AND metric NOT GLOB '*:*' GROUP BY 1, 2, 3", 5,
-                    (since, bucket_s, since, until))
+        res = self._cp("GET", "/v1/stores/throughput/bucketed-sampled",
+                       params={"since": int(since), "until": int(until), "bucket_s": int(bucket_s)})
+        rows = res.get("rows", [])
         for g, m, b, total, sampled in rows:
             arr = out.setdefault((g, m), [None] * n)
             cov = cover.setdefault((g, m), [0] * n)
@@ -479,23 +274,13 @@ class Store:
         """``{kind: {model: {minute: tokens summed over gateways}}}`` over ``[since, until)`` for the model rows
         (``unreported`` included: it marks the sampled minutes). Minutes where every gateway's row is NULL are
         absent."""
-        if self._aurora is not None:
-            res = self._cp("GET", "/v1/stores/throughput/model-minutes",
-                           params={"since": int(since), "until": int(until)})
-            kinds = res.get("kinds", {})
-            return {
-                k: {
-                    model: {int(minute): float(total) for minute, total in mins.items()}
-                    for model, mins in kinds.get(k, {}).items()
-                }
-                for k in MODEL_KINDS
+        res = self._cp("GET", "/v1/stores/throughput/model-minutes",
+                       params={"since": int(since), "until": int(until)})
+        kinds = res.get("kinds", {})
+        return {
+            k: {
+                model: {int(minute): float(total) for minute, total in mins.items()}
+                for model, mins in kinds.get(k, {}).items()
             }
-        out: dict = {k: {} for k in MODEL_KINDS}
-        with self._conn() as c:
-            for kind in MODEL_KINDS:
-                rows = c.execute(
-                    "SELECT metric, minute, SUM(value) FROM minutes WHERE metric GLOB ? AND minute >= ? AND minute < ? "
-                    "GROUP BY 1, 2 HAVING COUNT(value) > 0", (kind + ":*", since, until)).fetchall()
-                for metric, minute, total in rows:
-                    out[kind].setdefault(metric[len(kind) + 1:], {})[int(minute)] = float(total)
-        return out
+            for k in MODEL_KINDS
+        }

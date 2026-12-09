@@ -32,21 +32,23 @@ def live(tmp_path, monkeypatch):
 def test_selection_cp_failure_never_creates_sqlite(live):
     selection = load('selection')
     path = live / 'account_usage_selection.sqlite3'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(selection._storage._load('throughput/pg_bridge.py').OperationalError):
         selection.PendingStore(path)
     assert not path.exists()
 
 
 def test_forecast_uses_cp_even_without_sqlite_file(live):
     forecast = load('forecast')
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(forecast._storage._load('throughput/pg_bridge.py').OperationalError):
         forecast.read_samples(live, 'example', 0)
     assert not (live / forecast.PACING_DB).exists()
 
 
-def test_selection_nonlive_fixture_stays_local(live):
+def test_selection_explicit_cp_fixture_consumes_once(live, monkeypatch, cp_store):
     selection = load('selection')
-    store = selection.PendingStore(live / 'fixture.sqlite')
+    cp = cp_store
+    monkeypatch.setattr(selection._storage, 'open_store', cp.open_store)
+    store = selection.PendingStore(live / 'account_usage_selection.sqlite3')
     key = ('profile', 'session', 'example')
     store.replace(key, expected_revision=0, model='example', account_id='example')
     assert store.consume(key, model='example')['revision'] == 1
@@ -95,7 +97,7 @@ def test_route_change_checks_cp_without_legacy_source(runtime):
     selection, integration, agent, path, _ = runtime
     def switch(agent):
         agent.model = 'after'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(selection._storage._load('throughput/pg_bridge.py').OperationalError):
         integration.route_wrapper(switch)(agent)
     assert agent.model == 'after'
     assert not path.exists()
@@ -117,14 +119,16 @@ def test_missing_lease_checks_cp_fail_closed(runtime, monkeypatch):
         raise selection.LeaseMissing('missing fixture lease')
         yield
     monkeypatch.setattr(selection, 'owner_scope', missing)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(selection._storage._load('throughput/pg_bridge.py').OperationalError):
         selection.SelectionService(path.parent).consume_for_agent(agent)
     assert not path.exists()
 
 
-def test_runtime_rejection_is_portable_atomic_and_scoped(tmp_path):
+def test_runtime_rejection_is_portable_atomic_and_scoped(tmp_path, monkeypatch, cp_store):
     selection = load('selection')
-    store = selection.PendingStore(tmp_path / 'fixture.sqlite')
+    cp = cp_store
+    monkeypatch.setattr(selection._storage, 'open_store', cp.open_store)
+    store = selection.PendingStore(tmp_path / 'account_usage_selection.sqlite3')
     runtime = 'runtime"\\%_'
     def key(r, c, p='example', home='profile'):
         return home, json.dumps([r, c]), p
@@ -221,3 +225,46 @@ def test_real_cp_route_away_back_and_guarded_dispatch(working_cp, monkeypatch, r
         assert path.read_bytes() == original
     else:
         assert not path.exists()
+
+@pytest.mark.parametrize('retained', [False, True])
+@pytest.mark.parametrize('primary', ['0', '1'])
+def test_production_cp_outage_never_opens_legacy_stores(live, monkeypatch, retained, primary):
+    selection, forecast = load('selection'), load('forecast')
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
+    monkeypatch.setenv('HERMES_AURORA_ACCOUNT_USAGE', '0')
+    paths = [live / 'account_usage_selection.sqlite3', live / forecast.PACING_DB]
+    before = []
+    if retained:
+        for path in paths:
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE retained (value TEXT)')
+                db.execute("INSERT INTO retained VALUES ('must not be read')")
+            before.append(path.read_bytes())
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError('production opened retired SQLite')
+    monkeypatch.setattr(sqlite3, 'connect', forbidden)
+    for mod, operation in (
+        (selection, lambda: selection.PendingStore(paths[0])),
+        (forecast, lambda: forecast.read_samples(live, 'anthropic', 0)),
+    ):
+        with pytest.raises(mod._storage._load('throughput/pg_bridge.py').OperationalError):
+            operation()
+    assert calls == []
+    if retained:
+        assert [path.read_bytes() for path in paths] == before
+    else:
+        assert all(not path.exists() for path in paths)
+
+
+def test_production_nonlive_path_refused_not_silently_local(live, monkeypatch):
+    selection = load('selection')
+    path = live / 'fixture.sqlite'
+    sqlite_open = Mock(side_effect=AssertionError('local fallback reached'))
+    monkeypatch.setattr(sqlite3, 'connect', sqlite_open)
+    with pytest.raises(selection._storage._load('throughput/pg_bridge.py').OperationalError,
+                       match='exact default/profile path'):
+        selection.PendingStore(path)
+    sqlite_open.assert_not_called()
+    assert not path.exists()

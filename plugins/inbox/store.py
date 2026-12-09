@@ -1,8 +1,8 @@
 """Hermes Inbox store.
 
 An inbox message IS a session: a ``source='desktop'`` row created ``hidden`` (so it stays out
-of Recents) whose first message is Hermes's proposal (role=assistant). A sidecar SQLite file,
-``<HERMES_HOME>/inbox/inbox.db``, records which sessions are inbox messages plus their metadata
+of Recents) whose first message is Hermes's proposal (role=assistant). A namespaced Aurora
+Inbox store records which sessions are inbox messages plus their metadata
 (dedupe key, poster, the prompt "Do it" sends).
 
 Lifecycle, all derived from the session row so other doors (sidebar archive, restore) agree:
@@ -23,7 +23,20 @@ import hashlib
 from contextlib import contextmanager
 import json
 import os
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import re
 import sys
 import threading
@@ -88,18 +101,8 @@ def _aurora_cp() -> dict[str, Any]:
     return _AURORA_CP_CACHE
 
 
-def _ro_connect_fallback():
-    return _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
-
-
-_SQLITE_RO_CACHE = None
-
-
 def _ro_connect(path: Path, timeout: float = 2):
-    global _SQLITE_RO_CACHE
-    if _SQLITE_RO_CACHE is None:
-        _SQLITE_RO_CACHE = _ro_connect_fallback()
-    return _SQLITE_RO_CACHE(path, timeout=timeout, connect_fn=sqlite3.connect)
+    raise storage.OperationalError("Local session database reads are retired; Aurora is required")
 
 
 def is_aurora_primary(home: Optional[Path] = None) -> bool:
@@ -749,7 +752,7 @@ def _refuse_active_turn(conn, db, sid: str, session: Optional[dict] = None) -> N
             "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id = ? AND expires_at > ?",
             (sid, time.time()),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except storage.OperationalError:
         row = None
     if row is not None:
         raise ActiveTurn(f"session {sid} has an active turn lease; not appending")
@@ -810,10 +813,12 @@ class Inbox:
         home = Path(home)
 
         def factory():
+            cls._pg_bridge().config(home)
             from hermes_state import SessionDB
             return SessionDB(db_path=home / "state.db")
 
         def reader():
+            cls._pg_bridge().config(home)
             from hermes_state import SessionDB
             return SessionDB(db_path=home / "state.db", read_only=True)
         kw.setdefault("read_factory", reader)
@@ -824,41 +829,19 @@ class Inbox:
     def _pg_bridge():
         return _load_mtime_module(Path(__file__).with_name("pg_bridge.py"), "_hermes_inbox_pg_bridge")
 
-    def _side(self) -> sqlite3.Connection:
-        remote = self._pg_bridge().open_connection(self.home)
-        if remote is not None:
-            return remote
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(_SCHEMA)
-        have = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
-        for col, decl in _COLUMNS:
-            if col not in have:
-                try:
-                    conn.execute(f"ALTER TABLE items ADD COLUMN {col} {decl}")
-                except sqlite3.OperationalError as exc:  # a concurrent opener added it first
-                    if "duplicate column" not in str(exc):
-                        raise
-        if "fix_commit" not in {r[1] for r in conn.execute("PRAGMA table_info(unmutes)")}:
-            try:
-                conn.execute("ALTER TABLE unmutes ADD COLUMN fix_commit TEXT")
-            except sqlite3.OperationalError as exc:
-                if "duplicate column" not in str(exc):
-                    raise
-        if "pending_action_json" not in {r[1] for r in conn.execute("PRAGMA table_info(discussions)")}:
-            try:
-                conn.execute("ALTER TABLE discussions ADD COLUMN pending_action_json TEXT")
-            except sqlite3.OperationalError as exc:
-                if "duplicate column" not in str(exc):
-                    raise
-        return conn
+    def _side(self):
+        return self._pg_bridge().open_connection(self.home)
 
     def _sessions(self):
         if self._db_factory:
             return self._db_factory()
+        self._pg_bridge().config(self.home)
         from hermes_state import SessionDB
-        return SessionDB()
+        db = SessionDB()
+        if not _aurora(db):
+            self._close(db)
+            raise storage.OperationalError("Aurora Inbox requires Aurora SessionDB")
+        return db
 
     def _reader(self):
         """state.db for list(), which Desktop polls once per profile: read-only, because a writable SessionDB()
@@ -868,8 +851,13 @@ class Inbox:
             return self._read_factory()
         if self._db_factory is not None:
             return self._db_factory()
+        self._pg_bridge().config(self.home)
         from hermes_state import SessionDB
-        return SessionDB(read_only=True)
+        db = SessionDB(read_only=True)
+        if not _aurora(db):
+            self._close(db)
+            raise storage.OperationalError("Aurora Inbox requires Aurora SessionDB")
+        return db
 
     @staticmethod
     def _close(db) -> None:
@@ -880,7 +868,8 @@ class Inbox:
                 pass
 
     def exists(self) -> bool:
-        return self._pg_bridge().config(self.home) is not None or self.path.exists()
+        self._pg_bridge().config(self.home)
+        return True
 
     # ── social routing backfill ─────────────────────────────────────────────
     def backfill_social(self, *, apply: bool = False, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -1138,79 +1127,24 @@ class Inbox:
 
     @contextmanager
     def _atomic(self):
-        """Lock BOTH SQLite writers before reading either store (including core-only writers).
-
-        ATTACH precedes BEGIN IMMEDIATE: this reserves both databases, not a second-read
-        approximation or a process-local lock. WAL gives concurrency atomicity and exception
-        rollback, but SQLite does NOT promise cross-file power-loss atomicity in WAL mode.
-        Keep SessionDB open for its schema setup and WAL generation guard.
-
-        Aurora-primary (``HERMES_AURORA_PRIMARY``; the SessionDB reports ``_aurora_primary``):
-        there is no local sessions/messages table, so ``main`` is an empty in-memory database
-        and only inbox.db is attached and reserved. Sessions and messages go through the
-        SessionDB API (HTTP to the control plane), which no SQLite transaction can span:
-        - BEGIN IMMEDIATE on inbox.db still serializes every Inbox read-check-write on this
-          home (conditional post, settle, outcome) across processes, so two Inbox writers can
-          never both pass the same revision check. Writers outside the Inbox (Desktop
-          archive/unhide, a user turn) are not fenced: the revision check is read-then-write.
-        - Control-plane writes happen inside the block and the sidecar commits last. A
-          failure rolls the sidecar back; at worst a created session is left hidden with no
-          item (never listed), or an appended Update is repeated by the retry.
-        See README "Aurora-primary homes".
-        """
+        """Serialize Inbox read-check-writes in Aurora; never open a local database."""
         with _lock:
-            remote = self._pg_bridge().open_connection(self.home)
-            if remote is not None:
-                db = self._sessions()
-                try:
-                    if not _aurora(db):
-                        raise sqlite3.OperationalError("Aurora Inbox requires Aurora SessionDB")
-                    remote.begin()
-                    yield remote, db
-                    remote.commit()
-                except BaseException:
-                    remote.rollback()
-                    raise
-                finally:
-                    remote.close()
-                    self._close(db)
-                return
-            side = self._side()
-            side.close()
-            db = self._sessions()
-            conn = None
-            entered = False
-            holder = None
-            orig_exec = None
+            remote = self._side()
+            db = None
             try:
-                db_path = None if _aurora(db) else _state_db_path(db)
-                conn = sqlite3.connect(":memory:" if db_path is None else str(db_path),
-                                       timeout=30, isolation_level=None)
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA foreign_keys=ON")
-                conn.execute("ATTACH DATABASE ? AS inbox", (str(self.path),))
-                conn.execute("BEGIN IMMEDIATE")
-                if db_path is not None and _uses_store_api(db) and callable(getattr(db, "_enter", None)):
-                    db._enter()
-                    entered = True
-                    holder = _sqlite_holder(db)
-                    if holder is not None and hasattr(holder, "_execute_write"):
-                        orig_exec = holder._execute_write
-                        holder._execute_write = lambda fn, **kwargs: fn(conn)
-                yield conn, db
-                conn.commit()
+                db = self._sessions()
+                if not _aurora(db):
+                    raise storage.OperationalError("Aurora Inbox requires Aurora SessionDB")
+                remote.begin()
+                yield remote, db
+                remote.commit()
             except BaseException:
-                if conn is not None:
-                    conn.rollback()
+                remote.rollback()
                 raise
             finally:
-                if holder is not None and orig_exec is not None:
-                    holder._execute_write = orig_exec
-                if entered:
-                    db._leave()
-                if conn is not None:
-                    conn.close()
-                self._close(db)
+                remote.close()
+                if db is not None:
+                    self._close(db)
 
     @staticmethod
     def _session_row(conn, db, sid) -> Optional[dict[str, Any]]:
@@ -1700,7 +1634,7 @@ class Inbox:
                 if sp is None or not sp.is_file():
                     return {}
                 con = _ro_connect(sp, timeout=2)
-                con.row_factory = sqlite3.Row
+                con.row_factory = storage.Row
                 close_con = True
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(messages)").fetchall()}
             if "session_id" not in cols or "content" not in cols:
@@ -1822,7 +1756,7 @@ class Inbox:
                 tracked_ids = {str(r[0]) for r in con.execute("SELECT session_id FROM items") if r and r[0]}
                 try:
                     tracked_ids |= {str(r[0]) for r in con.execute("SELECT session_id FROM discussions") if r and r[0]}
-                except sqlite3.OperationalError:
+                except storage.OperationalError:
                     pass
             except Exception:
                 tracked_ids = set()
@@ -1857,7 +1791,7 @@ class Inbox:
                     scon = None
                     try:
                         scon = _ro_connect(sp, timeout=2)
-                        scon.row_factory = sqlite3.Row
+                        scon.row_factory = storage.Row
                         cand = [
                             dict(r)
                             for r in scon.execute(
@@ -2195,7 +2129,7 @@ class Inbox:
                         finally:
                             side.close()
                         break
-                    except sqlite3.Error:
+                    except storage.Error:
                         if attempt == 2:
                             import logging
                             logging.getLogger(__name__).warning("inbox: queued %s for %s but could not record it",
@@ -2460,7 +2394,7 @@ class Inbox:
                 for r in rows
                 if r and r[0] and r[1]
             }
-        except sqlite3.OperationalError:
+        except storage.OperationalError:
             return {}
         except Exception:
             return {}
@@ -2611,7 +2545,7 @@ class Inbox:
         pending_raw = None
         try:
             con = self._pg_bridge().read_connection(self.home, timeout=2)
-            con.row_factory = sqlite3.Row
+            con.row_factory = storage.Row
             cols = {r[1] for r in con.execute("PRAGMA table_info(discussions)")}
             sel_pending = ", pending_action_json" if "pending_action_json" in cols else ""
             row = con.execute(
@@ -2620,7 +2554,7 @@ class Inbox:
             ).fetchone()
             if row and "pending_action_json" in row.keys():
                 pending_raw = row["pending_action_json"]
-        except sqlite3.OperationalError:
+        except storage.OperationalError:
             return None
         finally:
             if con is not None:

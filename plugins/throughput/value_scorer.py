@@ -32,7 +32,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -42,7 +41,8 @@ from typing import Any, Callable, Optional
 
 from . import cards as cards_mod
 from .overhead import classify_overhead_card
-from .sampler import hermes_root, ro_connect, state_dbs
+from .sampler import hermes_root
+from . import sqlite_cp
 from .store import _load_helper_vars
 from .value_store import (
     MAX_CALIBRATION_PROMPT,
@@ -212,13 +212,13 @@ aurora_get = _AURORA_CP["get"]
 parse_ts = _AURORA_CP["parse_ts"]
 
 
-def aurora_config(root: Optional[Path]) -> Optional[tuple[str, str]]:
-    """Return ``(cp_url, token)`` when Aurora Control Plane is enabled for this Hermes root."""
-    return _AURORA_CP["config"](
-        root,
-        enable_keys=_AURORA_CP["THROUGHPUT_ENABLE_KEYS"],
-        opt_out_env="HERMES_AURORA_VALUE",
-    )
+def aurora_config(root: Optional[Path]) -> tuple[str, str]:
+    """Resolve mandatory Aurora credentials, ignoring retired backend flags."""
+    home = Path(root) if root is not None else hermes_root()
+    cfg = sqlite_cp.config(home / "cache/throughput/value.sqlite", "cache/throughput/value.sqlite", "HERMES_AURORA_VALUE")
+    if cfg is None:
+        raise RuntimeError("Aurora value configuration required")
+    return cfg
 
 
 def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:
@@ -514,74 +514,10 @@ def _calibration_block(examples: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def _extract_completion_summary(conn: sqlite3.Connection, task_id: str, result_col: Optional[str]) -> str:
-    parts: list[str] = []
-    if result_col and str(result_col).strip():
-        parts.append(str(result_col).strip()[:500])
-    try:
-        ev = conn.execute(
-            "SELECT kind, payload FROM task_events WHERE task_id=? AND kind IN ('completed', 'worker_result') "
-            "ORDER BY id DESC LIMIT 3",
-            (task_id,),
-        ).fetchall()
-        for kind, payload in ev:
-            if not payload:
-                continue
-            try:
-                j = json.loads(payload)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(j, dict):
-                txt = j.get("summary") or j.get("last_output") or ""
-                if isinstance(txt, str) and txt.strip():
-                    parts.append(txt.strip()[:500])
-                    break
-    except sqlite3.Error:
-        pass
-    if not parts:
-        try:
-            row = conn.execute(
-                "SELECT body FROM task_comments WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            if row and row[0]:
-                parts.append(str(row[0]).strip()[:500])
-        except sqlite3.Error:
-            pass
-    return "\n".join(parts)[:800]
 
 
-def _extract_session_context(conn: sqlite3.Connection, session_id: str) -> tuple[str, str, int]:
-    """Return ``(first_human_request, last_assistant_reply, human_turn_count)`` for a session."""
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
-    except sqlite3.Error:
-        return "", "", 0
-    has_dk = "display_kind" in cols
-    sql = (
-        f"SELECT role, content, {'display_kind' if has_dk else 'NULL'} "
-        "FROM messages WHERE session_id=? AND role IN ('user', 'assistant') ORDER BY id ASC LIMIT 80"
-    )
-    try:
-        rows = conn.execute(sql, (session_id,)).fetchall()
-    except sqlite3.Error:
-        return "", "", 0
-    human_msgs: list[str] = []
-    last_assistant = ""
-    for role, content, dk in rows:
-        if role == "user":
-            ok, cleaned = is_human_message(content, dk)
-            if ok and cleaned:
-                human_msgs.append(cleaned)
-        elif role == "assistant" and content and str(content).strip():
-            last_assistant = str(content).strip()
-    if not human_msgs:
-        return "", last_assistant[:500], 0
-    # First request + latest human follow-up if multi-turn
-    req = human_msgs[0][:600]
-    if len(human_msgs) > 1:
-        req = f"{req}\n[Latest user follow-up]: {human_msgs[-1][:300]}"
-    return req, last_assistant[:600], len(human_msgs)
+
+
 
 
 def _parse_outcome(outcome_json: Optional[str]) -> tuple[Optional[str], str, Optional[float]]:
@@ -669,18 +605,19 @@ class ValueScorer:
         if self.aurora_fetcher is not None:
             return self.aurora_fetcher(path, params)
         if self.replica_dir is not None:
-            return None
+            raise RuntimeError("Local replicas are retired; Aurora is required")
         cfg = aurora_config(self.root)
         if cfg is None:
-            return None
+            raise RuntimeError("Aurora value configuration required")
         return aurora_get(cfg[0], cfg[1], path, params=params, timeout=5.0)
 
     def _aurora_enabled(self) -> bool:
-        if self.aurora_fetcher is not None:
-            return True
         if self.replica_dir is not None:
-            return False
-        return aurora_config(self.root) is not None
+            raise RuntimeError("Local replicas are retired; Aurora is required")
+        if self.aurora_fetcher is None:
+            if aurora_config(self.root) is None:
+                raise RuntimeError("Aurora value configuration required")
+        return True
 
     def _read_cards_aurora(
         self, since: float, now: float
@@ -1446,69 +1383,6 @@ class ValueScorer:
             except Exception as exc:
                 log.debug("value_scorer: on-demand aurora lookup failed for %s: %s", sid_str, exc)
 
-        # Fallback: look up in local SQLite state.db files (non-Aurora-primary hosts only).
-        if item is None and not (self._aurora_enabled() and cards_mod._is_aurora_primary(self.root)):
-            if ex and ex["status"] == "delegated":
-                return False
-            for db in state_dbs(self.root):
-                try:
-                    c = ro_connect(db)
-                except sqlite3.Error:
-                    continue
-                try:
-                    scols = {r[1] for r in c.execute("PRAGMA table_info(sessions)")}
-                    if "id" not in scols:
-                        continue
-                    has_out = "outcome_json" in scols and "outcome_at" in scols
-                    has_arch = "archived" in scols
-                    has_last = "last_activity_at" in scols
-                    src_expr = "source" if "source" in scols else "'desktop'"
-                    title_expr = "title" if "title" in scols else "''"
-                    out_expr = "outcome_json" if has_out else "NULL"
-                    out_at_expr = "outcome_at" if has_out else "NULL"
-                    arch_expr = "archived" if has_arch else "0"
-                    last_expr = "last_activity_at" if has_last else "NULL"
-                    row = c.execute(
-                        f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr}, {arch_expr}, {last_expr} "
-                        "FROM sessions WHERE id=?",
-                        (sid_str,),
-                    ).fetchone()
-                    if not row or str(row[1] or "") not in INTERACTIVE_SOURCES:
-                        continue
-                    req, reply, human_count = _extract_session_context(c, sid_str)
-                    if human_count == 0:
-                        continue
-                    out_kind, out_summary, out_at = _parse_outcome(row[5])
-                    archived = bool(row[7])
-                    if out_kind == "done":
-                        completed_at = float(out_at or row[6] or row[4] or row[8] or now)
-                    elif row[4] is not None:
-                        completed_at = float(row[4])
-                    elif archived:
-                        completed_at = float(out_at or row[6] or row[8] or row[3] or now)
-                    else:
-                        completed_at = None
-                    if ex and ex["status"] == "estimated" and completed_at is None:
-                        return False
-                    item = {
-                        "item_id": item_id,
-                        "raw_id": sid_str,
-                        "kind": "session",
-                        "title": str(row[2] or req[:80]),
-                        "body": req,
-                        "status": "archived" if archived else ("done" if completed_at is not None else "open"),
-                        "created_at": float(row[3] or now),
-                        "completed_at": completed_at,
-                        "gateway": gw,
-                        "parent_id": None,
-                        "summary": out_summary or reply,
-                    }
-                    break
-                except sqlite3.Error:
-                    continue
-                finally:
-                    c.close()
-
         if item is None:
             return False
         if not self._hydrate_aurora_session(item, now):
@@ -1518,299 +1392,11 @@ class ValueScorer:
             return self._score_settle(item, calibrations, now)
         return self._score_estimate(item, calibrations, now)
 
-    def _replica_dbs(self) -> list[Path]:
-        if self.replica_dir is not None:
-            return sorted(self.replica_dir.glob("*.db"))
-        return cards_mod.replica_paths(self.root)
 
-    def _read_cards_and_penalties(self, since: float, now: float) -> tuple[list[dict[str, Any]], set[str], int]:
-        """Read cards, links, and deterministic card failure/rework penalties from Kanban replicas."""
-        known = self.known_machines()
-        dbs = self._replica_dbs()
-        cards_out: list[dict[str, Any]] = []
-        delegated_sessions: set[str] = set()
-        penalties_recorded = 0
 
-        for db in dbs:
-            try:
-                c = ro_connect(db)
-            except sqlite3.Error:
-                continue
-            try:
-                tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if "tasks" not in tables:
-                    continue
-                tcols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
-                # Delegated chat sessions (any session that created a card).
-                if "task_chat_links" in tables:
-                    for (sid,) in c.execute("SELECT DISTINCT chat_session FROM task_chat_links WHERE kind='created'"):
-                        if sid:
-                            delegated_sessions.add(str(sid))
 
-                # Parent map for subtasks.
-                parent_map: dict[str, str] = {}
-                if "task_links" in tables:
-                    for pid, cid in c.execute("SELECT parent_id, child_id FROM task_links"):
-                        if pid and cid:
-                            parent_map[str(cid)] = str(pid)
 
-                # Learn boot_map for macOS claims.
-                rows = c.execute(
-                    "SELECT id, title, COALESCE(body, ''), status, created_at, completed_at, "
-                    f"{'created_on' if 'created_on' in tcols else 'NULL'}, "
-                    f"{'result' if 'result' in tcols else 'NULL'}, "
-                    f"{'consecutive_failures' if 'consecutive_failures' in tcols else '0'}, "
-                    f"{'lane' if 'lane' in tcols else 'NULL'}, "
-                    f"{'tags' if 'tags' in tcols else ('labels' if 'labels' in tcols else 'NULL')} "
-                    "FROM tasks WHERE created_at >= ? OR (completed_at IS NOT NULL AND completed_at >= ?)",
-                    (since, since),
-                ).fetchall()
-                if not rows:
-                    continue
 
-                done_ids = [r[0] for r in rows if r[5] is not None and r[3] in ("done", "archived")]
-                claims_raw = cards_mod._last_claims(c, done_ids) if (done_ids and "task_events" in tables) else {}
-                parsed_claims = {tid: cards_mod.parse_claim(p) for tid, p in claims_raw.items()}
-                votes = []
-                by_id = {r[0]: r for r in rows}
-                for tid, (h, lk) in parsed_claims.items():
-                    uid = cards_mod.boot_uuid(lk)
-                    if uid and not h:
-                        votes.append((uid, by_id[tid][6]))
-                bmap = cards_mod.learn_boot_map(votes, known)
-
-                existing_items = self.store.get_items(make_item_id("card", r[0]) for r in rows)
-                rep_penalties: list[tuple[str, dict[str, Any]]] = []
-
-                for tid, title, body, status, created_at, completed_at, created_on, result_col, cons_fail, lane, tags in rows:
-                    item_id = make_item_id("card", tid)
-                    if tid in parsed_claims:
-                        h, lk = parsed_claims[tid]
-                        gw = cards_mod.attribute(h, lk, bmap, known)
-                    else:
-                        gw = cards_mod.classify(created_on, known)
-                    summary = ""
-                    if completed_at is not None and status in ("done", "archived"):
-                        ex = existing_items.get(item_id)
-                        if not ex or ex["status"] not in ("settled", "skipped"):
-                            summary = _extract_completion_summary(c, tid, result_col)
-
-                    cards_out.append({
-                        "source": "legacy_replica",
-                        "item_id": item_id,
-                        "raw_id": str(tid),
-                        "kind": "card",
-                        "title": str(title or ""),
-                        "body": str(body or "")[:800],
-                        "lane": lane,
-                        "tags": tags,
-                        "status": str(status or ""),
-                        "created_at": float(created_at or now),
-                        "completed_at": None if completed_at is None else float(completed_at),
-                        "gateway": gw,
-                        "parent_id": make_item_id("card", parent_map[str(tid)]) if str(tid) in parent_map else None,
-                        "summary": summary,
-                        "consecutive_failures": int(cons_fail or 0),
-                    })
-
-                    is_ov, _ = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                    self._append_card_level_penalties(
-                        rep_penalties,
-                        tid=str(tid),
-                        item_id=item_id,
-                        title=str(title or ""),
-                        status=str(status or ""),
-                        cons_fail=int(cons_fail or 0),
-                        created_at=float(created_at or now),
-                        completed_at=None if completed_at is None else float(completed_at),
-                        gw=gw,
-                        is_ov=is_ov,
-                        existing_item=existing_items.get(item_id),
-                    )
-
-                # Deterministic run-level failures and review rejections.
-                if "task_runs" in tables:
-                    rcols = {r[1] for r in c.execute("PRAGMA table_info(task_runs)")}
-                    ts_col = "ended_at" if "ended_at" in rcols else ("finished_at" if "finished_at" in rcols else "started_at")
-                    if ts_col in rcols:
-                        all_statuses = tuple(sorted(HARD_FAILURE_RUN_STATUSES | REWORK_RUN_STATUSES))
-                        marks = ",".join("?" * len(all_statuses))
-                        run_rows = c.execute(
-                            f"SELECT r.id, r.task_id, r.status, COALESCE(r.{ts_col}, t.created_at), "
-                            f"t.title, {'t.created_on' if 'created_on' in tcols else 'NULL'}, r.claim_lock, "
-                            f"{'t.lane' if 'lane' in tcols else 'NULL'}, "
-                            f"{'t.tags' if 'tags' in tcols else ('t.labels' if 'labels' in tcols else 'NULL')} "
-                            f"FROM task_runs r JOIN tasks t ON t.id = r.task_id "
-                            f"WHERE r.status IN ({marks}) AND COALESCE(r.{ts_col}, t.created_at) >= ?",
-                            (*all_statuses, since),
-                        ).fetchall()
-                        for rid, tid, rstat, rts, title, created_on, lock, r_lane, r_tags in run_rows:
-                            if classify_overhead_card(str(title or ""), lane=r_lane, tags=r_tags)[0]:
-                                continue
-                            item_id = make_item_id("card", tid)
-                            self._append_run_penalty(
-                                rep_penalties,
-                                tid=str(tid),
-                                item_id=item_id,
-                                rid=str(rid),
-                                run={"status": rstat},
-                                rts=float(rts or now),
-                                rgw=cards_mod.attribute(None, lock, bmap, known) if lock else cards_mod.classify(created_on, known),
-                                title=str(title or ""),
-                                existing_item=existing_items.get(item_id),
-                            )
-
-                if rep_penalties:
-                    penalties_recorded += self._record_capped_penalties(rep_penalties, existing_items)
-            except sqlite3.Error as exc:
-                log.debug("value_scorer: replica %s unreadable: %s", db, exc)
-            finally:
-                c.close()
-
-        return cards_out, delegated_sessions, penalties_recorded
-
-    def _read_sessions_and_penalties(self, since: float, now: float, delegated: set[str]) -> tuple[list[dict[str, Any]], int]:
-        """Read interactive sessions and rewind rework penalties from local ``state.db`` files."""
-        if self._aurora_enabled() and self.replica_dir is None and cards_mod._is_aurora_primary(self.root):
-            return [], 0
-        gw = self.local_gateway()
-        sessions_out: list[dict[str, Any]] = []
-        penalties_recorded = 0
-
-        for db in state_dbs(self.root):
-            try:
-                c = ro_connect(db)
-            except sqlite3.Error:
-                continue
-            try:
-                scols = {r[1] for r in c.execute("PRAGMA table_info(sessions)")}
-                if "id" not in scols or "started_at" not in scols:
-                    continue
-                has_outcome = "outcome_json" in scols and "outcome_at" in scols
-                has_rewind = "rewind_count" in scols
-                has_title = "title" in scols
-                has_source = "source" in scols
-                has_archived = "archived" in scols
-                has_last_act = "last_activity_at" in scols
-                src_expr = "source" if has_source else "'desktop'"
-                title_expr = "title" if has_title else "''"
-                out_expr = "outcome_json" if has_outcome else "NULL"
-                out_at_expr = "outcome_at" if has_outcome else "NULL"
-                rw_expr = "rewind_count" if has_rewind else "0"
-                arch_expr = "archived" if has_archived else "0"
-                last_expr = "last_activity_at" if has_last_act else "NULL"
-                where_parts = ["started_at >= ?", "(ended_at IS NOT NULL AND ended_at >= ?)"]
-                where_args: list[Any] = [since, since]
-                if has_outcome:
-                    where_parts.append("(outcome_at IS NOT NULL AND outcome_at >= ?)")
-                    where_args.append(since)
-                if has_last_act:
-                    where_parts.append("(last_activity_at IS NOT NULL AND last_activity_at >= ?)")
-                    where_args.append(since)
-                rows = c.execute(
-                    f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr}, {rw_expr}, {arch_expr}, {last_expr} "
-                    f"FROM sessions WHERE {' OR '.join(where_parts)}",
-                    tuple(where_args),
-                ).fetchall()
-                existing_items = self.store.get_items(make_item_id("session", r[0]) for r in rows)
-                for sid, source, title, started_at, ended_at, outcome_json, outcome_at, rewind_count, archived_flag, last_act_val in rows:
-                    if str(source or "") not in INTERACTIVE_SOURCES:
-                        continue
-                    sid_str = str(sid)
-                    item_id = make_item_id("session", sid_str)
-                    ts_start = float(started_at or now)
-                    archived = bool(archived_flag)
-                    out_kind, out_summary, out_at = _parse_outcome(outcome_json)
-                    completed_at: Optional[float] = None
-                    if out_kind == "done":
-                        completed_at = float(out_at or outcome_at or ended_at or last_act_val or now)
-                    elif ended_at is not None:
-                        completed_at = float(ended_at)
-                    elif archived:
-                        completed_at = float(out_at or outcome_at or last_act_val or ts_start)
-
-                    # Rewind rework penalties (capped at 3 per session).
-                    rw = min(3, int(rewind_count or 0))
-                    if rw > 0:
-                        rw_ts = float(completed_at or outcome_at or now)
-                        for idx in range(1, rw + 1):
-                            if self.store.record_event(
-                                f"rework:session:{sid_str}:rewind:{idx}",
-                                item_id=item_id,
-                                item_kind="session",
-                                event_kind="rework",
-                                delta=-1.0,
-                                raw_score=1.0,
-                                gateway=gw,
-                                title=str(title or sid_str),
-                                rationale=f"Session rewound by user (#{idx})",
-                                created_at=rw_ts,
-                            ):
-                                penalties_recorded += 1
-
-                    # Sessions that created Kanban cards delegate their value to those cards.
-                    if sid_str in delegated:
-                        ex = existing_items.get(item_id)
-                        if not ex or ex["status"] != "delegated":
-                            self.store.upsert_item(
-                                item_id,
-                                kind="session",
-                                title=str(title or sid_str),
-                                gateway=gw,
-                                created_at=ts_start,
-                                completed_at=completed_at,
-                                est_value=0.0,
-                                settled_value=0.0,
-                                delivery_factor=1.0,
-                                rationale="Delegated to Kanban cards (value captured by spawned cards)",
-                                status="delegated",
-                                scorer_model="deterministic",
-                                now=now,
-                            )
-                        continue
-
-                    ex = existing_items.get(item_id)
-                    if ex and ex["status"] in ("settled", "skipped", "delegated"):
-                        continue
-                    req, reply, human_count = _extract_session_context(c, sid_str)
-                    if human_count == 0:
-                        if completed_at is not None:
-                            self.store.upsert_item(
-                                item_id,
-                                kind="session",
-                                title=str(title or sid_str),
-                                gateway=gw,
-                                created_at=ts_start,
-                                completed_at=completed_at,
-                                est_value=0.0,
-                                settled_value=0.0,
-                                delivery_factor=0.0,
-                                rationale="No human-typed request (automated/notice-only session)",
-                                status="skipped",
-                                scorer_model="deterministic",
-                                now=now,
-                            )
-                        continue
-
-                    sessions_out.append({
-                        "item_id": item_id,
-                        "raw_id": sid_str,
-                        "kind": "session",
-                        "title": str(title or req[:80]),
-                        "body": req,
-                        "status": "done" if completed_at is not None else "open",
-                        "created_at": ts_start,
-                        "completed_at": completed_at,
-                        "gateway": gw,
-                        "parent_id": None,
-                        "summary": out_summary or reply,
-                    })
-            except sqlite3.Error as exc:
-                log.debug("value_scorer: state db %s unreadable: %s", db, exc)
-            finally:
-                c.close()
-
-        return sessions_out, penalties_recorded
 
     def _score_estimate(self, item: dict[str, Any], calibrations: list[dict[str, Any]], now: float) -> bool:
         parent_line = ""
@@ -1866,7 +1452,7 @@ class ValueScorer:
                 attempts=0,
                 now=now,
             )
-        except sqlite3.Error as exc:
+        except RuntimeError as exc:
             _warn_llm_failure(item["item_id"], "estimate_persist", exc)
             return False
         return True
@@ -1993,7 +1579,7 @@ class ValueScorer:
                     rationale=rationale or f"Settled {score}/10 (x{delivery})",
                     created_at=completed_at,
                 )
-        except sqlite3.Error as exc:
+        except RuntimeError as exc:
             _warn_llm_failure(item["item_id"], "settle_persist", exc)
             return False
         return True
@@ -2011,32 +1597,11 @@ class ValueScorer:
         since = now - lookback_s
         budget = self.max_llm_per_pass if max_llm is None else max(0, int(max_llm))
 
-        cards_list, delegated, card_penalties = self._read_cards_and_penalties(since, now)
-        overhead_only: set[str] = set()
-        card_hints: dict[str, list[str]] = {}
-        if self._aurora_enabled():
-            a_cards, a_deleg, a_cpen, a_ov_only, a_hints = self._read_cards_aurora(since, now)
-            delegated |= a_deleg
-            overhead_only |= (a_ov_only - delegated)
-            for sid, hints in a_hints.items():
-                card_hints.setdefault(sid, []).extend(hints)
-            card_penalties += a_cpen
-            # Aurora wins on duplicate item_id so post-cutover status/timestamps are authoritative.
-            merged_cards = {c["item_id"]: c for c in cards_list}
-            for c in a_cards:
-                merged_cards[c["item_id"]] = c
-            cards_list = list(merged_cards.values())
-
-        sessions_list, sess_penalties = self._read_sessions_and_penalties(since, now, delegated)
-        if self._aurora_enabled():
-            a_sess, a_spen = self._read_sessions_aurora(
-                since, now, delegated, overhead_only=overhead_only, card_hints=card_hints
-            )
-            sess_penalties += a_spen
-            merged_sess = {s["item_id"]: s for s in sessions_list}
-            for s in a_sess:
-                merged_sess[s["item_id"]] = s
-            sessions_list = list(merged_sess.values())
+        self._aurora_enabled()  # validate authority before reading or scoring anything
+        cards_list, delegated, card_penalties, overhead_only, card_hints = self._read_cards_aurora(since, now)
+        sessions_list, sess_penalties = self._read_sessions_aurora(
+            since, now, delegated, overhead_only=overhead_only, card_hints=card_hints
+        )
 
         all_items = sessions_list if sessions_only else (cards_list + sessions_list)
         self.store.set_card_categories(it for it in all_items if it["kind"] == "card")

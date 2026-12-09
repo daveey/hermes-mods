@@ -115,3 +115,29 @@ def isolated_stores(tmp_path, monkeypatch, joined_inbox_watchers):
     # be opened read-only and a missing kanban.db fails with "unable to open database file".
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_OWNER", raising=False)
+
+@pytest.fixture(autouse=True)
+def sqlite_unit_fixtures(request, monkeypatch):
+    """Inject the retired SQLite implementation ONLY into legacy unit fixtures.
+
+    Aurora-only selection/transport tests deliberately bypass this injection.
+    """
+    import importlib.machinery
+    import sys
+    import types
+    from sqlite_fixture import install
+    if request.module.__name__.rsplit('.', 1)[-1] in {
+        'test_pg_sidecar', 'test_pg_routing', 'test_observation_routes',
+        'test_runtime_store', 'test_aurora_only',
+    }:
+        return
+    # Some test loaders don't register their store modules in sys.modules.
+    modules = list(sys.modules.values()) + list(vars(request.module).values())
+    for module in modules:
+        if isinstance(module, types.ModuleType):
+            install(module, monkeypatch)
+    exec_module = importlib.machinery.SourceFileLoader.exec_module
+    def load(loader, module):
+        exec_module(loader, module)
+        install(module, monkeypatch)
+    monkeypatch.setattr(importlib.machinery.SourceFileLoader, 'exec_module', load)

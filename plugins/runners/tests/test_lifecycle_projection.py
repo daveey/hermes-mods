@@ -2,6 +2,8 @@
 from copy import deepcopy
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners.collector import Collector, iso, readiness, operational_evidence
 from plugins.runners.models import validate
 from plugins.runners.service import Service

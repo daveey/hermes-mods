@@ -18,7 +18,20 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import threading
 from pathlib import Path
 
@@ -103,29 +116,8 @@ def _call_text(tool_calls_json: str) -> str:
     return '\n'.join(parts)
 
 
-def _load_sqlite_ro():
-    import importlib.util
-    import sys
-    import uuid
-    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
-    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod.ro_connect
-
-
-_sqlite_ro_connect = _load_sqlite_ro()
-
-
 def _ro_connect(path, timeout=10):
-    """Read-only open via shared ``plugins/sqlite_ro.py``."""
-    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
+    raise storage.OperationalError("SQLite source readers are retired; use an Aurora export")
 
 
 def session_evidence_text(db_path: Path, session_id: str) -> str:

@@ -22,16 +22,19 @@ metadata:
 
 `scripts/skill_audit.py` (stdlib only, reads `$HERMES_HOME`, default `~/.hermes`):
 
-- `--signal [--days 7]`: stable lines, empty when nothing needs attention. `oversize <skill>` = a custom
-  SKILL.md at >= 90% of the 100,000-char cap; `lost-write <tool_call_id> <skill>` = a failed `skill_manage`
-  call never followed by a successful write to that skill in the same session, whose new text is not in any skill
-  file now. Used as a cron `--monitor-script`, so the agent only runs when this output changes.
+- `--signal [--days 7]`: stable size warnings plus explicit source availability.
+  `oversize <skill>` = a custom SKILL.md at >= 90% of the 100,000-char cap.
+  Local lost-write mining is retired: `lost-writes-unavailable` is unknown evidence,
+  not a successful empty census. Used as a cron `--monitor-script`, so the agent only
+  runs when this output changes.
 - `--report`: the full audit (near-cap skills, lost writes, broken `references/` links, unreferenced supporting
   files, name/description overlaps, per-skill usage, weak descriptions, shadowed names), including Skill outcomes:
   completed/blocked/failed runs correlated with observed session skill loads, not causal effectiveness.
 - `--outcomes`: the read-only outcomes section alone; use `--cp-url`/`--outcomes-lane` for a bounded Aurora collection.
   Unavailable sources and excluded runs are explicit; missing telemetry is not a zero outcome count.
-- Each lost write's original arguments are saved to `$HERMES_HOME/cache/skill-audit/lost-<id>.json`.
+- Historical recovery files under `$HERMES_HOME/cache/skill-audit/lost-<id>.json`
+  remain usable manually; this script no longer mines `state.db` to create them.
+  Outcome counts require a CP URL, even when legacy feature flags are disabled.
 
 ## Procedure
 
@@ -85,7 +88,7 @@ metadata:
    "X is fixed in Y") against the live system or repo; fix or mark historical ones.
 8. **Unearned rules** (skills patched since the last audit: `git log -p --since=<last audit> -- <skill dir>` in
    hermes-mods or `~/code/hermes`). Each added rule must name a mechanism a reader can check: what fails and why.
-   Find the session that wrote it (grep a distinctive phrase in `state.db` messages) and classify it:
+   Find the session that wrote it with canonical session search and classify it:
    - kept: the failure it prevents happened and the rule's step would have stopped it.
    - revised: real failure, but the rule is broader or vaguer than the evidence ("be careful with X").
    - dropped: born from one non-reproducible flake, a since-fixed environment problem, or no failure at all

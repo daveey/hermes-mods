@@ -1,5 +1,6 @@
 """Aurora authority regressions: fake CP, real installed core fork classifier."""
 import copy
+import sqlite3
 import importlib.util
 from pathlib import Path
 import sys
@@ -8,8 +9,6 @@ from unittest.mock import Mock
 
 import pytest
 from core_path import use_core
-
-use_core()
 
 
 @pytest.fixture
@@ -36,16 +35,22 @@ def cp(monkeypatch, selection):
     module.list_child_sessions = Mock(side_effect=lambda sid, **kw: [copy.deepcopy(row)
         for row in module.rows.values() if row.get('parent_session_id') == sid])
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    import hermes_cli
+    try:
+        import hermes_cli
+    except ImportError:
+        hermes_cli = ModuleType('hermes_cli')
+        monkeypatch.setitem(sys.modules, 'hermes_cli', hermes_cli)
     monkeypatch.setattr(hermes_cli, 'aurora_sessions', module, raising=False)
     # A stale legacy database must never be consulted in primary mode.
-    monkeypatch.setattr(selection, '_ro_connect', Mock(side_effect=AssertionError('legacy read')))
+    module.sqlite_open = Mock(side_effect=AssertionError('legacy read'))
+    monkeypatch.setattr(sqlite3, 'connect', module.sqlite_open)
     return module
 
 
 @pytest.fixture
 def projected_cp(cp):
     # Load the actual core converter; replace only its CP transport below.
+    use_core()
     import importlib
     spec = importlib.util.find_spec('hermes_cli')
     converter_path = Path(next(iter(spec.submodule_search_locations))) / 'aurora_sessions.py'
@@ -138,7 +143,7 @@ def test_cp_outage_never_uses_legacy(selection, cp, tmp_path, operation):
     getattr(cp, operation).side_effect = RuntimeError('CP offline')
     with pytest.raises(selection.SelectionRejected, match='metadata is unavailable'):
         selection._continuation_chains(tmp_path, ['A'])
-    selection._ro_connect.assert_not_called()
+    cp.sqlite_open.assert_not_called()
 
 
 @pytest.mark.parametrize('config', ['{bad', '[]', 'null', 'false', 42])
@@ -171,7 +176,7 @@ def test_mirror_malformed_config_is_rejected(selection, cp, tmp_path, bad):
     cp.rows['A'].update(model='model', model_config=bad)
     with pytest.raises(selection.SelectionRejected):
         selection._mirror_route(tmp_path, mirror_session())
-    selection._ro_connect.assert_not_called()
+    cp.sqlite_open.assert_not_called()
 
 
 @pytest.mark.parametrize('operation', ['is_aurora_primary_enabled', 'profile_name_for_state_path', 'get_session'])
@@ -180,7 +185,7 @@ def test_mirror_outage_never_uses_legacy(selection, cp, tmp_path, operation):
     getattr(cp, operation).side_effect = RuntimeError('CP offline')
     with pytest.raises(selection.SelectionRejected, match='metadata is unavailable'):
         selection._mirror_route(tmp_path, mirror_session())
-    selection._ro_connect.assert_not_called()
+    cp.sqlite_open.assert_not_called()
 
 
 def test_cycle_rejected(selection, cp, tmp_path):
@@ -192,8 +197,10 @@ def test_cycle_rejected(selection, cp, tmp_path):
 
 def test_primary_disabled_retains_sqlite_free_behavior(selection, cp, tmp_path):
     cp.is_aurora_primary_enabled.return_value = False
-    assert selection._continuation_chains(tmp_path, ['A']) == {'A': ['A']}
+    with pytest.raises(selection.SelectionRejected, match='Aurora session metadata is required'):
+        selection._continuation_chains(tmp_path, ['A'])
     cp.get_session.assert_not_called()
+    cp.sqlite_open.assert_not_called()
 
 
 def test_full_sibling_page_rejected(selection, cp, tmp_path):
@@ -221,8 +228,10 @@ def test_mirror_mismatch_rejected(selection, cp, tmp_path):
         selection._mirror_route(tmp_path, mirror_session())
 
 
-def test_old_core_without_aurora(selection, monkeypatch, tmp_path):
+def test_old_core_without_aurora(selection, cp, monkeypatch, tmp_path):
     import hermes_cli
     monkeypatch.delattr(hermes_cli, 'aurora_sessions', raising=False)
     monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', None)
-    assert selection._continuation_chains(tmp_path, ['A']) == {'A': ['A']}
+    with pytest.raises(selection.SelectionRejected, match='Aurora session metadata is required'):
+        selection._continuation_chains(tmp_path, ['A'])
+    cp.sqlite_open.assert_not_called()

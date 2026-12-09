@@ -141,7 +141,6 @@ def test_missing_primary_is_not_live_sqlite_fallback(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
-    monkeypatch.setattr(migration.bridge, 'test_sqlite_allowed', lambda: False, raising=False)
-    with pytest.raises(sqlite3.OperationalError, match='Aurora primary is required'):
+    with pytest.raises(migration.bridge.storage.OperationalError, match='Aurora primary is required'):
         migration.bridge.open_connection(home)
     assert not (home / 'inbox/inbox.db').exists()

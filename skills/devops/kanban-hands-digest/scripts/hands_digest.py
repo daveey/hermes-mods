@@ -40,7 +40,7 @@ import os
 import re
 import shlex
 import shutil
-import sqlite3
+
 import subprocess
 import sys
 from pathlib import Path
@@ -104,82 +104,12 @@ def hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
 
-def board_paths(home: Path, boards=None) -> list[tuple[str, Path]]:
-    out = []
-    if boards is None or "default" in boards:
-        if (home / "kanban.db").exists():
-            out.append(("default", home / "kanban.db"))
-    for p in sorted(glob.glob(str(home / "kanban" / "boards" / "*" / "kanban.db"))):
-        slug = Path(p).parent.name
-        if slug.startswith("_"):
-            continue
-        if boards is None or slug in boards:
-            out.append((slug, Path(p)))
-    return out
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
-    try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
-        c.execute("select 1 from sqlite_master limit 1")
-        return c
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
-        c.execute("PRAGMA query_only=ON")
-        return c
 
 
-def _ro(path: Path) -> sqlite3.Connection:
-    """Read-only open; `mode=ro` can fail transiently while a writer truncates the WAL, so retry, then fall
-    back to a normal open with query_only."""
-    import time
-    for attempt in range(3):
-        try:
-            con = _ro_connect(path, timeout=15)
-            con.execute("select 1 from tasks limit 1")
-            break
-        except sqlite3.OperationalError:
-            time.sleep(0.5 * (attempt + 1))
-    else:
-        con = sqlite3.connect(str(path), timeout=15)
-        con.execute("pragma query_only=1")
-    con.row_factory = sqlite3.Row
-    return con
 
 
-def read_blocked(board: str, path: Path, include_initial=True) -> list[dict]:
-    con = _ro(path)
-    try:
-        rows = con.execute(
-            "select id, title, body, priority, block_kind, created_at from tasks where status='blocked'").fetchall()
-        cards = []
-        for r in rows:
-            ev = con.execute(
-                "select payload, created_at from task_events where task_id=? and kind='blocked' "
-                "order by id desc limit 1", (r["id"],)).fetchone()
-            payload = {}
-            if ev and ev["payload"]:
-                try:
-                    payload = json.loads(ev["payload"]) or {}
-                except ValueError:
-                    payload = {}
-            kind = payload.get("kind") or r["block_kind"]
-            reason = payload.get("reason") or ""
-            initial = reason == "initial_status" or (not ev)
-            if kind not in HUMAN_KINDS and not (include_initial and initial and not kind):
-                continue
-            if initial:
-                reason = initial_reason(r["body"] or "")
-            cards.append({
-                "id": r["id"], "board": board, "title": r["title"], "priority": r["priority"] or 0,
-                "kind": kind or "initial", "reason": reason,
-                "blocked_at": ev["created_at"] if ev else r["created_at"],
-            })
-        return cards
-    finally:
-        con.close()
 
 
 def initial_reason(body: str) -> str:
@@ -663,14 +593,33 @@ def render_graph_health(report: dict | None, per_issue: int = 5, max_chars: int 
 
 def collect(cfg, home: Path | None = None) -> list[dict]:
     home = home or hermes_home()
+    if Path(home).resolve() != Path(hermes_home()).resolve():
+        raise RuntimeError('Explicit local homes are retired; select the owning Aurora CP endpoint')
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+    client = AuroraKanbanClient(timeout_s=10)
     cards = []
-    for slug, path in board_paths(home, cfg.get("boards")):
-        try:
-            cards += read_blocked(slug, path, cfg.get("include_initial_blocked", True))
-        except sqlite3.Error as e:
-            if "no such table" not in str(e):  # an uninitialised board dir is not an error
-                print(f"warn: {slug}: {e}", file=sys.stderr)
-    return cards
+    boards = cfg.get('boards')
+    for offset in range(0, 10000, 500):
+        rows = client.list_cards(status='blocked', limit=500, offset=offset)
+        for row in rows:
+            board = row.get('lane') or 'default'
+            if boards and board not in boards:
+                continue
+            holds = row.get('holds') or []
+            human = [h for h in holds if isinstance(h, dict) and h.get('ask_kind')]
+            kind = row.get('block_kind')
+            reason = row.get('blocking_question') or ''
+            if human:
+                kind = 'human'
+                reason = human[0].get('question') or human[0].get('title') or reason
+            if kind not in HUMAN_KINDS and not human:
+                continue
+            cards.append(dict(id=row['id'], board=board, title=row.get('title') or '',
+                priority=row.get('priority') or 0, kind=kind, reason=reason,
+                blocked_at=row.get('blocked_at') or row.get('created_at')))
+        if len(rows) < 500:
+            return cards
+    raise RuntimeError('Aurora blocked-card census exceeded its read budget')
 
 
 def main(argv=None):

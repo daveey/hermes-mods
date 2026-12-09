@@ -1,4 +1,8 @@
 """Repeated expiry strings are parsed once per build, never across builds."""
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from copy import deepcopy
 from datetime import datetime
 

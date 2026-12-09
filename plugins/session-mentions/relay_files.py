@@ -34,7 +34,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -535,12 +534,8 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
 
 
-def _ro_connect(path: Path, timeout: float = 2.0):
-    """Read-only open via shared ``plugins/sqlite_ro.py``."""
-    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 def _hermes_home() -> Path:
@@ -555,51 +550,19 @@ def replica_db() -> Path:
     return Path.home() / ".local/state/hermes-hub/hub.db"
 
 
-def _query_source(db: Path, sql: str, params: tuple) -> str | None:
-    if not db.is_file():
-        return None
-    try:
-        con = _ro_connect(db)
-    except sqlite3.OperationalError:
-        return None
-    try:
-        row = con.execute(sql, params).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    if not row or row[0] is None:
-        return None
-    text = str(row[0]).strip().lower()
-    return text or None
 
 
 def session_source(target: Any) -> str | None:
-    """Source of the target session: this gateway's state.db, else the hermes-hub replica."""
+    """Authoritative CP source; no state.db or replica fallback."""
     sid = session_id_of(target)
     if not sid:
         return None
-    local = _query_source(
-        _hermes_home() / "state.db",
-        "SELECT source FROM sessions WHERE id = ?",
-        (sid,),
-    )
-    if local:
-        return local
-    gw = route_of_target(target)
-    if gw:
-        return _query_source(
-            replica_db(),
-            "SELECT json_extract(data, '$.source') FROM replica "
-            "WHERE coll = 'sessions' AND gw = ? AND key GLOB ?",
-            (gw, f"*/{sid}"),
-        )
-    return _query_source(
-        replica_db(),
-        "SELECT json_extract(data, '$.source') FROM replica "
-        "WHERE coll = 'sessions' AND key GLOB ?",
-        (f"*/{sid}",),
-    )
+    try:
+        from hermes_cli import aurora_sessions as sessions
+        row = sessions.get_session(sid, profile_name='all')
+        return str(row.get('source') or '').strip().lower() or None if row else None
+    except Exception:
+        return None
 
 
 def worker_task_from_env() -> str:

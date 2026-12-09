@@ -4,10 +4,13 @@ Fictional ids only. Seeds a temporary database, never the live one.
 """
 import json
 import random
+from plugins.runners.tests.cp_reference import reference_database
 import sqlite3
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 
 F = json.loads((Path(__file__).parents[1] / 'contracts/fixtures.json').read_text())
 DAY = 86400
@@ -60,18 +63,17 @@ def test_detail_history_queries_use_entity_index_with_same_order_and_limit(tmp_p
             doc = _observation(n, entity) if kind == 'Observation' else _incident(n, entity)
             store.put(kind, doc, at=stamp)
             expected.setdefault(entity, []).append((stamp, doc))
-    db = service.connect(path)
-    try:
+    with reference_database(path) as (_, db):
         plan = _plan(db, sql, (entities[0], 50))
         assert 'runner_entity' in plan, plan
         assert 'TEMP B-TREE' not in plan, plan
-        for entity in entities:
-            for limit in (0, 1, 50, 100, 1000):
-                got = [json.loads(r[0]) for r in db.execute(sql, (entity, limit))]
-                want = [doc for _, doc in sorted(expected[entity], key=lambda p: -p[0])][:limit]
-                assert got == want
-    finally:
-        db.close()
+    cp = Store(path).cp
+    for entity in entities:
+        for limit in (0, 1, 50, 100, 1000):
+            got = cp.request('GET', '/v1/stores/runners/records/by-entity',
+                             params=dict(kind=kind, entity_id=entity, limit=limit))['records']
+            want = [doc for _, doc in sorted(expected[entity], key=lambda p: -p[0])][:limit]
+            assert got == want
 
 
 def test_inspect_returns_newest_history_first_bounded_by_limit(tmp_path):
@@ -113,8 +115,8 @@ def _v1_database(path, rows, repairs=()):
 
 
 def test_v1_migration_adds_index_and_resolves_only_duplicate_empty_investigation_contexts(tmp_path, monkeypatch):
-    from plugins.runners import store as store_module
-    from plugins.runners.store import Store, SCHEMA_VERSION
+    from plugins.runners.tests import reference_store as store_module
+    from plugins.runners.tests.reference_store import Store, SCHEMA_VERSION
     path = tmp_path / 'state.sqlite'
     a, b, c = ('runner_' + _hex(i, 16) for i in (1, 2, 3))
     dup = [_incident(i, a) for i in range(10, 15)]           # 5 open contexts for one entity
@@ -184,9 +186,7 @@ def test_collector_reuses_investigation_context_beyond_first_thousand_incidents(
                 store.put('Incident', _incident(n, 'runner_' + _hex(n + 100, 16)), at=10)
         for at in (1031, 1062):
             Collector(store, config(), adapter, clock=lambda at=at: at).tick()
-        mine = [r for r in store.connection.execute(
-            "SELECT record_key FROM runner_records WHERE kind='Incident' AND active=1 AND json_extract(payload,'$.entity_id')=?",
-            (F['Runner']['id'],))]
+        mine = [r for r in store.active('Incident') if r['entity_id'] == F['Runner']['id']]
         assert len(mine) == 1
 
 

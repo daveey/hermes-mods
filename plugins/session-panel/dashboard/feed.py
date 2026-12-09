@@ -2098,27 +2098,7 @@ def _run_cost(usage: dict, route: dict) -> Optional[float]:
 
 
 def _done_event_rows(conn, sql, ids):
-    """Transport long receipt histories in 64-row cells; never cache across reads.
-
-    The query/order and caller's snapshot stay unchanged. Older core and custom
-    SQLite factories retain the literal cursor path (including their callbacks).
-    """
-    import sqlite3
-    try:
-        from hermes_state_page_pack import read_chunks
-        from hermes_cli.kanban_db_values import _lossy_text
-    except ImportError:
-        return conn.execute(sql, ids)
-    if (getattr(conn, 'text_factory', None) not in (str, _lossy_text)
-            or getattr(conn, 'row_factory', None) not in (None, sqlite3.Row)):
-        return conn.execute(sql, ids)
-    try:
-        rows = read_chunks(conn, sql, ids)
-    except sqlite3.OperationalError:
-        # A SQLite build without the packing functions keeps the old read path;
-        # genuine query errors still propagate to done_run_stats' fail-closed path.
-        return conn.execute(sql, ids)
-    return ((r['task_id'], r['run_id'], r['kind'], r['payload']) for r in rows)
+    return conn.execute(sql, ids)
 
 
 def done_run_stats(conn, ids: Iterable[str]) -> dict[str, dict]:

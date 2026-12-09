@@ -18,7 +18,6 @@ from typing import Any, Iterable, Optional
 
 from . import cards as cards_mod
 from .overhead import is_overhead_card, classify_card_category
-from .sampler import ro_connect
 from .series import RANGES, order_gateways
 from .store import Store, minute_of
 from .value_store import ValueStore, make_item_id
@@ -428,7 +427,8 @@ def calibration_candidates(value_store: ValueStore, limit: int = 12) -> list[dic
 
 def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir: Optional[Path] = None) -> list[dict[str, Any]]:
     """Return Kanban cards created by ``session_id`` across Aurora Control Plane and SQLite replicas."""
-    import sqlite3
+    if replica_dir is not None:
+        raise RuntimeError("Local card replicas are retired; Aurora is required")
     found: dict[str, dict[str, Any]] = {}
     if replica_dir is None and root is not None:
         try:
@@ -466,38 +466,6 @@ def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir
                     }
         except Exception:
             pass
-    dbs = sorted(Path(replica_dir).glob("*.db")) if replica_dir else (cards_mod.replica_paths(root) if root else [])
-    for db in dbs:
-        try:
-            c = ro_connect(db)
-        except sqlite3.Error:
-            continue
-        try:
-            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "task_chat_links" not in tables or "tasks" not in tables:
-                continue
-            rows = c.execute(
-                "SELECT DISTINCT t.id, t.title, t.status, t.created_at, t.completed_at "
-                "FROM task_chat_links l JOIN tasks t ON t.id = l.task_id "
-                "WHERE l.chat_session = ? AND l.kind = 'created' "
-                "ORDER BY t.created_at DESC LIMIT 200",
-                (session_id,),
-            ).fetchall()
-            for tid, title, status, created_at, completed_at in rows:
-                t = str(tid)
-                if t not in found:
-                    found[t] = {
-                        "task_id": t,
-                        "item_id": make_item_id("card", t),
-                        "title": str(title or t),
-                        "task_status": str(status or ""),
-                        "created_at": float(created_at or 0.0),
-                        "completed_at": None if completed_at is None else float(completed_at),
-                    }
-        except sqlite3.Error:
-            continue
-        finally:
-            c.close()
     return sorted(found.values(), key=lambda x: x["created_at"], reverse=True)
 
 

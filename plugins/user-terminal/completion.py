@@ -133,9 +133,9 @@ def classify(exc):
         return Unavailable('admission_timeout', 'the gateway loop did not answer in time')
     if isinstance(exc, (concurrent.futures.CancelledError, asyncio.CancelledError)):
         return Unavailable('admission_cancelled', 'the gateway loop cancelled the attempt')
-    import sqlite3
-    if isinstance(exc, sqlite3.OperationalError):
-        return Unavailable('sqlite_busy', str(exc)[:200])
+
+    if isinstance(exc, RuntimeError):
+        return Unavailable('store_unavailable', str(exc)[:200])
     return Blocked('unexpected_' + type(exc).__name__, str(exc)[:200])
 
 

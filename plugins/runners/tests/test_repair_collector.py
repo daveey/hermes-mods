@@ -4,6 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners.collector import Collector
 from plugins.runners.store import Store
 from plugins.runners.tests.test_collector import config, Adapter

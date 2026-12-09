@@ -6,6 +6,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("receipt_reader")
+
 from plugins.runners import register
 from plugins.runners.tests.test_repairs import env, core_types, PRINCIPAL, reserve
 from plugins.runners.tests.test_receipts import make_store, OP

@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import re
-import sqlite3
+
 from pathlib import Path
 from typing import Any, Callable
 
@@ -65,11 +65,10 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
 
 
-def _ro(path: str) -> sqlite3.Connection:
-    return _sqlite_ro_connect(path, timeout=2)
+def _ro(path: str) -> object:
+    raise RuntimeError('Local Kanban SQL readers are retired; Aurora CP is required')
 
 
 def owner_terminal_request(payload: dict) -> dict | None:

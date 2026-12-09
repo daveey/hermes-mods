@@ -1,4 +1,5 @@
 """Repair domain: fictional fixtures, no gateway/network/credential access."""
+from plugins.runners.tests.cp_reference import reference_database
 import copy
 import json
 import os
@@ -96,7 +97,7 @@ def test_start_owner_uses_core_authority_not_runners_owner(env):
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, runners_cp):
     runner = copy.deepcopy(F['Runner'])
     host = copy.deepcopy(F['Host'])
     runner['host_id'] = host['id']
@@ -126,11 +127,11 @@ def reserve(e, **changes):
 def test_aurora_authority_refuses_legacy_reader_and_retains_every_reservation(env, monkeypatch, historical, state):
     row = reserve(env)
     row['session']['state'] = state
-    with env.domain._db(transaction=True) as db:
+    with reference_database(env.domain.path) as (_, db):
         env.domain._update_record(db, row['id'], payload=json.dumps(row), attempted=1)
     if historical:
         env.service.config['config_revision'] += 1
-    with env.domain._db() as db:
+    with reference_database(env.domain.path) as (_, db):
         before = dict(db.execute('SELECT * FROM repair_domain_records').fetchone())
         aliases = [tuple(r) for r in db.execute('SELECT * FROM repair_domain_aliases')]
     # Simulate canonical CP selected AFTER creating the offline pre-cutover row.
@@ -143,6 +144,7 @@ def test_aurora_authority_refuses_legacy_reader_and_retains_every_reservation(en
             assert method == 'GET'  # no update, unlock, accept or claim
             assert endpoint.endswith('/' + row['id'])
             return {'row': copy.deepcopy(before)}
+    original_cp = env.domain._cp
     env.domain._cp = CanonicalCP()
     try:
         for operation in [lambda: env.domain.register(PRINCIPAL),
@@ -164,8 +166,8 @@ def test_aurora_authority_refuses_legacy_reader_and_retains_every_reservation(en
         assert env.core.resolvers == {}
         assert calls
     finally:
-        env.domain._cp = None
-    with env.domain._db() as db:
+        env.domain._cp = original_cp
+    with reference_database(env.domain.path) as (_, db):
         assert dict(db.execute('SELECT * FROM repair_domain_records').fetchone()) == before
         assert [tuple(r) for r in db.execute('SELECT * FROM repair_domain_aliases')] == aliases
 
@@ -282,7 +284,7 @@ def test_unknown_unavailable_status_retains_reservation_without_resend(env):
 def test_crash_before_core_accept_recovers_same_request(env):
     e = env
     row = reserve(e)
-    with e.domain._db(transaction=True) as db:
+    with reference_database(e.domain.path) as (_, db):
         db.execute('UPDATE repair_domain_records SET attempted=1 WHERE id=?',(row['id'],))
     e.domain.close()
     e.domain = RepairService(e.service, core_factory=lambda profile:e.core)

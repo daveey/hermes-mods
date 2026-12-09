@@ -8,7 +8,20 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -72,6 +85,8 @@ def aurora_config(path):
         return None
     url = next((values.get(k, '').strip() for k in cp['URL_KEYS'] if values.get(k, '').strip()), cp['DEFAULT_CP_URL'])
     token = next((values.get(k, '').strip() for k in cp['TOKEN_KEYS'] if values.get(k, '').strip()), '')
+    if not token:
+        raise storage.OperationalError('merge-queues Aurora CP token is required; SQLite fallback refused')
     return url.rstrip('/'), token
 
 
@@ -101,7 +116,7 @@ class CPConnection:
 
     def _post(self, suffix, body):
         if self.closed:
-            raise sqlite3.ProgrammingError('connection is closed')
+            raise storage.ProgrammingError('connection is closed')
         cp = _aurora_cp()
         try:
             return cp['request_json'](
@@ -114,13 +129,13 @@ class CPConnection:
                 urlopen_fn=urllib.request.urlopen,
             )
         except RuntimeError as exc:
-            raise sqlite3.OperationalError(str(exc)) from None
+            raise storage.OperationalError(str(exc)) from None
         except urllib.error.HTTPError as exc:
             # Do not include arbitrary server response bodies (or credentials) in errors.
-            cls = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError
+            cls = storage.IntegrityError if exc.code == 409 else storage.OperationalError
             raise cls(f'merge-queues CP HTTP {exc.code}') from None
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise sqlite3.OperationalError(f'merge-queues CP request failed ({type(exc).__name__})') from None
+            raise storage.OperationalError(f'merge-queues CP request failed ({type(exc).__name__})') from None
 
     def execute(self, sql, parameters=()):
         statement = {'sql': sql, 'params': list(parameters)}
@@ -176,7 +191,7 @@ class CPConnection:
             else:
                 try:
                     self.rollback()
-                except sqlite3.Error:
+                except storage.Error:
                     pass  # preserve the original failure; server TTL aborts lost transactions
         finally:
             self.close()

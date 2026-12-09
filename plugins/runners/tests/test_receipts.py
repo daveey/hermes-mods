@@ -1,11 +1,15 @@
 """Decision-receipt verification for repair chats: fictional fixtures, a temp action store."""
 import json
-import sqlite3
+from copy import deepcopy
+
+from plugins.runners.tests.cp_reference import RECEIPT_FIXTURES as FIXTURE_RECEIPTS
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from plugins.runners import receipts
+
+pytestmark = pytest.mark.usefixtures("receipt_reader")
 
 OP = 'e6c056f2-911b-465f-b427-c2ce41eb8d7b'
 RUNNER = 'runner_' + '3' * 32
@@ -19,17 +23,11 @@ SCOPE = ('Register runner `example-canary-1`. Card F then runs the demo: deliber
 def make_store(tmp_path, *, effect='approve', authorized=True, scope=SCOPE, ns=NS, op_id=OP, state='resolved',
                live_revision=4, age_days=0, approve_text='Run the demo.'):
     path = tmp_path / 'actions.sqlite3'
-    c = sqlite3.connect(path)
-    c.execute('CREATE TABLE operations (id TEXT PRIMARY KEY, namespace TEXT, session TEXT, request TEXT, '
-              'revision INTEGER, idem TEXT, fingerprint TEXT, body TEXT)')
-    c.execute('CREATE TABLE requests (namespace TEXT, id TEXT, session TEXT, revision INTEGER, state TEXT, resolution TEXT)')
-    c.execute('INSERT INTO requests VALUES (?,?,?,?,?,?)', (ns, 'req-1', 's', live_revision, state, None))
     recorded = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
     body = dict(operationId=op_id, requestId='req-1', revision=4, dispatchState='delivered', recordedAt=recorded,
                 intent=dict(effect=effect, executionAuthorized=authorized,
                             request=dict(scope=dict(markdown=scope, complete=True), outcomes=dict(approve=approve_text))))
-    c.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?,?)', (op_id, ns, 's', 'req-1', 4, 'k', 'f', json.dumps(body)))
-    c.commit(); c.close()
+    FIXTURE_RECEIPTS[str(path)] = (op_id, (ns, json.dumps(body)), (state, live_revision))
     return path
 
 
@@ -141,3 +139,28 @@ def test_subject_names_come_from_repair_binding_and_inventory():
                                    'Inspect `example-canary-1`. Never restart; no recovery: do not recover it.'])
 def test_negated_start_wording_does_not_grant_service_start(tmp_path, scope):
     assert verify(make_store(tmp_path, scope=scope))['authorized_operations'] == ['diagnose']
+
+@pytest.mark.parametrize('suffix', ['\n', '\r\n', 'extra'])
+def test_operation_identifier_must_match_entire_token(tmp_path, suffix):
+    assert verify(make_store(tmp_path), op=OP + suffix)['reason'] == 'invalid_operation_id'
+
+
+@pytest.mark.parametrize('row', [([], None), ('{}', '{}'), ('[]', '{}'),
+                                (NS, 'null'), (NS, '{"intent":[]}'),
+                                (NS, '{"intent":null}')])
+def test_malformed_canonical_receipt_never_grants(tmp_path, monkeypatch, row):
+    monkeypatch.setattr(receipts, '_read_receipt', lambda *a: (row, ('resolved', 4)))
+    result = verify(tmp_path / 'unused')
+    assert result['verified'] is False and result['authorized_operations'] == []
+
+
+@pytest.mark.parametrize('error', [RuntimeError('CP unavailable'), OSError('transport down')])
+def test_canonical_receipt_error_never_falls_back(tmp_path, monkeypatch, error):
+    import sqlite3
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('local receipt fallback'))
+    def unavailable(*args):
+        raise error
+    monkeypatch.setattr(receipts, '_read_receipt', unavailable)
+    result = verify(tmp_path / 'actions.sqlite3')
+    assert result['verified'] is False and result['authorized_operations'] == []
+    assert not (tmp_path / 'actions.sqlite3').exists()

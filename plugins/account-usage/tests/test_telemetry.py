@@ -46,8 +46,10 @@ def test_unknown_partial_invalid_and_provider_ids_never_emit(tmp_path):
     assert '{provider=' not in tm.collect(tmp_path, [r], Forecast(), 1234)
 
 
-def test_real_forecast_matches_runout_over_seven_days(tmp_path):
+def test_real_forecast_matches_runout_over_seven_days(tmp_path, monkeypatch, cp_store):
     fc = tm.forecast_module()
+    cp = cp_store
+    monkeypatch.setattr(fc._storage, 'open_store', cp.open_store)
     # Deterministic seven-day fixture with steady burn and weekly resets; not live soak evidence.
     start = 1800000000
     for hour in range(169):
@@ -153,8 +155,10 @@ def test_unavailable_accounts_do_not_poison_source_freshness(tmp_path):
         assert 'hermes_llm_quota_observed_timestamp_seconds{provider="anthropic"} 1234\n' in text
 
 
-def test_retained_cache_does_not_append_history_as_new_observation(tmp_path):
+def test_retained_cache_does_not_append_history_as_new_observation(tmp_path, monkeypatch, cp_store):
     fc = tm.forecast_module()
+    cp = cp_store
+    monkeypatch.setattr(fc._storage, 'open_store', cp.open_store)
     r = row()
     tm.collect(tmp_path, [r], fc, 1234)
     before = fc.history_path(tmp_path).read_bytes()

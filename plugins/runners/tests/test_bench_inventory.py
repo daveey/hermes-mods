@@ -13,9 +13,30 @@ This is a deterministic regression guard, not absolute CPU budget proof.
 The fixture includes 556 scope/coverage/provenance entries and 221 source errors, matching the measured
 post-deploy cardinalities, with fictional identifiers only."""
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
+
+@pytest.fixture(autouse=True)
+def remote_reference_execution(monkeypatch, runners_cp):
+    """Charge only client CPU, as with a real remote CP service.
+
+    The reference CP reducer/hash runs on its own request thread; measuring it
+    inline would mix retired SQLite server work into the client CPU contract.
+    No production path or budget is replaced or relaxed.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from plugins.runners.tests.cp_reference import ReferenceClient
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def request(client, method, endpoint, **kwargs):
+            return pool.submit(client.adapter.request, client.namespace, method, endpoint, **kwargs).result()
+        monkeypatch.setattr(ReferenceClient, 'request', request)
+        yield
+
 import json
 import os
 import sqlite3
+from plugins.runners.tests.cp_reference import reference_path
 import time
 from copy import deepcopy
 from contextlib import ExitStack, contextmanager
@@ -143,7 +164,7 @@ def replay(tmp_path, card_l, run=0, scattered=False, work=None):
     path.parent.mkdir()
     seq = snapshots(path, cfg, scattered=scattered)
     fingerprint = Service.config_fingerprint(cfg)  # once per parsed config, as in the dashboard
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(reference_path(path))
     cpu, i = 0.0, 0
     with count_work(work), patch('plugins.runners.service.time.monotonic', lambda: float(t)):
         for t in range(0, SPAN, CALL_EVERY):

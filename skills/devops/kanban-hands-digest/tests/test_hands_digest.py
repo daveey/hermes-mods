@@ -27,22 +27,39 @@ create table task_events (id integer primary key autoincrement, task_id text not
 T0 = 1_792_200_000  # 2026-10-16 ~18:20 PDT
 
 
+TEST_CARDS = []
+
+
 def make_board(path: Path, cards):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
-    con.executescript(SCHEMA)
+    # Canonical card responses, not a dormant board file. Historical directory
+    # labels map to lanes only inside this explicit test service.
+    board = 'default' if path.parent.name not in ('other', '_archived') else path.parent.name
     for i, c in enumerate(cards):
-        con.execute("insert into tasks(id,title,body,status,priority,created_at,block_kind) values(?,?,?,?,?,?,?)",
-                    (c["id"], c.get("title", c["id"]), c.get("body", ""), c.get("status", "blocked"),
-                     c.get("priority", 0), T0, c.get("kind")))
-        if c.get("reason") is not None:
-            payload = {"reason": c["reason"], "kind": c.get("kind")}
-            if c.get("initial"):
-                payload = {"reason": "initial_status", "status": "blocked"}
-            con.execute("insert into task_events(task_id,kind,payload,created_at) values(?,?,?,?)",
-                        (c["id"], "blocked", json.dumps(payload), T0 + i))
-    con.commit()
-    con.close()
+        if board == '_archived' or c.get('status', 'blocked') != 'blocked':
+            continue
+        row = dict(id=c['id'], title=c.get('title', c['id']), lane=board,
+            priority=c.get('priority', 0), created_at=T0, blocked_at=T0+i,
+            block_kind=c.get('kind'), blocking_question=c.get('reason') or '')
+        if c.get('initial'):
+            row['holds'] = [{'ask_kind': 'free_text', 'question': hd.initial_reason(c.get('body', ''))}]
+        TEST_CARDS.append(row)
+
+
+@pytest.fixture(autouse=True)
+def canonical_cards(tmp_path, monkeypatch):
+    import types
+    TEST_CARDS.clear()
+    monkeypatch.setattr(hd, 'hermes_home', lambda: tmp_path)
+    module = types.ModuleType('hermes_cli.aurora_kanban')
+    class Client:
+        def __init__(self, **kw):
+            pass
+        def list_cards(self, *, status, limit, offset):
+            assert status == 'blocked'
+            return TEST_CARDS[offset:offset+limit]
+    module.AuroraKanbanClient = Client
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', module)
+    return Client
 
 
 CFG = {
@@ -307,9 +324,9 @@ def test_main_appends_graph_health_when_cp_configured(tmp_path, monkeypatch, cap
     monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: UNHEALTHY)
     home = tmp_path / "home"
     (home / "kanban").mkdir(parents=True)
-    assert hd.main(["--home", str(home), "--json"]) == 0
+    assert hd.main(["--json"]) == 0
     assert json.loads(capsys.readouterr().out)["graph_health"]["blocked_cards"] == 69
-    assert hd.main(["--home", str(home), "--no-graph-health", "--json"]) == 0
+    assert hd.main(["--no-graph-health", "--json"]) == 0
     assert "graph_health" not in json.loads(capsys.readouterr().out)
 
 
@@ -355,7 +372,7 @@ def test_graph_health_fits_max_chars_budget(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: big)
     home = tmp_path / "home"
     (home / "kanban").mkdir(parents=True)
-    assert hd.main(["--home", str(home), "--max-chars", "1500"]) == 0
+    assert hd.main(["--max-chars", "1500"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("Board health: NOT HEALTHY") and len(out) <= 1500
 
@@ -365,5 +382,5 @@ def test_empty_digest_and_healthy_board_stays_silent(tmp_path, monkeypatch, caps
     monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: {"healthy": True, "issues": []})
     home = tmp_path / "home"
     (home / "kanban").mkdir(parents=True)
-    assert hd.main(["--home", str(home)]) == 0
+    assert hd.main([]) == 0
     assert capsys.readouterr().out == ""

@@ -5,7 +5,7 @@ Real processes stand in for everything the guard inspects through /proc:
   * CDP: a real HTTP + websocket server on a free loopback port (FakeCDP), speaking Target.getTargets/closeTarget.
   * browser_harness daemons: child processes with `browser_harness.daemon` in argv that hold a TCP connection to the
     fake CDP port and answer current_tab / shutdown on a real AF_UNIX IPC socket.
-  * state.db: a real sqlite file with the sessions/messages columns the guard reads.
+  * CP session fixture: test-owned rows supplied through the session API boundary.
 systemctl is a recording fake.
 """
 
@@ -465,26 +465,10 @@ def test_dry_run_changes_nothing_and_failed_restart_does_not_record_cooldown(tmp
 
 
 def test_session_activity_falls_back_to_query_only_when_ro_open_fails(tmp_path, monkeypatch):
-    db = tmp_path / "state.db"
-    c = sqlite3.connect(db)
-    c.execute("create table sessions(id, started_at, ended_at)")
-    c.execute("create table messages(session_id, timestamp)")
-    c.execute("insert into sessions values ('s1', 10.0, null)")
-    c.execute("insert into messages values ('s1', 20.0)")
-    c.commit(); c.close()
-    real = sqlite3.connect
-
-    def connect(target, *a, **kw):
-        if "mode=ro" in str(target):
-            raise sqlite3.OperationalError("unable to open database file")
-        return real(target, *a, **kw)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    assert cr.session_activity(db, "s1") == (None, 20.0)
-    con = cr._ro_connect(db)
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            con.execute("insert into messages values ('s1', 1)")
-    finally:
-        con.close()
-    assert cr.session_activity(tmp_path / "missing.db", "s1") is None
-    assert not (tmp_path / "missing.db").exists()
+    """A CP outage is unknown activity, never permission to reap or read a legacy file."""
+    from hermes_cli import aurora_sessions
+    path = tmp_path / 'state.db'
+    path.write_bytes(b'not an authority')
+    monkeypatch.setattr(aurora_sessions, 'get_session', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('offline')))
+    assert cr.session_activity(path, 's1') is None
+    assert path.read_bytes() == b'not an authority'

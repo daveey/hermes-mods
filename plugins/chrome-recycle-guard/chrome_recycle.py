@@ -42,7 +42,6 @@ import json
 import os
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -216,31 +215,26 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
 
 
-def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db via shared ``plugins/sqlite_ro.py``."""
-    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 def session_activity(state_db: Path, session_id: str) -> Optional[tuple[Optional[float], float]]:
-    """(ended_at, last activity ts) for a Hermes session in state.db, or None when the session is unknown."""
+    """Read authoritative session activity from CP; unknown/outage never licenses reaping."""
     try:
-        con = _ro_connect(state_db, timeout=5)
-    except sqlite3.Error:
+        from hermes_cli import aurora_sessions as sessions
+        profile = sessions.profile_name_for_state_path(state_db)
+        row = sessions.get_session(session_id, profile_name=profile)
+        if not row:
+            return None
+        messages = sessions.get_messages(session_id, profile_name=profile, limit=1,
+                                         order='latest', include_ancestors=False) or {}
+        activity = [row.get('started_at'), row.get('ended_at')]
+        activity += [m.get('timestamp') for m in messages.get('messages', [])]
+        times = [float(x) for x in activity if x is not None]
+        return (row.get('ended_at'), max(times)) if times else None
+    except Exception:
         return None
-    try:
-        row = con.execute("select ended_at, started_at, (select max(timestamp) from messages m where m.session_id=s.id)"
-                          " from sessions s where id=?", (session_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    if not row:
-        return None
-    ended, started, last_msg = row
-    return ended, max(x for x in (started, last_msg, ended) if x is not None)
 
 
 def daemon_stale(d: dict, *, now: float, reap_hours: float, state_db: Path) -> Optional[str]:

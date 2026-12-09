@@ -18,6 +18,7 @@ def test_discussion_and_social_metadata_use_selected_reader(tmp_path, monkeypatc
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'fixture-token')
     inbox = store.Inbox(home=home, read_factory=lambda: Sessions())
     if legacy:
         inbox.path.parent.mkdir()

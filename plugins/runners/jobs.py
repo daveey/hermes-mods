@@ -31,7 +31,6 @@ import os
 from pathlib import Path
 import re
 import socket
-import sqlite3
 import stat
 import threading
 import time
@@ -336,14 +335,7 @@ class ClaimsClient:
 
 # ------------------------------------------------------------------ domain
 
-_SCHEMA = '''
-CREATE TABLE IF NOT EXISTS jobs_domain_requests (
-  id TEXT PRIMARY KEY, idempotency TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, principal TEXT NOT NULL,
-  state TEXT NOT NULL, payload TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS jobs_domain_principal ON jobs_domain_requests(principal, created_at);
-CREATE TABLE IF NOT EXISTS jobs_domain_dispatch_calls (
-  request_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, at REAL NOT NULL);
-'''
+
 
 
 class JobDomain:
@@ -360,14 +352,9 @@ class JobDomain:
         aurora = aurora_runners_config(self.db_path)
         self._cp: RunnersCPClient | None = RunnersCPClient(*aurora) if aurora is not None else None
         if self._cp is None:
-            with self._db() as db:
-                db.executescript(_SCHEMA)
+            raise RuntimeError('Aurora runners route is required; local fallback retired')
 
     # ---- plumbing
-    def _db(self):
-        db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        db.execute('PRAGMA journal_mode=WAL').fetchone()
-        return _Closing(db)
 
     def owner(self):
         c = self.config
@@ -398,63 +385,40 @@ class JobDomain:
         raise JobError('configuration_error', 'provider_unresolved')
 
     def _load(self, job_id):
-        if self._cp is not None:
-            import urllib.parse
-            res = self._cp.request(
-                "GET",
-                f"/v1/stores/runners/jobs/{urllib.parse.quote(job_id, safe='')}",
-                params={"namespace": self._cp.namespace},
-            )
-            row = res.get("row")
-            if row is None:
-                raise JobError('not_found', 'job_not_found')
-            record = json.loads(row['payload'])
-            record['state'] = row['state']
-            record['_updated_at'] = row['updated_at']
-            return record
-        with self._db() as db:
-            row = db.execute('SELECT payload, state, updated_at FROM jobs_domain_requests WHERE id=?', (job_id,)).fetchone()
+        import urllib.parse
+        res = self._cp.request(
+            "GET",
+            f"/v1/stores/runners/jobs/{urllib.parse.quote(job_id, safe='')}",
+            params={"namespace": self._cp.namespace},
+        )
+        row = res.get("row")
         if row is None:
             raise JobError('not_found', 'job_not_found')
-        record = json.loads(row[0])
-        record['state'] = row[1]
-        record['_updated_at'] = row[2]
+        record = json.loads(row['payload'])
+        record['state'] = row['state']
+        record['_updated_at'] = row['updated_at']
         return record
 
     def _save(self, record, *, expect_state=None):
         record.pop('_updated_at', None)
-        if self._cp is not None:
-            import urllib.parse
-            try:
-                self._cp.request(
-                    "PUT",
-                    f"/v1/stores/runners/jobs/{urllib.parse.quote(record['job']['id'], safe='')}",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "payload": json.dumps(record),
-                        "state": record['state'],
-                        "updated_at": self.clock(),
-                        "expect_state": expect_state,
-                    },
-                )
-            except CPHTTPError as exc:
-                if exc.status == 409:
-                    raise JobError('owner_conflict', exc.detail or 'job_state_changed') from exc
-                raise
-            return
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                if expect_state is not None:
-                    current = db.execute('SELECT state FROM jobs_domain_requests WHERE id=?', (record['job']['id'],)).fetchone()
-                    if current is None or current[0] != expect_state:
-                        raise JobError('owner_conflict', 'job_state_changed')
-                db.execute('UPDATE jobs_domain_requests SET payload=?, state=?, updated_at=? WHERE id=?',
-                           (json.dumps(record), record['state'], self.clock(), record['job']['id']))
-                db.execute('COMMIT')
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
+        import urllib.parse
+        try:
+            self._cp.request(
+                "PUT",
+                f"/v1/stores/runners/jobs/{urllib.parse.quote(record['job']['id'], safe='')}",
+                payload={
+                    "namespace": self._cp.namespace,
+                    "payload": json.dumps(record),
+                    "state": record['state'],
+                    "updated_at": self.clock(),
+                    "expect_state": expect_state,
+                },
+            )
+        except CPHTTPError as exc:
+            if exc.status == 409:
+                raise JobError('owner_conflict', exc.detail or 'job_state_changed') from exc
+            raise
+        return
 
     # ---- workflows
     def workflows(self):
@@ -507,23 +471,17 @@ class JobDomain:
 
     def _rate(self, principal):
         window = self.clock() - 3600
-        if self._cp is not None:
-            res = self._cp.request(
-                "POST",
-                "/v1/stores/runners/jobs/rate-check",
-                payload={
-                    "namespace": self._cp.namespace,
-                    "principal": principal,
-                    "since": window,
-                    "limit": int(self.runtime['per_principal_per_hour']) + 1,
-                },
-            )
-            rows = [(t,) for t in res.get("timestamps", [])]
-        else:
-            with self._db() as db:
-                rows = db.execute('SELECT created_at FROM jobs_domain_requests WHERE principal=? AND created_at>? '
-                                  "AND state NOT IN ('rejected_pre_dispatch') ORDER BY created_at",
-                                  (principal, window)).fetchall()
+        res = self._cp.request(
+            "POST",
+            "/v1/stores/runners/jobs/rate-check",
+            payload={
+                "namespace": self._cp.namespace,
+                "principal": principal,
+                "since": window,
+                "limit": int(self.runtime['per_principal_per_hour']) + 1,
+            },
+        )
+        rows = [(t,) for t in res.get("timestamps", [])]
         if len(rows) >= self.runtime['per_principal_per_hour']:
             raise JobError('rate_limited', 'dispatch_rate_limited', retryable=True,
                            retry_after=max(1, int(rows[0][0] + 3600 - self.clock())))
@@ -550,17 +508,13 @@ class JobDomain:
         digest = _digest(canonical)
         idem = _digest(dict(owner=self.owner()['gateway_id'], profile=self.owner()['profile'], principal=principal,
                             operation='jobs.submit', key=request['idempotency_key']))
-        if self._cp is not None:
-            res = self._cp.request(
-                "GET",
-                "/v1/stores/runners/jobs/lookup-idempotency",
-                params={"namespace": self._cp.namespace, "idempotency": idem},
-            )
-            r = res.get("row")
-            row = (r["id"], r["digest"]) if r else None
-        else:
-            with self._db() as db:
-                row = db.execute('SELECT id, digest FROM jobs_domain_requests WHERE idempotency=?', (idem,)).fetchone()
+        res = self._cp.request(
+            "GET",
+            "/v1/stores/runners/jobs/lookup-idempotency",
+            params={"namespace": self._cp.namespace, "idempotency": idem},
+        )
+        r = res.get("row")
+        row = (r["id"], r["digest"]) if r else None
         if row is not None:
             if row[1] != digest:
                 raise JobError('idempotency_conflict', 'idempotency_key_reused')
@@ -611,37 +565,23 @@ class JobDomain:
                       inputs=inputs, request_inputs=[[i['input_id'], i['value']] for i in request['inputs']],
                       eligible_runner_ids=online, retry_of=None, history=[dict(at=now, state='intent')],
                       duplicate_run_ids=[], artifact_details=[], claim=None, dispatch_error=None)
-        if self._cp is not None:
-            created = self._cp.request(
-                "POST",
-                "/v1/stores/runners/jobs/create",
-                payload={
-                    "namespace": self._cp.namespace,
-                    "id": job['id'],
-                    "idempotency": idem,
-                    "digest": digest,
-                    "principal": principal,
-                    "state": 'intent',
-                    "payload": json.dumps(record),
-                    "created_at": now,
-                    "updated_at": now,
-                },
-            ).get("created")
-            if not created:
-                return self.submit(request, principal=principal, canary=canary)
-        else:
-            with self._db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                try:
-                    if db.execute('SELECT 1 FROM jobs_domain_requests WHERE idempotency=?', (idem,)).fetchone():
-                        db.execute('ROLLBACK')
-                        return self.submit(request, principal=principal, canary=canary)
-                    db.execute('INSERT INTO jobs_domain_requests VALUES (?,?,?,?,?,?,?,?)',
-                               (job['id'], idem, digest, principal, 'intent', json.dumps(record), now, now))
-                    db.execute('COMMIT')
-                except sqlite3.IntegrityError:
-                    db.execute('ROLLBACK')
-                    return self.submit(request, principal=principal, canary=canary)
+        created = self._cp.request(
+            "POST",
+            "/v1/stores/runners/jobs/create",
+            payload={
+                "namespace": self._cp.namespace,
+                "id": job['id'],
+                "idempotency": idem,
+                "digest": digest,
+                "principal": principal,
+                "state": 'intent',
+                "payload": json.dumps(record),
+                "created_at": now,
+                "updated_at": now,
+            },
+        ).get("created")
+        if not created:
+            return self.submit(request, principal=principal, canary=canary)
         try:
             registered = self.claims.register(request_id=request_id, repository=repository,
                                               workflow_path=private['workflow_path'], ref=private['ref'],
@@ -662,31 +602,18 @@ class JobDomain:
 
     def _dispatch(self, record):
         job = record['job']
-        if self._cp is not None:
-            created = self._cp.request(
-                "POST",
-                "/v1/stores/runners/jobs/dispatch-call",
-                payload={
-                    "namespace": self._cp.namespace,
-                    "request_id": job['request_id'],
-                    "job_id": job['id'],
-                    "at": self.clock(),
-                },
-            ).get("created")
-            if not created:
-                raise JobError('unknown_outcome', 'dispatch_already_attempted')
-        else:
-            with self._db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                try:
-                    if db.execute('SELECT 1 FROM jobs_domain_dispatch_calls WHERE request_id=?', (job['request_id'],)).fetchone():
-                        db.execute('ROLLBACK')
-                        raise JobError('unknown_outcome', 'dispatch_already_attempted')
-                    db.execute('INSERT INTO jobs_domain_dispatch_calls VALUES (?,?,?)', (job['request_id'], job['id'], self.clock()))
-                    db.execute('COMMIT')
-                except sqlite3.Error:
-                    db.execute('ROLLBACK')
-                    raise
+        created = self._cp.request(
+            "POST",
+            "/v1/stores/runners/jobs/dispatch-call",
+            payload={
+                "namespace": self._cp.namespace,
+                "request_id": job['request_id'],
+                "job_id": job['id'],
+                "at": self.clock(),
+            },
+        ).get("created")
+        if not created:
+            raise JobError('unknown_outcome', 'dispatch_already_attempted')
         self._transition(record, 'dispatching')
         inputs = dict(record['inputs'], request_id=job['request_id'], source_sha=job['source_sha'])
         private = self.runtime['workflows'][job['workflow_id']]
@@ -860,32 +787,26 @@ class JobDomain:
             # Optimistic: discard this pass if anyone else wrote the record meanwhile. Both backends
             # treat a lost race the same way (no error): report the record as it now stands.
             lost_race = False
-            if self._cp is not None:
-                import urllib.parse
-                try:
-                    res = self._cp.request(
-                        "PUT",
-                        f"/v1/stores/runners/jobs/{urllib.parse.quote(job['id'], safe='')}",
-                        payload={
-                            "namespace": self._cp.namespace,
-                            "payload": json.dumps(record),
-                            "state": record['state'],
-                            "updated_at": self.clock(),
-                            "expect_updated_at": loaded_at,
-                        },
-                    )
-                except CPHTTPError as exc:
-                    if exc.status != 409:
-                        raise
-                    lost_race = True
-                else:
-                    # The control plane answers a stale expect_updated_at with {"updated": 0}.
-                    lost_race = res.get('updated') == 0
+            import urllib.parse
+            try:
+                res = self._cp.request(
+                    "PUT",
+                    f"/v1/stores/runners/jobs/{urllib.parse.quote(job['id'], safe='')}",
+                    payload={
+                        "namespace": self._cp.namespace,
+                        "payload": json.dumps(record),
+                        "state": record['state'],
+                        "updated_at": self.clock(),
+                        "expect_updated_at": loaded_at,
+                    },
+                )
+            except CPHTTPError as exc:
+                if exc.status != 409:
+                    raise
+                lost_race = True
             else:
-                with self._db() as db:
-                    lost_race = db.execute(
-                        'UPDATE jobs_domain_requests SET payload=?, state=?, updated_at=? WHERE id=? AND updated_at=?',
-                        (json.dumps(record), record['state'], self.clock(), job['id'], loaded_at)).rowcount == 0
+                # The control plane answers a stale expect_updated_at with {"updated": 0}.
+                lost_race = res.get('updated') == 0
             if lost_race:
                 return self._response(self._load(job['id']))
         return self._response(record)
@@ -966,18 +887,13 @@ class JobDomain:
         if record['job']['status'] == 'unknown_outcome':
             self.reconcile(job_id)
             record = self._load(job_id)
-            if self._cp is not None:
-                import urllib.parse
-                r = self._cp.request(
-                    "GET",
-                    f"/v1/stores/runners/jobs/dispatch-call/{urllib.parse.quote(record['job']['request_id'], safe='')}",
-                    params={"namespace": self._cp.namespace},
-                ).get("row")
-                row = (r["at"],) if r else None
-            else:
-                with self._db() as db:
-                    row = db.execute('SELECT at FROM jobs_domain_dispatch_calls WHERE request_id=?',
-                                     (record['job']['request_id'],)).fetchone()
+            import urllib.parse
+            r = self._cp.request(
+                "GET",
+                f"/v1/stores/runners/jobs/dispatch-call/{urllib.parse.quote(record['job']['request_id'], safe='')}",
+                params={"namespace": self._cp.namespace},
+            ).get("row")
+            row = (r["at"],) if r else None
             claim = (self.claims.status(record['job']['request_id']) or {}).get('claim')
             if (record['job']['provider_run_id'] is not None or claim is not None or row is None
                     or self.clock() - row[0] < UNKNOWN_RETRY_WINDOW_SECONDS):

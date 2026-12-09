@@ -7,7 +7,20 @@ import fnmatch
 import importlib.util
 import sys
 import json
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import threading
 import time
 import urllib.error
@@ -170,7 +183,8 @@ def read_policy(path: Path) -> dict:
 
 
 class Store:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, connection_factory=None):
+        self._connection_factory = connection_factory
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "observed.sqlite"
@@ -189,16 +203,12 @@ class Store:
             spec.loader.exec_module(module)
         return sys.modules[name]
 
-    def _conn(self) -> sqlite3.Connection:
-        remote = self._pg_bridge().open_connection(self.root.parent) if self.root.name == 'slack-workspace' else None
-        if remote is not None:
-            return remote
-        if not self._pg_bridge().test_sqlite_allowed():
-            raise sqlite3.OperationalError('SQLite Slack stores are restricted to isolated tests; Aurora is required')
-        c = sqlite3.connect(self.db_path, timeout=10)
-        c.execute("PRAGMA journal_mode=WAL").fetchone()
-        c.row_factory = sqlite3.Row
-        return c
+    def _conn(self):
+        if self._connection_factory is not None:
+            return self._connection_factory(self.db_path)
+        if self.root.name != 'slack-workspace':
+            raise storage.OperationalError('Aurora canonical Slack workspace root is required')
+        return self._pg_bridge().open_connection(self.root.parent)
 
     # ---- policy ---------------------------------------------------------------------------
     def policy(self) -> dict:

@@ -34,6 +34,50 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr(sm, "_sender_info", lambda sid: {"session_id": sid or ""})
     monkeypatch.setattr(sm.bt, "enabled", lambda: False)  # the courier path, whatever this host's config says
+    # SQL is a test-only CP reference service; production calls the Aurora
+    # messages and typed state-meta boundaries, never this fixture database.
+    import types
+    from contextlib import contextmanager
+    def get_messages(session_id, *, order='latest', limit=1000, offset=0, **kwargs):
+        path = home / 'state.db'
+        if not path.exists():
+            return {'messages': []}
+        with sqlite3.connect(path) as con:
+            con.row_factory = sqlite3.Row
+            rows = con.execute('SELECT * FROM messages WHERE session_id=? ORDER BY id ' +
+                ('DESC' if order == 'latest' else 'ASC') + ' LIMIT ? OFFSET ?',
+                (session_id, limit, offset)).fetchall()
+        return {'messages': [dict(r) for r in rows]}
+    sessions = types.ModuleType('hermes_cli.aurora_sessions')
+    sessions.is_aurora_primary_enabled = lambda: True
+    sessions.profile_name_for_state_path = lambda path: 'default'
+    sessions.get_messages = get_messages
+    try:
+        import hermes_cli as pkg
+    except ImportError:
+        pkg = types.ModuleType('hermes_cli')
+        pkg.__path__ = []
+    monkeypatch.setattr(pkg, 'aurora_sessions', sessions, raising=False)
+    monkeypatch.setitem(sys.modules, 'hermes_cli', pkg)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', sessions)
+    assembly = types.ModuleType('persistence_assembly')
+    assembly.profile_scope = lambda home: types.SimpleNamespace(profile_dir=home)
+    assembly.store_location = lambda scope: None
+    def meta(key):
+        path = home / 'state.db'
+        if not path.exists():
+            return None
+        with sqlite3.connect(path) as con:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name='state_meta'").fetchone():
+                return None
+            row = con.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+            return row[0] if row else None
+    @contextmanager
+    def reader(home):
+        yield types.SimpleNamespace(state_meta=types.SimpleNamespace(get=meta))
+    assembly.open_persistence_reader = reader
+    monkeypatch.setitem(sys.modules, 'persistence_assembly', assembly)
+    monkeypatch.setattr(sm.rh, '_core', lambda: None)
     stop = threading.Event()
 
     def courier():
@@ -79,6 +123,33 @@ def test_relay_is_stamped_once_per_user_message(relay):
     _user_message(home, "chat-1", 1800.0)  # David's next reply may be relayed
     assert json.loads(sm.handle_task({"action": "comment", "target": TARGET, "message": "next",
                                       "relays_user_message": True}, session_id="chat-1")) == {"ok": True}
+
+
+def test_cp_outage_never_reopens_local_human_history(relay, monkeypatch):
+    _sent, home = relay
+    _user_message(home, 'chat-1', 1700.0)
+    from hermes_cli import aurora_sessions
+    # The reference service is deliberately removed for this routing control.
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: {})
+    def unavailable(*a, **kw):
+        raise ConnectionError('canonical session authority unavailable')
+    monkeypatch.setattr(aurora_sessions, 'get_messages', unavailable)
+    def veto(*a, **kw):
+        raise AssertionError('local history engine was opened')
+    monkeypatch.setattr(sqlite3, 'connect', veto)
+    assert sm.rh.latest_user_row(home / 'state.db', 'chat-1') is None
+    assert 'refused' in _comment()
+    assert _sent == []
+
+
+def test_cp_loop_provenance_outage_cannot_guess_human_reply(relay, monkeypatch):
+    _sent, home = relay
+    _user_message(home, 'chat-1', 1700.0)
+    def unavailable(*a):
+        raise ConnectionError('loop provenance unavailable')
+    monkeypatch.setattr(sm.rh, '_loop_state', unavailable)
+    assert sm.rh.latest_user_row(home / 'state.db', 'chat-1') is None
+    assert 'refused' in _comment() and _sent == []
 
 
 def test_worker_and_sessionless_relays_are_refused(relay, monkeypatch):

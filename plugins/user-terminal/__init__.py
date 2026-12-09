@@ -1611,51 +1611,14 @@ def _load_helper_module(path):
     return SimpleNamespace(**_load_helper_vars(path))
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
 
 
 def _ro_connect(path: Any, timeout: float = 2, *, check_same_thread: bool = True, retained: bool = False):
-    """Read-only open of a live board: URI with metacharacters escaped, mode=ro first; a WAL db
-    whose -wal/-shm sidecars are gone falls back to mode=rw (never rwc: a missing db is never created)
-    with PRAGMA query_only=ON, which never writes rows.
-    ``retained=True`` (a connection kept across sweeps) opens through core's guarded, WAL-generation-registered
-    reader when core has one (``kanban_generation.open_ro``); older cores use the shared open below."""
-    if retained:
-        try:
-            from hermes_cli.kanban_generation import open_ro
-        except ImportError:
-            # Current core's public tracked reader is thread-affine. The
-            # shared cache therefore owns it on a dedicated thread, including
-            # cursor fetch/close and synchronous cross-thread retirement.
-            try:
-                from hermes_cli.plugin_session import connect_tracked_readonly  # noqa: F401
-            except ImportError:
-                pass  # no-core compatibility: shared query-only opener below
-            else:
-                observer = _load_helper_vars(str(Path(__file__).with_name('tracked_observer.py')))['TrackedObserver']
-                return observer(path, timeout)
-        else:
-            return open_ro(Path(path), check_same_thread=check_same_thread)
-    return _sqlite_ro_connect(path, timeout=timeout, check_same_thread=check_same_thread)
+    raise RuntimeError('Local board SQL readers are retired; Aurora CP is required')
 
 
 def board_event_cursor(db: str | None) -> int | None:
-    """The board's newest task_events id right now (None when unreadable): events after it are newer than the
-    request, which a whole-second created_at cannot tell within the same second."""
-    import sqlite3
-
-    if not db or not Path(db).exists():
-        return None
-    con = None
-    try:
-        con = _ro_connect(db)
-        return int(con.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
-    except (sqlite3.Error, TypeError, ValueError) as e:
-        log.warning("user_terminal: could not read the event cursor of board db %s: %s", db, e)
-        return None
-    finally:
-        if con is not None:
-            con.close()
+    raise RuntimeError('Local board event cursors retired; use CP observation custody')
 
 
 def _has_table(con, name: str) -> bool:
@@ -1680,7 +1643,7 @@ def _board_check(owner: dict, created: float, attachment: dict | None = None,
     else the creating run) has ENDED with an explicit stop outcome without re-attaching. Grace: an unblock after
     the acknowledged event cursor (the attachment's, else the creation cursor) or any other later run starts re-attach
     grace, measured from the EARLIEST such board event, so polls can never extend it; past it -> withdrawn."""
-    import sqlite3
+
 
     if owner.get("board_backend") == "cp":
         lifecycle = _card_lifecycle_module()
@@ -1691,68 +1654,7 @@ def _board_check(owner: dict, created: float, attachment: dict | None = None,
         return lifecycle.reason(snapshot, owner, created,
             attachment, _valid_minutes(grace_minutes) or reattach_grace_minutes(),
             time.time() if now is None else now)
-    refusal = _card_lifecycle_refusal(owner)
-    if refusal:
-        raise RuntimeError(refusal)
-    task, db = owner.get("task_id") or owner.get("task"), owner.get("db")
-    if not task or not db:
-        return None
-    if not Path(db).exists():
-        log.warning("user_terminal: board db %s for card %s does not exist", db, task)
-        return None
-    att = attachment or {}
-    grace = _valid_minutes(grace_minutes) or reattach_grace_minutes()
-    now = time.time() if now is None else now
-    con = None
-    try:
-        con = _ro_connect(db)
-        row = con.execute("SELECT status, current_run_id FROM tasks WHERE id=?", (task,)).fetchone()
-        if not row:
-            return None
-        status, cur = row
-        if status in ("done", "completed", "archived"):
-            return f"card {task} is {status}"
-        pending: list[tuple[float, str]] = []  # (board time it started, reason once the grace is over)
-        cursor = _as_int(att.get("event_cursor")) if att else _as_int(owner.get("event_cursor"))
-        if cursor is not None:  # exact: events written after the request / the last attach
-            ev = con.execute("SELECT MIN(created_at) FROM task_events WHERE task_id=? AND kind='unblocked' AND id>?",
-                             (task, cursor)).fetchone()
-        else:  # jobs from before the cursor: whole-second timestamp (an unblock in the same second counts)
-            ev = con.execute("SELECT MIN(created_at) FROM task_events WHERE task_id=? AND kind='unblocked' AND "
-                             "created_at>=?", (task, int(created))).fetchone()
-        if ev and ev[0] is not None:
-            pending.append((float(ev[0]), f"card {task} was unblocked"))
-        mine = _as_int(att.get("run_id")) if att else None
-        if mine is None:
-            mine = owner.get("run_id")
-            mine = int(mine) if isinstance(mine, (int, str)) and str(mine).isdigit() else None
-        if mine is not None:
-            if _has_table(con, "task_runs"):
-                for rid, started, ended, outcome in con.execute(
-                        "SELECT id, started_at, ended_at, outcome FROM task_runs WHERE task_id=? AND id>? ORDER BY id",
-                        (task, mine)).fetchall():
-                    if ended is not None and outcome in _UNATTACHED_STOP_OUTCOMES:
-                        return (f"card {task}'s later run {rid} ended ({outcome or 'no outcome'}) without "
-                                f"re-attaching to this request")
-                    pending.append((float(started if started is not None else created),
-                                    f"card {task} moved on to a newer run ({rid})"))
-            elif cur is not None and int(cur) > mine:  # a board without task_runs: the run's first event
-                ev = con.execute("SELECT MIN(created_at) FROM task_events WHERE task_id=? AND run_id=?",
-                                 (task, int(cur))).fetchone()
-                start = float(ev[0]) if ev and ev[0] is not None else created
-                pending.append((start, f"card {task} moved on to a newer run ({cur})"))
-        if pending:
-            start, what = min(pending)
-            if now - start >= grace * 60:
-                return (f"{what} {max(0.0, (now - start) / 60):.0f} min ago and no run re-attached to this "
-                        f"request within the {grace:g} min grace")
-        return None
-    except sqlite3.Error as e:
-        log.warning("user_terminal: could not read board db %s for card %s: %s", db, task, e)
-        return None
-    finally:
-        if con is not None:
-            con.close()
+    raise RuntimeError('Local card lifecycle readers are retired; Aurora CP is required')
 
 
 def _job_meta_owner(job: Path) -> tuple[dict, dict]:
@@ -1871,7 +1773,7 @@ def attach_job(job: Path, session_id: str | None = None) -> dict:
     original owner in meta.json is never changed. Records JOB/attachment.json (tmp + rename, under
     attachment.lock): {task_id, board_db, run_id, event_cursor, attached_at}. {} when the job is not card-owned or
     already final; else {"attached": bool, ...} with "why" when refused."""
-    import sqlite3
+
 
     if not job.is_dir() or (job / "final.lock").exists() or read_status(job).get("status") in FINAL:
         return {}
@@ -1901,61 +1803,7 @@ def attach_job(job: Path, session_id: str | None = None) -> dict:
             return {"attached": False, "why": "CP authenticated attachment refused; original job binding retained"}
         finally:
             _attach_unlock(job)
-    task, db = owner.get("task_id") or owner.get("task"), owner.get("db")
-    caller = job_owner(session_id)
-
-    def no(why: str) -> dict:
-        return {"attached": False, "why": why}
-    if caller.get("task_id") != task:  # a chat session (kind "session") has no task_id
-        who = f"card {caller.get('task_id')}" if caller.get("kind") == "card" else "a caller that is not a Kanban worker"
-        return no(f"this request belongs to card {task}; {who} cannot re-attach it")
-    run = _as_int(caller.get("run_id"))
-    if run is None:
-        return no("the caller has no HERMES_KANBAN_RUN_ID")
-    if not db or not _same_db(board_db_path(str(caller.get("board") or "default")), db):
-        return no(f"the caller's board is not the board of card {task}")
-    if not Path(str(db)).exists():
-        return no(f"board db {db} does not exist")
-    if not _attach_lock(job):
-        return no("another attach of this job is in progress")
-    try:
-        # Validate the live/current run AFTER taking the decision lock. An infra
-        # end retains grace but must never authorize a stale caller to acknowledge it.
-        con = None
-        try:
-            con = _ro_connect(db)
-            row = con.execute("SELECT status, current_run_id FROM tasks WHERE id=?", (task,)).fetchone()
-            if not row:
-                return no(f"card {task} is not on its board")
-            if row[1] is None or int(row[1]) != run:
-                return no(f"run {run} is not the current run of card {task} (current: {row[1]})")
-            if _has_table(con, "task_runs"):
-                r = con.execute("SELECT task_id, ended_at FROM task_runs WHERE id=?", (run,)).fetchone()
-                if not r or r[0] != task or r[1] is not None:
-                    return no(f"run {run} is not a live run of card {task}")
-            cursor = int(con.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
-        except (sqlite3.Error, TypeError, ValueError) as e:
-            log.warning("user_terminal: attach of %s could not read board db %s: %s", job.name, db, e)
-            return no(f"could not read the board: {e}")
-        finally:
-            if con is not None:
-                con.close()
-        prev = read_attachment(job, owner)
-        created = float(meta.get("created") or time.time())
-        why = _board_check(owner, created, prev, meta.get("reattach_grace_minutes"))
-        if why:  # already over (done, a later run ended, or the grace ran out): attaching cannot revive it
-            return no(why)
-        if prev and int(prev["run_id"]) > run:
-            return no(f"run {prev['run_id']} of card {task} is already attached")
-        if prev and int(prev["run_id"]) == run:
-            cursor = max(cursor, _as_int(prev.get("event_cursor")) or 0)
-        rec = {"task_id": task, "board_db": db, "run_id": run, "event_cursor": cursor, "attached_at": time.time()}
-        tmp = job / f".attachment.{uuid.uuid4().hex[:8]}.tmp"
-        tmp.write_text(json.dumps(rec))
-        os.replace(tmp, job / "attachment.json")
-        return {"attached": True, "run_id": run, "event_cursor": cursor}
-    finally:
-        _attach_unlock(job)
+    return {'attached': False, 'why': 'Local card attachment retired; Aurora CP is required'}
 
 
 def _fence_abandon(job: Path, why: str) -> dict | None:
@@ -2306,28 +2154,7 @@ def _watch_once(job: Path, seen: dict) -> dict | None:
 
 
 def _completed_card_needs_sweep(job: Path, st: dict) -> bool:
-    """Cheap read-only filter; the mutation path still rechecks under its transaction."""
-    if st.get("status") not in FINAL:
-        return True
-    _, owner = _job_meta_owner(job)
-    if owner.get('board_backend') == 'cp':
-        # A historical local path cannot certify absence of remote work. Only
-        # typed enrollment/receipt authority may settle this card's completion.
-        return True
-    if owner.get("kind") != "card" or not owner.get("db"):
-        return True
-    con = _ro_connect(owner["db"])
-    try:
-        task = owner.get("task_id") or owner.get("task")
-        row = con.execute("SELECT status,current_run_id FROM tasks WHERE id=?", (task,)).fetchone()
-        if not row or row[0] != "blocked" or row[1] is not None:
-            return False
-        marker = f"[user-terminal:{'completed' if st.get('status') in ('ran', 'declined') else 'closed'}:{job.name}]"
-        if con.execute("SELECT 1 FROM task_comments WHERE task_id=? AND instr(body,?)>0 LIMIT 1", (task, marker)).fetchone():
-            return False
-        return True
-    finally:
-        con.close()
+    return True  # Only CP receipts can certify remote completion.
 
 
 # Process-local, bounded hints only: never persist a negative reconciliation verdict.
@@ -2391,8 +2218,8 @@ def _sweep_evict(path: str) -> None:
             try:
                 from persistence import DeletedWalGeneration as _Busy
             except ImportError:  # no-core caller retains retryable native error
-                import sqlite3
-                _Busy = sqlite3.OperationalError
+
+                _Busy = RuntimeError
         raise _Busy(f"user-terminal sweep observer of {path} is in use; retry")
     try:
         for key in [k for k in _SWEEP_DBS if os.path.realpath(k) == path]:
@@ -2444,8 +2271,8 @@ def _is_board_busy(exc) -> bool:
     else:
         if isinstance(exc, (DeletedWalGeneration, StoreContention)):
             return True
-    import sqlite3
-    return (getattr(exc, 'sqlite_errorcode', 0) or 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+    return False
 
 
 class _SweepBoardBusy(Exception):
@@ -2453,56 +2280,7 @@ class _SweepBoardBusy(Exception):
 
 
 def _sweep_db_stamp(path: str):
-    """Stat catches replacement/WAL changes; data_version catches WAL commit publication.
-
-    WAL bytes can precede SQLite's publication of a commit, so stat equality alone
-    cannot prove the earlier SELECT still describes today's board.
-    """
-    global _SWEEP_DB_GENERATION
-    stamp = tuple(_sweep_stat(Path(path + suffix)) for suffix in ('', '-wal'))
-    if stamp[0] is None:
-        raise FileNotFoundError(path)
-    shm = _sweep_shm(path)
-    with _SWEEP_DB_LOCK:
-        if _SWEEP_RETIRED:
-            raise _SweepBoardBusy('sweep observer owner was unloaded')
-        observer = _SWEEP_DBS.get(path)
-        if observer is not None and (observer[0] != stamp[0][:2] or observer[3] != shm):
-            _sweep_close(_SWEEP_DBS.pop(path)[1])  # replaced file or a new/gone WAL generation
-            observer = None
-        if observer is not None:
-            try:
-                return stamp, observer[2], observer[1].execute('PRAGMA data_version').fetchone()[0]
-            except Exception:
-                _sweep_close(_SWEEP_DBS.pop(path)[1])
-                raise
-    _sweep_register_hook()
-    con = _ro_connect(path, check_same_thread=False, retained=True)  # never under _SWEEP_DB_LOCK
-    try:
-        current = _sweep_stat(Path(path))
-        if current is None or current[:2] != stamp[0][:2]:
-            raise FileNotFoundError(f"{path} was replaced while opening its observer")
-        shm = getattr(con, '_hermes_generation_shm', None) or _sweep_shm(path)
-    except BaseException:
-        _sweep_close(con)
-        raise
-    with _SWEEP_DB_LOCK:
-        if _SWEEP_RETIRED:
-            _sweep_close(con)
-            raise _SweepBoardBusy('sweep observer owner was unloaded during open')
-        old = _SWEEP_DBS.pop(path, None)
-        if old is not None:
-            _sweep_close(old[1])
-        while len(_SWEEP_DBS) >= _SWEEP_DB_MAX:
-            _sweep_close(_SWEEP_DBS.pop(next(iter(_SWEEP_DBS)))[1])
-        _SWEEP_DB_GENERATION += 1
-        observer = (stamp[0][:2], con, _SWEEP_DB_GENERATION, shm)
-        _SWEEP_DBS[path] = observer
-        try:
-            return stamp, observer[2], con.execute('PRAGMA data_version').fetchone()[0]
-        except Exception:
-            _sweep_close(_SWEEP_DBS.pop(path)[1])
-            raise
+    raise RuntimeError('Local board observers retired; use Aurora CP lifecycle snapshots')
 
 
 def _sweep_json_object(path: Path):

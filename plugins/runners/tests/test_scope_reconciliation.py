@@ -1,4 +1,5 @@
 """Offline acceptance tests for destructive maintenance fences and opt-in discovery."""
+from plugins.runners.tests.cp_reference import reference_database
 from copy import deepcopy
 import hashlib
 import json
@@ -6,6 +7,8 @@ import stat
 from types import SimpleNamespace
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 
 from plugins.runners.config import ConfigFile, ConfigError, normalize
 from plugins.runners.providers.base import Credential, HTTPResponse
@@ -43,7 +46,7 @@ def test_real_collector_deleted_scope_allows_confirmed_removal(tmp_path):
     class Deleted:
         def enumerate(self, scope):
             return ProviderResult((), False, 'not_found', 150, None)
-    with Store(tmp_path / 'collector.sqlite') as store:
+    with Store(tmp_path / 'collector.sqlite') as store, reference_database(store.path) as (_, db):
         s = Collector(store, c, Deleted(), clock=lambda: 150).tick()
     assert s['collection']['state'] == 'partial'
     updated, report, _ = run(c, evidence, now=200, snap=s)
@@ -61,7 +64,7 @@ def test_two_deleted_scopes_require_entire_bounded_rotation(tmp_path):
     class Deleted:
         def enumerate(self, scope):
             return ProviderResult((), False, 'not_found', clock[0], None)
-    with Store(tmp_path / 'collector.sqlite') as store:
+    with Store(tmp_path / 'collector.sqlite') as store, reference_database(store.path) as (_, db):
         collector = Collector(store, c, Deleted(), clock=lambda: clock[0], max_scopes=1)
         partial = collector.tick()
         updated, report, _ = run(c, evidence, now=200, snap=partial, replies=replies)
@@ -288,8 +291,8 @@ def test_cli_persists_evidence_dry_run_then_applies_only_after_snapshot(tmp_path
     path = tmp_path / 'scope-confirmations.json'
     assert json.loads(path.read_text())[scope()['id']]['at'] == 100
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    with Store(tmp_path / 'state.sqlite') as store:
-        store.connection.execute("INSERT OR REPLACE INTO collector_cache VALUES ('snapshot',?)", (json.dumps(snapshot(c)),))
+    with Store(tmp_path / 'state.sqlite') as store, reference_database(store.path) as (_, db):
+        db.execute("INSERT OR REPLACE INTO collector_cache VALUES ('snapshot',?)", (json.dumps(snapshot(c)),))
     clock[0] = 200
     assert cli.main(args + ['--apply']) == 0
     assert source.load()['scopes'] == [] and len(list(tmp_path.glob('*.bak'))) == 1
@@ -378,4 +381,3 @@ def test_refused_rename_does_not_add_duplicate_via_discovery(reference):
         adapter=h.api, pause=lambda _: None, discover_org=[('example', scope()['credential_ref'])])
     assert updated == c and not report['additions'] and not report['changes']
     assert report['errors'][0]['error'] == 'referenced_scope_requires_coordinated_rename'
-

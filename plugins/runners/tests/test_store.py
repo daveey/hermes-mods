@@ -1,4 +1,4 @@
-"""SQLite tests use temporary databases and fictional contracts only."""
+"""CP-only persistence, rollback, retention, and retired-file fencing."""
 import copy
 import json
 import sqlite3
@@ -6,19 +6,21 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 FIXTURES = json.loads((Path(__file__).parents[1] / 'contracts/fixtures.json').read_text())
 DAY = 86400
 
 
-def test_wal_persistence_validation_and_transaction_rollback(tmp_path):
+def test_cp_persistence_validation_and_transaction_rollback(tmp_path):
     from plugins.runners.store import Store
     from plugins.runners.models import ModelError
     path = tmp_path / 'state.sqlite'
     with Store(path) as store:
-        assert store.connection.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
-        assert path.stat().st_mode & 0o777 == 0o600
+        assert store.is_aurora and store.connection is None
+        assert not path.exists()
         store.put('Runner', FIXTURES['Runner'], at=0)
-        assert Path(str(path) + '-wal').stat().st_mode & 0o777 == 0o600
+        assert not path.exists() and not Path(str(path) + '-wal').exists()
         with pytest.raises(RuntimeError):
             with store.transaction():
                 store.put('Host', FIXTURES['Host'], at=0)
@@ -32,7 +34,7 @@ def test_wal_persistence_validation_and_transaction_rollback(tmp_path):
 
 
 def test_legacy_backup_migration_and_future_writer_refusal(tmp_path):
-    from plugins.runners.store import Store, StoreError, SCHEMA_VERSION
+    from plugins.runners.tests.reference_store import Store, StoreError, SCHEMA_VERSION
     path = tmp_path / 'state.sqlite'
     with sqlite3.connect(path) as db:
         db.execute('CREATE TABLE legacy_marker(value TEXT)')
@@ -109,7 +111,7 @@ def test_nested_transaction_savepoint(tmp_path):
 
 
 def test_existing_writer_refuses_future_schema(tmp_path):
-    from plugins.runners.store import Store, StoreError, SCHEMA_VERSION
+    from plugins.runners.tests.reference_store import Store, StoreError, SCHEMA_VERSION
     path = tmp_path / 'state.sqlite'
     with Store(path) as store:
         with sqlite3.connect(path) as db:
@@ -120,7 +122,7 @@ def test_existing_writer_refuses_future_schema(tmp_path):
 
 
 def test_migration_failure_rolls_back_and_backup_survives(tmp_path):
-    from plugins.runners.store import Store
+    from plugins.runners.tests.reference_store import Store
     path = tmp_path / 'state.sqlite'
     with sqlite3.connect(path) as db:
         db.execute('CREATE TABLE runner_tombstones (old_format TEXT)')
@@ -184,10 +186,10 @@ def test_churned_investigation_contexts_purged_after_one_day(tmp_path):
         for row in (churn, with_history, other, still_open, named_by_repair, named_by_domain):
             store.put('Incident', row, at=0)
         store.put('Repair', dict(FIXTURES['Repair'], incident_id=named_by_repair['id'], state='closed'), at=0)
-        store.connection.execute('CREATE TABLE repair_domain_records (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-        store.connection.execute('INSERT INTO repair_domain_records VALUES (?,?)',
-                                 ('a', json.dumps(dict(incident_id=named_by_domain['id']))))
-        store.connection.execute('INSERT INTO repair_domain_records VALUES (?,?)', ('b', json.dumps({})))
+        with store.cp.adapter.database(store.cp.namespace) as (_, db):
+            db.execute('INSERT INTO repair_domain_records(id,payload) VALUES (?,?)',
+                       ('a', json.dumps(dict(incident_id=named_by_domain['id']))))
+            db.execute('INSERT INTO repair_domain_records(id,payload) VALUES (?,?)', ('b', json.dumps({})))
         store.prune(now=DAY)
         assert len(store.list('Incident')) == 6
         assert store.prune(now=DAY + 1) == 1

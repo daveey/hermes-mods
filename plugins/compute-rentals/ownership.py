@@ -2,7 +2,6 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-import sqlite3
 import importlib.util
 
 
@@ -46,28 +45,10 @@ def validate_key(key):
     return key
 
 
-class _ClosingConnection(sqlite3.Connection):
-    """sqlite3 connection whose ``with`` block also closes it.
-
-    The stock ``with conn:`` only commits or rolls back; the connection (and its
-    registry.db file descriptor) then lives until the garbage collector finds it.
-    Every caller here is poll- or request-driven, so FDs piled up between cyclic
-    GC passes. Commit/rollback semantics are unchanged: they run first, and the
-    close happens even if they raise.
-    """
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return super().__exit__(exc_type, exc, tb)
-        finally:
-            self.close()
-
-
 class OwnershipStore:
-    def __init__(self, path):
+    def __init__(self, path, *, connection_factory=None):
         self.path = Path(path)
-        if _PG.ledger_config(self.path, 'compute_rentals') is None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._connection_factory = connection_factory
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS bindings (machine_key TEXT NOT NULL, gateway_id TEXT NOT NULL, profile TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT \'manual\', PRIMARY KEY(machine_key,gateway_id,profile,session_id))')
             # 'source' (manual|auto) distinguishes explicit links from evidence
@@ -77,12 +58,9 @@ class OwnershipStore:
                 db.execute("ALTER TABLE bindings ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
 
     def connect(self, timeout=30):
-        # Use as `with store.connect() as db:`; leaving the block commits or
-        # rolls back and then closes the connection.
-        pg = _PG.open_ledger_pg(self.path, 'compute_rentals', timeout=timeout, closing=True)
-        if pg is not None:
-            return pg
-        return sqlite3.connect(self.path, timeout=timeout, factory=_ClosingConnection)
+        if self._connection_factory is not None:
+            return self._connection_factory(self.path, timeout=timeout)
+        return _PG.open_ledger_pg(self.path, 'compute_rentals', timeout=timeout, closing=True)
 
     def _values(self, key, gateway_id, profile, session_id):
         return (validate_key(key), *(identity_value(v) for v in (gateway_id, profile, session_id)))

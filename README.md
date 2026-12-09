@@ -8,6 +8,13 @@ optional helpers. MIT-licensed, so take whatever is useful.
 Several plugins are workarounds for open upstream issues. Each one says so in its `plugin.yaml` and
 can be deleted once upstream ships the fix.
 
+## Storage policy
+
+Production session, board and plugin stores use Aurora Control Plane only. Local
+SQLite compatibility readers and fallbacks are retired; missing CP authority must
+not reopen a local database. See [No production SQLite](docs/no-production-sqlite.md)
+for the source guard, test-only reference backends and retirement behavior.
+
 ## Install
 
 ```bash

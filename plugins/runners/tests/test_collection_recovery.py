@@ -4,6 +4,8 @@ from copy import deepcopy
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners.collector import Collector
 from plugins.runners.providers.base import Credential, HTTPResponse
 from plugins.runners.providers.github_actions import GitHubActions
@@ -27,7 +29,7 @@ def test_failed_snapshot_restores_memory_and_retries(tmp_path):
             current = count[0]
             with original():
                 yield
-                if current == 2:
+                if current == 1:  # one atomic CP snapshot batch, no local budget transaction
                     raise RuntimeError('injected_commit_failure')
 
         store.transaction = fail_commit

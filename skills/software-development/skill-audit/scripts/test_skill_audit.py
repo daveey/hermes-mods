@@ -99,6 +99,24 @@ class OutcomesTests(unittest.TestCase):
                 (r.get("session_id"), r.get("timestamp"), r.get("role"), r.get("tool_name"), r.get("content"))
                 for r in loads])
 
+    @contextlib.contextmanager
+    def cp_sources(self, runs, loads, missing_session=False):
+        def route(path, query):
+            if path == '/v1/cards':
+                return 200, {'cards': [{'id': 'c1'}], 'has_more': False}
+            if path == '/v1/cards/c1':
+                return 200, {'runs': runs, 'runs_complete': True}
+            if path.startswith('/v1/sessions/'):
+                if missing_session:
+                    return 200, {'session_found': False}
+                # Canonical message IDs are strictly increasing; duplicates in
+                # semantic skill loads still count only once per run/skill.
+                rows = [{**r, 'id': i} for i, r in enumerate(loads, 1) if r.get('session_id') == 's1']
+                return 200, {'session_id': 's1', 'messages': rows, 'has_more': False}
+            return 404, {}
+        with cp_server(route) as (url, requests):
+            yield url, requests
+
     def reader(self, runs, loads):
         class FixtureReader:
             kanban_aurora = False
@@ -111,7 +129,7 @@ class OutcomesTests(unittest.TestCase):
                 return loads
         return FixtureReader()
 
-    def test_sqlite_argparse_report_counts_and_read_only(self):
+    def test_cp_argparse_report_counts_and_legacy_files_untouched(self):
         runs = [self.run_record(), self.run_record("r2", "blocked"),
                 self.run_record("r3", "timed_out"), self.run_record("r4", "crashed"),
                 self.run_record("r5", "released"), self.run_record("r6", sid=None)]
@@ -122,7 +140,8 @@ class OutcomesTests(unittest.TestCase):
                  self.load("attempt-only", role="assistant")]
         self.sqlite_sources(runs, loads)
         before = {p.name: p.read_bytes() for p in self.home.iterdir()}
-        result = self.cli("--outcomes", "--days", "7")
+        with self.cp_sources(runs, loads) as (url, requests):
+            result = self.cli("--outcomes", "--days", "7", "--cp-url", url)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| alpha | 1 | 1 | 2 |", result.stdout)
         self.assertIn("| beta | 1 | 1 | 2 |", result.stdout)
@@ -135,9 +154,10 @@ class OutcomesTests(unittest.TestCase):
 
     def test_missing_session_is_unavailable(self):
         self.sqlite_sources([self.run_record(sid="absent")], [])
-        result = self.cli("--outcomes")
+        with self.cp_sources([self.run_record(sid="absent")], [], missing_session=True) as (url, requests):
+            result = self.cli("--outcomes", "--cp-url", url)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Unavailable: Explicit worker session telemetry unavailable", result.stdout)
+        self.assertIn("Unavailable: Session messages unavailable", result.stdout)
 
     def test_explicit_worker_session_metadata(self):
         run = self.run_record(sid=None, metadata={"worker_session_id": "s1"})
@@ -152,7 +172,7 @@ class OutcomesTests(unittest.TestCase):
         self.assertIn("Unavailable:", report.stdout)
         signal = self.cli("--signal")
         self.assertEqual(signal.returncode, 0, signal.stderr)
-        self.assertEqual(signal.stdout, "")
+        self.assertIn("lost-writes-unavailable", signal.stdout)
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_no_session_link_does_not_infer_creator_or_skills_metadata(self):
@@ -194,16 +214,17 @@ class OutcomesTests(unittest.TestCase):
 
     def test_missing_db_and_unsupported_schema_are_unavailable_not_created(self):
         result = self.cli("--outcomes")
-        self.assertIn("Unavailable: SQLite source unavailable", result.stdout)
+        self.assertIn("CP URL unavailable", result.stdout)
         self.assertFalse((self.home / "kanban.db").exists())
         with sqlite3.connect(self.home / "kanban.db") as db:
             db.execute("CREATE TABLE wrong (id INTEGER)")
         result = self.cli("--outcomes")
-        self.assertIn("unsupported schema", result.stdout)
+        self.assertIn("CP URL unavailable", result.stdout)
 
     def test_sqlite_row_limit_fails_closed(self):
         self.sqlite_sources(loads=[self.load(), self.load()])
-        result = self.cli("--outcomes", "--outcomes-max-rows", "1")
+        with self.cp_sources([self.run_record()], [self.load(), self.load()]) as (url, requests):
+            result = self.cli("--outcomes", "--cp-url", url, "--outcomes-max-rows", "1")
         self.assertIn("Unavailable:", result.stdout)
         self.assertIn("safety limit", result.stdout)
         self.assertNotIn("| alpha |", result.stdout)
@@ -272,7 +293,7 @@ class OutcomesTests(unittest.TestCase):
         self.assertTrue(reader.kanban_aurora)
         self.assertTrue(reader.sessions_aurora)
         with patch.dict(os.environ, {"HERMES_AURORA_PRIMARY": "0", "HERMES_AURORA_KANBAN": "0"}):
-            self.assertFalse(audit.OutcomeReader().kanban_aurora)
+            self.assertTrue(audit.OutcomeReader().kanban_aurora)  # opt-out cannot restore SQLite
         self.assertNotIn("HERMES_AURORA_PRIMARY", os.environ)
 
     def test_aurora_missing_url_is_honest(self):
@@ -285,13 +306,13 @@ class OutcomesTests(unittest.TestCase):
         self.sqlite_sources()
         (self.home / "config.yaml").write_text("persistence:\n  provider: aurora\nother:\n  value: true\n")
         remote = self.load("remote-skill")
-        with cp_server(lambda p, q: (200, {"session_id": "s1", "messages": [remote], "has_more": False})) as (url, requests):
+        with self.cp_sources([self.run_record()], [remote]) as (url, requests):
             result = self.cli("--outcomes", env={"HERMES_AURORA_CP_URL": url})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| remote-skill | 1 | 0 | 0 |", result.stdout)
         self.assertNotIn("| alpha |", result.stdout)
-        self.assertIn("SQLite runs + Aurora session tool results", result.stdout)
-        self.assertEqual(len(requests), 1)
+        self.assertIn("Aurora runs + Aurora session tool results", result.stdout)
+        self.assertEqual(len(requests), 3)
 
     def test_persistence_config_supported_forms_and_indirection_refusal(self):
         config = self.home / "config.yaml"

@@ -105,42 +105,20 @@ def env(tmp_path, monkeypatch):
     stop.set()
 
 
-def test_comment_on_worker_card_goes_through_hub_courier(env):
-    t0 = time.time()
-    out = json.loads(sm.handle_task({"action": "comment", "target": "@task:default@worker-2/t_aaaa1111",
-                                     "message": "please rebase"}, session_id="20261113_000000_abcdef"))
-    assert time.time() - t0 < 2.5, "must not wait for a Desktop pickup"
-    assert out["ok"] is True, out
-    assert out["transport"] == "hub_courier" and out["request_id"] == "req-0123456789abcdef"
-    req = [c for c in env["calls"]() if c["argv"][0] == "request"]
-    assert req and req[-1]["argv"] == ["request", "worker-2", "tasks", "default/default/t_aaaa1111", "comment",
-                                       "--arg", "text=please rebase"]
-    # the agent stamp: hermes-hub's agent_comment_stamp reads these from its own environment
-    assert req[-1]["HERMES_AGENT"] == "1" and req[-1]["HERMES_SESSION_ID"] == "20261113_000000_abcdef"
-    assert not list((env["base"] / "outbox").glob("*.json")) and not env["sent"]
-
-
-def test_comment_uses_owner_profile_and_board_from_replica(env):
-    out = json.loads(sm.handle_task({"action": "comment", "target": "worker-2:t_bbbb2222", "message": "hi"}))
-    assert out["ok"] is True, out
-    req = [c for c in env["calls"]() if c["argv"][0] == "request"][-1]
-    assert req["argv"][1:5] == ["worker-2", "tasks", "ops/infra/t_bbbb2222", "comment"]
-
-
-def test_read_and_list_on_worker_answer_from_replica(env):
-    out = json.loads(sm.handle_task({"action": "read", "target": "@task:default@worker-2/t_aaaa1111"}))
-    assert out["ok"] is True and out["source"] == "replica" and out["task"]["id"] == "t_aaaa1111"
-    out = json.loads(sm.handle_task({"action": "list", "gateway": "worker-2", "status": "blocked"}))
-    assert out["ok"] is True and out["source"] == "replica"
-    assert [t["id"] for t in out["tasks"]] == ["t_bbbb2222"]
-    assert not env["sent"]
-
-
-def test_relayed_user_message_is_refused_on_hub_courier(env):
-    out = json.loads(sm.handle_task({"action": "comment", "target": "@task:default@worker-2/t_aaaa1111",
-                                     "message": "yes", "relays_user_message": True}, session_id="s1"))
-    assert out["ok"] is False and "relays_user_message" in out["error"]
-    assert not [c for c in env["calls"]() if c["argv"][0] == "request"]
+@pytest.mark.parametrize('args', [
+    {'action': 'comment', 'target': '@task:default@worker-2/t_aaaa1111', 'message': 'please rebase'},
+    {'action': 'comment', 'target': 'worker-2:t_bbbb2222', 'message': 'hi'},
+    {'action': 'read', 'target': '@task:default@worker-2/t_aaaa1111'},
+    {'action': 'list', 'gateway': 'worker-2', 'status': 'blocked'},
+    {'action': 'comment', 'target': '@task:default@worker-2/t_aaaa1111', 'message': 'yes',
+     'relays_user_message': True},
+])
+def test_sqlite_replica_cannot_authorize_courier_fallback(env, args):
+    # A populated replica and available old CLI must not restore retired routing.
+    out = json.loads(sm.handle_task(args, session_id='s1'))
+    assert out['ok'] is False and 'Aurora CP' in out['error']
+    assert not env['calls']() and not env['sent']
+    assert not list((env['base'] / 'outbox').glob('*.json'))
 
 
 def test_unknown_gateway_fails_fast_and_names_the_command(env, caplog):
@@ -162,7 +140,7 @@ def test_retired_rehome_keeps_unreachable_gateway_refusal(env, action):
     out = json.loads(sm.handle_task({"action": action,
         "target": "@task:default@worker-4/t_aaaa1111", "message": "not sent"}))
     assert out["ok"] is False and "canonical_ref" not in out
-    assert "does not know it" in out["error"]
+    assert "Aurora CP" in out["error"]
     assert not env["calls"]() and not env["sent"]
     assert not list((env["base"] / "outbox").glob("*.json"))
 

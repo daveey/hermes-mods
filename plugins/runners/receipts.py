@@ -1,14 +1,14 @@
 """Read-only verification of a recorded user decision (action_request receipt) for a repair chat.
 
 A relayed "David approved this" is a chat claim and is never evidence. A recorded decision is: the action
-store holds the operation (effect, executionAuthorized, frozen request scope). This module only READS it, with a
-read-only SQLite connection, and answers: does that receipt authorize management operations for this repair's
+store holds the operation (effect, executionAuthorized, frozen request scope). This module only READS a
+canonical CP receipt and its live request, and answers: does that receipt authorize management operations for this repair's
 subject, and which ones. It cannot create, change or consume a decision, and it never executes anything.
 """
 import json
 import os
 import re
-import sqlite3
+
 import time
 from pathlib import Path
 
@@ -65,66 +65,28 @@ def _names_subject(markdown, names):
     return False
 
 
-def _load_sqlite_ro():
-    import importlib.util
-    import sys
-    import uuid
-    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
-    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod.ro_connect
 
 
-_sqlite_ro_connect = _load_sqlite_ro()
 
 
-def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db; fails closed when Aurora receipt enforcement is active."""
-    try:
-        from .pg_client import _shared, is_live_runners_path
-        shared = _shared()
-        root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
-        store = Path(path).expanduser().resolve()
-        home = store.parent.parent
-        live = store.name == 'actions.sqlite3' and store.parent.name == 'user-steps' \
-            and is_live_runners_path(home / 'runners' / 'state.sqlite')[0]
-        env = {}
-        if live:
-            env = {
-                **shared['read_root_env'](root),
-                **shared['read_root_env'](home),
-            }
-        explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
-        force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
-                    for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))
-        primary = any((os.environ.get(k) or env.get(k) or '').strip().lower() in shared['TRUTHY']
-                      for k in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES'))
-        if explicit not in shared['FALSY'] and (force or (live and primary)):
-            raise sqlite3.OperationalError('receipt_bridge_unavailable')
-    except Exception as exc:
-        # Aurora / fence failures must never fall back to SQLite.
-        raise sqlite3.OperationalError('receipt_bridge_unavailable') from exc
-    if not Path(path).is_file():
-        raise sqlite3.OperationalError('receipt_store_unavailable')
-    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
+
+
+
+def _read_receipt(store_path, operation_id):
+    """Canonical CP receipt reader boundary; unavailable until the core exposes it.
+
+    Never read actions.sqlite3, even for explicit paths or an opted-out profile.
+    The adapter must return an operation and its live request from one canonical
+    read; a stale local approval is never execution authority.
+    """
+    raise RuntimeError('receipt_bridge_unavailable')
 
 
 def verify_receipt(operation_id, *, store_path, owner_profile, subject_names):
-    if not isinstance(operation_id, str) or not OPERATION_ID.match(operation_id):
+    if not isinstance(operation_id, str) or not OPERATION_ID.fullmatch(operation_id):
         return _refuse('invalid_operation_id')
     try:
-        c = _ro_connect(store_path, timeout=5)
-        try:
-            row = c.execute('SELECT namespace, body FROM operations WHERE id=?', (operation_id,)).fetchone()
-        finally:
-            c.close()
+        row, live = _read_receipt(store_path, operation_id)
         if row is None:
             return _refuse('unknown_operation')
         namespace, body = json.loads(row[0]), json.loads(row[1])
@@ -140,12 +102,6 @@ def verify_receipt(operation_id, *, store_path, owner_profile, subject_names):
         markdown = scope['markdown']
         if scope.get('complete') is not True or not isinstance(markdown, str):
             return _refuse('scope_incomplete')
-        c = _ro_connect(store_path, timeout=5)
-        try:
-            live = c.execute('SELECT state, revision FROM requests WHERE namespace=? AND id=?',
-                             (row[0], body['requestId'])).fetchone()
-        finally:
-            c.close()
         if live is None or live[0] != LIVE_STATE or live[1] != body['revision']:
             return _refuse('request_withdrawn_or_superseded')
         recorded = body.get('recordedAt')
@@ -158,7 +114,9 @@ def verify_receipt(operation_id, *, store_path, owner_profile, subject_names):
         restricts += '\n' + '\n'.join(str(x) for x in (request.get('exclusions') or []))
         restricts += '\n' + json.dumps(request.get('limits') or [])
         grants = grants + '\n' + (approve if isinstance(approve, str) else '')
-    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+    except RuntimeError:
+        return _refuse('receipt_bridge_unavailable')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return _refuse('receipt_store_unavailable')
     if _names_subject(restricts, subject_names):
         return _refuse('subject_excluded_by_scope')

@@ -84,7 +84,7 @@ def test_bundled_names_reads_manifest_and_core_trees(tmp_path):
     assert cl.bundled_names(home, core) == {"arxiv", "pdf", "opt"}
 
 
-def test_mine_phrasings_takes_the_ask_before_the_first_skill_view(tmp_path):
+def test_retired_sqlite_miner_refuses_even_a_valid_human_corpus(tmp_path):
     db = tmp_path / "state.db"
     con = sqlite3.connect(db)
     con.execute("create table sessions (id text, source text)")
@@ -106,4 +106,7 @@ def test_mine_phrasings_takes_the_ask_before_the_first_skill_view(tmp_path):
     ])
     con.commit()
     con.close()
-    assert cl.mine_phrasings(db) == {"mac-disk-cleanup": ["my mac disk is completely full again"]}
+    before = db.read_bytes()
+    with pytest.raises(RuntimeError, match='Local session corpus mining retired'):
+        cl.mine_phrasings(db)
+    assert db.read_bytes() == before

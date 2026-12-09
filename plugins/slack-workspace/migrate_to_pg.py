@@ -9,7 +9,20 @@ import argparse
 import importlib.util
 import json
 import sys
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import math
 import time
 from pathlib import Path
@@ -22,17 +35,7 @@ TABLE_KEYS = {'eng_bot_turns': ('channel', 'thread'), 'eng_mbp_queue': ('id',), 
 
 
 def source_connection(path):
-    conn = None
-    try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-        conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
-        return conn
-    except sqlite3.OperationalError:
-        if conn is not None:
-            conn.close()
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)
-        conn.execute('PRAGMA query_only=ON')
-        return conn
+    raise storage.OperationalError("SQLite migration readers are retired; use an Aurora export")
 
 
 def data_fence(path):

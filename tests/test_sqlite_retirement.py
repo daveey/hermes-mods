@@ -1,0 +1,75 @@
+"""Fresh-process negative controls: importing runtime readers never imports an engine."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class RetirementTests(unittest.TestCase):
+    def test_fresh_runtime_imports_and_legacy_openers_refuse_without_sqlite(self):
+        script = r'''
+import builtins
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+modules = [
+    'plugins/account-usage/forecast.py',
+    'plugins/account-usage/selection.py',
+    'plugins/chrome-recycle-guard/chrome_recycle.py',
+    'plugins/session-mentions/relay_files.py',
+    'plugins/session-mentions/relay_human.py',
+    'plugins/kanban_inventory.py',
+    'plugins/sqlite_ro.py',
+]
+real_import = builtins.__import__
+def engine_veto(name, *args, **kwargs):
+    if name.split('.')[0] in {'sqlite3', '_sqlite3', 'aiosqlite', 'apsw', 'pysqlite3'}:
+        raise AssertionError('runtime imported a retired engine: ' + name)
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = engine_veto
+with tempfile.TemporaryDirectory() as home:
+    os.environ['HERMES_HOME'] = home
+    for key in list(os.environ):
+        if key.startswith('HERMES_AURORA_') or key in {'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'}:
+            os.environ.pop(key, None)
+    loaded = {}
+    for index, path in enumerate(modules):
+        name = 'retirement_probe_' + str(index)
+        spec = importlib.util.spec_from_file_location(name, root / path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        loaded[path] = module
+    operations = [
+        lambda: loaded['plugins/sqlite_ro.py'].ro_connect(Path(home) / 'state.db'),
+        lambda: loaded['plugins/kanban_inventory.py'].board_db_files(Path(home) / 'boards'),
+        lambda: loaded['plugins/account-usage/selection.py'].PendingStore(Path(home) / 'other.sqlite'),
+    ]
+    for operation in operations:
+        try:
+            operation()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('retired local access did not refuse')
+    assert not any(name in sys.modules for name in ('sqlite3', '_sqlite3'))
+    assert not list(Path(home).rglob('*.db'))
+    assert not list(Path(home).rglob('*.sqlite'))
+print(json.dumps({'imports': len(modules), 'refusals': len(operations)}))
+'''
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'imports': 7, 'refusals': 3})
+
+
+if __name__ == '__main__':
+    unittest.main()

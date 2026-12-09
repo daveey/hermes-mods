@@ -1,6 +1,8 @@
 """Block carry must skip per-row checks, not skip any inventory semantics."""
 from copy import deepcopy
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners import service as S
 from test_inventory_memo import env, svc, comparable
 

@@ -3,9 +3,12 @@ memo, per-row carry-over) always equals a memo-free build of the same snapshot a
 import json
 import random
 import sqlite3
+from plugins.runners.tests.cp_reference import reference_path
 from copy import deepcopy
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 
 from plugins.runners import service as S
 from plugins.runners.collector import iso
@@ -31,19 +34,19 @@ def setup_fleet(tmp_path):
         snap['states'][rid] = dict(state, at=1000 - 7 * i)
     # Duplicate IDs intentionally disable carry; this fleet must exercise reuse.
     assert len(snap['runners']) == len({row['id'] for row in snap['runners']}) == RUNNERS
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         c.execute('CREATE TABLE IF NOT EXISTS repair_domain_maintenance (entity_id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
     return cfg, path, snap
 
 
 def write(path, snap):
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         c.execute("UPDATE collector_cache SET payload=? WHERE key='snapshot'", (json.dumps(snap),))
 
 
 def reference(cfg, path, now):
     """A memo-free build: decode the row and read the overlay directly."""
-    with sqlite3.connect(path) as c:
+    with sqlite3.connect(reference_path(path)) as c:
         snap = json.loads(c.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()[0])
         overlay = tuple(c.execute('SELECT entity_id,payload FROM repair_domain_maintenance ORDER BY entity_id'))
     return Service(path, deepcopy(cfg), clock=lambda: now)._inventory(snap, overlay)
@@ -84,7 +87,7 @@ def mutate(rng, snap, cfg, path, now):
         for item in snap['provenance']:
             item.update(state='fresh', expires_at=iso(now + rng.choice([0.5, 2, 15, 45])))
     if kind in ('maint', 'unmaint'):
-        with sqlite3.connect(path) as c:
+        with sqlite3.connect(reference_path(path)) as c:
             if kind == 'maint':
                 m = dict(state='active', reason='test', expires_at=iso(now + rng.choice([1, 15, 45])))
                 c.execute('INSERT OR REPLACE INTO repair_domain_maintenance VALUES (?,?)',

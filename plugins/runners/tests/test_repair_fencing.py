@@ -1,5 +1,6 @@
 """Authority fencing and status-only recovery; no live runtime or mutation."""
 
+from plugins.runners.tests.cp_reference import reference_database
 from types import SimpleNamespace
 
 import pytest
@@ -99,7 +100,7 @@ def test_revision_unknown_and_nonterminal_keep_lock_and_never_restart(env, state
     else:
         e.core.rows[request_id]['reconciliation'] = 'unknown_outcome' if state == 'unknown' else state
     assert len(e.domain.reconcile_all()) == 1
-    with e.domain._db() as db:
+    with reference_database(e.domain.path) as (_, db):
         assert db.execute('SELECT active FROM repair_domain_records WHERE id=?', (row['id'],)).fetchone()[0] == 1
     with pytest.raises(ValueError, match='owner_conflict'):
         e.domain.start(row['id'], principal=PRINCIPAL)

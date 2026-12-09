@@ -32,7 +32,7 @@ def _isolated_home(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _sqlite_test_backend(request, monkeypatch):
     """Only tests inject SQLite. Runtime contract tests exercise the real constructor."""
-    if request.module.__name__.endswith('test_runtime_store'):
+    if request.module.__name__.endswith(('test_runtime_store', 'test_pg_recovery')):
         return
     from merge_queues_under_test.store import Store
 

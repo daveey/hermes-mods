@@ -158,113 +158,45 @@ class Slice(Base):
         self.assertIn("## Watch list\n(none)", out)
 
 
-class Harvest(Base):
-    def make_db(self):
-        db = os.path.join(self.tmp.name, "kanban.db")
-        con = sqlite3.connect(db)
-        con.execute("create table tasks (id text, idempotency_key text)")
-        con.execute("create table task_runs (id integer primary key, task_id text, outcome text, summary text,"
-                    " metadata text, ended_at real)")
-        con.executemany("insert into tasks values (?,?)", [
-            ("t_1", "deflake:tests/a.py::x"), ("t_2", "deflake:tests/b.py::y"), ("t_3", "ci-red:o/r:abc"),
-            ("t_4", "deflake_other")])
-        meta = {"job_state": {"tried": "pinned the clock", "lessons": ["[fake-clock] use a fake clock"],
-                              "watch": ["tests/b.py::y"]}}
-        con.executemany("insert into task_runs values (?,?,?,?,?,?)", [
-            (1, "t_1", "completed", "fixed a", None, 1793600000),
-            (2, "t_2", "completed", "fixed b", json.dumps(meta), 1793600100),
-            (3, "t_3", "completed", "other family", None, 1793600200),
-            (4, "t_4", "completed", "underscore is literal", None, 1793600250),
-            (5, "t_1", None, "still running", None, None),
-            (6, "t_1", "continued", "checkpoint only", None, 1793600300)])
-        con.commit()
-        con.close()
-        return db
+class HarvestRetirement(Base):
+    """Old cursor/backfill behavior is intentionally retired (no historical backfill).
 
-    def test_late_lower_run_id_is_not_skipped(self):
-        db = self.make_db()
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        with sqlite3.connect(db) as con:
-            con.execute("update task_runs set outcome='completed', summary='late finish', ended_at=1793600400 where id=5")
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertIn('late finish', self.text())
+    Current record/prune/promotion algorithms above remain exercised unchanged.
+    A legacy file or cursor can never reopen the harvest authority.
+    """
+    def test_existing_missing_and_corrupt_sources_refuse_without_mutation(self):
+        from pathlib import Path
+        run('record', 'demo', '--tried', 'current CP outcome')
+        before = self.text()
+        root = Path(self.tmp.name)
+        existing = root / 'legacy.db'
+        with sqlite3.connect(existing) as db:
+            db.execute('CREATE TABLE task_runs(id INTEGER)')
+        corrupt = root / 'corrupt.db'
+        corrupt.write_bytes(b'not a database')
+        for path in (existing, corrupt, root / 'missing.db'):
+            with self.subTest(path=path):
+                snapshot = path.read_bytes() if path.exists() else None
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'SQLite harvest retired'):
+                        run('harvest', 'demo', '--db', str(path), '--key-prefix', 'deflake:')
+                self.assertEqual(self.text(), before)
+                self.assertEqual(path.read_bytes() if path.exists() else None, snapshot)
+        self.assertFalse((root / '.demo.harvest.json').exists())
 
-    def test_crash_after_state_commit_does_not_count_lessons_twice(self):
-        from unittest.mock import patch
-        db = self.make_db()
-        original = js.save
-        def committed_then_crash(path, st):
-            original(path, st)
-            raise RuntimeError('interrupted after atomic state replace')
-        with patch.object(js, 'save', side_effect=committed_then_crash):
-            with self.assertRaises(RuntimeError):
-                run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertIn('[fake-clock] (x1', self.text())
-        self.assertNotIn('(x2', self.text())
-
-    def test_legacy_cursor_migration_preserves_state_and_tracks_open_runs(self):
-        db = self.make_db()
-        run('record', 'demo', '--tried', 'legacy entry')
-        with open(os.path.join(self.tmp.name, '.demo.harvest.json'), 'w') as f:
-            json.dump({'last_run_id': 6}, f)
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertNotIn('fixed a', self.text())
-        with sqlite3.connect(db) as con:
-            con.execute("update task_runs set outcome='completed', summary='late legacy finish', ended_at=1793600400 where id=5")
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertIn('late legacy finish', self.text())
-        self.assertIn('legacy entry', self.text())
-
-    def test_corrupt_legacy_cursor_fails_closed(self):
-        db = self.make_db()
-        with open(os.path.join(self.tmp.name, '.demo.harvest.json'), 'w') as f:
-            f.write('{')
-        with self.assertRaises(ValueError):
-            run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertFalse(os.path.exists(self.path))
-
-    def test_concurrent_harvests_count_each_run_once(self):
+    def test_concurrent_retired_harvests_never_write_state(self):
         import subprocess
-        db = self.make_db()
-        cmd = [sys.executable, js.__file__, 'harvest', 'demo', '--db', db, '--key-prefix', 'deflake:']
-        procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        from pathlib import Path
+        root = Path(self.tmp.name)
+        cmd = [sys.executable, js.__file__, 'harvest', 'demo', '--db', str(root / 'missing.db'),
+               '--key-prefix', 'deflake:']
+        procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
         for proc in procs:
-            out, err = proc.communicate(timeout=20)
-            self.assertEqual(proc.returncode, 0, out + err)
-        self.assertEqual(len(js.load(self.path).sections['Tried']), 2)
-        self.assertIn('[fake-clock] (x1', self.text())
-
-    def test_source_rebinding_refused_and_record_preserves_cursor(self):
-        db = self.make_db()
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        run('record', 'demo', '--watch', 'preserved')
-        run('prune', 'demo')
-        run('harvest', 'demo', '--db', db, '--key-prefix', 'deflake:')
-        self.assertIn('[fake-clock] (x1', self.text())
-        with self.assertRaises(ValueError):
-            run('harvest', 'demo', '--db', db, '--key-prefix', 'ci-red:')
-        _, sliced, _ = run('show', 'demo', '--slice')
-        self.assertNotIn('harvest-v2', sliced)
-
-    def test_harvest_is_idempotent_and_scoped_to_prefix(self):
-        db = self.make_db()
-        rc, out, _ = run("harvest", "demo", "--db", db, "--key-prefix", "deflake:")
-        self.assertEqual(rc, 0)
-        self.assertIn("2 of 3 new run(s), 1 with metadata.job_state", out)
-        st = js.load(self.path)
-        self.assertEqual(len(st.sections["Tried"]), 2)
-        self.assertIn("t_1 completed: fixed a", st.sections["Tried"][0])
-        self.assertIn("t_2 completed: pinned the clock", st.sections["Tried"][1])
-        self.assertTrue(st.sections["Last run"][0].endswith("t_2 (deflake:tests/b.py::y) completed"))
-        self.assertIn("[fake-clock] (x1", st.sections["Lessons"][0])
-        self.assertEqual(st.sections["Watch list"], ["- tests/b.py::y"])
-        self.assertNotIn("other family", self.text())
-        self.assertNotIn("underscore", self.text())
-        self.assertNotIn("checkpoint only", self.text())
-        rc, out, _ = run("harvest", "demo", "--db", db, "--key-prefix", "deflake:")
-        self.assertIn("nothing new", out)
-        self.assertEqual(len(js.load(self.path).sections["Tried"]), 2)
+            out, err = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b'SQLite harvest retired', err)
+        self.assertFalse(Path(self.path).exists())
+        self.assertFalse((root / 'missing.db').exists())
 
 
 if __name__ == "__main__":

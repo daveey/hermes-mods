@@ -17,7 +17,7 @@ CARD = dict(task_id="t_1", lane="ready", assignee="default", board=None)
 def _store(root, me="w1"):
     root.mkdir(parents=True, exist_ok=True)
     st = Store(root / "series.sqlite")
-    st.set_meta("me", me)
+    st.set_meta("me:" + __import__("socket").gethostname().split(".")[0], me)
     return st
 
 
@@ -88,7 +88,7 @@ def test_sample_records_busy_slots_and_the_last_minutes_held_seconds(tmp_path):
     pacer.note_wait(END - 80, "t_a", 45)  # capped: one card waits at most 60 s a minute
     pacer.note_wait(END - 70, "t_b", 10)
     S.sample(tmp_path, st, "w1", NOW, pacer=pacer, running=7)
-    with st._conn() as c:
+    with __import__("sqlite3").connect(st.path) as c:
         rows = dict(((m, k), v) for m, k, v in c.execute(
             "SELECT metric, minute, value FROM minutes WHERE gateway='w1'"))
     assert rows[(S.BUSY_METRIC, END)] == 7.0
@@ -100,7 +100,7 @@ def test_sample_stores_nothing_without_a_card_count(tmp_path, monkeypatch):
     st = _store(tmp_path)
     monkeypatch.setattr(S, "active_runs", lambda: None)
     assert S.sample(tmp_path, st, "w1", NOW) is None
-    with st._conn() as c:
+    with __import__("sqlite3").connect(st.path) as c:
         assert c.execute("SELECT COUNT(*) FROM minutes").fetchone()[0] == 0
 
 
@@ -417,3 +417,7 @@ def test_fleet_limit_file_without_a_cap_says_none(tmp_path):
     out = S.write_fleet_limit(tmp_path, st.path, None, NOW)
     assert out["cap_per_s"] is None and out["holding"] is False
     assert json.loads(S.fleet_limit_path(tmp_path).read_text())["cap_per_s"] is None
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

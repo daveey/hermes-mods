@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 F = json.loads((Path(__file__).parents[1] / 'contracts/fixtures.json').read_text())
 SCOPE = F['Scope']['id']
 HOST = '00000000-0000-4000-8000-00000000000b'

@@ -1,8 +1,11 @@
 """Independent collector evidence only; no runtime/network credentials."""
+from plugins.runners.tests.cp_reference import reference_database
 import copy
 import json
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 
 from plugins.runners.collector import initialize, iso
 from plugins.runners.repairs import RepairService
@@ -137,7 +140,7 @@ def test_verify_linkage_idempotency_and_authorization(verified_env):
     e.domain = RepairService(e.service, core_factory=lambda profile:e.core)
     assert e.domain.verify(e.request_verify, principal=PRINCIPAL) == first
     assert len(e.refresh_calls) == 1
-    with e.domain._db() as db:
+    with reference_database(e.domain.path) as (_, db):
         row = db.execute('SELECT * FROM repair_domain_verification_requests').fetchone()
         assert row['repair_id'] == e.repair['id']
         assert row['collection_id'] == first['data']['id']
@@ -235,7 +238,7 @@ def test_terminal_repair_and_owner_conflict_are_not_promoted(verified_env):
     with pytest.raises(ValueError, match='owner_conflict'):
         reconcile(e)
     e.service.config['owner_epoch'] -= 1
-    with e.domain._db(transaction=True) as db:
+    with reference_database(e.domain.path) as (_, db):
         repair = e.domain.get(e.repair['id'], principal=PRINCIPAL)
         repair['state'] = 'closed'
         db.execute('UPDATE repair_domain_records SET active=0,payload=? WHERE id=?',
@@ -258,7 +261,7 @@ def test_host_target_and_concurrent_reads_consume_cycle_once(verified_env):
     from concurrent.futures import ThreadPoolExecutor
     e = verified_env
     # Use the host target on a new physical reservation fixture.
-    with e.domain._db(transaction=True) as db:
+    with reference_database(e.domain.path) as (_, db):
         db.execute('DELETE FROM repair_domain_aliases')
         db.execute('DELETE FROM repair_domain_records')
     from test_repairs import F

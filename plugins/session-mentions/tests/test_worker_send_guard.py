@@ -120,17 +120,31 @@ def _replica(path: Path, gw: str, sid: str, source: str) -> None:
     con.close()
 
 
-def test_session_source_reads_local_db_then_replica(tmp_path, monkeypatch):
-    home = tmp_path / "hermes"
+def test_session_source_ignores_local_db_and_replica(tmp_path, monkeypatch):
+    home = tmp_path / 'hermes'
     home.mkdir()
-    _sessions(home / "state.db", {"local-worker": "kanban"})
-    hub = tmp_path / "hub.db"
-    _replica(hub, "macbook", "remote-desk", "desktop")
-    monkeypatch.setattr(sm.rf, "_hermes_home", lambda: home)
-    monkeypatch.setattr(sm.rf, "replica_db", lambda: hub)
-    assert sm.rf.session_source("@session:default/local-worker") == "kanban"
-    assert sm.rf.session_source("@session:default@macbook/remote-desk") == "desktop"
-    assert sm.rf.session_source("@session:default@macbook/missing") is None
+    _sessions(home / 'state.db', {'local-worker': 'kanban'})
+    hub = tmp_path / 'hub.db'
+    _replica(hub, 'macbook', 'remote-desk', 'desktop')
+    monkeypatch.setattr(sm.rf, '_hermes_home', lambda: home)
+    monkeypatch.setattr(sm.rf, 'replica_db', lambda: hub)
+    _cp_sources(monkeypatch, {'local-worker': 'desktop', 'remote-desk': 'kanban'})
+    assert sm.rf.session_source('@session:default/local-worker') == 'desktop'
+    assert sm.rf.session_source('@session:default@macbook/remote-desk') == 'kanban'
+    assert sm.rf.session_source('@session:default@macbook/missing') is None
+
+
+def _cp_sources(monkeypatch, sources):
+    import types
+    try:
+        import hermes_cli as pkg
+    except ImportError:
+        pkg = types.ModuleType('hermes_cli')
+    sessions = types.ModuleType('hermes_cli.aurora_sessions')
+    sessions.get_session = lambda sid, **kw: {'id': sid, 'source': sources[sid]} if sid in sources else None
+    monkeypatch.setattr(pkg, 'aurora_sessions', sessions, raising=False)
+    monkeypatch.setitem(sys.modules, 'hermes_cli', pkg)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', sessions)
 
 
 def _api(tmp_path, monkeypatch):
@@ -156,6 +170,7 @@ def _api(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("sm_guard_api", _ROOT / "dashboard" / "plugin_api.py")
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)  # type: ignore[union-attr]
+    _cp_sources(monkeypatch, {"desk": "desktop", "worker-sess": "kanban", "cli-chat": "cli"})
     app = FastAPI()
     app.include_router(api.router)
     return TestClient(app), home

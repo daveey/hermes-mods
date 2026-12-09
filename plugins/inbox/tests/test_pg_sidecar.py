@@ -2,6 +2,20 @@
 import importlib.util
 from pathlib import Path
 import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).resolve().parents[1] / "storage_errors.py"
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    assert _storage_spec is not None and _storage_spec.loader is not None
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
+
 import pytest
 
 HERE = Path(__file__).resolve().parents[1]
@@ -31,7 +45,7 @@ def test_live_primary_never_opens_sqlite(live, monkeypatch, source):
     con = inbox._side()
     try:
         assert not isinstance(con, sqlite3.Connection)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(storage.OperationalError):
             con.execute('SELECT * FROM items')
         assert not inbox.path.exists()
         assert inbox.exists()  # Availability is logical, not a legacy-file existence gate.
@@ -42,11 +56,10 @@ def test_live_primary_never_opens_sqlite(live, monkeypatch, source):
 def test_explicit_disposable_path_stays_sqlite(live, monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     inbox = store.Inbox(home=tmp_path / 'fixture')
-    con = inbox._side()
-    try:
-        assert isinstance(con, sqlite3.Connection)
-    finally:
-        con.close()
+    with pytest.raises(storage.OperationalError, match='canonical home'):
+        inbox._side()
+    assert not inbox.path.exists()
+
 
 
 def test_configured_profiles_route_without_legacy_file(live, monkeypatch):
@@ -118,12 +131,11 @@ def test_watch_uses_one_cp_watermark_for_all_profiles(live, monkeypatch):
     assert calls == ['SELECT version FROM change_version']
 
 
-def test_no_primary_retains_sqlite(live):
-    con = store.Inbox(home=live)._side()
-    try:
-        assert isinstance(con, sqlite3.Connection)
-    finally:
-        con.close()
+def test_no_primary_refuses_sqlite(live):
+    inbox = store.Inbox(home=live)
+    with pytest.raises(storage.OperationalError, match='Aurora primary is required'):
+        inbox._side()
+    assert not inbox.path.exists()
 
 
 def test_concurrent_pg_bridge_and_routing_loads_never_expose_partial_modules(live, monkeypatch):
@@ -151,7 +163,8 @@ def test_concurrent_pg_bridge_and_routing_loads_never_expose_partial_modules(liv
             m = store.Inbox._pg_bridge()
             assert hasattr(m, 'Connection') and hasattr(m._base, 'CPPostgresConnection')
             return 'bridge'
-        assert routing.project_path(live) is None
+        with pytest.raises(storage.OperationalError, match='Aurora primary is required'):
+            routing.project_path(live)
         rb = sys.modules[f"_inbox_routing_bridge_{mtime}"]
         assert hasattr(rb, 'project_connection') and not getattr(rb, '_hermes_loading', False)
         return 'routing'

@@ -7,7 +7,7 @@ grouped into machines by runner name. Pure functions; callers do the I/O.
 import json
 import os
 import re
-import sqlite3
+
 import time as _time
 from pathlib import Path
 
@@ -32,29 +32,11 @@ _EPHEMERAL = re.compile(r'^(.+?)[-_]i-[0-9a-f]{8,}(?:-.*)?$')
 _NUMBERED = re.compile(r'^(.+?)-(\d{1,3})$')
 
 
-def _load_sqlite_ro():
-    import importlib.util
-    import sys
-    import uuid
-    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
-    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod.ro_connect
 
 
-_sqlite_ro_connect = _load_sqlite_ro()
 
 
-def _ro_connect(path, timeout=5):
-    """Read-only open via shared ``plugins/sqlite_ro.py``."""
-    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
+
 
 
 # Worker lifecycle events (the autoscaler's ledger): what the panel's timeline draws.
@@ -105,9 +87,7 @@ def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
             return []
         db = _scaler_pg(path)
         if db is None:
-            if not path.is_file():
-                return []
-            db = _ro_connect(path, timeout=_EVENTS_TIMEOUT_S)
+            raise RuntimeError('Aurora scaler ledger is required')
         try:
             rows = db.execute(
                 'SELECT at, slot, iid, kind, reason FROM events WHERE at >= ? AND at <= ? '
@@ -115,7 +95,7 @@ def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
                 (float(since_s), float(now_s), *EVENT_KINDS, limit)).fetchall()
         finally:
             db.close()
-    except Exception:  # sqlite3.Error, OSError, a bad argument: the view goes on without a timeline
+    except Exception:  # RuntimeError, OSError, a bad argument: the view goes on without a timeline
         return []
     out = []
     for at, slot, iid, kind, reason in reversed(rows):
@@ -212,37 +192,10 @@ def launching_workers(machines, events):
     return rows, median(durations) if durations else None
 
 
-def _replicas(shadow_dir, boards):
-    """Board replica files, limited to ``boards`` (the slugs this gateway syncs) when known.
-
-    A board dropped from ``kanban.sync.boards`` keeps its last replica in the shadow dir forever; its
-    frozen ready rows showed as waiting cards on an idle machine (hub, 2026-11-21: an archived askeve
-    card still "ready" in a replica last written 2026-11-12). None scans every replica.
-    """
-    paths = sorted(Path(shadow_dir).glob('*.db'))
-    return paths if boards is None else [p for p in paths if p.stem in boards]
 
 
 def live_leases(shadow_dir, now_ms, boards=None):
-    """Live leases from each synced board replica: [{board, task, title, holder, started_at}]."""
-    out = []
-    for path in _replicas(shadow_dir, boards):
-        try:
-            db = _ro_connect(path, timeout=1)
-        except sqlite3.Error:
-            continue
-        try:
-            rows = db.execute(
-                'SELECT id, title, lease_holder, started_at FROM tasks '
-                'WHERE lease_holder IS NOT NULL AND lease_expires > ? ORDER BY started_at, id',
-                (now_ms,)).fetchall()
-        except sqlite3.Error:
-            rows = []
-        finally:
-            db.close()
-        out += [dict(board=path.stem, task=t, title=title, holder=holder, started_at=started)
-                for t, title, holder, started in rows]
-    return out
+    raise RuntimeError('Local board replicas retired; use Aurora CP leases')
 
 
 _TERMINAL_STATUSES = frozenset({'done', 'archived', 'cancelled'})
@@ -357,156 +310,7 @@ def _format_wake_wait(wake_row, now_ms):
 
 def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
                    board_statuses=None, holds=None):
-    """Classify synced replica cards into ``{waiting, parked, held}`` (or None when unknown).
-
-    Only cards a worker could claim *now* go into ``waiting``:
-    - authoritative Board status is ``ready`` (not ``running``/``done``/``scheduled``/etc.)
-    - no live lease across synced replicas or passed ``leases`` (and no active local ``claim_lock``)
-    - parents in ``task_links`` are satisfied
-    - no governor hold (``llm_paced``, ``refusal_exhausted``, quota wall, etc.)
-
-    Scheduled cards and dependency-blocked cards go into ``parked`` with ``label='parked'`` and
-    their ``wait`` description. Paced/quota/refusal cards go into ``held`` with
-    ``hold_reason``.
-    """
-    if profile_dispatchable is None:
-        return None  # unknown is not zero (nor every ready card)
-    paths = _replicas(shadow_dir, boards)
-    leased_keys = set()
-    leased_ids = set()
-    for l in (leases or ()):
-        tid = l.get('task') or l.get('id')
-        if tid:
-            leased_ids.add(tid)
-            if l.get('board'):
-                leased_keys.add((l['board'], tid))
-
-    holds_map = holds or {}
-    # Cross-replica reconciliation: collect any non-ready status or active lease seen in any synced replica
-    # so a stale replica claiming 'ready' cannot override a fresher replica where the card is running/done.
-    replica_non_ready = {}
-    per_board_rows = []
-    for path in paths:
-        board = path.stem
-        try:
-            db = _ro_connect(path, timeout=1)
-        except sqlite3.Error:
-            return None  # an incomplete replica scan cannot establish a total
-        try:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'tasks' not in tables:
-                continue
-            columns = {r[1] for r in db.execute('PRAGMA table_info(tasks)')}
-            if 'assignee' not in columns:
-                continue  # legacy replica: no evidence of a dispatchable assignment
-            opt_cols = ('title', 'runs_on', 'created_on', 'workspace_kind', 'tenant',
-                        'lease_holder', 'lease_expires', 'claim_lock', 'claim_expires',
-                        'block_kind', 'ready_since', 'admission_class', 'idempotency_key')
-            optional = ', '.join(k if k in columns else f'NULL AS {k}' for k in opt_cols)
-            db.row_factory = sqlite3.Row
-            rows = db.execute(
-                f"SELECT id, assignee, status, {optional} FROM tasks "
-                "WHERE status IN ('ready', 'scheduled') ORDER BY id"
-            ).fetchall()
-            # Record active leases and non-ready terminal/running statuses seen in this replica.
-            for r in db.execute(
-                "SELECT id, status, "
-                + ("lease_holder" if "lease_holder" in columns else "NULL AS lease_holder") + ", "
-                + ("lease_expires" if "lease_expires" in columns else "NULL AS lease_expires")
-                + " FROM tasks WHERE status != 'ready'"
-                + (" OR (lease_holder IS NOT NULL AND TRIM(lease_holder) != '')" if "lease_holder" in columns else "")
-            ).fetchall():
-                tid = r['id']
-                if _lease_is_live(r['lease_holder'], r['lease_expires'], now_ms):
-                    leased_keys.add((board, tid))
-                    leased_ids.add(tid)
-                st = r['status']
-                if st in _NON_WAITING_STATUSES:
-                    replica_non_ready[tid] = st
-            unmet_parents = {}
-            if 'task_links' in tables:
-                for lr in db.execute(
-                    "SELECT l.child_id, l.parent_id FROM task_links l "
-                    "JOIN tasks p ON p.id = l.parent_id "
-                    "WHERE p.status NOT IN ('done', 'archived', 'cancelled')"
-                ).fetchall():
-                    unmet_parents.setdefault(lr['child_id'], []).append(lr['parent_id'])
-            wake_by_task = {}
-            if 'task_wake_checks' in tables:
-                wcols = {r[1] for r in db.execute('PRAGMA table_info(task_wake_checks)')}
-                if 'task_id' in wcols:
-                    kcol = 'kind' if 'kind' in wcols else 'NULL AS kind'
-                    ncol = 'next_check_at' if 'next_check_at' in wcols else 'NULL AS next_check_at'
-                    for wr in db.execute(f"SELECT task_id, {kcol}, {ncol} FROM task_wake_checks").fetchall():
-                        wake_by_task[wr['task_id']] = dict(wr)
-        except sqlite3.Error:
-            return None
-        finally:
-            db.close()
-        per_board_rows.append((board, [dict(r) for r in rows], unmet_parents, wake_by_task))
-
-    waiting, parked, held = [], [], []
-    for board, rows, unmet_parents, wake_by_task in per_board_rows:
-        for card in rows:
-            if not (card['assignee'] and profile_dispatchable(card['assignee'])):
-                continue
-            tid = card['id']
-            auth_status, auth_holder, auth_expires = _board_status_lookup(board_statuses, board, tid)
-            effective_status = auth_status or card['status']
-
-            # Reconcile authoritative Board status / cross-replica status.
-            if effective_status in _NON_WAITING_STATUSES:
-                continue
-            if auth_status is None and card['status'] == 'ready' and tid in replica_non_ready:
-                continue
-
-            # Reconcile live leases and active claim locks.
-            if (board, tid) in leased_keys or tid in leased_ids:
-                continue
-            if _lease_is_live(auth_holder, auth_expires, now_ms):
-                continue
-            if _lease_is_live(card.get('lease_holder'), card.get('lease_expires'), now_ms):
-                continue
-            if _lease_is_live(card.get('claim_lock'), card.get('claim_expires'), now_ms):
-                continue
-
-            base = dict(card, board=board, task=tid)
-
-            # Scheduled cards are parked, never waiting for a worker slot.
-            if effective_status == 'scheduled':
-                parked.append(dict(base, status='scheduled', label='parked',
-                                   wait=_format_wake_wait(wake_by_task.get(tid), now_ms)))
-                continue
-
-            # Ready cards with non-empty block_kind are not claimable.
-            if card.get('block_kind'):
-                held.append(dict(base, hold_reason=str(card['block_kind'])))
-                continue
-
-            # Ready cards whose parents are not yet satisfied are parked on dependencies.
-            open_parents = unmet_parents.get(tid)
-            if open_parents:
-                parked.append(dict(base, label='parked', wait='dependency_wait', unmet_parents=open_parents))
-                continue
-
-            # Governor holds (llm_paced, refusal_exhausted, provider_walls, spend_budget, etc.).
-            raw_hold = holds_map.get((board, tid))
-            if raw_hold is None:
-                raw_hold = holds_map.get(tid)
-            # Recorded snapshots only describe the status observed at their tick.
-            # A changed/unknown status is not evidence of a current hold.
-            if isinstance(raw_hold, dict) and raw_hold.get('status') != effective_status:
-                raw_hold = None
-            bucket, reason = _normalize_hold(raw_hold)
-            if bucket == 'parked':
-                parked.append(dict(base, label='parked', wait=reason))
-                continue
-            if bucket == 'held':
-                held.append(dict(base, hold_reason=reason))
-                continue
-
-            waiting.append(base)
-    return dict(waiting=waiting, parked=parked, held=held)
+    return None  # Local replica classification retired; CP supplies authoritative counts.
 
 
 def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,

@@ -1,5 +1,7 @@
 """Inventory cache age is evidence age, never collector-attempt age."""
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.collector import Collector, iso
 from plugins.runners.models import validate
 from plugins.runners.providers.base import ProviderResult

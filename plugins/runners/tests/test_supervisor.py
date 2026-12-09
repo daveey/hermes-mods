@@ -12,6 +12,8 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.config import normalize
 from plugins.runners.store import Store
 from plugins.runners.service import Service
@@ -150,7 +152,8 @@ def reader(path, cfg, queue):
         queue.put(type(exc).__name__)
 
 
-def test_process_singleton_readers_sigterm_and_restart(tmp_path):
+def test_process_singleton_readers_sigterm_and_restart(tmp_path, runners_cp):
+    runners_cp.http(tmp_path / "state/state.sqlite")
     cfg, config, private = files(tmp_path)
     args = [sys.executable, str(ROOT / 'plugins/runners/scripts/run_collector.py'), '--config', str(config), '--runtime', str(private), '--state-dir', str(tmp_path / 'state'), '--owner-gateway-id', GATEWAY, '--owner-profile', 'example', '--owner-epoch', '1']
     # Test CLI startup delay is intentionally paid; no network with empty scopes.
@@ -159,7 +162,7 @@ def test_process_singleton_readers_sigterm_and_restart(tmp_path):
         db = tmp_path / 'state/state.sqlite'
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
-            if db.exists():
+            if True:  # CP snapshots do not create the retired SQLite path
                 try:
                     if Service(db, cfg).inventory()['meta']['observed_at'] is not None:
                         break
