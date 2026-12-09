@@ -3241,11 +3241,18 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(text(slot(rows[0], 'lane-col-tpm')[0]), '2.7k')
     // Row 1: chromax (1/6 running, 1 human ask, 8.2k tok/m)
     assert.equal(slot(rows[1], 'lane-row-needs-you').length, 0)
+    assert.equal(rows[1].props['data-ci-red'], undefined)
+    assert.equal(slot(rows[1], 'lane-row-ci-red').length, 0)
     assert.equal(text(slot(rows[1], 'lane-col-run')[0]), '1')
     assert.equal(text(slot(rows[1], 'lane-col-max')[0]), '6')
     assert.equal(text(slot(rows[1], 'lane-col-asks')[0]), '1')
     assert.equal(text(slot(rows[1], 'lane-col-tpm')[0]), '8.2k')
-    // Row 2: hermes (5/1 throttled by repopt:watch-main -> throt badge, 0 human asks -> '—', 65.8k tok/m)
+    // Row 2: hermes (5/1 throttled by repopt:watch-main -> red CI indicator + throt badge, 0 human asks -> '—', 65.8k tok/m)
+    assert.equal(rows[2].props['data-ci-red'], 'true')
+    assert.equal(slot(rows[2], 'lane-row-dot')[0].props.style.background, '#ef4444', 'red-CI lane shows red status dot')
+    assert.equal(text(slot(rows[2], 'lane-row-ci-red')[0]), 'CI', 'red-CI lane renders red CI indicator badge')
+    assert.equal(slot(rows[2], 'lane-row-ci-red')[0].props.style.color, '#ef4444')
+    assert.match(rows[2].props.title, /main CI red/)
     assert.equal(rows[2].props['data-throttled'], 'true')
     assert.equal(text(slot(rows[2], 'lane-row-throttled')[0]), 'throt')
     assert.equal(text(slot(rows[2], 'lane-col-run')[0]), '5')
@@ -3275,7 +3282,8 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
       loopsData: {
         loops: [
           { lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 },
-          { lane: 'babybear', title: 'babybear', running: 4, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false }
+          { lane: 'babybear', title: 'babybear', running: 4, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false },
+          { lane: 'craftmax', title: 'craftmax', running: 2, max_concurrent_runs: 12, max_concurrent_runs_set_by: 'david', health: { watch_main: { main_state: 'red' } } }
         ]
       },
       loopsGateway: 'hub-gw',
@@ -3286,6 +3294,9 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(mgRows[0].title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
     const bbRestored = mgRows.find(r => r.lane === 'babybear')
     assert.equal(bbRestored.isThrottled, false, 'watch-main main_green_restore must not falsely mark lane as throttled')
+    assert.equal(bbRestored.isCiRed, false, 'watch-main main_green_restore must not falsely mark lane CI as red')
+    const cmRed = mgRows.find(r => r.lane === 'craftmax')
+    assert.equal(cmRed.isCiRed, true, 'watch_main main_state=red marks lane CI red even when human-pinned')
 
     // Concurrent fetchLoops calls for the same window coalesce into a single REST request and upgrade loading state
     let loopsRestCalls = 0
