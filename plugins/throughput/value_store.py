@@ -356,6 +356,43 @@ class ValueStore:
             ).fetchone()
             return float(row[0] if row else 0.0)
 
+    def items_net_deltas(self, item_ids: Iterable[str]) -> dict[str, float]:
+        """Batch-fetch net event delta sums per ``item_id`` (only items with >=1 event are present)."""
+        ids = list(dict.fromkeys(str(i) for i in item_ids if i))
+        if not ids:
+            return {}
+        out: dict[str, float] = {}
+        with self._conn(read_only=True) as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                marks = ",".join("?" * len(part))
+                for row in c.execute(
+                    f"SELECT item_id, COALESCE(SUM(delta), 0.0) FROM value_events "
+                    f"WHERE item_id IN ({marks}) GROUP BY item_id",
+                    part,
+                ):
+                    out[str(row[0])] = float(row[1] or 0.0)
+        return out
+
+    def items_penalty_totals(self, item_ids: Iterable[str]) -> dict[str, float]:
+        """Batch-fetch cumulative negative failure/rework magnitude (positive float) per ``item_id``."""
+        ids = list(dict.fromkeys(str(i) for i in item_ids if i))
+        if not ids:
+            return {}
+        out: dict[str, float] = {}
+        with self._conn(read_only=True) as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                marks = ",".join("?" * len(part))
+                for row in c.execute(
+                    f"SELECT item_id, COALESCE(SUM(ABS(delta)), 0.0) FROM value_events "
+                    f"WHERE item_id IN ({marks}) AND event_kind IN ('failure', 'rework') AND delta < 0 "
+                    f"GROUP BY item_id",
+                    part,
+                ):
+                    out[str(row[0])] = float(row[1] or 0.0)
+        return out
+
     def item_settled_delta(self, item_id: str) -> float:
         """Sum of settled + human_override deltas currently credited for ``item_id``."""
         with self._conn(read_only=True) as c:

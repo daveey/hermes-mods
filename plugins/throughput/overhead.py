@@ -54,6 +54,17 @@ PRODUCT_LANES = frozenset({
     "product",
 })
 
+OVERHEAD_META_ROLES = frozenset({
+    "scout",
+    "critic",
+    "promoter",
+    "retro",
+    "judge",
+    "shepherd",
+    "accelerate",
+    "vetter",
+})
+
 OVERHEAD_TAGS = frozenset({
     "hermes",
     "hermes-meta",
@@ -89,6 +100,14 @@ OVERHEAD_TAGS = frozenset({
     "self_work",
     "coach",
     "guard",
+    "scout",
+    "critic",
+    "promoter",
+    "retro",
+    "shepherd",
+    "accelerate",
+    "vetter",
+    "session-gotchas",
 })
 
 OVERHEAD_TAG_PREFIXES = (
@@ -110,9 +129,19 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "exact-head review",
         re.compile(
-            r"\b(?:independent\s+)?exact-head\s+(?:(?:re-|delta\s+|source\s+)?review)s?\b"
+            r"\b(?:independent\s+)?exact-head\s+(?:[a-z0-9_-]+\s+){0,2}(?:re-?)?reviews?\b"
             r"|\bindependent\s+delta\s+review\b"
             r"|\bretro\s+exact-head\s+reviews?\b",
+            re.I,
+        ),
+    ),
+    (
+        "repopt meta-role",
+        re.compile(
+            r"(?:^(?:\[[^\]]+\]\s*)?(?:scout|critic|promote|promoter|shepherd|accelerate)\s*:"
+            r"|^(?:\[[^\]]+\]\s*)?(?:code\s+|[a-z0-9_-]+\s+)?retro\s*:"
+            r"|\[repopt:saturate:(?:ideate|promote|critic|scout|retro|accelerate)[^\]]*\]"
+            r"|\bsession-gotchas\b)",
             re.I,
         ),
     ),
@@ -269,8 +298,18 @@ def classify_overhead_card(
     *,
     lane: Optional[str] = None,
     tags: Optional[Any] = None,
+    role: Optional[str] = None,
+    non_blocking: Optional[bool] = None,
 ) -> tuple[bool, str]:
     """Classify a card as Hermes/meta overhead (True, reason) vs product work (False, '')."""
+    if non_blocking is True:
+        return True, "Overhead/meta non-blocking card"
+
+    if isinstance(role, str):
+        norm_role = role.strip().lower()
+        if norm_role in OVERHEAD_META_ROLES:
+            return True, f"Overhead/meta role ({norm_role})"
+
     norm_lane = normalize_lane(lane)
     if norm_lane in OVERHEAD_LANES:
         return True, f"Overhead/meta lane ({norm_lane})"
@@ -289,5 +328,9 @@ def is_overhead_card(
     *,
     lane: Optional[str] = None,
     tags: Optional[Any] = None,
+    role: Optional[str] = None,
+    non_blocking: Optional[bool] = None,
 ) -> bool:
-    return classify_overhead_card(title, body, lane=lane, tags=tags)[0]
+    return classify_overhead_card(
+        title, body, lane=lane, tags=tags, role=role, non_blocking=non_blocking
+    )[0]
