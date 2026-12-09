@@ -1484,7 +1484,10 @@ class AuroraAsksClient:
         asks = data['asks']
         ask = next((a for a in asks if isinstance(a, dict)
                     and a.get('card_id') == cid and a.get('state', 'open') == 'open'
-                    and (a.get('ask_id') or a.get('id'))), None)
+                    and (a.get('ask_id') or a.get('id'))
+                    # CP projects human holds as card:<id> asks even when no
+                    # persisted ask exists. Those must take the hold fallback.
+                    and not str(a.get('ask_id') or a.get('id')).startswith('card:')), None)
         if ask is None and not owner and len(asks) >= 500:
             raise AuroraAsksError(409, 'Ask feed truncated; cannot safely steer ownerless card')
         aid = (ask.get('ask_id') or ask.get('id')) if ask else None

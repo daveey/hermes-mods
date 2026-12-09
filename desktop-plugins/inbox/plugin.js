@@ -3290,6 +3290,19 @@ export function createStore(ctx) {
       const owner = str(entry.owning_session_id || raw.owning_session_id || card.owning_session_id || entry.session_id).trim()
       let lane = str(entry.lane || raw.lane || raw.context?.lane || card.lane || matchLoopForEntry(entry)?.lane).trim() || matchLaneForSessionId(owner)
       if (!lane) lane = await resolveUnknownSessionLane(owner)
+      const isStandingLaneChat = row => {
+        if (isSyntheticOrAutomatedSession(row)) return false
+        const source = str(row.source).trim().toLowerCase()
+        const created = str(row.created_source || row.metadata?.created_source).trim().toLowerCase()
+        if ((source === 'local' || !source ? created : source) !== 'desktop') return false
+        const target = str(row.title).match(/^repopt:\s*(.+)$/i)?.[1]
+        if (!target) return false
+        const normalize = v => str(v).toLowerCase().replace(/[^a-z0-9_-]/g, '')
+        const classified = classifyLaneSessionRow(row)
+        const expectedLane = lane || classified?.matchedLane
+        const spec = knownLaneSpecs().find(sp => sp.lane === expectedLane)
+        return Boolean(expectedLane && [expectedLane, spec?.title].filter(Boolean).some(t => normalize(t) === normalize(target)))
+      }
       let sid = ''
       if (owner && !isSyntheticOrAutomatedSession({ id: owner })) {
         let res
@@ -3299,7 +3312,7 @@ export function createStore(ctx) {
           if (!/404|not found/i.test(str(e?.message || e))) throw e
         }
         const row = res?.session || res
-        if (!isSyntheticOrAutomatedSession(row) && /^repopt:/i.test(str(row?.title))) {
+        if (isStandingLaneChat(row)) {
           const classified = classifyLaneSessionRow(row)
           if (classified?.matchedLane && (!lane || classified.matchedLane === lane)) {
             lane = classified.matchedLane
@@ -3308,9 +3321,15 @@ export function createStore(ctx) {
         }
       }
       if (!lane) throw new Error('Cannot determine this card’s lane')
-      // ensure-session returns a source=desktop repopt session; unlike the
-      // sidebar's primary fallback it never picks an arbitrary recent thread.
-      if (!sid) sid = await ensureLaneHumanSession(lane)
+      if (!sid) {
+        sid = await ensureLaneHumanSession(lane)
+        if (sid) {
+          // Older gateways can still return a cwd-only secondary thread.
+          // Verify the actual session before opening it or replacing its draft.
+          const res = await callDesktopCoreApi(`/api/sessions/${encodeURIComponent(sid)}`)
+          if (!isStandingLaneChat(res?.session || res)) throw new Error('The lane chat is not a standing Desktop repopt session')
+        }
+      }
       if (!sid) throw new Error('Could not find or create the lane chat')
       if (!await openLaneHumanSession(sid, { fallbackExitRoute: false })) throw new Error('Could not open lane chat')
       const askId = str(entry.ask_id || raw.ask_id || raw.ask?.id).trim()

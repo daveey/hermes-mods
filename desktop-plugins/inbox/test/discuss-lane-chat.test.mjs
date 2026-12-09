@@ -17,7 +17,7 @@ export async function resolve(spec, ctx, next) {
 const { createStore, AttentionCardDetail, LaneDeckRightPane } = await import('../plugin.js')
 const { host } = await import('@hermes/plugin-sdk')
 
-function fixture({ owner = null, ensure = 'standing', error = false } = {}) {
+function fixture({ owner = null, ensure = 'standing', ensureRow = null, error = false } = {}) {
   const calls = [], opened = [], drafts = [], errors = []
   host.openSession = async (...args) => opened.push(args)
   host.composer = { setDraft: async (...args) => { drafts.push(args); return true }, focus() {} }
@@ -27,7 +27,9 @@ function fixture({ owner = null, ensure = 'standing', error = false } = {}) {
     api: async opts => {
       calls.push(opts)
       if (error) throw new Error('offline')
-      return { session: owner }
+      return { session: opts.path?.endsWith(`/${ensure}`)
+        ? (ensureRow || { id: ensure, title: 'repopt: Example', source: 'desktop', cwd: '/code/example' })
+        : owner }
     },
     rest: async (path, opts) => {
       calls.push({ path, ...opts })
@@ -59,7 +61,22 @@ test('synthetic worker owner resolves standing lane session, never opens card_se
   assert.equal(await f.store.discussInLaneChat(entry), true)
   assert.equal(f.opened[0][0], 'standing')
   assert.equal(f.drafts[0][0], 'standing')
-  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
+  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session', '/api/sessions/standing'])
+})
+
+test('discussion verifies ensured chat before opening or overwriting its draft', async () => {
+  for (const row of [
+    { id: 'standing', title: 'Fix a test', source: 'desktop', cwd: '/code/example' },
+    { id: 'standing', title: 'repopt: Other', source: 'desktop', cwd: '/code/example' },
+    { id: 'standing', title: 'repopt: Example', source: 'local' },
+    { id: 'standing', title: 'repopt: Example', source: 'cron' }
+  ]) {
+    const f = fixture({ ensureRow: row })
+    assert.equal(await f.store.discussInLaneChat(entry), false)
+    assert.equal(f.opened.length, 0)
+    assert.equal(f.drafts.length, 0)
+    assert.equal(f.errors.length, 1)
+  }
 })
 
 test('automated or CLI repopt lookalikes never receive discussion drafts', async () => {
@@ -72,6 +89,13 @@ test('automated or CLI repopt lookalikes never receive discussion drafts', async
     assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
     assert.equal(f.opened[0][0], 'standing')
   }
+})
+
+test('peer-refreshed Desktop owner still receives the lane discussion', async () => {
+  const f = fixture({ owner: { id: 'owner', title: 'repopt: Example', source: 'local', metadata: { created_source: 'desktop' } } })
+  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+  assert.equal(f.opened[0][0], 'owner')
+  assert.equal(f.drafts[0][0], 'owner')
 })
 
 test('unacknowledged draft fails visibly and focus targets the addressed lane session', async () => {

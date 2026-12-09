@@ -157,3 +157,30 @@ def test_ownerless_truncated_feed_fails_closed(steering):
     state['asks'] = [{'id': f'a{i}', 'card_id': 't_other'} for i in range(500)]
     assert steer(client).status_code == 409
     assert not [c for c in calls if c[0] == 'POST']
+
+
+@pytest.mark.parametrize('owner', ['chat', None])
+def test_synthetic_card_ask_uses_comment_and_human_hold_fallback(steering, owner):
+    client, calls, state = steering
+    state['card']['owning_session_id'] = owner
+    state['card']['holds'] = [{'id': 'h1', 'clear_authority': 'human', 'state': 'active'}]
+    state['asks'] = [{'ask_id': 'card:t_example', 'card_id': 't_example', 'state': 'open'}]
+    response = steer(client)
+    assert response.status_code == 200
+    assert response.json()['mode'] == 'comment_steered'
+    assert response.json()['ask_id'] is None
+    assert response.json()['card_status'] == 'ready'
+    assert [c[1] for c in calls if c[0] == 'POST'] == [
+        '/v1/cards/t_example/comments', '/v1/holds/h1/clear']
+
+
+def test_synthetic_ask_does_not_hide_real_ask_or_truncated_ownerless_feed(steering):
+    client, calls, state = steering
+    synthetic = {'ask_id': 'card:t_example', 'card_id': 't_example'}
+    state['asks'] = [synthetic, {'ask_id': 'a1', 'card_id': 't_example'}]
+    assert steer(client).json()['ask_id'] == 'a1'
+    calls.clear()
+    state['card']['owning_session_id'] = None
+    state['asks'] = [synthetic] + [{'id': f'a{i}', 'card_id': 't_other'} for i in range(499)]
+    assert steer(client).status_code == 409
+    assert not [c for c in calls if c[0] == 'POST']
