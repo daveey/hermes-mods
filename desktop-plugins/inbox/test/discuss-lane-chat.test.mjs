@@ -57,13 +57,13 @@ test('discussion uses verified owning repopt Desktop chat and prefills context w
 })
 
 for (const suffix of [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)']) {
-  test(`discussion reuses rotated owner ${suffix} without ensure/create`, async () => {
+  test(`discussion does not reuse retired title suffix ${suffix}`, async () => {
     const f = fixture({ owner: { id: 'owner', title: 'repopt: Example' + suffix, source: 'desktop' } })
     assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
-    assert.equal(f.opened[0][0], 'owner')
-    assert.equal(f.calls.some(c => c.method === 'POST'), false)
+    assert.equal(f.opened[0][0], 'standing')
+    assert.equal(f.calls.some(c => c.path === '/lanes/example/ensure-session'), true)
   })
-  test(`lane deck classifies title-only continuation ${suffix}`, async () => {
+  test(`lane deck does not classify retired title-only suffix ${suffix}`, async () => {
     const f = fixture()
     f.store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example' }] })
     // No cwd: classification must use the title, not a repository fallback.
@@ -72,7 +72,8 @@ for (const suffix of [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)']) {
     globalThis.window = { hermesDesktop: { api: async () => ({ sessions: [row] }) } }
     try {
       const lanes = await f.store.fetchLaneSessions()
-      assert.equal(lanes.example.primarySessionId, 'rotated')
+      assert.equal(lanes.example.primarySessionId, '')
+      assert.deepEqual(lanes.example.threads, [])
     } finally { delete globalThis.window }
   })
 }
@@ -95,9 +96,9 @@ test('lane deck chooses newest active primary regardless of list order and ignor
   }
 })
 
-test('lane deck prefers higher continuation generation over an unarchived parent even if parent has newer activity', async () => {
+test('lane deck preserves stable lane identity despite newer retired titles', async () => {
   const rows = [
-    { id: 'parent', title: 'repopt: Example', last_active: 9999999999, source: 'desktop' },
+    { id: 'parent', title: 'repopt: Example', last_active: 50, source: 'desktop' },
     { id: 'cont1', title: 'repopt: Example (Cont.)', last_active: 500, source: 'desktop' },
     { id: 'cont2', title: 'repopt: Example (Cont. 2)', last_active: 100, source: 'desktop' }
   ]
@@ -106,7 +107,8 @@ test('lane deck prefers higher continuation generation over an unarchived parent
     globalThis.window = { hermesDesktop: { api: async () => ({ sessions }) } }
     try {
       const lanes = await f.store.fetchLaneSessions()
-      assert.equal(lanes.example.primarySessionId, 'cont2')
+      assert.equal(lanes.example.primarySessionId, 'parent')
+      assert.deepEqual(lanes.example.threads.map(t => t.id), ['parent'])
     } finally { delete globalThis.window }
   }
 })

@@ -322,15 +322,14 @@ def test_ensure_lane_session_reuses_display_title_and_peer_refreshed_desktop(env
 
 
 @pytest.mark.parametrize('suffix', [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)'])
-def test_ensure_lane_session_reuses_continuation_without_writes(env, suffix):
+def test_lane_session_does_not_treat_retired_suffix_as_lane_identity(env, suffix):
     bridge, home = env
-    bridge._cp_request.return_value = {'sessions': [{
-        'id': 'rotated', 'title': 'repopt: Relay' + suffix, 'source': 'desktop',
-    }]}
+    row = {'id': 'rotated', 'title': 'repopt: Relay' + suffix, 'source': 'desktop'}
+    bridge._cp_request.return_value = {'sessions': [row]}
     result = bridge.ensure_lane_session(home, 'relay')
-    assert result['session_id'] == 'rotated'
-    assert result['created'] is False
-    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
+    assert result['created'] is True
+    assert result['session_id'] != 'rotated'
+    assert result['title'] == 'repopt: Relay'
 
 
 def test_lane_session_newest_active_wins_independent_of_order(env):
@@ -348,7 +347,7 @@ def test_lane_session_newest_active_wins_independent_of_order(env):
         assert result['created'] is False
 
 
-def test_lane_session_compares_scoped_and_global_activity(env):
+def test_lane_session_reuses_scoped_identity_without_global_rotation_lookup(env):
     bridge, home = env
     def cp(*args, **kw):
         row = {'id': 'scoped', 'title': 'repopt: Relay', 'last_active': 100} if kw.get('params', {}).get('cwd_prefix') else {
@@ -356,9 +355,10 @@ def test_lane_session_compares_scoped_and_global_activity(env):
         return {'sessions': [dict(row, source='desktop')]}
     bridge._cp_request.side_effect = cp
     result = bridge.ensure_lane_session(home, 'relay', {'repo_path': '/code/relay'})
-    assert result['session_id'] == 'global'
+    assert result['session_id'] == 'scoped'
     assert result['created'] is False
-    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
+    assert bridge._cp_request.call_count == 1
+    assert bridge._cp_request.call_args.kwargs['params']['cwd_prefix'] == '/code/relay'
 
 
 @pytest.mark.parametrize('title', ['repopt: Relay (Cont.) notes', 'Relay Cont discussion', 'repopt: Relay Cont work'])
@@ -480,14 +480,14 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     assert unassigned_view["main_incident"]["primary_fixer"] is None
 
 
-def test_match_existing_lane_session_prefers_higher_continuation_generation():
-    lane_controls = load("_lane_controls_cont_gen_test", HERE / "lane_controls.py")
+def test_match_existing_lane_session_preserves_stable_identity_over_retired_titles():
+    lane_controls = load("_lane_controls_stable_identity_test", HERE / "lane_controls.py")
     sessions = [
-        {"id": "parent", "title": "repopt: Hermes", "source": "desktop", "last_activity_at": "2026-12-09T09:35:00+00:00"},
+        {"id": "parent", "title": "repopt: Hermes", "source": "desktop", "last_activity_at": "2026-12-09T09:00:00+00:00"},
         {"id": "cont1", "title": "repopt: Hermes (Cont.)", "source": "desktop", "last_activity_at": "2026-12-09T09:12:00+00:00"},
         {"id": "cont2", "title": "repopt: Hermes (Cont. 2)", "source": "desktop", "last_activity_at": "2026-12-09T09:05:00+00:00"},
     ]
     matched = lane_controls._match_existing_lane_session(sessions, "hermes", "/home/ubuntu/code/hermes", "Hermes")
     assert matched is not None
-    assert matched["id"] == "cont2"
+    assert matched["id"] == "parent"
 
