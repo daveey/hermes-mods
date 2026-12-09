@@ -170,9 +170,16 @@ def test_sender_info_aurora_physical_owner_without_local_fallback(
         thread.join(5)
     assert not thread.is_alive()
     if identity == "a" * 32:
-        assert calls == [("POST", route, {
+        request = {
             "install_id": identity, "profile_home": str(tmp_path.resolve()), "session_id": "s1",
-        }, "Bearer fixture-token")]
+        }
+        direct = ("POST", route, request, "Bearer fixture-token")
+        # Newer cores first negotiate conditional observations. This fixture's
+        # definitive 404 must fall back to the same owner-scoped read, without
+        # weakening the exact request/auth trace or permitting other requests.
+        conditional = ("POST", route.removesuffix("/read") + "/conditional/read",
+                       {**request, "token": None}, "Bearer fixture-token")
+        assert calls in ([direct], [conditional, direct])
     else:
         # Missing/malformed ownership is a refusal, not identity minting or a
         # legacy/local fallback. No request may escape before that check.
