@@ -3568,6 +3568,16 @@ test('AttentionDiscussSection: registers hosted session when open and disposes o
     while (cleanups.length) cleanups.pop()()
   }
   try {
+    // 0. Null entry still runs the same number of useEffect hooks (Rules of Hooks) and returns null
+    const nullEffects = []
+    globalThis.__onUseEffect = fn => nullEffects.push(fn)
+    const nullTree = render(m.AttentionDiscussSection({ store, entry: null }))
+    globalThis.__onUseEffect = null
+    assert.equal(nullTree, null)
+    assert.equal(nullEffects.length, 2, 'runs both useEffect hooks even when entry is null')
+    for (const fn of nullEffects) fn()
+    assert.equal(registered.length, 0)
+
     // 1. Open with no known session or runtimeId -> does not register
     runEffects()
     assert.equal(registered.length, 0)
