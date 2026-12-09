@@ -365,6 +365,10 @@ export function chipNumbers(payload, view) {
     : (typeof vs?.overhead_ratio_pct === 'number' ? vs.overhead_ratio_pct : null)
   return {
     tok, tokUnknown, cards, overheadCards, hasProductSplit,
+    ceremonyRatioPct: finiteMetric(ps?.ceremony_ratio_pct ?? vs?.ceremony_ratio_pct),
+    platformCardsTotal: ps?.platform_cards ?? vs?.platform_cards ?? null,
+    ceremonyCardsTotal: ps?.ceremony_cards ?? vs?.ceremony_cards ?? null,
+    wasteTokenSharePct: finiteMetric(vs?.waste_token_share_pct),
     spark: total.slice(-24), cardsSpark: cardsTotal.slice(-24),
     val, valSpark, valPerMtok, overheadRatioPct,
     productCardsTotal: ps?.product_cards ?? vs?.product_cards ?? null,
@@ -373,6 +377,18 @@ export function chipNumbers(payload, view) {
 }
 
 // ── historic efficiency, scorecard & breakdowns (pure) ────────────────────
+const finiteMetric = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null
+
+// New attribution fields are fleet-wide whole-run metrics, not sampled tokens
+// (and never cache tokens). Explicit null must not resurrect stale series data.
+export function efficiencyMetrics(payload, valuePayload) {
+  const source = valuePayload && Object.hasOwn(valuePayload, 'waste_token_share_pct') ? valuePayload : payload
+  return {
+    wasteTokenSharePct: finiteMetric(source?.waste_token_share_pct),
+    mergedPrsPerMtok: finiteMetric(source?.merged_prs_per_mtok),
+    byLane: Array.isArray(source?.by_lane) ? source.by_lane : []
+  }
+}
 
 const EFF_ROLL_BUCKETS = { '1h': 15, '6h': 12, '24h': 12, '7d': 12 }
 
@@ -590,6 +606,8 @@ export function computeWindowScorecard(payload, valuePayload, gws, view, eff = c
     valRateNow,
     valPerMtok,
     cardsPerMtok,
+    wasteTokenSharePct: unfiltered ? efficiencyMetrics(payload, valuePayload).wasteTokenSharePct : null,
+    mergedPrsPerMtok: unfiltered ? efficiencyMetrics(payload, valuePayload).mergedPrsPerMtok : null,
     scoredItems: unfiltered ? (vs?.scored_items ?? null) : null,
     avgScore: unfiltered ? (vs?.avg_score ?? null) : null,
     effDeltaPct,
@@ -1075,6 +1093,18 @@ export function Scorecard({ scorecard }) {
         h('span', { className: 'hermes-tp-kpi-unit' }, ` ${effUnit}`)),
       h('div', { className: 'hermes-tp-kpi-sub' },
         sc.hasValue && sc.cardsPerMtok != null ? `${fmt(sc.cardsPerMtok)} prod cards / Mtok` : 'product cards per 1M tok')),
+    h('div', { className: 'hermes-tp-kpi', 'data-kpi': 'waste' },
+      h('div', { className: 'hermes-tp-kpi-top' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Waste Token Share %'),
+        h('span', { className: 'is-pos', title: 'Lower is better' }, '↓')),
+      h('div', { className: 'hermes-tp-kpi-val' }, sc.wasteTokenSharePct == null ? '\u2013' : `${fmt(sc.wasteTokenSharePct)}%`),
+      h('div', { className: 'hermes-tp-kpi-sub' }, `Fleet · ${sc.range} · in+out only`)),
+    h('div', { className: 'hermes-tp-kpi', 'data-kpi': 'merged-prs' },
+      h('div', { className: 'hermes-tp-kpi-top' },
+        h('span', { className: 'hermes-tp-kpi-lbl' }, 'Merged PRs / Mtok'),
+        h('span', { className: 'is-pos', title: 'Higher is better' }, '↑')),
+      h('div', { className: 'hermes-tp-kpi-val' }, sc.mergedPrsPerMtok == null ? '\u2013' : fmt(sc.mergedPrsPerMtok)),
+      h('div', { className: 'hermes-tp-kpi-sub' }, `Fleet · ${sc.range} · non-reverted`)),
     h('div', { className: 'hermes-tp-kpi', 'data-kpi': 'value' },
       h('div', { className: 'hermes-tp-kpi-top' },
         h('span', { className: 'hermes-tp-kpi-lbl' }, `Net Value · ${sc.range}`),
@@ -1823,15 +1853,25 @@ export function ConcurrencyGuidance({ guidance }) {
 }
 
 // Breakdowns tab: Gateway efficiency leaderboard, Model spend share, and recent scored Value events.
-export function BreakdownsView({ payload, valuePayload, modelPayload, modelStatus, view, filter, setFilter, colors, modelColors, onOverride = null, overrideBusy = false, overrideError = null }) {
+export function BreakdownsView({ payload, valuePayload, sinkPayload = null, sinkStatus = null, modelPayload, modelStatus, view, filter, setFilter, colors, modelColors, onOverride = null, overrideBusy = false, overrideError = null }) {
   const [selectedTick, setSelectedTick] = useState(null)
   const [scoreDraft, setScoreDraft] = useState('')
   const [reasonDraft, setReasonDraft] = useState('')
   useEffect(() => { setSelectedTick(null) }, [view.range])
+  const editorRef = useRef(null)
+  useEffect(() => {
+    if (!selectedTick) return
+    editorRef.current?.scrollIntoView?.({ block: 'nearest' })
+    editorRef.current?.querySelector('input')?.focus()
+  }, [selectedTick])
   const gwRows = useMemo(() => computeGatewayBreakdown(payload, valuePayload, view), [payload, valuePayload, view.cache])
   const modelRows = useMemo(() => computeModelBreakdown(modelPayload, view), [modelPayload, view.cache, view.unit])
   const hasValue = validValue(valuePayload)
   const hasProductSplit = Boolean(payload?.product_cards_out)
+  const laneRows = efficiencyMetrics(payload, valuePayload).byLane
+  // Never relabel a selected 1h/6h/7d ledger as 24h. The separate query shares
+  // the normal value cache key, so a selected 24h view needs no extra request.
+  const sinks = sinkPayload?.range === '24h' && Array.isArray(sinkPayload.top_token_sinks) ? sinkPayload.top_token_sinks : []
   const ticks = useMemo(() => {
     if (!hasValue || !Array.isArray(valuePayload.ticks)) return []
     const visible = visibleGateways(payload?.gateways || [], filter)
@@ -1864,6 +1904,43 @@ export function BreakdownsView({ payload, valuePayload, modelPayload, modelStatu
   }
 
   return h('div', { className: 'hermes-tp-breakdowns', 'data-panel-tab': 'breakdowns' },
+    h('section', { className: 'hermes-tp-card', 'data-table': 'lanes' },
+      h('div', { className: 'hermes-tp-chead' },
+        h('h3', null, 'By-Lane Efficiency'),
+        h('span', { className: 'hermes-tp-lbl' }, `Fleet · ${view.range} · in+out only`)),
+      laneRows.length ? h('div', { className: 'hermes-tp-table-wrap' },
+        h('table', { className: 'hermes-tp-table' },
+          h('thead', null, h('tr', null, ['Lane', 'Tokens', 'Waste %', 'Merged PRs', 'Net Val', 'Val/Mtok'].map((label) => h('th', { key: label }, label)))),
+          h('tbody', null, laneRows.map((row) => h('tr', { key: row.lane, 'data-lane-row': row.lane },
+            h('td', null, row.lane || '\u2013'),
+            h('td', { className: 'is-num' }, fmt(finiteMetric(row.tokens))),
+            h('td', { className: 'is-num' }, finiteMetric(row.waste_token_share_pct) == null ? '\u2013' : `${fmt(row.waste_token_share_pct)}%`),
+            h('td', { className: 'is-num' }, fmt(finiteMetric(row.merged_prs))),
+            h('td', { className: `is-num ${row.net_value < 0 ? 'is-neg' : row.net_value > 0 ? 'is-pos' : ''}` }, fmtSigned(finiteMetric(row.net_value))),
+            h('td', { className: 'is-num' }, fmtSigned(finiteMetric(row.val_per_mtok))))))))
+        : h('div', { className: 'hermes-tp-note' }, 'Lane efficiency unavailable (no ledger data)')),
+    h('section', { className: 'hermes-tp-card', 'data-table': 'token-sinks' },
+      h('div', { className: 'hermes-tp-chead' },
+        h('h3', null, 'Top Token Sinks (24h)'),
+        h('span', { className: 'hermes-tp-lbl' }, 'Fleet · nonpositive value first · in+out only')),
+      sinks.length ? h('div', { className: 'hermes-tp-table-wrap' },
+        h('table', { className: 'hermes-tp-table' },
+          h('thead', null, h('tr', null, ['Card', 'Lane', 'Tokens', 'Runs', 'Net Val', 'Status'].map((label) => h('th', { key: label }, label)))),
+          h('tbody', null, sinks.map((row) => h('tr', { key: row.card_id, 'data-sink-row': row.card_id },
+            h('td', null, h('button', {
+              type: 'button', className: 'hermes-tp-btn is-quiet', disabled: !onOverride || overrideBusy,
+              title: `${row.card_id} · ${row.failed_runs ?? 'unknown'} failed runs · inspect / override`,
+              onClick: () => {
+                setSelectedTick({ ...row, id: row.card_id, item_id: row.item_id || `card:${row.card_id}`, delta: row.net_value, gw: row.gateway })
+                setScoreDraft(''); setReasonDraft('')
+              }
+            }, row.title || row.card_id)),
+            h('td', null, row.lane || '\u2013'),
+            h('td', { className: 'is-num' }, fmt(finiteMetric(row.total_tokens))),
+            h('td', { className: 'is-num' }, fmt(finiteMetric(row.run_count))),
+            h('td', { className: `is-num ${row.net_value < 0 ? 'is-neg' : row.net_value > 0 ? 'is-pos' : ''}` }, fmtSigned(finiteMetric(row.net_value))),
+            h('td', null, row.status || '\u2013'))))))
+        : h('div', { className: 'hermes-tp-note' }, sinkStatus || (sinkPayload?.waste_token_share_pct == null ? 'Token sinks unavailable (no ledger data)' : 'No token sinks in the last 24h'))),
     h('section', { className: 'hermes-tp-card', 'data-table': 'gateways' },
       h('div', { className: 'hermes-tp-chead' },
         h('h3', null, `Gateways · ${view.range}`),
@@ -1935,7 +2012,7 @@ export function BreakdownsView({ payload, valuePayload, modelPayload, modelStatu
                   h('td', { className: 'is-num' }, fmt(r.avgRate)),
                   h('td', { className: 'is-num' }, fmt(r.peakRate)))))))
         : h('div', { className: 'hermes-tp-note' }, modelStatus || `No per-model data in ${view.range}`)),
-    ticks.length ? h('section', { className: 'hermes-tp-card', 'data-table': 'events' },
+    ticks.length || selectedTick ? h('section', { className: 'hermes-tp-card', 'data-table': 'events' },
       h('div', { className: 'hermes-tp-chead' },
         h('h3', null, 'Recent Scored Value Events'),
         h('span', { className: 'hermes-tp-lbl' }, onOverride ? 'click to override score' : `latest ${ticks.length}`)),
@@ -1953,10 +2030,11 @@ export function BreakdownsView({ payload, valuePayload, modelPayload, modelStatu
             h('div', { className: 'hermes-tp-evtitle' }, tk.title || tk.item_id),
             tk.rationale ? h('div', { className: 'hermes-tp-evwhy' }, tk.rationale) : null),
           h('span', { className: 'hermes-tp-evmeta' }, `${tk.gw} · ${timeLabel(tk.t, view.range)}`)))),
-      selectedTick ? h('form', { className: 'hermes-tp-vover', onSubmit: submitTick },
+      selectedTick ? h('form', { ref: editorRef, className: 'hermes-tp-vover', onSubmit: submitTick },
         h('div', { className: 'hermes-tp-vover-head' },
           h('strong', null, selectedTick.title || selectedTick.item_id),
-          h('span', { className: 'hermes-tp-lbl' }, ` (was ${fmtSigned(selectedTick.delta)})`)),
+          h('span', { className: 'hermes-tp-lbl' }, ` · ${selectedTick.item_id}`),
+          h('span', { className: 'hermes-tp-lbl' }, ` (net value ${fmtSigned(selectedTick.delta)})`)),
         h('div', { className: 'hermes-tp-vover-row' },
           h('input', {
             type: 'number', min: 0, max: 10, step: 0.5, value: scoreDraft, disabled: overrideBusy,
@@ -2203,7 +2281,7 @@ export function SweeperChart({ sweeper, view, source = 'hermes', syncIdx = null,
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
+export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sinkPayload = null, sinkStatus = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
   const [localTab, setLocalTab] = useState('overview')
   const rawTab = activeTab ?? localTab
   const pickTab = setActiveTab ?? setLocalTab
@@ -2317,7 +2395,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
       ] : [h('div', { className: 'hermes-tp-note hermes-tp-pending', key: 'pending', role: 'status' }, status || `Loading ${view.range}\u2026`)])
     ] : tab === 'breakdowns' ? [
       payload
-        ? h(BreakdownsView, { key: 'breakdowns', payload, valuePayload, modelPayload, modelStatus, view, filter, setFilter, colors, modelColors, onOverride, overrideBusy, overrideError })
+        ? h(BreakdownsView, { key: 'breakdowns', payload, valuePayload, sinkPayload, sinkStatus, modelPayload, modelStatus, view, filter, setFilter, colors, modelColors, onOverride, overrideBusy, overrideError })
         : h('div', { key: 'pending', className: 'hermes-tp-note hermes-tp-pending', role: 'status' }, status || `Loading ${view.range}\u2026`)
     ] : [
       h('div', { key: 'controls', className: 'hermes-tp-controls-tab', 'data-panel-tab': 'controls' },
@@ -2480,6 +2558,16 @@ export function Throughput({ ctx, placement = 'bar' }) {
     staleTime: 10000,
     placeholderData: (prev) => prev
   })
+  const needSinks = open && activeTab === 'breakdowns' && hasValueApi
+  const sinkQuery = useQuery({
+    queryKey: valueQueryKey('24h'),
+    queryFn: fetchValueRange('24h'),
+    enabled: needSinks,
+    refetchInterval: poll(needSinks),
+    refetchIntervalInBackground: false, refetchOnWindowFocus: false, retry: false, staleTime: 10000
+  })
+  const sinkPayload = !sinkQuery.isError && sinkQuery.data?.range === '24h' ? sinkQuery.data : null
+  const sinkStatus = sinkQuery.error ? 'Token sinks (24h) unavailable: request failed' : !sinkPayload ? 'Loading token sinks (24h)…' : null
   const sweeperQuery = useQuery({
     queryKey: sweeperQueryKey(view.range),
     queryFn: fetchSweeperRange(view.range),
@@ -2637,17 +2725,22 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const tokNote = n?.tokUnknown?.length ? ` (tokens not reported by ${n.tokUnknown.join(', ')})` : ''
   const cardNoun = n?.hasProductSplit ? 'prod cards' : 'cards'
   const valMtokPart = n && n.valPerMtok != null ? ` (${fmtSigned(n.valPerMtok)}/Mtok)` : ''
-  const metaPart = n && n.overheadRatioPct != null && n.overheadRatioPct > 0 ? ` \u00b7 meta ${Math.round(n.overheadRatioPct)}%` : ''
+  const ceremonyPct = n?.ceremonyRatioPct ?? n?.overheadRatioPct ?? null
+  const ceremonyLabel = n?.ceremonyRatioPct != null ? 'ceremony' : 'meta'
+  const metaPart = ceremonyPct != null ? ` \u00b7 ${ceremonyLabel} ${Math.round(ceremonyPct)}%` : ''
   const label = n
     ? (n.val != null
         ? `${tokText} tok/${view.unit}${tokNote} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}${valMtokPart}${metaPart}`
         : `${tokText} tok/${view.unit}${tokNote} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit}${n.valPerMtok != null ? ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok` : ''}${metaPart}`)
     : 'Throughput \u2026'
-  const chipTitle = n?.hasProductSplit
+  const legacyChipTitle = n?.hasProductSplit
     ? `Net product value/Mtok, product cards done (Hermes/meta overhead excluded), and meta overhead ratio per ${{ s: 'second', m: 'minute', h: 'hour' }[view.unit]} (rate now)` +
       (n.overheadRatioPct != null ? ` \u00b7 meta overhead: ${Math.round(n.overheadRatioPct)}% (${n.overheadCardsTotal ?? 0} ov / ${n.productCardsTotal ?? 0} prod)` : '') +
       ' \u00b7 right-click: limit and raise'
     : 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise'
+  const chipTitle = (n?.ceremonyRatioPct != null
+    ? `Net value/Mtok · product / platform / ceremony: ${n.productCardsTotal ?? '\u2013'} / ${n.platformCardsTotal ?? '\u2013'} / ${n.ceremonyCardsTotal ?? '\u2013'} cards · ceremony ${Math.round(n.ceremonyRatioPct)}% · right-click: limit and raise`
+    : legacyChipTitle) + ` · waste ${n?.wasteTokenSharePct == null ? '\u2013' : `${Math.round(n.wasteTokenSharePct)}%`} (1h tokens)`
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
   const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
@@ -2663,10 +2756,10 @@ export function Throughput({ ctx, placement = 'bar' }) {
       className: `hermes-tp-chip-valmtok ${n.valPerMtok > 0 ? 'is-pos' : n.valPerMtok < 0 ? 'is-neg' : ''}`.trim(),
       'data-chip-val-mtok': ''
     }, n.val != null ? ` (${fmtSigned(n.valPerMtok)}/Mtok)` : ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok`) : null,
-    n && n.overheadRatioPct != null && n.overheadRatioPct > 0 ? h('span', {
-      className: `hermes-tp-chip-meta${n.overheadRatioPct >= 75 ? ' is-warn' : ''}`,
+    n && ceremonyPct != null ? h('span', {
+      className: `hermes-tp-chip-meta${ceremonyPct >= 75 ? ' is-warn' : ''}`,
       'data-chip-overhead': ''
-    }, ` \u00b7 meta ${Math.round(n.overheadRatioPct)}%`) : null)
+    }, ` \u00b7 ${ceremonyLabel} ${Math.round(ceremonyPct)}%`) : null)
   // Portaled panel/menu events bubble through the titlebar button's React tree, not its DOM tree: stop them so
   // moving or acting inside the panel/menu never triggers the outer titlebar Tooltip or button handlers.
   const stop = (e) => e.stopPropagation()
@@ -2707,7 +2800,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
     }, frame
-      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
+      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, onHoverRange: prefetch, view, setView, filter, setFilter, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sinkPayload, sinkStatus, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
 }
 
@@ -3215,7 +3308,7 @@ export const CSS = `
 .hermes-tp-tabbadge.is-pos{color:var(--ui-green,#3ddc97);background:rgba(61,220,151,.14)}
 .hermes-tp-tabbadge.is-warn{color:var(--ui-orange,#f59e0b);background:rgba(245,158,11,.15)}
 .hermes-tp-tabbadge.is-neg{color:var(--ui-red,#ef4444);background:rgba(239,68,68,.15)}
-.hermes-tp-scorecard{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:2px 0 4px}
+.hermes-tp-scorecard{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:2px 0 4px}
 @media (max-width:560px){.hermes-tp-scorecard{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .hermes-tp-kpi{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border-radius:8px;background:var(--ui-surface-secondary,rgba(127,127,127,.07));border:1px solid var(--ui-stroke-secondary,rgba(255,255,255,.07));min-width:0}
 .hermes-tp-kpi-top{display:flex;align-items:center;justify-content:space-between;gap:4px}

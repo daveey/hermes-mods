@@ -370,6 +370,12 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
         vs = _state.get("value_store")
         if vs is not None:
             value_summary = vseries.chip_summary(vs, token_store=_state.get("store"))
+            # Keep chip attribution on its trailing 1h window, independently of
+            # the selected chart range. Reuse the ledger's bounded 60s cache.
+            ledger = vs.efficiency_ledger(3600)
+            value_summary["waste_token_share_pct"] = (
+                (ledger.get("totals") or {}).get("waste_token_share_pct") if ledger else None
+            )
     except Exception:
         pass
     card_events = _state["cards"].events()

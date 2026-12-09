@@ -210,7 +210,9 @@ def test_efficiency_fields_on_real_value_and_series_routes(api, tmp_path, monkey
             assert obj["merged_prs_per_mtok"] == (2 if available else None)
             assert bool(obj["by_lane"]) is available
             assert bool(obj["top_token_sinks"]) is available
-    assert spans == [86400, 86400]
+        if route == "series":
+            assert body["value_summary"]["waste_token_share_pct"] == (25 if available else None)
+    assert spans == [86400, 3600, 86400]
 
 
 def test_throttle_does_not_wait_for_real_cards_rebuild(api, tmp_path, monkeypatch):
