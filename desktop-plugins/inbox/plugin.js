@@ -1738,7 +1738,15 @@ export function createStore(ctx) {
   const $laneDeckOpen = atom(ctx.storage?.get?.('laneDeckOpen', true) ?? true)
   const $laneDeckAutoHidden = atom(false)
   const $laneDeckMode = atom('detail') // 'detail' | 'portfolio'
-  const $laneDeckTab = atom('ops') // 'ops' | 'dag' | 'burndown'
+  // Right-pane sections are independent collapsible panels (no tabs). Burndown open by default.
+  const $laneDeckSections = atom(normalizeLaneDeckSections(ctx.storage?.get?.('laneDeckSections', null)))
+  const setLaneDeckSection = (id, open) => {
+    if (!LANE_DECK_SECTION_IDS.includes(id)) return
+    const next = { ...$laneDeckSections.get(), [id]: Boolean(open) }
+    $laneDeckSections.set(next)
+    ctx.storage?.set?.('laneDeckSections', next)
+  }
+  const toggleLaneDeckSection = id => setLaneDeckSection(id, !$laneDeckSections.get()?.[id])
   const $throttleDrawerOpen = atom(false)
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
   const $laneSessionsByLane = atom({})
@@ -3426,7 +3434,7 @@ export function createStore(ctx) {
     $selectedLoopLane.set(laneKey)
     $loopsMode.set('detail')
     $laneDeckMode.set('detail')
-    if (tab) $laneDeckTab.set(tab)
+    if (tab) setLaneDeckSection(tab, true)
     $laneDeckAutoHidden.set(false)
     setLaneDeckOpen(true)
     void fetchLoopView(laneKey)
@@ -5450,7 +5458,9 @@ export function createStore(ctx) {
     $laneDeckOpen,
     $laneDeckAutoHidden,
     $laneDeckMode,
-    $laneDeckTab,
+    $laneDeckSections,
+    setLaneDeckSection,
+    toggleLaneDeckSection,
     $throttleDrawerOpen,
     $laneDeckWaitingScope,
     $laneSessionsByLane,
@@ -14520,6 +14530,75 @@ export function LoopsPage({ store }) {
 
 // ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
 
+export const LANE_DECK_SECTION_IDS = ['burndown', 'dag', 'ops']
+export const LANE_DECK_SECTION_DEFAULTS = { burndown: true, dag: false, ops: false }
+
+/** Open/closed map for the Lane Deck's collapsible sections; unknown/missing ids fall back to defaults. */
+export function normalizeLaneDeckSections(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const out = {}
+  for (const id of LANE_DECK_SECTION_IDS) {
+    out[id] = typeof src[id] === 'boolean' ? src[id] : LANE_DECK_SECTION_DEFAULTS[id]
+  }
+  return out
+}
+
+function fmtDeckEta(v) {
+  if (v == null || v === '' || !Number.isFinite(Number(v))) return ''
+  return `${Number(Number(v).toFixed(1))}d`
+}
+
+/** One collapsible Lane Deck panel: a one-line header (title + summary) that expands into details. */
+function LaneDeckSection({ id, title, summary, open, onToggle, children }) {
+  return jsxs('div', {
+    'data-slot': 'lane-deck-section',
+    'data-section': id,
+    'data-open': open ? 'true' : 'false',
+    style: { display: 'flex', flexDirection: 'column', borderRadius: 9, border: `1px solid ${C.border}`, minWidth: 0 },
+    children: [
+      jsxs('button', {
+        type: 'button',
+        'data-slot': 'lane-deck-section-toggle',
+        'data-section': id,
+        'aria-expanded': open ? 'true' : 'false',
+        onClick: onToggle,
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          width: '100%',
+          minWidth: 0,
+          padding: '6px 9px',
+          border: 0,
+          borderRadius: 9,
+          background: 'transparent',
+          color: 'var(--foreground)',
+          cursor: 'pointer',
+          textAlign: 'left'
+        },
+        children: [
+          jsx('span', { style: { width: 10, flexShrink: 0, fontSize: '0.62rem', color: C.muted }, children: open ? '▾' : '▸' }),
+          jsx('strong', { style: { fontSize: '0.74rem', flexShrink: 0 }, children: title }),
+          jsx('span', {
+            'data-slot': 'lane-deck-section-summary',
+            'data-section': id,
+            style: { flex: 1, minWidth: 0, fontSize: '0.66rem', color: C.muted, fontVariantNumeric: 'tabular-nums', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' },
+            children: summary
+          })
+        ]
+      }),
+      open
+        ? jsx('div', {
+            'data-slot': 'lane-deck-section-body',
+            'data-section': id,
+            style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '0 9px 9px', minWidth: 0 },
+            children
+          })
+        : null
+    ]
+  })
+}
+
 export const CANONICAL_DECK_ROLES = [
   {
     role: 'accelerate',
@@ -14858,7 +14937,8 @@ export function LaneDeckRightPane({ store }) {
   const asksHealthy = useValue(store.$asksHealthy || FALLBACK_BOOL_ATOM)
   const selectedLaneRaw = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
   const deckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM) || 'detail'
-  const deckTab = useValue(store.$laneDeckTab || FALLBACK_BOOL_ATOM) || 'ops'
+  const deckSections = normalizeLaneDeckSections(useValue(store.$laneDeckSections || FALLBACK_BOOL_ATOM))
+  const toggleSection = id => () => store.toggleLaneDeckSection?.(id)
   const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
@@ -15132,6 +15212,30 @@ export function LaneDeckRightPane({ store }) {
     ? view.telemetry.burnSeries
     : (Array.isArray(loop?.burn_series) ? loop.burn_series : [])
 
+  // One-line summaries for the collapsed Lane Deck sections
+  const burnEta = fmtDeckEta(loop?.rolling_eta_days ?? loop?.rollingEtaDays)
+  const burnClosedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
+  const burndownSummary = [
+    totalCards > 0 ? `${settled}/${totalCards} settled (${settledPct}%)` : 'no scope yet',
+    `${Math.max(0, totalCards - settled)} left`,
+    burnClosedToday > 0 ? `+${burnClosedToday} today` : '',
+    burnEta ? `ETA ${burnEta}` : ''
+  ].filter(Boolean).join(' · ')
+  const dagNodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+  const dagBlocked = dagNodes.filter(n => /block/i.test(str(n?.status))).length
+  const dagSummary = !view
+    ? 'loading…'
+    : (dagNodes.length
+        ? [`${dagNodes.length} node${dagNodes.length === 1 ? '' : 's'}`, dagBlocked ? `${dagBlocked} blocked` : ''].filter(Boolean).join(' · ')
+        : 'no dependency nodes')
+  const activeRoleCount = roleTimeline.filter(r => (Number(r?.active_count) || 0) > 0).length
+  const activePresetLabel = presets.find(p => p.id === policyState.activePreset)?.label || ''
+  const opsSummary = [
+    `${activeNowCards.length} running`,
+    `${workingSoonCards.length || row.ready || 0} soon`,
+    `${activeRoleCount}/${CANONICAL_DECK_ROLES.length} roles active`,
+    activePresetLabel
+  ].filter(Boolean).join(' · ')
   // Health / Error / Throttle messages
   const healthAlerts = []
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
@@ -16402,68 +16506,43 @@ export function LaneDeckRightPane({ store }) {
                 ]
               }),
 
-          // ── 5. Sub-View Tabs (Live Ops | Blocker DAG | Burndown) ───────────
-          jsxs('div', {
-            'data-slot': 'lane-deck-tabs',
-            style: { display: 'flex', alignItems: 'center', gap: 5 },
-            children: [
-              ['ops', 'Live Ops & Roles'],
-              ['dag', 'Blocker DAG'],
-              ['burndown', 'Burndown']
-            ].map(([tid, tlabel]) => {
-              const active = deckTab === tid
-              return jsx('button', {
-                type: 'button',
-                'data-slot': 'lane-deck-tab',
-                'data-tab': tid,
-                'aria-pressed': active ? 'true' : 'false',
-                onClick: () => store.$laneDeckTab.set(tid),
-                style: {
-                  height: 23,
-                  padding: '0 9px',
-                  borderRadius: 6,
-                  fontSize: '0.7rem',
-                  fontWeight: active ? 650 : 500,
-                  cursor: 'pointer',
-                  border: active ? '1px solid var(--accent)' : `1px solid ${C.border}`,
-                  background: active ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent',
-                  color: active ? 'var(--foreground)' : C.muted
-                },
-                children: tlabel
-              }, tid)
+          // ── 5. Collapsible Sections (Burndown | Blocker DAG | Ops & Roles) ──
+          // Independent panels, each collapsible to a one-line summary. Burndown open by default.
+          jsx(LaneDeckSection, {
+            id: 'burndown',
+            title: 'Burndown',
+            summary: burndownSummary,
+            open: deckSections.burndown,
+            onToggle: toggleSection('burndown'),
+            children: jsx('div', {
+              'data-slot': 'lane-deck-burndown',
+              style: { display: 'flex', flexDirection: 'column', gap: 6 },
+              children: burnSeries.length > 0
+                ? jsx(LoopsBurnChart, { series: burnSeries, mode: 'burn', height: 110 })
+                : jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No burndown series recorded yet for this lane.' })
             })
           }),
 
-          // ── Tab 2: Blocker DAG ─────────────────────────────────────────────
-          deckTab === 'dag'
-            ? (view
-                ? jsx(LoopsDagView, { store, view, lane: laneKey })
-                : jsx('div', { style: { fontSize: '0.74rem', color: C.muted, padding: 10 }, children: 'Loading blocker DAG…' }))
-            : null,
+          jsx(LaneDeckSection, {
+            id: 'dag',
+            title: 'Blocker DAG',
+            summary: dagSummary,
+            open: deckSections.dag,
+            onToggle: toggleSection('dag'),
+            children: view
+              ? jsx(LoopsDagView, { store, view, lane: laneKey })
+              : jsx('div', { style: { fontSize: '0.74rem', color: C.muted }, children: 'Loading blocker DAG…' })
+          }),
 
-          // ── Tab 3: Burndown ────────────────────────────────────────────────
-          deckTab === 'burndown'
-            ? jsxs('div', {
-                'data-slot': 'lane-deck-burndown',
-                style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
-                children: [
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-                    children: [
-                      jsx('strong', { style: { fontSize: '0.76rem' }, children: 'Scope Burnup & Remaining Burndown' }),
-                      jsx('span', { style: { fontSize: '0.68rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} (${settledPct}%)` })
-                    ]
-                  }),
-                  burnSeries.length > 0
-                    ? jsx(LoopsBurnChart, { series: burnSeries, mode: 'burn', height: 110 })
-                    : jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No burndown series recorded yet for this lane.' })
-                ]
-              })
-            : null,
-
-          // ── Tab 1: Live Ops (Roles + Frequencies + Session Logs + Work Queues)
-          deckTab === 'ops'
-            ? jsxs('div', {
+          // ── Ops & Roles (Roles + Frequencies + Session Logs + Work Queues)
+          jsx(LaneDeckSection, {
+            id: 'ops',
+            title: 'Ops & Roles',
+            summary: opsSummary,
+            open: deckSections.ops,
+            onToggle: toggleSection('ops'),
+            children: jsxs('div', {
+                'data-slot': 'lane-deck-ops',
                 style: { display: 'flex', flexDirection: 'column', gap: 10 },
                 children: [
                   // 6. Roles, Concrete Frequencies & Session Logs
@@ -16823,7 +16902,7 @@ export function LaneDeckRightPane({ store }) {
                   })
                 ]
               })
-            : null
+          })
         ]
       })
     ]

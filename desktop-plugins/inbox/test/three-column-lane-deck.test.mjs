@@ -379,9 +379,29 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(retroMetrics, /-340/)
     assert.match(retroMetrics, /2950\/4000/)
 
+    assert.deepEqual(m.normalizeLaneDeckSections(null), { burndown: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, bogus: true }), { burndown: false, dag: false, ops: true })
+    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes' }), { burndown: true, dag: false, ops: false })
+
+    // Sections replace tabs: no tab strip; Burndown open by default, Blocker DAG + Ops & Roles collapsed to one summary line
+    assert.equal(slot(deckTree, 'lane-deck-tabs').length, 0, 'no tab strip')
+    const sections = slot(deckTree, 'lane-deck-section')
+    assert.deepEqual(sections.map(s => s.props['data-section']), ['burndown', 'dag', 'ops'])
+    assert.deepEqual(sections.map(s => s.props['data-open']), ['true', 'false', 'false'])
+    assert.equal(slot(deckTree, 'lane-deck-burndown').length, 1, 'burndown chart body shown by default')
+    assert.equal(slot(deckTree, 'lane-role-row').length, 0, 'roles hidden while Ops & Roles is collapsed')
+    const summaries = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
+    assert.match(summaries.burndown, /settled|no scope yet/)
+    assert.match(summaries.ops, /running · .* soon · \d+\/7 roles active/)
+    assert.ok(summaries.dag.length > 0, 'dag summary line present')
+
     // Open Throttle & Concurrency Governor drawer and click Override CI Guard (verifies fallback to PUT /loops/babybear/governor)
     slot(deckTree, 'lane-deck-throttle-btn')[0].props.onClick()
+    const opsToggle = slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'ops')
+    opsToggle.props.onClick()
+    assert.equal(store.$laneDeckSections.get().ops, true, 'clicking the Ops & Roles header expands it')
     const deckWithThrottle = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(deckWithThrottle, 'lane-deck-burndown').length, 1, 'expanding Ops keeps Burndown open (independent panels)')
     assert.equal(slot(deckWithThrottle, 'lane-deck-throttle-drawer').length, 1)
     const overrideCiBtn = all(deckWithThrottle, n => n?.props?.['data-action'] === 'throttle-override-ci')[0]
     assert.ok(overrideCiBtn, 'renders Override CI Guard -> Restore 12 button when main CI guard is active')
