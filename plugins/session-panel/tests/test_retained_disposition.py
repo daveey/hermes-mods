@@ -76,10 +76,15 @@ def test_normal_reader_preserves_bounded_cp_events_without_second_read(fake_cp, 
     ('2026-01-01T00:00:00Z', 1767225600),
     ('2026-01-01T01:00:00+01:00', 1767225600),
     ('2026-01-01T00:00:00', 1767225600),
-    ('not-a-timestamp', None), ('', None),
+    ('not-a-timestamp', None), ('', None), ('2026-01-01Z', None),
+    ('2026-01-01T01:00:00+00:99', None), ('2026-01-01T00:60:00Z', None),
+    ('2026-02-30T00:00:00Z', None),
 ])
 def test_cp_event_wire_dates_are_normalized_without_mutating_source(stamp, expected):
     api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
     events = [{'kind': 'spend_review_escalated', 'created_at': stamp}]
-    assert api.CoreReaders._cp_card_events(events)[0]['created_at'] == expected
+    normalized = api.CoreReaders._cp_card_events(events)
+    assert normalized[0]['created_at'] == expected
     assert events[0]['created_at'] == stamp
+    if expected is None:
+        assert not model.spend_escalation_overdue({'events': normalized}, {}, NOW)

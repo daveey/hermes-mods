@@ -1108,6 +1108,9 @@ class CoreReaders:
         result = copy.deepcopy(events[-cls._MAX_CARD_EVENTS:])
         for event in result:
             if isinstance(event, dict) and isinstance(event.get('created_at'), str):
+                if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?', event['created_at']):
+                    event['created_at'] = None
+                    continue
                 try:
                     stamp = datetime.fromisoformat(event['created_at'].replace('Z', '+00:00'))
                     event['created_at'] = stamp.replace(tzinfo=timezone.utc).timestamp() if stamp.tzinfo is None else stamp.timestamp()
