@@ -246,3 +246,69 @@ test('unmount cancels a queued commit', async () => {
   await ui.close(); await waitCommit()
   assert.equal(f.calls.length, 1)
 })
+
+test('hanging unrelated gateway times out at peerWaitMs and backs off on subsequent reads', async () => {
+  let now = 1000
+  const calls = []
+  const hung = { connectionId: 'local', targetProfile: 'default' }
+  const client = P.createScalerClient({
+    rest: async (path, opts) => {
+      calls.push({ path, ...opts })
+      if (opts.connectionId === 'local') return new Promise(() => {})
+      return limits()
+    }
+  }, { profileRoutes: async () => [hung, route] }, undefined, undefined, {
+    readTimeoutMs: 500, peerWaitMs: 30, clock: () => now
+  })
+  const first = await client.read()
+  assert.equal(first.route.connectionId, route.connectionId)
+  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 1)
+  assert.equal(calls[0].timeoutMs, 500, 'GET uses readTimeoutMs, not writeTimeoutMs')
+  // Next read within backoff skips the hung peer immediately
+  now += 5000
+  const second = await client.read()
+  assert.equal(second.route.connectionId, route.connectionId)
+  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 1, 'hung peer skipped during backoff')
+  // After backoff expires, peer is probed again
+  now += P.POLL_OPEN_MS
+  const third = await client.read()
+  assert.equal(third.route.connectionId, route.connectionId)
+  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 2, 'hung peer re-probed after backoff')
+})
+
+test('single hanging scaler times out at readTimeoutMs instead of hanging forever', async () => {
+  const client = P.createScalerClient({ rest: () => new Promise(() => {}) },
+    { profileRoutes: async () => [route] }, undefined, undefined, { readTimeoutMs: 30, peerWaitMs: 10 })
+  await assert.rejects(client.read(), /Scaler read timed out/)
+})
+
+test('backed-off unreachable scaler still throws its error when only 404 peers are eligible', async () => {
+  let now = 1000
+  const other = { connectionId: 'local', targetProfile: 'default' }
+  const client = P.createScalerClient({
+    rest: async (_, opts) => {
+      if (opts.connectionId === 'local') throw Object.assign(Error('unsupported'), { status: 404 })
+      throw Error('hub unreachable')
+    }
+  }, { profileRoutes: async () => [other, route] }, undefined, undefined, { clock: () => now })
+  await assert.rejects(client.read(), /hub unreachable/)
+  now += 5000 // hub is in backoff, local returns 404
+  await assert.rejects(client.read(), /hub unreachable/)
+})
+
+test('slow poll completion is accepted even after a newer poll starts (no poll starvation)', async (t) => {
+  let poll
+  t.mock.method(globalThis, 'setInterval', (callback) => { poll = callback; return 0 })
+  t.mock.method(globalThis, 'clearInterval', () => {})
+  const reads = []
+  const client = { read: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) }
+  const ui = await mount(React.createElement(P.ScalerControls, { client }))
+  try {
+    await React.act(async () => { void poll() })
+    assert.equal(reads.length, 2)
+    await React.act(async () => reads[0].resolve({ route, limits: limits({ min: 2, max: 4 }) }))
+    assert.equal(ui.container.querySelector('[aria-label="Min workers"]')?.value, '2', 'older completion accepted before newer finishes')
+    await React.act(async () => reads[1].resolve({ route, limits: limits({ min: 3, max: 5 }) }))
+    assert.equal(ui.container.querySelector('[aria-label="Min workers"]')?.value, '3')
+  } finally { await ui.close() }
+})

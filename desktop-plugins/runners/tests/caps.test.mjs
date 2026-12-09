@@ -203,3 +203,20 @@ test('a second save is accepted while HTTP save pending; old completion cannot o
     assert.equal(slider(ui).disabled,false)
   }finally{await ui.close()}
 })
+
+test('caps client bounds GET reads separately from POST writes and tolerates a hanging peer', async () => {
+  const calls = []
+  const hung = { connectionId: 'local', targetProfile: 'default' }
+  const client = P.createCapsClient({
+    rest: async (path, opts) => {
+      calls.push({ path, ...opts })
+      if (opts.connectionId === 'local') return new Promise(() => {})
+      return body(opts.body?.all || 16)
+    }
+  }, { profileRoutes: async () => [hung, route] }, { readTimeoutMs: 400, peerWaitMs: 30 })
+  const got = await client.read()
+  assert.equal(got.route.connectionId, route.connectionId)
+  assert.equal(calls.find((c) => c.connectionId === route.connectionId).timeoutMs, 400)
+  await client.write(got, { all: 20 })
+  assert.equal(calls.at(-1).timeoutMs, 20000)
+})
