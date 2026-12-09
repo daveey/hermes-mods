@@ -269,6 +269,68 @@ def test_value_series_excludes_overhead_from_headline_and_reports_ratio(tmp_path
     assert chip["overhead_ratio_pct"] == pytest.approx(88.0)
 
 
+def test_open_skipped_overhead_cards_do_not_inflate_completion_ratio_and_upgrade_on_completion(tmp_path):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    iso_start = "2027-01-15T07:40:00+00:00"
+    iso_done = "2027-01-15T07:55:00+00:00"
+    now = VSCR.parse_ts("2027-01-15T08:00:00+00:00")
+
+    ov_card = {
+        "id": "t_ov_lifecycle",
+        "title": "scout: session-gotchas — bounded audit",
+        "lane": "babybear",
+        "metadata": {"role": "scout"},
+        "status": "ready",
+        "created_at": iso_start,
+        "updated_at": iso_start,
+    }
+    prod_card = {
+        "id": "t_prod_done",
+        "title": "BabyBear: ship voice note",
+        "lane": "babybear",
+        "status": "done",
+        "created_at": iso_start,
+        "completed_at": iso_done,
+        "updated_at": iso_done,
+        "result": "Merged",
+    }
+
+    def fake_aurora(path, params=None):
+        params = dict(params or {})
+        if path == "/v1/cards":
+            if params.get("include_terminal") == "false":
+                return {"cards": [dict(ov_card)] if ov_card["status"] != "done" else []}
+            if params.get("status") == "done":
+                return {"cards": [dict(prod_card)] + ([dict(ov_card)] if ov_card["status"] == "done" else [])}
+            return {"cards": []}
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        return {}
+
+    scorer = VSCR.ValueScorer(
+        tmp_path,
+        store=vs,
+        llm=lambda s, u: (json.dumps({"score": 6, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Shipped"}), "fake"),
+        local_gateway=lambda: "hub",
+        clock=lambda: now,
+        aurora_fetcher=fake_aurora,
+    )
+    scorer.tick(lookback_s=3600)
+    # While ov_card is still open ('skipped'), it must NOT count as a completed overhead card!
+    assert vs.get_item("card:t_ov_lifecycle")["status"] == "skipped"
+    bd1 = vs.card_breakdown(now - 3600, now + 60)
+    assert bd1 == {"product_cards": 1, "overhead_cards": 0, "total_cards": 1}
+
+    # Once ov_card completes, tick upgrades it from 'skipped' -> 'settled' with completed_at, and card_breakdown counts it!
+    ov_card["status"] = "done"
+    ov_card["completed_at"] = iso_done
+    ov_card["updated_at"] = iso_done
+    scorer.tick(lookback_s=3600)
+    assert vs.get_item("card:t_ov_lifecycle")["status"] == "settled"
+    bd2 = vs.card_breakdown(now - 3600, now + 60)
+    assert bd2 == {"product_cards": 1, "overhead_cards": 1, "total_cards": 2}
+
+
 def test_aurora_enriched_cards_and_bare_fallback(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")

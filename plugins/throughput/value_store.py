@@ -533,7 +533,8 @@ class ValueStore:
             ).fetchone()
             overhead = c.execute(
                 "SELECT COUNT(*) FROM value_items "
-                "WHERE status IN ('settled', 'skipped', 'delegated') AND scorer_model='deterministic' "
+                "WHERE ((kind='card' AND status='settled') OR (kind='session' AND status IN ('settled', 'skipped', 'delegated'))) "
+                "AND scorer_model='deterministic' "
                 "AND COALESCE(completed_at, updated_at) >= ?",
                 (float(since),),
             ).fetchone()[0]
@@ -558,14 +559,14 @@ class ValueStore:
             if until is None:
                 rows = c.execute(
                     "SELECT item_id, title, status, settled_value, scorer_model "
-                    "FROM value_items WHERE kind='card' AND status IN ('settled', 'skipped') "
+                    "FROM value_items WHERE kind='card' AND status='settled' "
                     "AND COALESCE(completed_at, updated_at) >= ?",
                     (float(since),),
                 ).fetchall()
             else:
                 rows = c.execute(
                     "SELECT item_id, title, status, settled_value, scorer_model "
-                    "FROM value_items WHERE kind='card' AND status IN ('settled', 'skipped') "
+                    "FROM value_items WHERE kind='card' AND status='settled' "
                     "AND COALESCE(completed_at, updated_at) >= ? AND COALESCE(completed_at, updated_at) < ?",
                     (float(since), float(until)),
                 ).fetchall()

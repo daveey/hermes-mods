@@ -1103,7 +1103,7 @@ class ValueScorer:
             ex = existing.get(item_id)
             status = str(card.get("status") or "")
             completed_at = parse_ts(card.get("completed_at")) if status in ("done", "archived") else None
-            if ex and ex["status"] in ("settled", "skipped"):
+            if ex and (ex["status"] == "settled" or (ex["status"] == "skipped" and completed_at is None)):
                 continue
             if ex and ex["status"] == "estimated" and completed_at is None:
                 continue
@@ -1890,7 +1890,18 @@ class ValueScorer:
 
         for it in all_items:
             ex = existing.get(it["item_id"])
-            if ex and ex["status"] in ("settled", "skipped", "delegated") and not it.get("_reopen_delegated"):
+            upgrade_completed_overhead = (
+                ex is not None
+                and ex["status"] == "skipped"
+                and it["kind"] == "card"
+                and it.get("completed_at") is not None
+            )
+            if (
+                ex
+                and ex["status"] in ("settled", "skipped", "delegated")
+                and not it.get("_reopen_delegated")
+                and not upgrade_completed_overhead
+            ):
                 continue
             if not ignore_backoff and ex and float(ex.get("retry_after") or 0.0) > now:
                 continue
