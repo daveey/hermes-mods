@@ -268,6 +268,84 @@ def test_aurora_raw_singleflight_copies_failures_and_scope_isolation():
         shared.close()
 
 
+def test_prefetch_enters_poller_scope_on_its_executor_thread(monkeypatch):
+    import contextlib
+    import contextvars
+    import types
+
+    active = contextvars.ContextVar('test_poller', default=False)
+
+    @contextlib.contextmanager
+    def poller_reads():
+        token = active.set(True)
+        try:
+            yield
+        finally:
+            active.reset(token)
+
+    cache = types.ModuleType('hermes_cli.aurora_read_cache')
+    cache.poller_reads = poller_reads
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_read_cache', cache)
+    api = _load_api()
+    cp = CountingCP(1)
+    original_list, original_card = cp.list_cards, cp.get_card
+    observed = []
+    fetched = threading.Event()
+
+    def listed(**kwargs):
+        observed.append(('list', active.get(), threading.get_ident()))
+        return original_list(**kwargs)
+
+    def detail(cid):
+        observed.append(('detail', active.get(), threading.get_ident()))
+        fetched.set()
+        return original_card(cid)
+
+    cp.list_cards, cp.get_card = listed, detail
+    shared = api._AuroraPassReads(cp)
+    try:
+        shared.prefetch([['S0']], ('ready', 'blocked'), 64)
+        assert fetched.wait(5)
+    finally:
+        shared.close()
+    assert {kind for kind, _, _ in observed} == {'list', 'detail'}
+    assert all(scoped and thread != threading.get_ident() for _, scoped, thread in observed)
+    assert active.get() is False
+
+
+def test_display_passes_reuse_core_stamped_details_without_caching_fresh_reads(monkeypatch):
+    ak = pytest.importorskip('hermes_cli.aurora_kanban')
+    api = _load_api()
+    ak.invalidate_kanban_cache()
+    calls = collections.Counter()
+    card = {'id': 't_display', 'title': 'first', 'version': 1, 'status': 'blocked'}
+
+    class Client(ak.AuroraKanbanClient):
+        def _request(self, method, path, **kwargs):
+            calls[path] += 1
+            return copy.deepcopy({'cards': [card]} if path == '/v1/cards' else {'card': card, 'comments': []})
+
+    cp = Client('http://127.0.0.1:1', api_token='fixture')
+    # Expire the ordinary detail TTL immediately: only list-stamp reuse can pass.
+    monkeypatch.setattr(ak, '_KANBAN_READ_CACHE_TTL_S', 0)
+    try:
+        for expected in ('first', 'first', 'second'):
+            if expected == 'second':
+                card.update(title=expected, version=2)
+            shared = api._AuroraPassReads(cp)
+            try:
+                shared.list_cards()
+                assert shared.get_card('t_display')['card']['title'] == expected
+            finally:
+                shared.close()
+        assert calls['/v1/cards/t_display'] == 2
+        cp.get_card('t_display')
+        cp.get_card('t_display')
+        assert calls['/v1/cards/t_display'] == 4, 'fences and mutations retain fresh reads'
+    finally:
+        ak.invalidate_kanban_cache()
+
+
 def test_aurora_prefetch_and_foreground_share_one_small_concurrency_budget():
     api = _load_api()
     cp = CountingCP(8)
