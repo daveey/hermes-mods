@@ -75,6 +75,16 @@ async function mountPlugin({ restImpl, requestImpl, apiImpl, coachImpl } = {}) {
         store[k] = String(v)
       }
     },
+    ...(apiImpl
+      ? {
+          hermesDesktop: {
+            api: async opts => {
+              calls.push(['api', opts.method || 'GET', opts.path, opts.body || null])
+              return apiImpl(opts)
+            }
+          }
+        }
+      : {}),
     ...(coachImpl ? { __coach: coachImpl } : {})
   }
 
@@ -101,15 +111,7 @@ async function mountPlugin({ restImpl, requestImpl, apiImpl, coachImpl } = {}) {
     rest: async (path, opts = {}) => {
       calls.push(['rest', path, opts.body || null])
       return restImpl(path, opts)
-    },
-    ...(apiImpl
-      ? {
-          api: async opts => {
-            calls.push(['api', opts.method || 'GET', opts.path, opts.body || null])
-            return apiImpl(opts)
-          }
-        }
-      : {})
+    }
   }
   mod.default.register(ctx)
   return {
@@ -269,7 +271,7 @@ test('falls back to fenced HTTP PATCH /api/sessions/{id} when session.archive RP
       return {}
     },
     apiImpl: async opts => {
-      if (opts.path.includes('/mutation-snapshot')) return { revision: 5, generation: 5 }
+      if (opts.path.includes('/mutation-snapshot')) return { session_id: 'S1', exists: true, runtime_revision: 5, runtime_generation: 5 }
       if (opts.method === 'PATCH' && opts.path === '/api/sessions/S1') return { ok: true, archived: true }
       return {}
     }

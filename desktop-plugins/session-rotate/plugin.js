@@ -281,16 +281,18 @@ async function archiveParentSession(parent, effProfile) {
       return false
     })
   if (rpcOk) return true
-  if (typeof ctxRef?.api !== 'function') return false
+  const api = typeof ctxRef?.api === 'function' ? ctxRef.api : globalThis.window?.hermesDesktop?.api
+  if (typeof api !== 'function') return false
   try {
     const encodedId = encodeURIComponent(parent)
     const encodedProfile = encodeURIComponent(effProfile || 'default')
-    const snap = await ctxRef.api({
+    const snap = await api({
       path: `/api/sessions/${encodedId}/mutation-snapshot?profile=${encodedProfile}`,
       timeoutMs: 15000
     })
-    const expected_revision = snap?.revision ?? snap?.expected_revision
-    const expected_generation = snap?.generation ?? snap?.expected_generation
+    if (snap?.exists === false) return false
+    const expected_revision = snap?.runtime_revision ?? snap?.revision ?? snap?.expected_revision
+    const expected_generation = snap?.runtime_generation ?? snap?.generation ?? snap?.expected_generation
     if (expected_revision == null) return false
     const request_id = `session-rotate-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     const body = {
@@ -300,7 +302,7 @@ async function archiveParentSession(parent, effProfile) {
       expected_revision,
       ...(expected_generation != null ? { expected_generation } : {})
     }
-    const res = await ctxRef.api({
+    const res = await api({
       path: `/api/sessions/${encodedId}`,
       method: 'PATCH',
       body,
