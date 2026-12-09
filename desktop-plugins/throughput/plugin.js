@@ -348,8 +348,8 @@ export function chipNumbers(payload, view) {
   if (!payload?.gateways) return null
   const gws = payload.gateways
   const tok = rateNow(payload, 'tokens', gws, view)
-  const hasProductSplit = Boolean(payload.product_cards_out || payload.product_summary)
-  const cardMetric = payload.product_cards_out ? 'product_cards_out' : 'cards_out'
+  const hasProductSplit = Boolean(payload.product_cards_out)
+  const cardMetric = hasProductSplit ? 'product_cards_out' : 'cards_out'
   const tokUnknown = unreportedBusy(payload, gws, view)
   const cards = rateNow(payload, cardMetric, gws, view)
   const overheadCards = payload.overhead_cards_out ? rateNow(payload, 'overhead_cards_out', gws, view) : null

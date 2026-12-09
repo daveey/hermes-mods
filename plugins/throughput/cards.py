@@ -72,6 +72,13 @@ class CardEvent(tuple):
         }
 
 
+def _meta_role_nb(meta: Any) -> tuple[Optional[str], Optional[bool]]:
+    if not isinstance(meta, dict):
+        return None, None
+    role = meta.get("role")
+    return (role if isinstance(role, str) else None), (True if meta.get("non_blocking") is True else None)
+
+
 def _unpack_event(ev: Any) -> tuple[float, str, bool]:
     if isinstance(ev, CardEvent):
         return float(ev[0]), str(ev[1]), bool(ev.is_overhead)
@@ -81,11 +88,14 @@ def _unpack_event(ev: Any) -> tuple[float, str, bool]:
         if "is_overhead" in ev:
             is_ov = bool(ev["is_overhead"])
         else:
+            role, nb = _meta_role_nb(ev.get("metadata"))
             is_ov, _ = classify_overhead_card(
                 str(ev.get("title") or ""),
                 str(ev.get("body") or ""),
                 lane=ev.get("lane"),
                 tags=ev.get("tags") or ev.get("labels"),
+                role=role,
+                non_blocking=nb,
             )
         return float(t), str(gw), is_ov
     t, gw = ev[0], ev[1]
@@ -109,12 +119,15 @@ def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tu
         tags = row.get("tags") or row.get("labels")
         title = str(row.get("title") or "")
         body = str(row.get("body") or "")
-        has_meta = any(k in row for k in ("is_overhead", "lane", "title", "tags", "labels", "overhead_reason"))
+        has_meta = any(k in row for k in ("is_overhead", "lane", "title", "tags", "labels", "metadata", "overhead_reason"))
         if "is_overhead" in row and row["is_overhead"] is not None:
             is_ov = bool(row["is_overhead"])
             reason = str(row.get("overhead_reason") or ("Overhead/meta card" if is_ov else ""))
         else:
-            is_ov, reason = classify_overhead_card(title, body, lane=lane, tags=tags)
+            role, nb = _meta_role_nb(row.get("metadata"))
+            is_ov, reason = classify_overhead_card(
+                title, body, lane=lane, tags=tags, role=role, non_blocking=nb
+            )
         return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), has_meta
     if isinstance(row, (list, tuple)) and len(row) >= 2:
         ts, gw_raw = row[0], row[1]
@@ -128,14 +141,28 @@ def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tu
             third = row[2]
             lane = row[3] if len(row) >= 4 else None
             title = str(row[4] or "") if len(row) >= 5 else ""
+            role, nb = _meta_role_nb(row[5] if len(row) >= 6 else None)
             if isinstance(third, bool):
                 is_ov = third
                 reason = "Overhead/meta card" if is_ov else ""
             else:
-                is_ov, reason = classify_overhead_card(title or str(third or ""), lane=lane)
+                is_ov, reason = classify_overhead_card(
+                    title or str(third or ""), lane=lane, role=role, non_blocking=nb
+                )
             return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), True
         return CardEvent(t, gw, is_overhead=False), False
     return None, False
+
+
+def _parse_presplit(prod_rows: Any, over_rows: Any, since: float, known: Optional[set]) -> list[CardEvent]:
+    out: list[CardEvent] = []
+    for is_ov, rows in ((False, prod_rows), (True, over_rows)):
+        for row in (rows or ()):
+            ev, _ = _parse_aurora_row(row, since, known)
+            if ev is not None:
+                reason = (ev.overhead_reason or "Overhead/meta card") if is_ov else ""
+                out.append(CardEvent(ev.t, ev.gw, is_overhead=is_ov, lane=ev.lane, overhead_reason=reason))
+    return out
 
 EPHEMERAL = "ephemeral"
 UNATTRIBUTED = "unattributed"
@@ -353,41 +380,25 @@ class Cards:
                 done_had_meta = done_had_meta or had_meta
         # Honor explicit pre-split arrays whenever the Aurora CP exposes them and raw rows lacked classification.
         if (isinstance(resp.get("product_created"), list) or isinstance(resp.get("overhead_created"), list)) and not created_had_meta:
-            split_created: list[CardEvent] = []
-            for row in (resp.get("product_created") or ()):
-                ev, _ = _parse_aurora_row(row, since, known)
-                if ev is not None:
-                    split_created.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
-            for row in (resp.get("overhead_created") or ()):
-                ev, _ = _parse_aurora_row(row, since, known)
-                if ev is not None:
-                    split_created.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
-            created_out = split_created
+            created_out = _parse_presplit(resp.get("product_created"), resp.get("overhead_created"), since, known)
             created_had_meta = True
         if (isinstance(resp.get("product_done"), list) or isinstance(resp.get("overhead_done"), list)) and not done_had_meta:
-            split_done: list[CardEvent] = []
-            for row in (resp.get("product_done") or ()):
-                ev, _ = _parse_aurora_row(row, since, known)
-                if ev is not None:
-                    split_done.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
-            for row in (resp.get("overhead_done") or ()):
-                ev, _ = _parse_aurora_row(row, since, known)
-                if ev is not None:
-                    split_done.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
-            done_out = split_done
+            done_out = _parse_presplit(resp.get("product_done"), resp.get("overhead_done"), since, known)
             done_had_meta = True
         has_classification = bool(created_had_meta or done_had_meta)
         self._advisory_known = None if known is None else frozenset(known)
-        return {
+        out: dict[str, Any] = {
             "created": created_out,
             "done": done_out,
-            "product_created": [e for e in created_out if not e.is_overhead],
-            "overhead_created": [e for e in created_out if e.is_overhead],
-            "product_done": [e for e in done_out if not e.is_overhead],
-            "overhead_done": [e for e in done_out if e.is_overhead],
             "has_classification": has_classification,
             "boot_map": {},
         }
+        if has_classification or not (created_out or done_out):
+            out["product_created"] = [e for e in created_out if not e.is_overhead]
+            out["overhead_created"] = [e for e in created_out if e.is_overhead]
+            out["product_done"] = [e for e in done_out if not e.is_overhead]
+            out["overhead_done"] = [e for e in done_out if e.is_overhead]
+        return out
 
     def _build(self, now: float) -> dict:
         known = self.known()
@@ -396,10 +407,9 @@ class Cards:
             if aurora is not None:
                 try:
                     return self._build_aurora(aurora[0], aurora[1], now, known)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     if _is_aurora_primary(self.root):
                         raise
-                    pass
         since = now - RETENTION_S
         created, done_raw, votes = [], [], []
         has_classification = False

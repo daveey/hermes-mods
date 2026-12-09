@@ -939,3 +939,51 @@ def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availabil
     assert hr2["providers"]["xai-oauth"]["breaker_open"] is True
 
 
+def test_aurora_unclassified_bare_rows_omit_false_product_split_while_metadata_rows_classify(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+
+    # 1. Unclassified 2-tuples from older /v1/cards/throughput must not fabricate 100%-product time-series.
+    monkeypatch.setattr(
+        C, "_cp_request",
+        lambda *a, **k: {"created": [[END - 180, "hub"]], "done": [[END - 120, "worker-1"]]},
+    )
+    ev_bare = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert ev_bare["has_classification"] is False
+    assert "product_done" not in ev_bare and "overhead_done" not in ev_bare
+
+    st = ST.Store(tmp_path / "series.sqlite")
+    payload_bare = SE.build(
+        st, ev_bare, ["hub", "worker-1"], "hub", "1h", now=NOW,
+        value_summary={"product_cards": 3, "overhead_cards": 1, "card_window_min": 60},
+    )
+    assert "product_cards_out" not in payload_bare
+    assert "overhead_cards_out" not in payload_bare
+    assert payload_bare["product_summary"]["overhead_ratio_pct"] == pytest.approx(25.0)
+
+    # 2. Enriched /v1/cards/throughput rows with title/lane + optional role/non_blocking metadata classify accurately.
+    monkeypatch.setattr(
+        C, "_cp_request",
+        lambda *a, **k: {
+            "created": [
+                [END - 180, "hub", "Ship Craftmax furnace batching", "craftmax"],
+                [END - 170, "hub", "Craftmax pass", "craftmax", "", {"role": "retro"}],
+            ],
+            "done": [
+                [END - 120, "worker-1", "Ship Craftmax furnace batching", "craftmax"],
+                [END - 110, "worker-1", "Craftmax pass", "craftmax", "", {"role": "retro"}],
+                {"t": END - 100, "gw": "hub", "title": "Sweep", "lane": "craftmax", "metadata": {"non_blocking": True}},
+            ],
+        },
+    )
+    ev_meta = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert ev_meta["has_classification"] is True
+    assert len(ev_meta["product_done"]) == 1 and len(ev_meta["overhead_done"]) == 2
+    payload_meta = SE.build(st, ev_meta, ["hub", "worker-1"], "hub", "1h", now=NOW)
+    assert sum(payload_meta["product_cards_out"]["worker-1"]) == 1
+    assert sum(payload_meta["overhead_cards_out"]["worker-1"]) == 1
+    assert sum(payload_meta["overhead_cards_out"]["hub"]) == 1
+
+
+

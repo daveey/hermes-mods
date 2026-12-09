@@ -56,10 +56,6 @@ def _aurora_guard() -> dict[str, Any]:
     return _AURORA_GUARD
 
 
-def _is_live_throughput_path(path: Path) -> tuple[bool, str]:
-    return _aurora_guard()["is_live_throughput_path"](path)
-
-
 _B5_CONFIG_HELPER: Optional[dict[str, Any]] = None
 
 

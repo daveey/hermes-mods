@@ -118,6 +118,18 @@ test('chipNumbers uses product_cards_out instead of inflated raw cards_out and e
   assert.equal(n.valPerMtok, 4.5)
   assert.equal(n.overheadRatioPct, 88.2)
   assert.deepEqual(n.cardsSpark, new Array(24).fill(1))
+
+  // Unclassified series (no product_cards_out) keeps hasProductSplit=false so raw cards_out is not mislabeled "prod cards",
+  // while still surfacing product_summary.overhead_ratio_pct in the chip.
+  const bare = { ...p }
+  delete bare.product_cards_out
+  delete bare.overhead_cards_out
+  delete bare.recent_product_cards_out
+  delete bare.recent_overhead_cards_out
+  const nb = P.chipNumbers(bare, { unit: 'm', range: '1h', cache: false, by: 'gateway' })
+  assert.equal(nb.hasProductSplit, false)
+  assert.equal(nb.cards, 10)
+  assert.equal(nb.overheadRatioPct, 88.2)
 })
 
 test('titlebar chip foregrounds val/Mtok and product cards while showing meta overhead % separately', async () => {
