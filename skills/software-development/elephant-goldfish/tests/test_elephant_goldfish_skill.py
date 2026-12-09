@@ -70,7 +70,7 @@ class TemplateTest(unittest.TestCase):
         return set(re.findall(r"^#{2,3} (.+?)\s*$", (SKILL_DIR / rel).read_text(), re.M))
 
     def test_design_template_fields(self):
-        need = {"Problem", "Constraints", "Decisions", "Alternatives", "Non-goals", "Source references",
+        need = {"Problem", "Constraints", "Assumptions", "Decisions", "Alternatives", "Non-goals", "Source references",
                 "Files", "Invariants", "Acceptance", "Rollback"}
         self.assertLessEqual(need, self.headings("templates/design.md"))
 
@@ -90,6 +90,9 @@ class TemplateTest(unittest.TestCase):
         self.assertIn("Zero-decision rule", text)
         self.assertIn("idempotency", text)
         self.assertIn("No drift detected.", text)
+        for expected in ("Load-bearing assumptions", "up to 7", "cheapest probe", "Null alternative and limit cases",
+                         "Goodhart", "CC BY 4.0", "d3cf01f"):
+            self.assertIn(expected, text)
 
 
 class PolicyTest(unittest.TestCase):
