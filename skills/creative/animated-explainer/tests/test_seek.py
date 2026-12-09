@@ -25,7 +25,12 @@ class SeekCapture(unittest.TestCase):
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
         try:
-            cls.browser = cls.pw.chromium.launch(headless=True, args=['--no-sandbox'])
+            # LCD glyph fringes can retain pixels from replaced text in Chromium.
+            # Partial raster reuse can also retain fractional progress-edge pixels.
+            # Fresh grayscale rasterization is part of the byte-exact capture setup.
+            cls.browser = cls.pw.chromium.launch(
+                headless=True, args=['--no-sandbox', '--disable-lcd-text',
+                                     '--disable-partial-raster'])
         except Exception:
             cls.pw.stop()
             raise
@@ -70,6 +75,19 @@ class SeekCapture(unittest.TestCase):
         self.assertNotEqual(first,self.page.screenshot())
         self.assertEqual(self.page.evaluate('window.seek(-2).time'),0)
         self.assertEqual(self.page.evaluate('window.seek(100).time'),9.4)
+        self.assertFalse(self.errors,self.errors)
+
+    def test_repeated_seeks_and_same_task_chapter_changes(self):
+        self.page.goto(self.path.as_uri()+'?render')
+        self.page.evaluate('window.seek(2.5)')
+        expected = self.page.screenshot()
+        for _ in range(3):
+            self.page.evaluate('window.seek(window.DURATION)')
+            self.page.screenshot()
+            self.page.evaluate('window.seek(2.5)')
+            self.assertEqual(expected, self.page.screenshot())
+            self.page.evaluate('window.seek(7); window.seek(2.5)')
+            self.assertEqual(expected, self.page.screenshot())
         self.assertFalse(self.errors,self.errors)
 
     def test_interactive_path_still_plays_and_pending_mount_cannot_overwrite_seek(self):
