@@ -230,6 +230,123 @@ class LaneGuardianBridgeTests(unittest.TestCase):
             r_bad_kind = client.post("/loops/lanes/babybear/guardian/trigger", json={"kind": "invalid"})
             self.assertEqual(r_bad_kind.status_code, 400)
 
+    def test_guardian_and_role_trigger_auto_bootstrap_unregistered_lane_on_404(self) -> None:
+        import io
+        import urllib.error
+
+        registered: set[str] = set()
+        calls: list[tuple[str, str]] = []
+
+        def fake_req(base_url, token, method, path, *, params=None, body=None, timeout=8.0):
+            calls.append((method, path))
+            if method == "POST" and path == "/v1/lanes":
+                registered.add(body["name"])
+                return {"lane": {"name": body["name"]}}
+            if path.startswith("/v1/lanes/"):
+                lane_seg = path.split("/")[3]
+                if lane_seg not in registered:
+                    raise urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO(b'{"detail":"unknown lane"}'))
+            if path.endswith("/guardian/trigger"):
+                return {"lane": "newloop", "card_id": "c-1"}
+            if path.startswith("/v1/cards/"):
+                return {"card": {"id": "c-1", "worker_session_id": "s-1"}}
+            return {"lane": {"name": "newloop", "guardian_mode": "auto"}}
+
+        with (
+            mock.patch.object(self.bridge, "_cp_config", return_value=("http://127.0.0.1:8780", "tok")),
+            mock.patch.object(self.bridge, "_cp_request", side_effect=fake_req),
+        ):
+            res_upd = self.bridge.update_lane_guardian(self.hermes_home, "newloop", {"guardian_mode": "auto"})
+            self.assertTrue(res_upd["ok"])
+            self.assertIn("newloop", registered)
+            self.assertEqual(
+                calls[:3],
+                [
+                    ("PUT", "/v1/lanes/newloop/guardian"),
+                    ("POST", "/v1/lanes"),
+                    ("PUT", "/v1/lanes/newloop/guardian"),
+                ],
+            )
+
+            registered.clear()
+            calls.clear()
+            res_role = self.bridge.trigger_role(self.hermes_home, "newloop", {"role": "accelerate"})
+            self.assertEqual(res_role, {"ok": True, "card_id": "c-1", "session_id": "s-1"})
+            self.assertEqual(
+                calls[:3],
+                [
+                    ("POST", "/v1/lanes/newloop/guardian/trigger"),
+                    ("POST", "/v1/lanes"),
+                    ("POST", "/v1/lanes/newloop/guardian/trigger"),
+                ],
+            )
+
+    def test_idle_ephemeral_probe_lanes_and_linked_worktrees_are_filtered(self) -> None:
+        fake_repopt = _fake_repoptimizer()
+        # Linked git worktree (.git is a file) and duplicate clone of configured org/alpha
+        linked_wt = self.code_root / "alpha-worker-wt"
+        linked_wt.mkdir(parents=True, exist_ok=True)
+        (linked_wt / ".git").write_text("gitdir: /tmp/alpha/.git/worktrees/wt1\n", encoding="utf-8")
+
+        dup_clone = self.code_root / "alpha-import-r61"
+        (dup_clone / ".git").mkdir(parents=True, exist_ok=True)
+        (dup_clone / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:org/alpha.git\n', encoding="utf-8")
+
+        real_unconf = self.code_root / "fresh-repo"
+        (real_unconf / ".git").mkdir(parents=True, exist_ok=True)
+        (real_unconf / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:org/fresh-repo.git\n', encoding="utf-8")
+
+        telemetry_queries: list[str] = []
+        cp_lanes = {
+            "lanes": [
+                {"name": "alpha", "running": 1, "ready": 0, "max_concurrent_runs": 4},
+                {"name": "default", "running": 0, "ready": 0, "max_concurrent_runs": None},
+                {"name": "noop-release-canary-be566de0cc", "running": 0, "ready": 0, "paused": True, "max_concurrent_runs": 1},
+                {"name": "ae378-probe-178451b8", "running": 0, "ready": 0},
+                {"name": "rv-ae37-0f155081", "running": 0, "ready": 0},
+                {"name": "f340-probe", "running": 0, "ready": 0},
+                {"name": "active-probe", "running": 1, "ready": 0},
+            ]
+        }
+
+        def fake_get(_base_url, _token, path, params=None, timeout=8.0):
+            if path == "/v1/lanes":
+                return cp_lanes
+            if path == "/v1/asks":
+                return {"asks": []}
+            if path == "/v1/workers":
+                return {"workers": []}
+            if path.endswith("/role-telemetry"):
+                telemetry_queries.append(path)
+                return {
+                    "window_days": 30,
+                    "by_role": [{"role": "builder", "runs": 1, "completed_runs": 1, "active_work_seconds": 60, "input_tokens": 100, "output_tokens": 50, "cost_usd": 0.01}],
+                    "role_series": {},
+                }
+            return {}
+
+        fake_cp = SimpleNamespace(get=fake_get, config=lambda _h: ("http://127.0.0.1:8780", "tok"))
+        with (
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_collect_loop_heartbeats", return_value={"system_health": {"alerts": [], "degraded_count": 0}, "per_lane": {}}),
+        ):
+            res = self.bridge.list_loops_and_repos(self.hermes_home, window="30d", force_refresh=True)
+
+        lwl_names = {x["lane"] for x in res["lanes_without_loop"]}
+        pm_names = {x["lane"] for x in res["project_role_mixes"]}
+        self.assertEqual(lwl_names, {"default", "active-probe"})
+        self.assertIn("default", pm_names)
+        self.assertIn("active-probe", pm_names)
+        for dead in ("noop-release-canary-be566de0cc", "ae378-probe-178451b8", "rv-ae37-0f155081", "f340-probe"):
+            self.assertNotIn(dead, lwl_names)
+            self.assertNotIn(dead, pm_names)
+            self.assertNotIn(f"/v1/lanes/{dead}/role-telemetry", telemetry_queries)
+
+        unconf_names = [u["name"] for u in res["unconfigured_repos"]]
+        self.assertEqual(unconf_names, ["fresh-repo"])
+
 
 if __name__ == "__main__":
     unittest.main()

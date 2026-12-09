@@ -10,7 +10,6 @@ import re
 import secrets
 from pathlib import Path
 from typing import Any
-import urllib.error
 from urllib.parse import quote
 
 ACTOR = "operator:desktop"
@@ -38,25 +37,11 @@ def _connection(bridge, home, lane):
 
 
 def _write(bridge, cfg, path, body, *, lane: str | None = None):
-    try:
-        result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404 or not lane:
-            raise
-        exc.close()
-        try:
-            bridge._cp_request(
-                *cfg,
-                "POST",
-                "/v1/lanes",
-                body={"name": lane, "actor": body.get("actor") or ACTOR},
-                timeout=WRITE_TIMEOUT_S,
-            )
-        except urllib.error.HTTPError as post_exc:
-            if post_exc.code != 409:
-                raise
-            post_exc.close()
-        result = bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
+    result = (
+        bridge._cp_put_or_create_lane(*cfg, lane, body, timeout=WRITE_TIMEOUT_S)
+        if lane
+        else bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
+    )
     if not isinstance(result, dict) or not isinstance(result.get("lane"), dict):
         raise RuntimeError("CP did not acknowledge lane update")
     return result
@@ -173,8 +158,14 @@ def trigger_role(bridge, home, lane, payload):
     if not isinstance(role, str) or role not in ROLES:
         raise ValueError("role must be accelerate, scout, retro or probes")
     if role in {"accelerate", "retro"}:
-        result = bridge._cp_request(*cfg, "POST", path + "/guardian/trigger",
-                                    body={"actor": ACTOR, "kind": role}, timeout=WRITE_TIMEOUT_S)
+        result = bridge._cp_put_or_create_lane(
+            *cfg,
+            lane,
+            {"actor": ACTOR, "kind": role},
+            method="POST",
+            subpath="/guardian/trigger",
+            timeout=WRITE_TIMEOUT_S,
+        )
         card_id = result.get("card_id")
         if not card_id:
             raise RuntimeError("CP did not acknowledge role trigger")

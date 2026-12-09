@@ -328,12 +328,14 @@ def _cp_put_or_create_lane(
     lane_name: str,
     body: dict[str, Any],
     *,
+    method: str = "PUT",
+    subpath: str = "",
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """PUT `/v1/lanes/{lane_name}`, auto-bootstrapping via `POST /v1/lanes` if CP returns HTTP 404."""
-    put_path = f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}"
+    """Write `/v1/lanes/{lane_name}{subpath}`, auto-bootstrapping via `POST /v1/lanes` on HTTP 404."""
+    target_path = f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}{subpath}"
     try:
-        return _cp_request(base_url, token, "PUT", put_path, body=body, timeout=timeout)
+        return _cp_request(base_url, token, method, target_path, body=body, timeout=timeout)
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             raise
@@ -352,7 +354,7 @@ def _cp_put_or_create_lane(
         if post_exc.code != 409:
             raise
         post_exc.close()
-    return _cp_request(base_url, token, "PUT", put_path, body=body, timeout=timeout)
+    return _cp_request(base_url, token, method, target_path, body=body, timeout=timeout)
 
 
 def invalidate_cache(lane: Optional[str] = None) -> None:
@@ -992,21 +994,31 @@ def _read_git_origin_slug(repo_dir: Path) -> Optional[str]:
     return sm.group(1) if sm else None
 
 
-def _scan_unconfigured_repos(code_dir: Path, configured_paths: set[Path]) -> list[dict[str, Any]]:
+def _scan_unconfigured_repos(
+    code_dir: Path,
+    configured_paths: set[Path],
+    configured_slugs: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
     if not code_dir.is_dir():
         return []
+    slug_set = {s.lower() for s in (configured_slugs or set()) if s}
     now = time.monotonic()
     key = str(code_dir)
     with _CACHE_LOCK:
         hit = _UNCONF_SCAN_CACHE.get(key)
         if hit is not None and (now - hit[0]) < _UNCONF_SCAN_TTL_S:
-            return [r for r in hit[1] if Path(r["path"]) not in configured_paths]
+            return [
+                r
+                for r in hit[1]
+                if Path(r["path"]) not in configured_paths
+                and (not r.get("repo_slug") or str(r["repo_slug"]).lower() not in slug_set)
+            ]
 
     scanned: list[dict[str, Any]] = []
     for child in sorted(code_dir.iterdir(), key=lambda p: p.name):
         if not child.is_dir() or child.name.startswith((".", "_")):
             continue
-        if not (child / ".git").exists():
+        if not (child / ".git").is_dir():
             continue
         try:
             resolved = child.resolve()
@@ -1023,7 +1035,12 @@ def _scan_unconfigured_repos(code_dir: Path, configured_paths: set[Path]) -> lis
         })
     with _CACHE_LOCK:
         _UNCONF_SCAN_CACHE[key] = (now, scanned)
-    return [r for r in scanned if Path(r["path"]) not in configured_paths]
+    return [
+        r
+        for r in scanned
+        if Path(r["path"]) not in configured_paths
+        and (not r.get("repo_slug") or str(r["repo_slug"]).lower() not in slug_set)
+    ]
 
 
 def _repopt_submod(repopt: Any, name: str) -> Any:
@@ -1043,6 +1060,31 @@ def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
 
 
 _FACTORY_LANES = frozenset({"hermes", "hermes-cp", "hermes-mods", "hermes-state", "control-plane", "infra", "ops"})
+_EPHEMERAL_PROBE_LANE_RE = re.compile(
+    r"^(?:noop-release-canary-[0-9a-f]{6,}|[a-z0-9]+-probe(?:-[0-9a-f]{6,})?|probe-[a-z0-9-]+|rv-[0-9a-f]{4,}-[0-9a-f]{6,})$",
+    re.IGNORECASE,
+)
+
+
+def _is_idle_ephemeral_probe_lane(
+    lane_name: str,
+    raw_ln: Any,
+    *,
+    configured_lanes: set[str],
+    needs_you: int,
+) -> bool:
+    if lane_name in configured_lanes or needs_you > 0 or not _EPHEMERAL_PROBE_LANE_RE.fullmatch(lane_name):
+        return False
+    summary = _lane_summary(raw_ln if isinstance(raw_ln, dict) else None)
+    ng = summary.get("next_gate")
+    if isinstance(ng, dict) and ng.get("hasHumanHold"):
+        return False
+    return (
+        int(summary.get("running") or 0) == 0
+        and int(summary.get("ready") or 0) == 0
+        and int(summary.get("scheduled") or 0) == 0
+        and int(summary.get("blocked") or 0) == 0
+    )
 
 
 def _compute_factory_share(
@@ -1994,12 +2036,16 @@ def _compute_loops_and_repos(
 
     configured_lanes: set[str] = set()
     configured_paths: set[Path] = set()
+    configured_slugs: set[str] = set()
     loops: list[dict[str, Any]] = []
     for lp in discovered:
         lane_name = str(lp.get("lane") or "").strip()
         if not lane_name:
             continue
         configured_lanes.add(lane_name)
+        raw_slug = str(lp.get("repo") or "").strip()
+        if "/" in raw_slug:
+            configured_slugs.add(raw_slug.lower())
         rp = lp.get("repo_path")
         if rp:
             try:
@@ -2007,12 +2053,24 @@ def _compute_loops_and_repos(
             except OSError:
                 pass
         summary = _lane_summary(raw_aurora_lanes.get(lane_name))
-        repo_short = str(lp.get("repo") or "").strip().rsplit("/", 1)[-1]
+        repo_short = raw_slug.rsplit("/", 1)[-1]
         loops.append({
             **lp,
             **summary,
             "title": summary.get("title") or repo_short or lane_name,
         })
+
+    for lname in [
+        k
+        for k, v in raw_aurora_lanes.items()
+        if _is_idle_ephemeral_probe_lane(
+            k,
+            v,
+            configured_lanes=configured_lanes,
+            needs_you=needs_you_by_lane.get(k, 0),
+        )
+    ]:
+        raw_aurora_lanes.pop(lname, None)
 
     fleet_workers: list[dict[str, Any]] = []
     enrich_loops = repopt is not None and bool(loops)
@@ -2240,7 +2298,7 @@ def _compute_loops_and_repos(
     factory_share = _compute_factory_share(project_role_mixes, window=win, window_hours=win_hours)
 
     code_dir = _code_root()
-    unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths)
+    unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths, configured_slugs)
 
     all_heartbeat_lanes = (
         {str(lp.get("lane") or "").strip() for lp in loops}
@@ -2857,6 +2915,7 @@ def _find_lane_repo_path(home: Path, lane: str) -> str:
 
 def _controls_bridge():
     return SimpleNamespace(_cp_config=_cp_config, _cp_request=_cp_request,
+                           _cp_put_or_create_lane=_cp_put_or_create_lane,
                            _find_lane_repo_path=_find_lane_repo_path,
                            invalidate_cache=invalidate_cache)
 
@@ -3041,12 +3100,12 @@ def update_lane_guardian(hermes_home: Path, lane: str, payload: dict[str, Any]) 
             body[opt_key] = str(payload[opt_key]).strip()
 
     invalidate_cache(lane_name)
-    res = _cp_request(
+    res = _cp_put_or_create_lane(
         base_url,
         token,
-        "PUT",
-        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian",
-        body=body,
+        lane_name,
+        body,
+        subpath="/guardian",
         timeout=8.0,
     )
     if isinstance(res, dict):
@@ -3080,12 +3139,13 @@ def trigger_lane_guardian(hermes_home: Path, lane: str, payload: dict[str, Any])
             body[opt_key] = str(payload[opt_key]).strip()
 
     invalidate_cache(lane_name)
-    res = _cp_request(
+    res = _cp_put_or_create_lane(
         base_url,
         token,
-        "POST",
-        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/guardian/trigger",
-        body=body,
+        lane_name,
+        body,
+        method="POST",
+        subpath="/guardian/trigger",
         timeout=12.0,
     )
     if isinstance(res, dict):
