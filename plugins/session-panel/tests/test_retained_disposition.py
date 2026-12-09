@@ -14,10 +14,11 @@ def one(b):
     return next(r for rows in model.reduce_panel(b, now=NOW)['sections'].values() for r in rows)
 
 
-def test_historical_retention_does_not_end_current_spend_review(fake_cp, tmp_path, monkeypatch):
+@pytest.mark.parametrize('normal_reader', [False, True], ids=['direct-fallback', 'normal-reader'])
+def test_historical_retention_does_not_end_current_spend_review(fake_cp, tmp_path, monkeypatch, normal_reader):
     api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
     reader = _make_reader(api, tmp_path)
-    value = retained_bundle(api, fake_cp, reader)
+    value = retained_bundle(api, fake_cp, reader, normal_reader=normal_reader)
     row = one(value)
     assert 'owner has not decided' in row['detail']
     assert 'retained_disposition' not in row
@@ -25,10 +26,12 @@ def test_historical_retention_does_not_end_current_spend_review(fake_cp, tmp_pat
 
 
 @pytest.mark.parametrize('case', ['pending', 'human', 'newer', 'missing', 'foreign', 'running'])
-def test_retained_stop_does_not_mask_live_or_unknown_evidence(fake_cp, tmp_path, monkeypatch, case):
+@pytest.mark.parametrize('normal_reader', [False, True], ids=['direct-fallback', 'normal-reader'])
+def test_retained_stop_does_not_mask_live_or_unknown_evidence(fake_cp, tmp_path, monkeypatch, case, normal_reader):
     api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
     reader = _make_reader(api, tmp_path)
-    b = retained_bundle(api, fake_cp, reader, pending=case == 'pending', newer=case == 'newer')
+    b = retained_bundle(api, fake_cp, reader, pending=case == 'pending', newer=case == 'newer',
+                        normal_reader=normal_reader)
     raw = b['tasks'][0]; detail = b['cards'][raw['id']]['detail']
     if case == 'human':
         raw.update(human_request=human(), block_kind='needs_input', wait={'wait_state': 'human'})
@@ -45,3 +48,24 @@ def test_retained_stop_does_not_mask_live_or_unknown_evidence(fake_cp, tmp_path,
         assert model.reduce_panel(b, now=NOW)['sections']['needs_you']
     if case == 'pending':
         assert 'owner has not decided' in row['detail']
+
+
+def test_normal_reader_preserves_bounded_cp_events_without_second_read(fake_cp, tmp_path):
+    pytest.importorskip('hermes_cli.aurora_kanban')
+    api = _load('_retained_cp_api', 'dashboard/plugin_api.py')
+    reader = _make_reader(api, tmp_path)
+    events = [{'id': str(i), 'kind': 'comment', 'created_at': NOW - 100 + i,
+               'payload': {'sequence': i}} for i in range(40)]
+    fake_cp.cards['retained-card'] = {
+        'card': {'id': 'retained-card', 'status': 'triage', 'lane': 'default'},
+        'events': events}
+    detail = reader.card('retained-card', 'default')['detail']
+    assert detail['events'] == events[-reader._MAX_CARD_EVENTS:]
+    assert len([req for req in fake_cp.requests_log
+                if req['path'] == '/v1/cards/retained-card']) == 1
+    detail['events'][0]['payload']['sequence'] = -1
+    again = reader.card('retained-card', 'default')['detail']
+    assert again['events'] == events[-reader._MAX_CARD_EVENTS:]
+    # The core transport may serve this repeat from its bounded read cache.
+    assert len([req for req in fake_cp.requests_log
+                if req['path'] == '/v1/cards/retained-card']) <= 2

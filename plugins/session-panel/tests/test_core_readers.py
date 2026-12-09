@@ -67,10 +67,18 @@ def test_absent_recent_session_refreshes_without_poisoning_freshness(remote, mon
 
 
 def test_deleted_session_with_surviving_request_agrees_across_full_and_fast_reads(remote, monkeypatch):
+    from test_feed import feedmod
     r, rows = remote
     ask = {'requestId': 'surviving', 'revision': 1, 'state': 'open'}
     monkeypatch.setattr(r, 'user_step_requests', lambda *a: [ask])
     monkeypatch.setattr(r, '_aurora_requests_many', lambda scopes: {s: [ask] for s in scopes})
+    monkeypatch.setattr(r, 'linked', lambda ids: [])
+    monkeypatch.setattr(r, 'done', lambda ids: [])
+    now = [1000.0]
+    pushed = []
+    f = feedmod.Feed(r, emit=pushed.append, clock=lambda: now[0])
+    f.changes(['S2'])
+    assert f.bundles['S2']['bundle']['requests'] == [ask]
     assert r.decision_inputs('S2', ['S2'])['requests'] == [ask]
     del rows['S2']
     assert r.decision_inputs('S2', ['S2']) == {'outcome_json': None, 'requests': []}
@@ -78,6 +86,20 @@ def test_deleted_session_with_surviving_request_agrees_across_full_and_fast_read
     # Full presentation and fast decision refresh must agree after deletion.
     assert r.panel_inputs('S2', ['S2'])['requests'] == []
     assert r.panel_inputs('S2', ['S2'])['outcome_json'] is None
+    for _ in range(3):
+        now[0] += 301
+        f.watch(['S2'])
+        f.tick()
+        value = f.bundles['S2']['bundle']
+        assert value['requests'] == [], 'a full sweep cannot resurrect a deleted session ask'
+        assert value['model']['sections']['needs_you'] == []
+        revision = f.rev
+        now[0] += 1
+        f.refresh_decisions()
+        assert f.bundles['S2']['bundle']['requests'] == []
+        assert f.rev == revision, 'the fast lane agrees without a second revision'
+        assert not f._decision_failures
+        assert not f.bundles['S2'].get('source_stale')
 
 
 def test_unavailable_decision_sources_raise_instead_of_vouching(remote, monkeypatch):

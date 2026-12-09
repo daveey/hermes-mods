@@ -1248,6 +1248,8 @@ class CoreReaders:
             shared = scope.get('aurora_client') if scope is not None else None
             client = shared or (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
             captured = {}
+            captured_detail = {}
+            max_events = self._MAX_CARD_EVENTS
 
             class CaptureClient:
                 def __getattr__(self, name):
@@ -1257,13 +1259,18 @@ class CoreReaders:
                     raw = client.get_card(cid)
                     if cid == card_id and isinstance(raw, dict):
                         captured.update(raw.get('card') or {})
+                        if isinstance(raw.get('events'), list):
+                            captured_detail['events'] = copy.deepcopy(raw['events'][-max_events:])
                     return raw
 
             rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
             if isinstance(rec, dict):
-                task = (rec.get('detail') or {}).get('task')
+                detail = rec.get('detail') or {}
+                task = detail.get('task')
                 if isinstance(task, dict) and 'unacked_directive_count' in captured:
                     task['unacked_directive_count'] = captured['unacked_directive_count']
+                if 'events' in captured_detail:
+                    detail['events'] = captured_detail['events']
             return self._trim_card_detail(rec)
         return self._aurora_cp_card_detail(card_id, board or 'default')
 

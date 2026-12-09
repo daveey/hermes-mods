@@ -2,7 +2,7 @@
 from test_model import NOW, bundle, task
 
 
-def retained_bundle(api, cp, readers, *, pending=False, newer=False):
+def retained_bundle(api, cp, readers, *, pending=False, newer=False, normal_reader=False):
     card_id = 'retained-card'
     events = [
         {'id': 'old', 'kind': 'decision_retained', 'created_at': NOW - 8000,
@@ -15,9 +15,14 @@ def retained_bundle(api, cp, readers, *, pending=False, newer=False):
     cp.cards[card_id] = {'card': {'id': card_id, 'title': 'Incomplete work with evidence retained',
                                 'status': 'triage', 'lane': 'default', 'created_at': NOW - 9000},
                          'events': events}
-    detail = readers._aurora_cp_card_detail(card_id, 'default')['detail']
+    read = readers.card if normal_reader else readers._aurora_cp_card_detail
+    detail = read(card_id, 'default')['detail']
     assert detail['events'] == events
-    row = task(card_id, status='triage', gateway='hub')
+    # Neither translator may manufacture the full-history retained_stop receipt
+    # from these old events, even though spend-review evidence must survive.
+    assert not detail['task'].get('retained_stop')
+    gateway = detail['task'].get('home_gateway') or detail['task'].get('gateway') or 'hub'
+    row = task(card_id, status='triage', gateway=gateway)
     row.pop('wait', None)
     return bundle(row, cards={card_id: {'board': 'default', 'detail': detail}},
-                  gateway='hub', profile='default')
+                  gateway=gateway, profile='default')

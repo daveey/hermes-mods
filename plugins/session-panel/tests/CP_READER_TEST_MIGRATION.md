@@ -1,6 +1,10 @@
 # SQLite-reader test retirement / CP replacements
 
-Production and core are unchanged. No skips or xfails were added.
+Core is unchanged. The final normal-reader regression also repairs preservation
+of bounded CP events through older core translators, without an extra CP read.
+Optional-core fixtures skip only when their
+core modules are absent, matching the existing portable/core CI split. No xfails
+or production/CI acceptance exemptions were added.
 
 ## Genuinely retired implementation contracts
 
@@ -50,8 +54,12 @@ covered by `test_remote_outcome_current_core.py` and Aurora session input tests.
   are preserved. Next-tick invalidation is explicitly admitted as CP work rather
   than claimed to arise from removed local WAL cursors. Existing `test_cards_batch`
   covers raw singleflight, parent/run/membership mutation and executor shutdown.
-- Seven retained-disposition cases now read event evidence through the direct CP
-  adapter backed by the existing HTTP fixture; no deleted `_detail` clone.
+- Seven retained-disposition scenarios exercise both the direct CP fallback and
+  normal `CoreReaders.card()` translator through the existing HTTP fixture.
+  Historical event tails do not establish a canonical `retained_stop` receipt;
+  active spend-review evidence still reaches the reducer on both paths.
+- The deleted-session case retains feed-level full-sweep/fast-refresh checks:
+  no resurrected ask, no `needs_you`, no second revision and no stale source.
 - Two selective-publication parameter cases use keyed CP hints and real readers;
   only the changed chat publishes and heartbeat-only changes do not publish.
 - `test_board_lane_core.py` preserves refusal propagation and forbids local board
