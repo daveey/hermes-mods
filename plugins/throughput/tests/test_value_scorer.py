@@ -63,6 +63,54 @@ def test_advisory_flag_never_claws_back_and_context_is_supplied(tmp_path):
     assert store.item_net_delta(item['item_id']) == 0
 
 
+def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path):
+    facts = {'merged_pr': True, 'merged_sha': 'abc123', 'reverted': False}
+    def fetch(path, params=None):
+        if path == '/v1/cards/efficiency-ledger':
+            return {'cards_by_id': {'t_ship': dict(facts)}}
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_ship', title='Ship feature', status='done',
+                                   created_at=NOW-100, completed_at=NOW-1,
+                                   updated_at=NOW, result='Done', lease_owner='hub')]}
+        return {}
+    store = V.ValueStore(tmp_path / 'value.sqlite')
+    calls = []
+    def llm(*args):
+        calls.append(1)
+        return json.dumps({'score': 5, 'delivery_factor': 1}), 'fake'
+    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path / 'no-replicas',
+                          aurora_fetcher=fetch, clock=lambda: NOW, llm=llm)
+    scorer.tick()
+    assert store.item_net_delta('card:t_ship') == 5
+    assert len(calls) == 1
+    facts['reverted'] = True
+    store._efficiency_cache.clear()
+    scorer.tick()
+    assert store.item_net_delta('card:t_ship') == 0
+    scorer.tick()
+    assert store.item_net_delta('card:t_ship') == 0
+    assert len(calls) == 1
+    assert len([e for e in store.item_events('card:t_ship') if e['event_kind'] == 'regression_clawback']) == 1
+
+
+@pytest.mark.parametrize('status', ['done', 'archived'])
+def test_verified_cp_boolean_merge_without_sha(tmp_path, status):
+    def fetch(path, params=None):
+        if path == '/v1/cards/efficiency-ledger':
+            return {'cards_by_id': {'t_ship': {'merged_pr': True, 'merged_sha': None}}}
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_ship', title='Ship feature', status=status,
+                                   created_at=NOW-100, completed_at=NOW-1,
+                                   result='Done', lease_owner='hub')]}
+        return {}
+    store = V.ValueStore(tmp_path / 'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, aurora_fetcher=fetch,
+                          llm=lambda *_: (json.dumps({'score': 5, 'delivery_factor': .1}), 'fake'))
+    cards, *_ = scorer._read_cards_aurora(NOW-1000, NOW)
+    assert scorer._score_settle(cards[0], [], NOW)
+    assert store.get_item('card:t_ship')['delivery_factor'] == 1
+
+
 def test_aurora_card_evidence_reaches_settlement(tmp_path):
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':

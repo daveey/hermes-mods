@@ -269,6 +269,8 @@ Rules:
 
 def verified_merge(item: dict[str, Any]) -> bool:
     """CP shipping evidence, never a bare PR URL or a judge assertion."""
+    if item.get("_cp_verified_merge") is True:
+        return True
     if isinstance(item.get("merged_sha"), str) and item["merged_sha"].strip():
         return True
     pr = item.get("merged_pr")
@@ -694,6 +696,9 @@ class ValueScorer:
         pending_penalty_events: list[tuple[str, dict[str, Any]]] = []
         existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
         detail_fetches = 0
+        known_clawbacks = self.store.existing_event_ids(
+            f"clawback:{iid}" for iid, row in existing_items.items() if row.get("status") == "settled"
+        )
 
         # Prioritize most recently updated cards so bounded detail fetches always inspect fresh changes first.
         ordered_cards = sorted(
@@ -796,6 +801,8 @@ class ValueScorer:
                         facts.setdefault(key, value)
                     else:
                         facts[key] = value
+            # This provenance bit is assigned here, never accepted from card metadata.
+            facts["_cp_verified_merge"] = ledger_facts.get("merged_pr") is True
             facts.setdefault("merged_pr_count", int(verified_merge(facts)))
             facts.setdefault("total_tokens", card.get("spent_tokens") or 0)
             if "linked_sibling_count" not in facts:
@@ -821,6 +828,17 @@ class ValueScorer:
                 "summary": summary,
                 "consecutive_failures": cons_fail,
             })
+
+            if (ex and ex.get("status") == "settled" and ex.get("scorer_model") != "human"
+                    and f"clawback:{item_id}" not in known_clawbacks):
+                # Reverts often arrive AFTER the original ship was scored. Reconcile
+                # fresh objective evidence without another judge call or credit event.
+                evidence = objective_regression(cards_out[-1], created_at)
+                if evidence:
+                    penalties_recorded += int(self._record_regression_clawback(
+                        cards_out[-1], float(ex.get("settled_value") or 0), evidence,
+                        now, str(ex.get("rationale") or ""),
+                    ))
 
             self._append_card_level_penalties(
                 pending_penalty_events,
@@ -1815,6 +1833,19 @@ class ValueScorer:
             return False
         return True
 
+    def _record_regression_clawback(self, item: dict[str, Any], score: float,
+                                   evidence: str, discovered_at: float, rationale: str) -> bool:
+        if score <= 0:
+            return False
+        clawback = -max(2.0, round(score, 1))
+        return self.store.record_event(
+            f"clawback:{item['item_id']}", item_id=item["item_id"], item_kind=item["kind"],
+            event_kind="regression_clawback", delta=clawback, raw_score=abs(clawback),
+            gateway=item["gateway"], title=item["title"],
+            rationale=f"Objective regression ({evidence}): {rationale}"[:400],
+            created_at=discovered_at,
+        )
+
     def _score_settle(self, item: dict[str, Any], calibrations: list[dict[str, Any]], now: float) -> bool:
         ex = self.store.get_item(item["item_id"])
         est_line = f"Initial estimate at start: {ex['est_value']}/10\n" if (ex and ex.get("est_value") is not None) else ""
@@ -1893,20 +1924,9 @@ class ValueScorer:
 
             # Self-inflicted regression: book a negative clawback at discovery time (created_at),
             # so introducing + fixing one's own bug dips red on discovery and nets ~0 overall.
-            if is_reg and score > 0:
-                clawback = -max(2.0, round(score, 1))
-                why_reg = f"Objective regression ({regression_evidence}): {rationale}"
-                self.store.record_event(
-                    f"clawback:{item['item_id']}",
-                    item_id=item["item_id"],
-                    item_kind=item["kind"],
-                    event_kind="regression_clawback",
-                    delta=clawback,
-                    raw_score=abs(clawback),
-                    gateway=item["gateway"],
-                    title=item["title"],
-                    rationale=why_reg[:400],
-                    created_at=float(item["created_at"]),
+            if regression_evidence:
+                self._record_regression_clawback(
+                    item, score, regression_evidence, float(item["created_at"]), rationale,
                 )
 
             credit = round(score * delivery, 2)

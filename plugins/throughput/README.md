@@ -12,7 +12,10 @@ failed completions get zero delivery; verified merge SHA (or a structured
 `merged_pr` with `merged: true` and `merged_at`) gets full delivery. Explicit
 non-code `is_code: false` / `work_type: research|non_code|analysis` plus a passed
 completion also gets full delivery. A done card with an unverified PR is capped
-at 0.25. Existing human overrides and historical scores are not rewritten.
+at 0.25. CP ledger `merged_pr: true` is verified source evidence even without a
+SHA; a bare card-metadata boolean or PR URL is not. Existing human overrides
+and historical scores are not rewritten. New objective reverts on already-settled
+cards append one idempotent clawback at detection time without another judge call.
 
 Automatic clawbacks require `reverted: true`, a `fixup_of_pr` reference with
 `merged_at` (inside that object or `fixup_of_pr_merged_at`) less than 48 hours
