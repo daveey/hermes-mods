@@ -291,4 +291,18 @@ test('stale cached snapshot does not falsely paint healthy workers with per-work
   } finally {
     await uiRefreshing.close()
   }
+
+  // Healthy push-mode heartbeat window (e.g. 90s, inside PUSH_TRUST_MS = 120s) must not false-flash stale banner.
+  const pushIdleView = {
+    gateways: { state: 'ready', machines: [activeFresh], events: [], at: NOW - 90_000 },
+    ci: { state: 'not_configured', machines: [] },
+    at: NOW - 90_000
+  }
+  const uiPushIdle = await mount(React.createElement(P.Panel, { view: pushIdleView, now: NOW }))
+  try {
+    assert.equal(uiPushIdle.container.querySelector('[data-slot="runners-stale-banner"]'), null, '90s push-mode snapshot must not show stale banner')
+    assert.equal(uiPushIdle.container.querySelector('.hermes-fleet-gw.is-snapshot-stale'), null)
+  } finally {
+    await uiPushIdle.close()
+  }
 })

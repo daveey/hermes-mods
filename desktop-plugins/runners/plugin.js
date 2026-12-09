@@ -71,7 +71,7 @@ export const PUSH_TRUST_MS = 120000
 export const SAFETY_MS = 240000
 export const BACKOFF_MAX_MS = 300000
 export const REQUEST_TIMEOUT_MS = 5000
-export const SNAPSHOT_STALE_MS = 60000
+export const SNAPSHOT_STALE_MS = PUSH_TRUST_MS
 const text = (v) => String(v ?? '').slice(0, 300)
 const RANK = { ready: 0, stale: 1, unknown: 2, unavailable: 3, not_configured: 4 }
 
