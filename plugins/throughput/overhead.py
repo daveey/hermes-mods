@@ -45,15 +45,6 @@ OVERHEAD_LANES = frozenset({
     "probes",
 })
 
-PRODUCT_LANES = frozenset({
-    "babybear",
-    "coglet",
-    "askeve",
-    "research",
-    "games",
-    "product",
-})
-
 OVERHEAD_META_ROLES = frozenset({
     "scout",
     "critic",

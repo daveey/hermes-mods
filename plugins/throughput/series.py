@@ -162,19 +162,22 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     created = per_minute(raw_created, win_start, until)
     done = per_minute(raw_done, win_start, until)
 
-    if "product_created" in card_events or "overhead_created" in card_events:
-        prod_created = per_minute(card_events.get("product_created", []), win_start, until)
-        over_created = per_minute(card_events.get("overhead_created", []), win_start, until)
-    else:
-        prod_created = per_minute(raw_created, win_start, until, overhead=False)
-        over_created = per_minute(raw_created, win_start, until, overhead=True)
+    def _split_pair(prod_key: str, over_key: str, raw: list):
+        if prod_key in card_events or over_key in card_events:
+            return per_minute(card_events.get(prod_key, []), win_start, until), per_minute(card_events.get(over_key, []), win_start, until)
+        return per_minute(raw, win_start, until, overhead=False), per_minute(raw, win_start, until, overhead=True)
 
-    if "product_done" in card_events or "overhead_done" in card_events:
-        prod_done = per_minute(card_events.get("product_done", []), win_start, until)
-        over_done = per_minute(card_events.get("overhead_done", []), win_start, until)
+    has_explicit_split = any(
+        k in card_events for k in ("product_created", "overhead_created", "product_done", "overhead_done")
+    )
+    has_product_split = has_explicit_split or not (
+        card_events.get("has_classification") is False and bool(raw_created or raw_done)
+    )
+    if has_product_split:
+        prod_created, over_created = _split_pair("product_created", "overhead_created", raw_created)
+        prod_done, over_done = _split_pair("product_done", "overhead_done", raw_done)
     else:
-        prod_done = per_minute(raw_done, win_start, until, overhead=False)
-        over_done = per_minute(raw_done, win_start, until, overhead=True)
+        prod_created = over_created = prod_done = over_done = {}
 
     def canonical_rows(rows):
         out = {}
@@ -190,14 +193,15 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     series: dict = {m: {} for m in METRICS}
     recent: dict = {m: {} for m in METRICS}
     sampled: dict = {m: {} for m in STORE_METRICS}
-    product_cards_in: dict = {}
-    product_cards_out: dict = {}
-    overhead_cards_in: dict = {}
-    overhead_cards_out: dict = {}
-    recent_product_cards_in: dict = {}
-    recent_product_cards_out: dict = {}
-    recent_overhead_cards_in: dict = {}
-    recent_overhead_cards_out: dict = {}
+    split_sources = (
+        ("product_cards_in", prod_created),
+        ("product_cards_out", prod_done),
+        ("overhead_cards_in", over_created),
+        ("overhead_cards_out", over_done),
+    )
+    split_series: dict[str, dict] = {
+        k: {} for name, _ in split_sources for k in (name, f"recent_{name}")
+    } if has_product_split else {}
     nb = minutes * 60 // bucket_s
     for g in gateways:
         for m in STORE_METRICS:
@@ -210,15 +214,13 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         for m, src in (("cards_in", created), ("cards_out", done)):
             series[m][g] = bucket_counts(src.get(g, {}), since, until, bucket_s, True)
             recent[m][g] = bucket_counts(src.get(g, {}), r_since, until, 60, True)
-        product_cards_in[g] = bucket_counts(prod_created.get(g, {}), since, until, bucket_s, True)
-        product_cards_out[g] = bucket_counts(prod_done.get(g, {}), since, until, bucket_s, True)
-        overhead_cards_in[g] = bucket_counts(over_created.get(g, {}), since, until, bucket_s, True)
-        overhead_cards_out[g] = bucket_counts(over_done.get(g, {}), since, until, bucket_s, True)
-        recent_product_cards_in[g] = bucket_counts(prod_created.get(g, {}), r_since, until, 60, True)
-        recent_product_cards_out[g] = bucket_counts(prod_done.get(g, {}), r_since, until, 60, True)
-        recent_overhead_cards_in[g] = bucket_counts(over_created.get(g, {}), r_since, until, 60, True)
-        recent_overhead_cards_out[g] = bucket_counts(over_done.get(g, {}), r_since, until, 60, True)
+        if has_product_split:
+            for name, src in split_sources:
+                split_series[name][g] = bucket_counts(src.get(g, {}), since, until, bucket_s, True)
+                split_series[f"recent_{name}"][g] = bucket_counts(src.get(g, {}), r_since, until, 60, True)
 
+    product_cards_out = split_series.get("product_cards_out", {})
+    overhead_cards_out = split_series.get("overhead_cards_out", {})
     prod_total = int(sum(sum(v or 0 for v in arr) for arr in product_cards_out.values()))
     over_total = int(sum(sum(v or 0 for v in arr) for arr in overhead_cards_out.values()))
     total_cards = prod_total + over_total
@@ -261,16 +263,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
 
     out = {"now": until, "since": since, "bucket_s": bucket_s, "range": range_key, "local": local,
            "gateways": gateways, "series": series, "sampled": sampled, "recent": recent,
-           "recent_minutes": RECENT_MIN,
-           "product_cards_in": product_cards_in,
-           "product_cards_out": product_cards_out,
-           "overhead_cards_in": overhead_cards_in,
-           "overhead_cards_out": overhead_cards_out,
-           "recent_product_cards_in": recent_product_cards_in,
-           "recent_product_cards_out": recent_product_cards_out,
-           "recent_overhead_cards_in": recent_overhead_cards_in,
-           "recent_overhead_cards_out": recent_overhead_cards_out,
-           "product_summary": product_summary}
+           "recent_minutes": RECENT_MIN, **split_series, "product_summary": product_summary}
     if by == "model":
         models, m_series, m_sampled, m_recent = model_token_series(store, since, until, bucket_s, r_since)
         for kind in MODEL_KINDS:
