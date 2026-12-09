@@ -141,7 +141,9 @@ class CPPostgresConnection:
             detail = err.get("detail") or body_text
             if ecls == "IntegrityError" or exc.code == 409:
                 raise sqlite3.IntegrityError(detail) from None
-            raise sqlite3.OperationalError(detail) from None
+            error = sqlite3.OperationalError(detail)
+            error.http_status = exc.code
+            raise error from None
         except urllib.error.URLError as exc:
             raise sqlite3.OperationalError(str(exc)) from None
 

@@ -116,6 +116,28 @@ class Connection(_base.CPPostgresConnection):
                     item['rows'] = [row[:index] + row[index+1:] for row in item.get('rows', [])]
         return result
 
+    def observed_version(self):
+        """A <=2s server-cached watermark, exclusively for background UI polls.
+
+        API writes keep their immediate fresh /exec check; transactions and
+        conditional reads never enter this method.
+        """
+        if self.in_transaction:
+            raise sqlite3.ProgrammingError('cannot observe inside a transaction')
+        try:
+            result = self._post('/v1/stores/pg-schema/inbox/observe', {})
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, 'http_status', None) != 404:
+                raise
+            return self.execute('SELECT version FROM change_version').fetchone()[0]
+        try:
+            version = result['results'][0]['rows'][0][0]
+            if type(version) is not int or version < 0:
+                raise ValueError('invalid observation version')
+            return version
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise sqlite3.OperationalError('invalid Inbox change observation') from None
+
     def begin(self, *, read_only=None):
         if self.in_transaction:
             return
