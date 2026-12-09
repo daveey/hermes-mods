@@ -123,6 +123,10 @@ button:focus-visible{outline:3px solid var(--pop);outline-offset:2px}
 }
 @media (prefers-reduced-motion:reduce){.stage *,.cover .go{animation:none!important;transition:none!important}}
 __CSS__
+/* No wall-clock transitions, scrolling or pointer input in deterministic capture. */
+.render-mode *, .render-mode *::before, .render-mode *::after { transition: none !important; scroll-behavior: auto !important; caret-color: transparent !important; }
+.render-mode .stage *, .render-mode .cover { animation-play-state: paused !important; }
+.render-mode .app { pointer-events: none; }
 </style>
 </head>
 <body>
@@ -163,6 +167,10 @@ __EXPLAINER__
 (() => {
 const X = EXPLAINER, NARR = __NARR__, AUDIO = __AUDIO__, DUR = __DUR__;
 const N = X.scenes.length, $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search), renderMode = qs.has('render');
+let capturing = renderMode, captureTime = 0, virtualTimers = [], virtualId = 0;
+// Capture never starts an audio/wall clock. Every seek rebuilds from chapter zero-time.
+if (renderMode) document.documentElement.classList.add('render-mode');
 const I = {play:'<svg viewBox="0 0 24 24"><path d="M7 4.5l13 7.5-13 7.5z" fill="currentColor"/></svg>',
   pause:'<svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4" fill="currentColor"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4" fill="currentColor"/></svg>',
   again:'<svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.1-5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M5 3v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -177,11 +185,16 @@ const SENT = lines.map((t, i) => { const parts = t.match(/[^.!?…]+[.!?…]+[»
 let idx = 0, started = false, playing = false, sound = hasAudio, timers = [], base = 0, mark = performance.now(), ended = false;
 const audio = new Audio(); audio.preload = 'auto';
 const narrating = () => started && sound && hasAudio;
-const clock = () => narrating() ? audio.currentTime : base + (playing ? (performance.now() - mark) / 1000 : 0);
+const clock = () => capturing ? captureTime : narrating() ? audio.currentTime : base + (playing ? (performance.now() - mark) / 1000 : 0);
 const resetClock = () => { base = 0; mark = performance.now(); };
-const later = (fn, ms) => timers.push(setTimeout(fn, ms));
-const every = (fn, ms) => timers.push(setInterval(fn, ms));
-const clearT = () => { timers.forEach(t => { clearTimeout(t); clearInterval(t); }); timers = []; };
+const schedule = (fn, ms, repeat) => {
+  if (!capturing) return timers.push(repeat ? setInterval(fn, ms) : setTimeout(fn, ms));
+  const delay = Math.max(repeat ? .001 : 0, Number(ms) / 1000 || 0);
+  virtualTimers.push({fn, at: captureTime + delay, repeat: repeat ? delay : 0, id: virtualId++});
+};
+const later = (fn, ms) => schedule(fn, ms, false);
+const every = (fn, ms) => schedule(fn, ms, true);
+const clearT = () => { timers.forEach(t => { clearTimeout(t); clearInterval(t); }); timers = []; virtualTimers = []; };
 const cue = (i, needle) => { const k = lines[i].indexOf(needle); return k < 0 ? 0 : k / lines[i].length * durOf(i); };
 const ctxFor = i => ({ $, cue: n => cue(i, n), clock, every, later, overlay: $('overlay'), dur: durOf(i), narrating,
   set: o => { if (o.title != null) $('title').textContent = o.title; if (o.body != null) $('body').innerHTML = o.body; } });
@@ -212,7 +225,7 @@ function show(i) {
   clearT(); audio.pause(); $('overlay').innerHTML = '';
   const scene = $('scene'), had = !!scene.innerHTML;
   if (had) scene.classList.add('out');
-  setTimeout(() => {
+  const mount = () => {
     const ctx = ctxFor(idx);
     scene.innerHTML = s.svg(ctx);
     $('kick').textContent = s.kick; $('title').textContent = s.title; $('body').innerHTML = s.body || '';
@@ -223,16 +236,17 @@ function show(i) {
     [...$('toc').children].forEach((b, k) => { b.setAttribute('aria-current', k === idx); b.classList.toggle('done', k < idx); });
     [...$('segs').children].forEach((g, k) => g.firstChild.style.width = k < idx ? '100%' : '0');
     resetClock();
-    if (narrating()) { audio.src = AUDIO[idx]; audio.currentTime = 0; if (playing) audio.play().catch(() => { playing = false; paintPlay(); }); }
+    if (!capturing && narrating()) { audio.src = AUDIO[idx]; audio.currentTime = 0; if (playing) audio.play().catch(() => { playing = false; paintPlay(); }); }
     if (s.enter) s.enter(ctx);
     scene.classList.remove('out'); paintPlay();
-  }, had ? 300 : 0);
+  };
+  if (capturing) mount(); else later(mount, had ? 300 : 0);
 }
 function finish() { playing = false; ended = true; paintPlay(); }
 audio.addEventListener('ended', () => { if (!playing) return; if (idx === N - 1) return finish(); later(() => show(idx + 1), 1200); });
 
 let lastSent = -1;
-function tick() {
+function tick(scheduleNext = true) {
   const t = clock(), d = narrating() && audio.duration ? audio.duration : durOf(idx) + 1.2, p = Math.min(1, t / d);
   const seg = $('segs').children[idx]; if (seg) seg.firstChild.style.width = (p * 100) + '%';
   if (started) { let k = 0; SENT[idx].forEach((s, j) => { if (t >= s.start) k = j; });
@@ -240,20 +254,20 @@ function tick() {
       [...spans].forEach((el, j) => { el.className = j < k ? 'past' : j === k ? 'on' : ''; });
       const el = spans[k]; if (el) $('cap').scrollTop = Math.max(0, el.offsetTop - 4); } }
   if (playing && started && !narrating() && t >= d) { if (idx === N - 1) finish(); else show(idx + 1); }
-  requestAnimationFrame(tick);
+  if (scheduleNext && !capturing) requestAnimationFrame(() => tick());
 }
-function play() { if (ended) { ended = false; playing = true; show(0); return; }
+function play() { if (capturing) return; if (ended) { ended = false; playing = true; show(0); return; }
   playing = true; mark = performance.now(); if (narrating()) { if (!audio.src) audio.src = AUDIO[idx]; audio.play().catch(() => {}); } paintPlay(); }
 function pause() { base = clock(); playing = false; audio.pause(); paintPlay(); }
 function begin() { if (started) return; started = true; $('cover').classList.add('gone'); }
-const go = k => { begin(); if (!playing && !ended) playing = true; show(k); };
+const go = k => { if (capturing) return; begin(); if (!playing && !ended) playing = true; show(k); };
 
-$('cover').onclick = () => { begin(); playing = true; show(idx); };
+$('cover').onclick = () => { if (capturing) return; begin(); playing = true; show(idx); };
 $('play').onclick = () => { if (!started) return $('cover').click(); playing ? pause() : play(); };
 $('prev').onclick = () => go(idx - 1);
 $('next').onclick = () => go(idx + 1);
 $('toc').onclick = e => { const b = e.target.closest('button'); if (b) go(+b.dataset.k); };
-$('snd').onclick = () => { sound = !sound; paintSnd();
+$('snd').onclick = () => { if (capturing) return; sound = !sound; paintSnd();
   if (!sound) { base = audio.currentTime || 0; mark = performance.now(); audio.pause(); }
   else if (started) { const t = clock(); audio.src = AUDIO[idx]; audio.currentTime = Math.min(t, (DUR[idx] || 1) - .2); if (playing) audio.play().catch(() => {}); } };
 let sx = null, sy = 0;
@@ -265,9 +279,41 @@ document.addEventListener('keydown', e => {
   else if (e.key === ' ') { e.preventDefault(); $('play').click(); } else if (e.key === 'm') $('snd').click(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden && playing) pause(); });
 
-const qs = new URLSearchParams(location.search);
+const chapterLengths = X.scenes.map((_, i) => durOf(i) + 1.2);
+window.DURATION = chapterLengths.reduce((a, b) => a + b, 0);
+window.seek = t => {
+  t = Number(t);
+  if (!Number.isFinite(t)) throw new TypeError('seek(t) requires finite seconds');
+  t = Math.max(0, Math.min(window.DURATION, t));
+  capturing = true; playing = false; sound = false; started = true;
+  audio.pause(); clearT(); document.documentElement.classList.add('render-mode');
+  $('cover').classList.add('gone');
+  let chapter = 0, local = t;
+  while (chapter < N - 1 && local >= chapterLengths[chapter]) local -= chapterLengths[chapter++];
+  captureTime = 0; lastSent = -1;
+  show(chapter);
+  // Replay only scene-owned cue callbacks, in stable time/insertion order.
+  let calls = 0;
+  while (true) {
+    virtualTimers.sort((a, b) => a.at - b.at || a.id - b.id);
+    const timer = virtualTimers[0];
+    if (!timer || timer.at > local) break;
+    if (++calls > 100000) throw new Error('capture timer budget exceeded; use scene.render(t, ctx)');
+    virtualTimers.shift(); captureTime = timer.at; timer.fn();
+    if (timer.repeat) { timer.at += timer.repeat; virtualTimers.push(timer); }
+  }
+  captureTime = local;
+  // A pure renderer is preferred for continuous model-driven poses.
+  if (X.scenes[chapter].render) X.scenes[chapter].render(local, ctxFor(chapter));
+  tick(false);
+  // Flush style so CSS animation objects exist, then sample them at exact local time.
+  void $('stage').getBoundingClientRect();
+  document.getAnimations().forEach(animation => { animation.pause(); animation.currentTime = local * 1000; });
+  return {time: t, chapter, localTime: local};
+};
 if (qs.has('s')) { idx = +qs.get('s'); started = true; $('cover').classList.add('gone'); }
-paintSnd(); show(idx); requestAnimationFrame(tick);
+paintSnd();
+if (renderMode) window.seek(0); else { show(idx); requestAnimationFrame(() => tick()); }
 })();
 </script>
 </body>
