@@ -337,6 +337,19 @@ def test_auto_hosts_wildcard_covers_local_turns_but_never_chat(env):
     assert r2["status"] == "approval_requested" and not r2["ran"]
 
 
+def test_discovery_only_host_listed_in_hosts_but_refused_without_broker_or_ssh(env):
+    p = env.home / "tailnet" / "hosts.yaml"
+    p.write_text(p.read_text() + "  hub-box: {addr: 192.0.2.99, user: ubuntu, os: Linux, exec: false, notes: 'hub'}\n")
+    listed = {h["host"]: h for h in call(tn.tool_hosts)["hosts"]}
+    assert listed["hub-box"]["exec"] is False and listed["mini"]["exec"] is True
+    env.session()  # even owner DM is refused without calling broker or ssh
+    r = call(tn.tool_exec, host="hub-box", command="hostname", reason="try hub")
+    assert not r["ok"] and not r["ran"] and "discovery-only" in r["error"]
+    r2 = call(tn.tool_copy, host="hub-box", direction="get", remote_path="/tmp/x", local_name="x", reason="try copy")
+    assert not r2["ok"] and not r2["ran"] and "discovery-only" in r2["error"]
+    assert env.broker_log() == [] and env.ssh_log() == []
+
+
 def test_unapproved_request_does_not_run_then_approved_runs_stored_command(env):
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
     rid = call(tn.tool_exec, host="mini", command="hostname", reason="why not")["request_id"]
