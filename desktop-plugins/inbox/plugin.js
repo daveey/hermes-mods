@@ -6342,6 +6342,20 @@ export function AttentionDiscussSection({ store, entry }) {
     }
   }, [entry.uid, knownSid, isOpen])
 
+  useEffect(() => {
+    if (!isOpen) return
+    const reg = host.registerHostedSession
+    if (typeof reg !== 'function') return
+    const storedSessionId = str(knownSid || '').trim() || null
+    const runtimeId = str(thread?.runtimeId || '').trim() || null
+    if (!storedSessionId && !runtimeId) return
+    return reg({
+      runtimeId,
+      storedSessionId,
+      profile: str(entry?.profile || '').trim() || 'default'
+    })
+  }, [isOpen, knownSid, thread?.runtimeId, entry?.profile])
+
   const draftLines = draftValue.includes('\n') ? Math.min(5, draftValue.split('\n').length) : 1
   const hasThreadActivity =
     messages.length > 0 || running || Boolean(knownSid) || Boolean(thread?.loading) || Boolean(errorText)

@@ -3530,3 +3530,93 @@ test('sendDiscussMessage and submitPrompt retry transient gateway disconnects wi
     host.composer = prevComposer
   }
 })
+
+test('AttentionDiscussSection: registers hosted session when open and disposes on unmount/collapse', () => {
+  const prevReg = host.registerHostedSession
+  const prevOnUseEffect = globalThis.__onUseEffect
+  const registered = []
+  let disposedCount = 0
+  host.registerHostedSession = payload => {
+    registered.push(payload)
+    return () => { disposedCount++ }
+  }
+  const store = m.createStore({ rest: async () => ({ items: [] }) })
+  const entry = {
+    uid: 'ask:t_hosted_1',
+    id: 'ask-hosted-1',
+    kind: 'ask',
+    card_id: 't_hosted_1',
+    category: 'decisions',
+    title: 'Hosted session test card',
+    gateway: 'hub',
+    profile: 'work',
+    raw: { ask_id: 'ask-hosted-1', card_id: 't_hosted_1' }
+  }
+  const sk = m.discussScopeKey(entry)
+  const cleanups = []
+  const runEffects = () => {
+    const fns = []
+    globalThis.__onUseEffect = fn => fns.push(fn)
+    render(m.AttentionDiscussSection({ store, entry }))
+    globalThis.__onUseEffect = null
+    for (const fn of fns) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    }
+  }
+  const unmountEffects = () => {
+    while (cleanups.length) cleanups.pop()()
+  }
+  try {
+    // 1. Open with no known session or runtimeId -> does not register
+    runEffects()
+    assert.equal(registered.length, 0)
+
+    // 2. Open with known sessionId and runtimeId -> registers with storedSessionId, runtimeId, profile
+    store.$discussThreads.set({
+      [sk]: { sessionId: 'disc-hosted-1', runtimeId: 'rt-hosted-1', loaded: true, loading: false, messages: [] }
+    })
+    runEffects()
+    assert.equal(registered.length, 1)
+    assert.deepEqual(registered[0], {
+      runtimeId: 'rt-hosted-1',
+      storedSessionId: 'disc-hosted-1',
+      profile: 'work'
+    })
+
+    // 3. Unmount / collapse runs disposer and collapsed state does not re-register
+    unmountEffects()
+    assert.equal(disposedCount, 1)
+    store.$discussOpen.set({ [entry.uid]: false })
+    runEffects()
+    assert.equal(registered.length, 1, 'does not register when collapsed')
+
+    // 4. Re-open with sessionId only from $discussionsByGw and missing profile -> defaults profile to "default"
+    const entryDefaultProfile = { ...entry, profile: '' }
+    store.$discussOpen.set({ [entry.uid]: true })
+    store.$discussThreads.set({})
+    store.$discussionsByGw.set({ hub: { 'card:t_hosted_1': 'disc-known-only' } })
+    const fns2 = []
+    globalThis.__onUseEffect = fn => fns2.push(fn)
+    render(m.AttentionDiscussSection({ store, entry: entryDefaultProfile }))
+    globalThis.__onUseEffect = null
+    for (const fn of fns2) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    }
+    assert.equal(registered.length, 2)
+    assert.deepEqual(registered[1], {
+      runtimeId: null,
+      storedSessionId: 'disc-known-only',
+      profile: 'default'
+    })
+    unmountEffects()
+    assert.equal(disposedCount, 2)
+  } finally {
+    unmountEffects()
+    globalThis.__onUseEffect = prevOnUseEffect
+    if (prevReg === undefined) delete host.registerHostedSession
+    else host.registerHostedSession = prevReg
+    store.dispose()
+  }
+})
