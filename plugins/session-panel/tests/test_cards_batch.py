@@ -320,6 +320,25 @@ def test_full_terminal_page_never_hides_newer_open_membership(monkeypatch, tmp_p
         assert len(r.done(['root'])) == 200
 
 
+def test_explicitly_bound_core_client_keeps_its_singleton_limit(monkeypatch, tmp_path):
+    import functools
+    cp = CountingCP(0)
+    cp.cards = {
+        f'c{i}': {'card': {'id': f'c{i}', 'status': 'ready',
+                          'owning_session_id': 'root', 'lane': 'example'}}
+        for i in range(201)
+    }
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    import hermes_cli.aurora_kanban as ak
+    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    for name in ('session_tasks_for_panel', 'session_card_detail_for_panel'):
+        monkeypatch.setattr(ak, name, functools.partial(getattr(ak, name), client=cp))
+    monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: pytest.fail('must retain bound client'))
+    assert len(r.linked(['root'])) == 200
+    with r.pass_scope(), r.batch(['root']):
+        assert len(r.linked(['root'])) == 200
+
+
 def test_prefetch_does_not_block_a_different_sessions_read_and_closes_on_error(monkeypatch, tmp_path):
     cp = CountingCP(2)
     entered, release = threading.Event(), threading.Event()

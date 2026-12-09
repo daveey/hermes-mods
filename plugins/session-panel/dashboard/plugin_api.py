@@ -301,9 +301,10 @@ class _AuroraPassReads:
     selection remain owned by core. No cross-pass TTL or version assumption is
     made (comments, parent mutations and run heartbeats can change independently).
     """
-    def __init__(self, client):
+    def __init__(self, client, *, implicit_client=True):
         from concurrent.futures import ThreadPoolExecutor
         self.client = client
+        self._implicit_client = implicit_client
         self._lock = threading.Lock()
         self._gate = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
         self._reads = {}
@@ -354,7 +355,7 @@ class _AuroraPassReads:
         # (<500), whereas its explicit-client singleton path queries only 200.
         # Preserve the implicit path's membership when injecting this client.
         unique = list(dict.fromkeys(str(s).strip() for s in ids if str(s).strip()))
-        if len(unique) != 1:
+        if len(unique) != 1 or not self._implicit_client:
             return self
         shared, sid = self, unique[0]
 
@@ -393,7 +394,7 @@ class _AuroraPassReads:
                 # Same terminal-inclusive query as done(); keep its independent limit.
                 self.list_cards(owning_session_id=sid, include_terminal=True, limit=200)
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
-                        if len(opened) < 500 else
+                        if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
                 for card in rows:
                     if self._stopped.is_set():
@@ -820,7 +821,7 @@ class CoreReaders:
             client = bound[0]
         else:
             client = ak.AuroraKanbanClient()
-        held['aurora_client'] = _AuroraPassReads(client)
+        held['aurora_client'] = _AuroraPassReads(client, implicit_client=bound[0] is None)
         return held['aurora_client']
 
     @contextmanager
