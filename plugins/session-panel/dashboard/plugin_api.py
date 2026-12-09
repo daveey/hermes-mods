@@ -1346,25 +1346,85 @@ class CoreReaders:
         return results
 
     _MAX_CARD_COMMENTS = 10
+    _MAX_CARD_EVENTS = 30
+    _MAX_CARD_RUNS = 10
+    _MAX_TEXT_CHARS = 500
 
     @classmethod
     def _trim_card_detail(cls, rec):
-        """Bound unused comment history on hydrated card details so high-churn cards do not bloat feed bundles."""
+        """Bound unused/large history and text fields on hydrated card details so high-churn cards do not bloat feed bundles."""
         if not isinstance(rec, dict):
             return rec
         detail = rec.get('detail')
         if not isinstance(detail, dict):
             return rec
         cap = cls._MAX_CARD_COMMENTS
+        max_chars = cls._MAX_TEXT_CHARS
+        changed = False
+        new_detail = None
+
+        def _ensure_detail():
+            nonlocal changed, new_detail
+            if new_detail is None:
+                new_detail = dict(detail)
+                changed = True
+            return new_detail
+
         comments = detail.get('comments')
-        if isinstance(comments, list) and len(comments) > cap:
-            detail = {**detail, 'comments': comments[-cap:]}
-            rec = {**rec, 'detail': detail}
+        if isinstance(comments, list):
+            trimmed_comments = comments[-cap:] if len(comments) > cap else comments
+            slim_comments = []
+            comments_changed = len(trimmed_comments) != len(comments)
+            for c in trimmed_comments:
+                if isinstance(c, dict) and isinstance(c.get('body'), str) and len(c['body']) > max_chars:
+                    slim_comments.append({**c, 'body': c['body'][:max_chars] + '…'})
+                    comments_changed = True
+                else:
+                    slim_comments.append(c)
+            if comments_changed:
+                _ensure_detail()['comments'] = slim_comments
+
+        events = detail.get('events')
+        if isinstance(events, list) and len(events) > cls._MAX_CARD_EVENTS:
+            _ensure_detail()['events'] = events[-cls._MAX_CARD_EVENTS:]
+
+        runs = detail.get('runs')
+        if isinstance(runs, list):
+            trimmed_runs = runs[-cls._MAX_CARD_RUNS:] if len(runs) > cls._MAX_CARD_RUNS else runs
+            slim_runs = []
+            runs_changed = len(trimmed_runs) != len(runs)
+            for run in trimmed_runs:
+                if isinstance(run, dict):
+                    r_mod = None
+                    for field in ('result', 'output', 'stdout', 'stderr', 'error', 'body'):
+                        val = run.get(field)
+                        if isinstance(val, str) and len(val) > max_chars:
+                            if r_mod is None:
+                                r_mod = dict(run)
+                            r_mod[field] = val[:max_chars] + '…'
+                            runs_changed = True
+                    if 'metadata' in run and isinstance(run['metadata'], dict) and run['metadata']:
+                        if r_mod is None:
+                            r_mod = dict(run)
+                        r_mod.pop('metadata', None)
+                        runs_changed = True
+                    slim_runs.append(r_mod if r_mod is not None else run)
+                else:
+                    slim_runs.append(run)
+            if runs_changed:
+                _ensure_detail()['runs'] = slim_runs
+
+        if isinstance(detail.get('attachments'), list) and detail['attachments']:
+            _ensure_detail()['attachments'] = []
+
         task_d = detail.get('task')
-        if isinstance(task_d, dict) and isinstance(task_d.get('comments'), list) and len(task_d['comments']) > cap:
-            task_d = {**task_d, 'comments': task_d['comments'][-cap:]}
-            detail = {**detail, 'task': task_d}
-            rec = {**rec, 'detail': detail}
+        if isinstance(task_d, dict):
+            slim_task = _slim_task_row(task_d, keep_result_max=max_chars, drop_nested=True)
+            if slim_task is not task_d:
+                _ensure_detail()['task'] = slim_task
+
+        if changed:
+            return {**rec, 'detail': new_detail}
         return rec
 
     def _aurora_cp_card_detail(self, card_id: str, board: str):
@@ -1419,7 +1479,7 @@ class CoreReaders:
             'links': {'parents': deps, 'children': []},
             'source': 'aurora',
         }
-        return {'detail': detail, 'board': resolved_board}
+        return self._trim_card_detail({'detail': detail, 'board': resolved_board})
 
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
@@ -1618,10 +1678,55 @@ def _project_remote_listed(cards, ids, statuses):
     return remote
 
 
+_KEEP_CARD_METADATA_KEYS = ('wip_branch', 'wip_commit_sha', 'repo_url')
+_DROP_TASK_KEYS = frozenset({'last_heartbeat_at', 'body', 'comments', 'attachments'})
+_DROP_NESTED_TASK_KEYS = frozenset({'events', 'runs'})
+_TERMINAL_RESULT_STATUSES = frozenset({'done', 'archived'})
+_MAX_RESULT_CHARS = 500
+
+
+def _slim_task_row(row, *, keep_result_max: int = _MAX_RESULT_CHARS, drop_nested: bool = False):
+    """Strip large unused card fields (`body`, verbose `metadata`, duplicate nested arrays, oversized `result`)."""
+    if not isinstance(row, dict):
+        return row
+    drop = _DROP_TASK_KEYS | _DROP_NESTED_TASK_KEYS if drop_nested else _DROP_TASK_KEYS
+    needs_copy = False
+    for k in drop:
+        if k in row:
+            needs_copy = True
+            break
+    if not needs_copy:
+        meta = row.get('metadata')
+        if isinstance(meta, dict) and any(k not in _KEEP_CARD_METADATA_KEYS for k in meta):
+            needs_copy = True
+    if not needs_copy and 'result' in row:
+        res = row.get('result')
+        if not drop_nested and row.get('status') not in _TERMINAL_RESULT_STATUSES and res is not None:
+            needs_copy = True
+        elif isinstance(res, str) and len(res) > keep_result_max:
+            needs_copy = True
+    if not needs_copy:
+        return row
+    out = {k: v for k, v in row.items() if k not in drop}
+    meta = out.get('metadata')
+    if isinstance(meta, dict):
+        slim_meta = {k: meta[k] for k in _KEEP_CARD_METADATA_KEYS if k in meta}
+        if slim_meta:
+            out['metadata'] = slim_meta
+        else:
+            out.pop('metadata', None)
+    if 'result' in out:
+        res = out.get('result')
+        if not drop_nested and out.get('status') not in _TERMINAL_RESULT_STATUSES:
+            out.pop('result', None)
+        elif isinstance(res, str) and len(res) > keep_result_max:
+            out['result'] = res[:keep_result_max] + '…'
+    return out
+
+
 def _calm(rows):
-    """Card rows without `last_heartbeat_at`: a heartbeat moves it every minute, the panel never reads it, and it
-    would re-push the chat's whole bundle each time."""
-    return [{k: v for k, v in r.items() if k != 'last_heartbeat_at'} if isinstance(r, dict) else r for r in rows or []]
+    """Card rows without `last_heartbeat_at` and large unused blobs (`body`, oversized `result`, verbose `metadata`)."""
+    return [_slim_task_row(r) if isinstance(r, dict) else r for r in rows or []]
 
 
 def json_safe(v):
@@ -1943,6 +2048,12 @@ def feed():
                                         name='session-panel-board', daemon=True)
                 core.PROCESS_FEED._board_thread = lane
                 lane.start()
+            lane = getattr(core.PROCESS_FEED, '_cold_thread', None)
+            if lane is None or not lane.is_alive():
+                lane = threading.Thread(target=_run_cold, args=(core.PROCESS_FEED,),
+                                        name='session-panel-cold-focus', daemon=True)
+                core.PROCESS_FEED._cold_thread = lane
+                lane.start()
             with core.PROCESS_FEED.lock:
                 core.PROCESS_FEED._board_service_required = True
                 board = getattr(core.PROCESS_FEED, '_board_lane', None)
@@ -1967,7 +2078,7 @@ def _quiesce(f, timeout=25.0):
             if getattr(f, '_resume_unused_readers', ()):
                 return False
             threads.update(getattr(f, name, None) for name in
-                           ('_feed_thread', '_decision_thread', '_board_thread', '_watch_thread'))
+                           ('_feed_thread', '_decision_thread', '_board_thread', '_cold_thread', '_watch_thread'))
             owner = getattr(f, '_board_lane', None)
         finally:
             f.lock.release()
@@ -2597,6 +2708,27 @@ def _run_decisions(f) -> None:
             except Exception:
                 log.warning('session-panel decision refresh failed', exc_info=True)
             readers.release()  # no connection outlives one pass
+    finally:
+        readers.release()
+
+
+def _run_cold(f) -> None:
+    """Fast-path hydration for newly focused uncached sessions without waiting behind full-board sweeps."""
+    readers = CoreReaders()
+    try:
+        while not f.stopped.is_set():
+            wake = getattr(f, '_cold_focus_wake', None)
+            if wake is None:
+                return
+            wake.wait()
+            if f.stopped.is_set():
+                break
+            wake.clear()
+            try:
+                f.hydrate_cold_focus(readers=readers)
+            except Exception:
+                log.warning('session-panel cold focus pass failed', exc_info=True)
+            readers.release()
     finally:
         readers.release()
 
