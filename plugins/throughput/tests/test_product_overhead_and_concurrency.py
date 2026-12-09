@@ -68,6 +68,13 @@ END = int(NOW) // 60 * 60
         {"title": "Routine task", "tags": '["desktop-probe", "ops"]'},
         {"title": "Routine task", "tags": "worker-scaler:drain-stuck,ops"},
         {"title": "Routine task", "body": "Triggered by auto_replan_prerequisite hook"},
+        {"title": "scout: session-gotchas — bounded babybear friction audit", "lane": "babybear"},
+        {"title": "coglet: session-gotchas audit of current worker failures", "lane": "coglet", "role": "scout"},
+        {"title": "promote: critic/promoter triage of ideas & specs [repopt:saturate:promote]", "lane": "chromax", "role": "promoter", "non_blocking": True},
+        {"title": "Code retro: audit provider-health and listening-shutdown test growth"},
+        {"title": "craftmax retro: audit villager router/guest subtraction", "lane": "craftmax"},
+        {"title": "BB Coglet migration shepherd (M0-M8)", "lane": "babybear", "role": "shepherd"},
+        {"title": "Exact-head high-risk review PR5531 monotonic reset repair 7b2b273"},
     ],
 )
 def test_classify_overhead_catches_hermes_meta_ceremony(kwargs):

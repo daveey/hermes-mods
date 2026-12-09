@@ -318,17 +318,28 @@ def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir
             if cfg is not None:
                 resp = value_scorer.aurora_get(
                     cfg[0], cfg[1], "/v1/cards",
-                    params={"owning_session_id": session_id, "include_terminal": "true", "limit": 200},
+                    params={
+                        "owning_session_id": session_id,
+                        "include_terminal": "true",
+                        "order": "updated_desc",
+                        "limit": 200,
+                    },
                     timeout=3.0,
                 )
                 for card in (resp or {}).get("cards") or []:
                     if not isinstance(card, dict) or not card.get("id"):
                         continue
                     t = str(card["id"])
+                    meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+                    nb_raw = meta.get("non_blocking")
                     found[t] = {
                         "task_id": t,
                         "item_id": make_item_id("card", t),
                         "title": str(card.get("title") or t),
+                        "lane": card.get("lane") or meta.get("lane"),
+                        "tags": card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels"),
+                        "role": meta.get("role") or meta.get("repopt_role"),
+                        "non_blocking": nb_raw if isinstance(nb_raw, bool) else None,
                         "task_status": str(card.get("status") or ""),
                         "created_at": value_scorer.parse_ts(card.get("created_at")) or 0.0,
                         "completed_at": value_scorer.parse_ts(card.get("completed_at")),
@@ -394,34 +405,76 @@ def item_detail(
     linked_est = 0.0
     linked_pending = 0
     linked_settled = 0
+    linked_product = 0
+    linked_overhead = 0
     if kind == "session":
         raw_cards = _linked_cards_for_session(root, bare_id, replica_dir=replica_dir)
-        card_items = value_store.get_items(c["item_id"] for c in raw_cards)
+        card_ids = [c["item_id"] for c in raw_cards]
+        card_items = value_store.get_items(card_ids)
+        card_deltas = value_store.items_net_deltas(card_ids)
         for rc in raw_cards:
-            ci = card_items.get(rc["item_id"])
-            c_net = round(value_store.item_net_delta(rc["item_id"]), 2)
-            linked_net += c_net
+            iid = rc["item_id"]
+            ci = card_items.get(iid)
             est = None if ci is None else ci.get("est_value")
             settled = None if ci is None else ci.get("settled_value")
             c_status = (ci or {}).get("status", "pending")
-            if c_status == "pending":
+            t_status = str(rc.get("task_status") or "")
+            if iid in card_deltas:
+                c_net = round(float(card_deltas[iid]), 2)
+            elif (
+                ci is not None
+                and c_status == "settled"
+                and settled is not None
+                and not int(ci.get("is_self_regression") or 0)
+            ):
+                # Preserve settled card credit after 14-day value_events retention pruning (items keep 90 days).
+                df = 1.0 if ci.get("delivery_factor") is None else float(ci["delivery_factor"])
+                c_net = round(float(settled) * df, 2)
+            else:
+                c_net = 0.0
+            linked_net += c_net
+
+            c_title = (ci or {}).get("title") or rc["title"]
+            c_model = (ci or {}).get("scorer_model")
+            c_is_ov = bool(
+                (c_model == "deterministic" and (settled or 0.0) == 0.0 and c_status in ("settled", "skipped"))
+                or is_overhead_card(
+                    c_title,
+                    lane=rc.get("lane"),
+                    tags=rc.get("tags"),
+                    role=rc.get("role"),
+                    non_blocking=rc.get("non_blocking"),
+                )
+            )
+            if c_is_ov:
+                linked_overhead += 1
+            else:
+                linked_product += 1
+
+            is_terminal_unsettled = (
+                t_status in ("done", "archived")
+                and c_status in ("pending", "estimated")
+                and not c_is_ov
+            )
+            if c_status == "pending" or is_terminal_unsettled:
                 linked_pending += 1
             elif c_status == "settled":
                 linked_settled += 1
-            if settled is None and est is not None:
+            if settled is None and est is not None and t_status not in ("done", "archived"):
                 linked_est += float(est)
             linked_cards.append({
-                "item_id": rc["item_id"],
+                "item_id": iid,
                 "task_id": rc["task_id"],
-                "title": (ci or {}).get("title") or rc["title"],
-                "task_status": rc["task_status"],
+                "title": c_title,
+                "task_status": t_status,
                 "status": c_status,
+                "is_overhead": c_is_ov,
                 "est_value": est,
                 "settled_value": settled,
                 "delivery_factor": None if ci is None else ci.get("delivery_factor"),
                 "net_delta": c_net,
                 "rationale": (ci or {}).get("rationale", ""),
-                "scorer_model": (ci or {}).get("scorer_model"),
+                "scorer_model": c_model,
             })
 
     return {
@@ -446,4 +499,6 @@ def item_detail(
         "linked_est_total": round(linked_est, 1),
         "linked_pending_count": linked_pending,
         "linked_settled_count": linked_settled,
+        "linked_product_count": linked_product,
+        "linked_overhead_count": linked_overhead,
     }

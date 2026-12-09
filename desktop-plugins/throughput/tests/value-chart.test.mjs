@@ -269,3 +269,86 @@ test('SessionValuePill renders active session value, switches to linked card, an
     await ui.close()
   }
 })
+
+test('cardValueBadge and SessionValuePill handle large delegated sessions cleanly without overflow or false 0 draft', async () => {
+  assert.deepEqual(P.cardValueBadge({ status: 'settled', settled_value: 6, net_delta: 4.5 }), { text: '+4.5', tone: 'pos' })
+  assert.deepEqual(P.cardValueBadge({ status: 'estimated', est_value: 7, net_delta: -2.4 }), { text: '-2.4 \u00b7 est 7.0', tone: 'neg' })
+  assert.deepEqual(P.cardValueBadge({ status: 'estimated', est_value: 6, net_delta: 0 }), { text: 'est 6.0', tone: 'est' })
+  assert.deepEqual(P.cardValueBadge({ status: 'pending', net_delta: 0 }), { text: '\u2013', tone: 'muted' })
+
+  const linked = [
+    ...Array.from({ length: 5 }, (_, i) => ({
+      item_id: `card:t_prod_${i}`,
+      task_id: `t_prod_${i}`,
+      title: `Ship product slice ${i}`,
+      status: i < 3 ? 'settled' : 'estimated',
+      settled_value: i < 3 ? 6 : null,
+      est_value: 6,
+      net_delta: i < 3 ? 6 : (i === 3 ? -2.1 : 0),
+      is_overhead: false
+    })),
+    ...Array.from({ length: 4 }, (_, i) => ({
+      item_id: `card:t_meta_${i}`,
+      task_id: `t_meta_${i}`,
+      title: `scout: friction audit ${i}`,
+      status: 'settled',
+      settled_value: 0,
+      est_value: 0,
+      net_delta: 0,
+      scorer_model: 'deterministic',
+      is_overhead: true
+    }))
+  ]
+
+  const ctx = {
+    rest: async (path) => {
+      if (path.startsWith('/v1/value/item')) {
+        return {
+          item_id: 'session:s_lane',
+          kind: 'session',
+          found: true,
+          item: { item_id: 'session:s_lane', status: 'delegated', settled_value: 0, scorer_model: 'deterministic', rationale: 'Delegated' },
+          net_delta: 0,
+          events: [],
+          linked_cards: linked,
+          linked_net_delta: 15.9,
+          linked_est_total: 12,
+          linked_pending_count: 1
+        }
+      }
+      return {}
+    }
+  }
+
+  const ui = await mount(React.createElement(P.SessionValuePill, { ctx, sessionId: 's_lane' }))
+  try {
+    await ui.flush()
+    const pill = ui.container.querySelector('[data-session-value-pill]')
+    assert.equal(pill.textContent, 'val +16 \u00b7 9 cards')
+    await ui.click(pill)
+
+    const pop = document.querySelector('[data-slot="session-value-popover"]')
+    assert.ok(pop, 'popover opened')
+    assert.match(pop.style.maxHeight, /440px/, 'popover has bounded maxHeight so 200-card lane sessions never overflow viewport')
+
+    // Delegated multi-card session must NOT pre-fill scoreDraft = '0' or highlight quick-score 0!
+    const scoreInput = pop.querySelector('.hermes-tp-vscore')
+    assert.equal(scoreInput.value, '')
+    const quickZero = [...pop.querySelectorAll('.hermes-tp-svquick button')].find((b) => b.textContent === '0')
+    assert.ok(!quickZero.classList.contains('is-on'), 'quick-score 0 not falsely highlighted on delegated session')
+
+    // Meta cards collapsed by default (5 product cards shown) and expand on toggle.
+    const targets = pop.querySelector('.hermes-tp-svtargets')
+    assert.ok(targets.classList.contains('is-list'), 'scrollable list layout enabled')
+    assert.equal(targets.getAttribute('data-card-targets'), '5')
+    assert.ok(pop.textContent.includes('Ship product slice 0'), 'card titles shown')
+    assert.ok(pop.textContent.includes('-2.1 \u00b7 est 6.0'), 'in-flight negative drag + est clearly labeled')
+
+    const toggleMeta = pop.querySelector('[data-toggle-meta-cards]')
+    assert.ok(toggleMeta, 'meta collapse toggle rendered')
+    await ui.click(toggleMeta)
+    assert.equal(targets.getAttribute('data-card-targets'), '9')
+  } finally {
+    await ui.close()
+  }
+})

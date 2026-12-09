@@ -975,3 +975,178 @@ def test_fetch_card_detail_caches_404_missing_cards(tmp_path):
     assert len(calls) == 1
 
 
+def test_aurora_cards_order_updated_desc_pagination_and_penalty_hygiene(tmp_path):
+    """Completed lower-priority cards past page 1 settle cleanly, transient/infra/vetter runs book 0 penalty,
+    and genuine terminal failures cap per card so a shipped feature never goes -70."""
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+    iso_t1 = "2027-01-15T07:10:00+00:00"
+    iso_t2 = "2027-01-15T07:55:00+00:00"
+    seen_card_params: list[dict] = []
+
+    page1_done = [
+        {
+            "id": f"t_hist_{i:03d}",
+            "title": f"Independent exact-head review PR #{1000 + i}",
+            "status": "done",
+            "priority": 500,
+            "created_at": iso_t1,
+            "completed_at": iso_t2,
+            "updated_at": iso_t2,
+        }
+        for i in range(value_scorer.AURORA_CARD_PAGE_SIZE)
+    ]
+    page2_done = [
+        {
+            "id": "t_low_prio_ship",
+            "title": "craftmax: whole-tree forestry skill with replanting",
+            "body": "Ship multi-component forestry skill",
+            "lane": "craftmax",
+            "status": "done",
+            "priority": 10,
+            "created_at": iso_t1,
+            "completed_at": iso_t2,
+            "updated_at": iso_t2,
+            "lease_owner": "worker-a2",
+            "result": "Merged PR #88 with green CI",
+            "consecutive_failures": 3,
+            "owning_session_id": "s_craftmax",
+        },
+        {
+            "id": "t_scout_meta",
+            "title": "scout: session-gotchas — bounded craftmax friction audit",
+            "lane": "craftmax",
+            "metadata": {"role": "scout", "non_blocking": True},
+            "status": "done",
+            "priority": 5,
+            "created_at": iso_t1,
+            "completed_at": iso_t2,
+            "updated_at": iso_t2,
+            "consecutive_failures": 2,
+        },
+    ]
+
+    runs_for_ship = [
+        # Exempt transient/infra/vetter runs — MUST NOT book any negative events:
+        {"id": "r_retry", "status": "failed", "outcome": "retry_scheduled", "worker_id": "worker-a1", "ended_at": iso_t1},
+        {"id": "r_infra", "status": "failed", "outcome": "worker_infra", "metadata": {"failure_kind": "worker_infra"}, "worker_id": "worker-a1", "ended_at": iso_t1},
+        {"id": "r_auth", "status": "failed", "outcome": "auth_error", "worker_id": "worker-a1", "ended_at": iso_t1},
+        {"id": "r_vetter", "status": "failed", "outcome": "failed", "metadata": {"role": "vetter", "failure_kind": "vetter_error"}, "worker_id": "vetter-hub", "ended_at": iso_t1},
+        # 10 genuine terminal failures — MUST cap strictly at card_penalty_cap(est_value=7.0) = 5.6:
+        *[
+            {"id": f"r_hard_{k}", "status": "failed", "outcome": "gave_up", "worker_id": "worker-a2", "ended_at": iso_t1}
+            for k in range(10)
+        ],
+        {"id": "r_done", "status": "done", "outcome": "completed", "worker_id": "worker-a2", "ended_at": iso_t2},
+    ]
+
+    def fake_aurora(path: str, params=None):
+        params = dict(params or {})
+        if path == "/v1/cards":
+            seen_card_params.append(params)
+            if params.get("status") == "done":
+                if int(params.get("offset") or 0) == 0:
+                    return {"cards": page1_done, "has_more": True}
+                return {"cards": page2_done, "has_more": False}
+            return {"cards": [], "has_more": False}
+        if path == "/v1/cards/t_low_prio_ship":
+            return {"card": page2_done[0], "runs": runs_for_ship, "comments": []}
+        if path == "/v1/cards/t_scout_meta":
+            return {
+                "card": page2_done[1],
+                "runs": [{"id": "r_scout_fail", "status": "failed", "outcome": "gave_up", "ended_at": iso_t1}],
+                "comments": [],
+            }
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        return {}
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    # Pre-seed initial estimate=7.0 as recorded while card was open.
+    vs.upsert_item(
+        "card:t_low_prio_ship",
+        kind="card",
+        title=page2_done[0]["title"],
+        gateway="worker-a2",
+        created_at=now - 3000,
+        est_value=7.0,
+        status="estimated",
+        scorer_model="fake",
+        now=now - 3000,
+    )
+
+    scorer = value_scorer.ValueScorer(
+        tmp_path,
+        store=vs,
+        llm=lambda s, u: (
+            json.dumps({
+                "score": 7.0,
+                "delivery_factor": 1.0,
+                "is_self_regression": False,
+                "caused_by": None,
+                "rationale": "Shipped forestry skill cleanly",
+            }),
+            "fake-fast",
+        ),
+        local_gateway=lambda: "hub",
+        clock=lambda: now,
+        max_llm_per_pass=5,
+        aurora_fetcher=fake_aurora,
+    )
+    res = scorer.tick(lookback_s=3600)
+
+    # Every /v1/cards listing call must pass order=updated_desc, and done paginated to offset=500.
+    assert all(p.get("order") == "updated_desc" for p in seen_card_params)
+    assert any(p.get("status") == "done" and p.get("offset") == 500 for p in seen_card_params)
+
+    # Low-priority completed product card on page 2 was settled!
+    assert res["settled"] == 1
+    ship_item = vs.get_item("card:t_low_prio_ship")
+    assert ship_item is not None and ship_item["status"] == "settled" and ship_item["settled_value"] == 7.0
+
+    # Exempt runs booked zero events; 10 hard failures capped strictly at -5.6, so shipped 7.0 card nets +1.4 (> 0)!
+    ship_events = vs.item_events("card:t_low_prio_ship", limit=50)
+    ev_ids = {e["event_id"] for e in ship_events}
+    assert not any(x in ev_ids for x in ("r_retry", "r_infra", "r_auth", "r_vetter"))
+    fail_sum = sum(e["delta"] for e in ship_events if e["event_kind"] == "failure")
+    assert fail_sum == pytest.approx(-5.6)
+    assert vs.item_net_delta("card:t_low_prio_ship") == pytest.approx(1.4)
+
+    # Meta-role scout card was classified as 0-value deterministic overhead and booked 0 penalties.
+    scout_item = vs.get_item("card:t_scout_meta")
+    assert scout_item is not None and scout_item["scorer_model"] == "deterministic" and scout_item["settled_value"] == 0.0
+    assert vs.item_events("card:t_scout_meta") == []
+
+
+def test_item_detail_batches_net_deltas_preserves_aged_settled_and_flags_unsettled_done(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    rep_dir = tmp_path / "kanban" / "sync-shadow"
+    c = _make_replica(rep_dir / "default.db")
+    # 1) Older settled card whose value_events aged past 14-day prune window (still in value_items for 90d)
+    c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", ("t_aged", "Aged feature", "", "done", now - 20 * 86400, now - 19 * 86400, "hub", "", 0))
+    # 2) Completed card still stuck at status='estimated' (pending settlement!)
+    c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", ("t_done_est", "Finished but unsettled", "", "done", now - 600, now - 60, "hub", "", 0))
+    # 3) Truly open estimated card
+    c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", ("t_open_est", "Open feature", "", "running", now - 300, None, "hub", "", 0))
+    for tid in ("t_aged", "t_done_est", "t_open_est"):
+        c.execute("INSERT INTO task_chat_links(task_id, chat_session, kind) VALUES (?,?,?)", (tid, "s_lane", "created"))
+    c.commit()
+    c.close()
+
+    vs = value_store.ValueStore(value_store.value_path(tmp_path))
+    vs.upsert_item("session:s_lane", kind="session", title="repopt: Lane", gateway="hub", created_at=now - 20 * 86400, est_value=0.0, settled_value=0.0, status="delegated", scorer_model="deterministic", now=now)
+    vs.upsert_item("card:t_aged", kind="card", title="Aged feature", gateway="hub", created_at=now - 20 * 86400, completed_at=now - 19 * 86400, est_value=6.0, settled_value=6.0, delivery_factor=1.0, status="settled", scorer_model="fake", now=now - 19 * 86400)
+    vs.upsert_item("card:t_done_est", kind="card", title="Finished but unsettled", gateway="hub", created_at=now - 600, est_value=7.0, status="estimated", scorer_model="fake", now=now - 500)
+    vs.upsert_item("card:t_open_est", kind="card", title="Open feature", gateway="hub", created_at=now - 300, est_value=5.0, status="estimated", scorer_model="fake", now=now - 200)
+
+    # Guard against N+1 per-card item_net_delta calls.
+    monkeypatch.setattr(vs, "item_net_delta", lambda _iid: (_ for _ in ()).throw(AssertionError("N+1 item_net_delta called")))
+
+    detail = value_series.item_detail(vs, "s_lane", replica_dir=rep_dir)
+    # Aged settled card retains its +6.0 credit even with 0 remaining rows in value_events.
+    assert detail["linked_net_delta"] == pytest.approx(6.0)
+    # Only the truly open card counts in linked_est_total; the done-but-estimated card counts in linked_pending_count!
+    assert detail["linked_est_total"] == pytest.approx(5.0)
+    assert detail["linked_pending_count"] == 1
+
+
+
