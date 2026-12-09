@@ -111,6 +111,74 @@ def test_verified_cp_boolean_merge_without_sha(tmp_path, status):
     assert store.get_item('card:t_ship')['delivery_factor'] == 1
 
 
+@pytest.mark.parametrize('late_facts,expected', [
+    ({'merged_sha': 'abc123'}, 1),
+    ({'completion_outcome': 'failed'}, 0),
+])
+def test_late_delivery_evidence_adjusts_credit_once(tmp_path, late_facts, expected):
+    facts = {'pr_state': 'draft'}
+    def fetch(path, params=None):
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_ship', title='Ship feature', status='done',
+                                   created_at=NOW-100, completed_at=NOW-1, result='Done',
+                                   lease_owner='hub', **facts)]}
+        return {}
+    store = V.ValueStore(tmp_path / 'value.sqlite')
+    calls = []
+    def llm(*args):
+        calls.append(1)
+        return json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'
+    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas',
+                          aurora_fetcher=fetch, clock=lambda: NOW, llm=llm)
+    scorer.tick()
+    assert store.item_net_delta('card:t_ship') == 1.5
+    facts.update(late_facts)
+    scorer.tick()
+    scorer.tick()
+    assert store.get_item('card:t_ship')['delivery_factor'] == expected
+    assert store.item_net_delta('card:t_ship') == 6 * expected
+    assert len(calls) == 1
+
+
+def test_top_level_pr_url_caps_real_tick(tmp_path):
+    def fetch(path, params=None):
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_pr', title='Ship feature', status='done',
+                created_at=NOW-100, completed_at=NOW-1, result='Done', lease_owner='hub',
+                pr_url='https://github.com/example/project/pull/1')]}
+        return {}
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas', aurora_fetcher=fetch,
+                          clock=lambda: NOW, llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'))
+    scorer.tick()
+    assert store.get_item('card:t_pr')['delivery_factor'] == .25
+
+
+def test_delivery_reconciliation_is_atomic_retention_safe_and_preserves_human(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    path = tmp_path / 'value.sqlite'
+    stores = [V.ValueStore(path), V.ValueStore(path)]
+    stores[0].upsert_item('card:t_once', kind='card', title='Ship feature', gateway='hub',
+        created_at=NOW-100, completed_at=NOW-1, settled_value=6, delivery_factor=.25,
+        status='settled', scorer_model='fake', now=NOW)
+    # No retained original event: only the factor increment is credited.
+    barrier = threading.Barrier(2)
+    def update(store):
+        barrier.wait()
+        return store.reconcile_delivery('card:t_once', 1, now=NOW)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(update, stores))
+    assert sorted(results) == [False, True]
+    assert stores[0].item_net_delta('card:t_once') == 4.5
+    assert stores[0].reconcile_delivery('card:t_once', 0, now=NOW+1)
+    assert stores[0].reconcile_delivery('card:t_once', 1, now=NOW+2)
+    assert stores[0].item_net_delta('card:t_once') == 4.5
+    stores[0].apply_override('card:t_once', 9, now=NOW+3)
+    assert stores[0].reconcile_delivery('card:t_once', 0, now=NOW+4) is False
+    assert stores[0].get_item('card:t_once')['delivery_factor'] == 1
+
+
 def test_aurora_card_evidence_reaches_settlement(tmp_path):
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':

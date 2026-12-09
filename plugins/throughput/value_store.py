@@ -17,6 +17,7 @@ import math
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -253,6 +254,39 @@ class ValueStore:
                     float(retry_after), int(attempts), ts,
                 ),
             )
+
+    def reconcile_delivery(self, item_id: str, delivery: float, *, now: float) -> bool:
+        """Atomically adjust delivered credit, preserving intrinsic score and human authority.
+
+        CAS owns each transition even across independent stores. The appended delta
+        and updated factor commit together; repeated reads create no duplicate credit.
+        """
+        target = clamp_delivery(delivery)
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone()
+            if row is None or row['status'] != 'settled' or row['scorer_model'] == 'human':
+                return False
+            old = 1.0 if row['delivery_factor'] is None else float(row['delivery_factor'])
+            if old == target:
+                return False
+            cur = c.execute(
+                "UPDATE value_items SET delivery_factor=?, updated_at=? WHERE item_id=? "
+                "AND COALESCE(delivery_factor, 1.0)=? AND COALESCE(scorer_model, '') != 'human'",
+                (target, float(now), item_id, old),
+            )
+            if cur.rowcount != 1:
+                return False
+            # Factors, unlike 14-day event history, survive retention. Adjust only
+            # the incremental credit; never resurrect a pruned original settlement.
+            delta = round(float(row['settled_value'] or 0) * (target - old), 3)
+            c.execute(
+                "INSERT INTO value_events (event_id, item_id, item_kind, event_kind, delta, raw_score, "
+                "gateway, title, rationale, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (f"delivery:{item_id}:{uuid.uuid4().hex}", item_id, row['kind'], 'settled', delta,
+                 row['settled_value'], row['gateway'], row['title'],
+                 f"Objective delivery evidence updated factor {old} -> {target}", float(now)),
+            )
+            return True
 
     def mark_retry(self, item_id: str, *, kind: str, title: str, gateway: str, created_at: float,
                    completed_at: Optional[float], now: float, backoff_s: float = 120.0) -> None:

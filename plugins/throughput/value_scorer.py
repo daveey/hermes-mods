@@ -790,7 +790,7 @@ class ValueScorer:
             completion = meta.get("completion") if isinstance(meta.get("completion"), dict) else {}
             completion_meta = completion.get("metadata") if isinstance(completion.get("metadata"), dict) else {}
             facts = {**completion_meta, **meta}
-            for key in ("completion_outcome", "merged_pr", "merged_sha", "pr_state", "draft", "is_code", "work_type", "reverted", "fixup_of_pr", "fixup_of_pr_merged_at", "main_red_incident", "incident", "linked_sibling_count", "merged_pr_count", "total_tokens"):
+            for key in ("completion_outcome", "merged_pr", "merged_sha", "pr_url", "pr", "pr_state", "draft", "is_code", "work_type", "reverted", "fixup_of_pr", "fixup_of_pr_merged_at", "main_red_incident", "incident", "linked_sibling_count", "merged_pr_count", "total_tokens"):
                 if card.get(key) is not None:
                     facts[key] = card[key]
             ledger_facts = evidence_by_id.get(tid) or {}
@@ -828,6 +828,12 @@ class ValueScorer:
                 "summary": summary,
                 "consecutive_failures": cons_fail,
             })
+
+            if ex and ex.get("status") == "settled" and ex.get("scorer_model") != "human":
+                old_delivery = 1.0 if ex.get("delivery_factor") is None else float(ex["delivery_factor"])
+                delivery = objective_delivery(cards_out[-1], old_delivery)
+                if delivery != old_delivery:
+                    self.store.reconcile_delivery(item_id, delivery, now=now)
 
             if (ex and ex.get("status") == "settled" and ex.get("scorer_model") != "human"
                     and f"clawback:{item_id}" not in known_clawbacks):

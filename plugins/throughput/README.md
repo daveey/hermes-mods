@@ -16,6 +16,8 @@ at 0.25. CP ledger `merged_pr: true` is verified source evidence even without a
 SHA; a bare card-metadata boolean or PR URL is not. Existing human overrides
 and historical scores are not rewritten. New objective reverts on already-settled
 cards append one idempotent clawback at detection time without another judge call.
+Late merge/failed-completion evidence updates delivery through an atomic factor
+transition plus append-only credit adjustment, without rerunning impact scoring.
 
 Automatic clawbacks require `reverted: true`, a `fixup_of_pr` reference with
 `merged_at` (inside that object or `fixup_of_pr_merged_at`) less than 48 hours
