@@ -484,15 +484,7 @@ def _is_synthetic_or_automated_session(row: dict[str, Any]) -> bool:
 
 def _lane_title_key(value: str) -> str:
     value = re.sub(r"^repopt:\s*", "", value.strip(), flags=re.IGNORECASE)
-    value = re.sub(r"\s+\(cont\.(?:\s+\d+)?\)$", "", value, flags=re.IGNORECASE)
     return re.sub(r"[^a-z0-9_-]", "", value.lower())
-
-
-def _lane_cont_generation(title: str) -> int:
-    m = re.search(r"\s+\(cont\.(?:\s+(\d+))?\)$", str(title or "").strip(), flags=re.IGNORECASE)
-    if not m:
-        return 0
-    return max(1, int(m.group(1))) if m.group(1) else 1
 
 
 def _lane_session_activity(row: dict[str, Any]) -> float:
@@ -538,7 +530,7 @@ def _match_existing_lane_session(
     # A cwd-only thread is not the standing lane chat: never overwrite its draft.
     return max(
         matches,
-        key=lambda row: (_lane_cont_generation(str(row.get("title") or "")), _lane_session_activity(row)),
+        key=_lane_session_activity,
         default=None,
     )
 
@@ -584,21 +576,20 @@ def ensure_lane_session(bridge, home, lane, payload=None):
             repo_path,
             str(body_in.get('title') or ''),
         )
-    # A continuation may have moved cwd. Compare the scoped candidate with the
-    # recent global match rather than letting an older scoped chat win early.
-    sess_res = bridge._cp_request(
-        *cfg,
-        "GET",
-        "/v1/sessions",
-        params=base_params,
-    )
-    sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
-    existing = _match_existing_lane_session(
-        ([existing] if existing else []) + (sessions if isinstance(sessions, list) else []),
-        lane_key,
-        repo_path,
-        str(body_in.get('title') or ''),
-    )
+    if existing is None:
+        sess_res = bridge._cp_request(
+            *cfg,
+            "GET",
+            "/v1/sessions",
+            params=base_params,
+        )
+        sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
+        existing = _match_existing_lane_session(
+            sessions if isinstance(sessions, list) else [],
+            lane_key,
+            repo_path,
+            str(body_in.get('title') or ''),
+        )
     if existing is not None:
         sid = str(existing.get("id") or existing.get("session_id") or "").strip()
         return {
