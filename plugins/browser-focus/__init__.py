@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -82,9 +83,66 @@ def reply_target(text: str) -> tuple[str | None, tuple[str, ...]]:
 _browser_sessions: dict[str, float] = {}   # session_id -> last browser_exec time
 _last_focus: dict[str, float] = {}         # session_id|url-key -> time, to avoid focus-stealing loops
 _last_raised: dict[str, str] = {}          # session_id -> URL of the tab last raised ("" = nothing matched)
+_reveal_seq: int = 0
+_reveal_request: dict[str, Any] | None = None
 _lock = threading.Lock()
 SESSION_TTL_S = 3600
 REFOCUS_S = 90
+
+
+def _record_reveal(tab: dict | None, reason: str = "") -> dict[str, Any]:
+    """Record a reveal request so Hermes Desktop can auto-open the Live Chrome pane."""
+    global _reveal_seq, _reveal_request
+    with _lock:
+        _reveal_seq += 1
+        _reveal_request = {
+            "seq": _reveal_seq,
+            "url": str((tab or {}).get("url") or "")[:200],
+            "title": str((tab or {}).get("title") or "")[:200],
+            "tab_id": str((tab or {}).get("id") or ""),
+            "reason": str(reason or "")[:120],
+            "ts": time.time(),
+        }
+        return dict(_reveal_request)
+
+
+def _load_live_cdp():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().with_name("live_cdp.py")
+    if not path.exists():
+        return None
+    key = f"_browser_focus_live_cdp_{int(path.stat().st_mtime_ns)}"
+    mod = sys.modules.get(key)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(key, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[key] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def cdp_available() -> bool:
+    """True when either a local agent Chrome or a reachable remote/default CDP endpoint exists."""
+    try:
+        if agent_chromes():
+            return True
+    except Exception:
+        pass
+    try:
+        mod = _load_live_cdp()
+        if mod is not None:
+            return bool(mod.cdp_available(remote_cdp_fn=remote_cdp, agent_chromes_fn=agent_chromes))
+    except Exception:
+        pass
+    remote = remote_cdp()
+    if not remote:
+        return False
+    try:
+        data = _get(f"{remote}/json/list", timeout=1.0)
+        return isinstance(data, list)
+    except Exception:
+        return False
 
 
 def _hermes_home() -> str:
@@ -204,8 +262,20 @@ def show(minutes: int | None = None) -> dict:
 
 def status() -> dict:
     cli = _chrome_agent_cli()
+    chromes = agent_chromes()
+    can_show_hide = bool(cli and chromes)
     flag = os.path.join(_hermes_home(), "cache", "chrome-agent", "show")
-    return {"available": bool(cli and agent_chromes()), "shown": os.path.exists(flag)}
+    cdp_ok = bool(chromes) or cdp_available()
+    with _lock:
+        rev = dict(_reveal_request) if _reveal_request else None
+    return {
+        "available": can_show_hide,
+        "can_show_hide": can_show_hide,
+        "shown": os.path.exists(flag),
+        "cdp_available": cdp_ok,
+        "live_available": cdp_ok,
+        "reveal": rev,
+    }
 
 
 def _watch_login(port: int, target_id: str) -> None:
@@ -353,8 +423,12 @@ def focus(match: str | None = None, require_login: bool = False, kinds: tuple[st
             log.debug("browser-focus: hold failed: %s", e)
     if shown and tab and port and _LOGIN_URL.search(str(tab.get("url", ""))):
         _watch_login(port, tab["id"])
-    return {"focused": bool(app or tab), "app_activated": app, "pid": pid, "shown_on_main_display": shown,
-            "visible_to_user": bool(app or tab) and _visible(pid, shown, app, base),
+    focused = bool(app or tab)
+    if focused:
+        reason = "login" if require_login else (match or ("/".join(kinds) if kinds else "focus"))
+        _record_reveal(tab, reason=reason)
+    return {"focused": focused, "app_activated": app, "pid": pid, "shown_on_main_display": shown,
+            "visible_to_user": focused and _visible(pid, shown, app, base),
             "held_for_user": bool(held),
             "tab": {"title": tab.get("title"), "url": str(tab.get("url", ""))[:200]} if tab else None}
 
