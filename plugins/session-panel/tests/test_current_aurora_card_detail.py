@@ -38,7 +38,7 @@ def test_current_aurora_card_detail_hydration_and_bounds(fake_cp, tmp_path):
         ('run_1', 'completed', 't_cp_1')]
     assert [(c['id'], c['body'], c['task_id']) for c in detail['comments']] == [
         ('c_1', 'note', 't_cp_1')]
-    assert detail['events'] == []  # current core's slim detail contract
+    assert detail['events'] == fake_cp.cards['t_cp_1']['events']  # Mods preserves bounded CP evidence
     assert detail['parents'] == [{'id': 't_parent_1'}, {'id': 't_parent_2'}]
     assert detail['links'] == {'parents': ['t_parent_1', 't_parent_2'], 'children': []}
     assert reader._card('t_nonexistent_404', 'default') is None
