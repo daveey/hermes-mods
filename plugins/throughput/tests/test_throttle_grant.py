@@ -253,3 +253,7 @@ def test_a_chat_auxiliary_call_never_waits(tmp_path, platform):
     kwargs = {} if platform is None else {"platform": platform}
     gate.aux_hold(aux_task="title_generation", **kwargs)
     assert clock.sleeps == [] and "last_start" not in _state(tmp_path)
+
+# Explicit test-only CP reference backend.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

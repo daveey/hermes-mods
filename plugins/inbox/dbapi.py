@@ -4,13 +4,30 @@ No backend selection or retired-plugin imports; schema/config supplied by pg_bri
 from __future__ import annotations
 import json
 import re
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_sys.modules[_storage_name] = storage
+    try:
+        _storage_spec.loader.exec_module(storage)
+    except BaseException:
+        _storage_sys.modules.pop(_storage_name, None)
+        raise
+else:
+    storage = _storage_sys.modules[_storage_name]
 import urllib.error
 import urllib.request
 from typing import Any, Iterable, Optional
 
 class PGRow:
-    """sqlite3.Row-compatible sequence/mapping row."""
+    """DB-API sequence/mapping row."""
 
     __slots__ = ("_cols", "_vals", "_map")
 
@@ -97,7 +114,7 @@ _CTAS_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.I)
 
 
 class CPPostgresConnection:
-    """sqlite3.Connection drop-in backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
+    """DB-API connection backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
 
     def __init__(
         self,
@@ -113,7 +130,7 @@ class CPPostgresConnection:
         self.schema = schema
         self.read_only = read_only
         self.timeout = timeout
-        self.row_factory: Any = sqlite3.Row
+        self.row_factory: Any = storage.Row
         self.isolation_level: Any = None
         self._tx_id: Optional[str] = None
         self._closed = False
@@ -140,15 +157,15 @@ class CPPostgresConnection:
             ecls = err.get("error_class")
             detail = err.get("detail") or body_text
             if ecls == "IntegrityError" or exc.code == 409:
-                raise sqlite3.IntegrityError(detail) from None
-            error = sqlite3.OperationalError(detail)
+                raise storage.IntegrityError(detail) from None
+            error = storage.OperationalError(detail)
             error.http_status = exc.code
             raise error from None
         except urllib.error.URLError as exc:
-            raise sqlite3.OperationalError(str(exc)) from None
+            raise storage.OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:
-        return self.row_factory is sqlite3.Row
+        return self.row_factory is storage.Row
 
     def begin(self, *, read_only: Optional[bool] = None) -> None:
         if self._tx_id is not None:

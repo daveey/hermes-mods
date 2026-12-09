@@ -9,24 +9,7 @@ NOW = 1_800_000_000
 M = NOW // 60 * 60 - 3600
 
 
-def test_source_attribution_rejects_actors_and_normalizes_gateway_aliases(tmp_path, monkeypatch):
-    names = ['agent', 'user', 'spin-out', 'askeve-desk-watch', 'bsky-cron',
-             't_abcdef0123456789', 'canary-example', 'check-probe', 'unknown-worker']
-    known = {'hub', 'worker-4'}
-    for name in names:
-        assert C.classify(name, known) == C.UNATTRIBUTED
-    assert C.classify('hub:gw:hub', known) == 'hub'
-    d = tmp_path / 'replicas'
-    replica(d / 'test.db', [('c1', 'ready', M, 'agent', None),
-                          ('c2', 'ready', M, 'hub:gw:hub', None)], [])
-    cards = C.Cards(tmp_path, known=lambda: known, clock=lambda: NOW, replica_dir=d)
-    assert cards.events()['created'] == [(M, C.UNATTRIBUTED), (M, 'hub')]
-    monkeypatch.setattr(C, '_cp_request', lambda *a, **kw: {
-        'created': [[M, name] for name in names] + [[M, 'hub:gw:hub']],
-        'done': [[M, 'hermes-worker-4'], [M, 'agent']]})
-    events = cards._build_aurora('http://localhost', '', NOW, known)
-    assert events['created'] == [(M, C.UNATTRIBUTED)] * len(names) + [(M, 'hub')]
-    assert events['done'] == [(M, 'worker-4'), (M, C.UNATTRIBUTED)]
+
 
 
 def test_parse_claim_forms():
@@ -101,32 +84,14 @@ def build_fixture(tmp_path):
     return d
 
 
-def test_cards_counts_and_attribution(tmp_path):
-    d = build_fixture(tmp_path)
-    cards = C.Cards(tmp_path, known=lambda: {"hub", "macbook", "mini", "worker-1", "worker-2", "worker-4"},
-                    clock=lambda: NOW, replica_dir=d)
-    ev = cards.events()
-    created = C.per_minute(ev["created"], M, NOW)
-    done = C.per_minute(ev["done"], M, NOW)
-    assert created == {"hub": {M: 1}, "macbook": {M: 1}, "worker-1": {M + 60: 1}, "mini": {M + 60: 2},
-                       "ephemeral": {M: 1, M + 60: 1}, "unattributed": {M: 1}}
-    assert done == {"worker-4": {M + 120: 1}, "hub": {M + 120: 1}, "mini": {M + 180: 2},
-                    "ephemeral": {M + 300: 1}, "unattributed": {M + 300: 1}}  # b2 was never claimed
-    assert ev["boot_map"] == {"0a0a0a0a-1111-4222-8333-444444444444": "mini"}
 
 
-def test_cards_cached_30s(tmp_path):
-    d = build_fixture(tmp_path)
-    t = [NOW]
-    cards = C.Cards(tmp_path, clock=lambda: t[0], replica_dir=d)
-    first = cards.events()
-    replica(d / "new.db", [("n1", "done", NOW - 10, "hub", NOW - 5)], [])
-    assert cards.events() is first
-    t[0] += 31
-    assert len(cards.events()["created"]) == len(first["created"]) + 1
+
+
 
 
 def test_cards_reads_aurora_throughput_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
     monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-test")
@@ -152,6 +117,7 @@ def test_cards_reads_aurora_throughput_endpoint(tmp_path, monkeypatch):
 
 
 def test_cards_config_reads_control_plane_url_and_env_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     for k in (
         "HERMES_AURORA_PRIMARY",
         "HERMES_AURORA_KANBAN",

@@ -1,6 +1,20 @@
 import importlib.util
 from pathlib import Path
 import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).resolve().parents[1] / "mods_db_errors.py"
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    assert _storage_spec is not None and _storage_spec.loader is not None
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
+
 
 import pytest
 
@@ -21,7 +35,7 @@ def test_observation_is_explicit_and_does_not_enter_transactions(monkeypatch):
     assert calls[0] == ('/v1/stores/pg-schema/inbox/observe', {'namespace': 'namespace-a'})
     assert not conn.in_transaction
     conn._tx_id = 'fixture'
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(storage.ProgrammingError):
         conn.observed_version()
     assert len(calls) == 1
 
@@ -32,7 +46,7 @@ def test_observation_falls_back_only_for_old_route(monkeypatch, status):
     def post(self, path, payload):
         calls.append(path)
         if path.endswith('/observe'):
-            error = sqlite3.OperationalError('fixture')
+            error = storage.OperationalError('fixture')
             error.http_status = status
             raise error
         return {'results': [{'columns': ['version'], 'rows': [[8]], 'rowcount': 1}]}
@@ -42,7 +56,7 @@ def test_observation_falls_back_only_for_old_route(monkeypatch, status):
         assert conn.observed_version() == 8
         assert len(calls) == 2 and calls[-1].endswith('/exec')
     else:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(storage.OperationalError):
             conn.observed_version()
         assert len(calls) == 1
 
@@ -52,7 +66,7 @@ def test_malformed_watermark_is_not_a_cached_success(monkeypatch, value):
     monkeypatch.setattr(bridge._base.CPPostgresConnection, '_post', lambda *args: {
         'results': [{'columns': ['version'], 'rows': [[value]], 'rowcount': 1}]})
     conn = bridge.Connection('http://127.0.0.1:1', 'fixture', 'namespace-a')
-    with pytest.raises(sqlite3.OperationalError, match='invalid Inbox'):
+    with pytest.raises(storage.OperationalError, match='invalid Inbox'):
         conn.observed_version()
 
 

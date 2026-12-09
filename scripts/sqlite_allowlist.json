@@ -1,0 +1,14 @@
+{
+  "test_patterns": [
+    "tests/**",
+    "plugins/*/tests/**",
+    "plugins/*/test_*.py",
+    "plugins/*/tests_*.py",
+    "plugins/*/conftest.py",
+    "tools/*/tests/**",
+    "tools/*/test_*.py",
+    "skills/*/*/tests/**",
+    "skills/*/*/scripts/test_*.py"
+  ],
+  "files": {}
+}

@@ -10,7 +10,20 @@ from __future__ import annotations
 import logging
 import os
 import socket
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import threading
 import time
 from pathlib import Path
@@ -220,7 +233,7 @@ class Service:
                 req = store.get_meta('refresh_requested_at', 0) or 0
                 if req > seen:
                     return
-        except sqlite3.Error as e:
+        except storage.Error as e:
             # Refresh is optional. Keep the collector lock and local backoff when
             # CP is down; stop()/local refresh still interrupt this wait.
             log.info('merge-queues refresh read unavailable: %s', _reason(e))

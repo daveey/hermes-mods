@@ -65,39 +65,50 @@ model_routing:
 """
 
 
-def _history(root, rows):
-    """account-usage's own history file: one weekly reading per (provider, account)."""
-    p = root / "state" / "account-usage-history.jsonl"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("".join(json.dumps({"ts": t, "p": prov, "a": a, "u": u, "r": None}) + "\n" for t, prov, a, u in rows))
+@pytest.fixture
+def cp_history(root, monkeypatch):
+    """Serve weekly samples through the forecast reader's real CP adapter."""
+    forecast = core._forecast_module(root)
+    storage = forecast._storage
+    rows = [(NOW - 60, "anthropic", f"c{i}", u) for i, u in enumerate([14, 64] + [100] * 8)]
+    rows += [(NOW - 60, "openai-codex", f"g{i}", u)
+             for i, u in enumerate([0, 0, 0, 1, 3, 7, 26, 28, 61, 69, 100, 100])]
+    rows += [(NOW - 60, "xai-oauth", "x0", 94)]
+
+    def config(path, relative, feature):
+        assert (path, relative, feature) == (
+            root / forecast.PACING_DB, forecast.PACING_DB, "HERMES_AURORA_ACCOUNT_USAGE")
+        return "http://fixture.invalid", "fixture"
+
+    def respond(conn, path, payload, **kwargs):
+        assert conn.base_url == "http://fixture.invalid" and conn.token == "fixture"
+        assert path == "/v1/stores/pg-schema/llm_pacing/exec"
+        assert payload["read_only"] is True
+        statement, = payload["statements"]
+        assert statement["sql"] == (
+            "SELECT ts, account_hash, used, reset_at FROM samples "
+            "WHERE provider=? AND kind=? AND ts>=? AND source=?")
+        provider, kind, since, source = statement["params"]
+        assert (kind, source) == ("seven_day", "default")
+        return {"results": [{"columns": ["ts", "account_hash", "used", "reset_at"],
+                             "rows": [[t, a, u, None] for t, p, a, u in rows
+                                      if p == provider and t >= since]}]}
+
+    monkeypatch.setattr(storage, "config", config)
+    monkeypatch.setattr(storage.connection_type(), "_post", respond)
+    yield rows
+    assert not (root / forecast.PACING_DB).exists()
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
+def root(tmp_path):
     (tmp_path / "config.yaml").write_text(CONFIG)
     prof = tmp_path / "profiles" / "coach"
     prof.mkdir(parents=True)
     (prof / "config.yaml").write_text(CONFIG)
     (tmp_path / "profiles" / "plain").mkdir()
     (tmp_path / "profiles" / "plain" / "config.yaml").write_text("model: {}\n")
-    au = Path(__file__).resolve().parents[2] / "account-usage"
-    monkeypatch.setattr(core, "_forecast_module", lambda r: _load_forecast(au))
-    # The live fixture headroom: Claude 122, GPT 805, Grok 6 points.
-    rows = [(NOW - 60, "anthropic", f"c{i}", u) for i, u in enumerate([14, 64] + [100] * 8)]
-    rows += [(NOW - 60, "openai-codex", f"g{i}", u) for i, u in enumerate([0, 0, 0, 1, 3, 7, 26, 28, 61, 69, 100, 100])]
-    rows += [(NOW - 60, "xai-oauth", "x0", 94)]
-    _history(tmp_path, rows)
     return tmp_path
-
-
-def _load_forecast(base):
-    name = "_llm_split_test_forecast"
-    if name not in sys.modules:
-        s = importlib.util.spec_from_file_location(name, base / "forecast.py")
-        m = importlib.util.module_from_spec(s)
-        s.loader.exec_module(m)
-        sys.modules[name] = m
-    return sys.modules[name]
 
 
 def weights_in(path):
@@ -106,7 +117,7 @@ def weights_in(path):
     return {lvl: {r["provider"]: r["weight"] for r in rs} for lvl, rs in routes.items()}
 
 
-def test_quota_is_headroom_share(root):
+def test_quota_is_headroom_share(root, cp_history):
     q = core.read_quota(root, NOW)
     assert q["source"] == "account-usage"
     assert round(q["share"]["anthropic"]) == 13 and round(q["share"]["openai-codex"]) == 86
@@ -115,16 +126,16 @@ def test_quota_is_headroom_share(root):
     assert q["accounts"]["openai-codex"]["out"] == 2
 
 
-def test_newest_reading_per_account_wins(root):
-    _history(root, [(NOW - 600, "anthropic", "c0", 0), (NOW - 60, "anthropic", "c0", 100),
-                    (NOW - 60, "openai-codex", "g0", 50)])
+def test_newest_reading_per_account_wins(root, cp_history):
+    cp_history[:] = [(NOW - 600, "anthropic", "c0", 0), (NOW - 60, "anthropic", "c0", 100),
+                    (NOW - 60, "openai-codex", "g0", 50)]
     q = core.read_quota(root, NOW)
     assert q["share"] == {"openai-codex": 100.0, "anthropic": 0.0}
     assert q["dry"] == ["anthropic"]
 
 
-def test_pacer_fallback_when_no_history(root):
-    (root / "state" / "account-usage-history.jsonl").unlink()
+def test_pacer_fallback_when_no_history(root, cp_history):
+    cp_history.clear()
     (root / "llm_pacing.json").write_text(json.dumps({"v2": {"computed_at": NOW - 30, "pools": {
         "anthropic": {"ratio": 0.25}, "openai-codex": {"ratio": 0.75}, "xai-oauth": {"ratio": 0.5, "at_reserve": True}}}}))
     q = core.read_quota(root, NOW)
@@ -170,13 +181,13 @@ def test_manual_share_normalised_and_validated(root):
         core.apply(root, "sideways", None, NOW)
 
 
-def test_auto_follows_quota_and_tick(root):
+def test_auto_follows_quota_and_tick(root, cp_history):
     snap = core.apply(root, "auto", now=NOW)
     assert snap["mode"] == "auto"
     assert snap["traffic"]["weights"] == {"anthropic": 13, "openai-codex": 86, "xai-oauth": 1}
     assert core.tick(root, NOW) is None  # nothing moved
     # Claude runs dry: tick re-applies, Claude keeps the floor of 1.
-    _history(root, [(NOW, "anthropic", "c0", 100), (NOW, "openai-codex", "g0", 20), (NOW, "xai-oauth", "x0", 100)])
+    cp_history[:] = [(NOW, "anthropic", "c0", 100), (NOW, "openai-codex", "g0", 20), (NOW, "xai-oauth", "x0", 100)]
     done = core.tick(root, NOW + 10)
     assert done["traffic"]["weights"] == {"anthropic": 1, "openai-codex": 1, "xai-oauth": 1} or \
         done["traffic"]["weights"]["openai-codex"] > 90
@@ -188,8 +199,8 @@ def test_tick_ignores_manual(root):
     assert core.tick(root, NOW) is None
 
 
-def test_auto_without_quota_refuses(root):
-    (root / "state" / "account-usage-history.jsonl").unlink()
+def test_auto_without_quota_refuses(root, cp_history):
+    cp_history.clear()
     with pytest.raises(ValueError, match="no quota"):
         core.apply(root, "auto", now=NOW)
 

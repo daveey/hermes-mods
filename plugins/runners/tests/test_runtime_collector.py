@@ -7,6 +7,8 @@ import sys
 from unittest.mock import Mock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.scripts import install_service as installer
 from plugins.runners.scripts import run_collector as collector
 
@@ -62,7 +64,8 @@ def test_runtime_bootstrap_without_core_fails_before_collection(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_production_launcher_collects_without_optional_repair_module(tmp_path):
+def test_production_launcher_collects_without_optional_repair_module(tmp_path, runners_cp):
+    runners_cp.http(tmp_path / "state/state.sqlite")
     from plugins.runners.tests.test_supervisor import files, GATEWAY
     from plugins.runners.service import Service
     cfg, config, private = files(tmp_path)

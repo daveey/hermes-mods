@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import glob
 import json
-import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
@@ -32,8 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from .overhead import classify_card_category, normalize_lane
-from .sampler import ro_connect
-from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, batch_rows, minute_of
+from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, minute_of
 
 
 class CardEvent(tuple):
@@ -195,18 +193,12 @@ def _is_aurora_primary(root: Optional[Path] = None) -> bool:
     return bool(_aurora_guard()["is_flag_enabled"](root, ("HERMES_AURORA_PRIMARY",)))
 
 
-def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
-    """Return ``(cp_url, token)`` when Aurora control-plane should supply card throughput."""
-    cfg = _aurora_throughput_config(root / "cache" / "throughput" / "series.sqlite")
-    if cfg is not None:
-        return cfg[0], cfg[1]
-    guard = _aurora_guard()
-    return guard["config"](
-        root,
-        enable_keys=guard["THROUGHPUT_ENABLE_KEYS"],
-        opt_out_env="HERMES_AURORA_THROUGHPUT",
-        require_token=False,
-    )
+def _aurora_cards_config(root: Path) -> tuple[str, str]:
+    """Aurora is mandatory, independent of retired opt-in/opt-out flags."""
+    cfg = _aurora_throughput_config(root / "cache/throughput/series.sqlite")
+    if cfg is None:
+        raise RuntimeError("Aurora card configuration required")
+    return cfg[0], cfg[1]
 
 
 def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:
@@ -219,14 +211,8 @@ def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -
 
 
 def replica_paths(root: Path) -> list[Path]:
-    if _is_aurora_primary(root):
-        return []
-    try:
-        from hermes_cli import kanban_db
-        base = Path(kanban_db.kanban_home()) / "kanban"
-    except Exception:
-        base = Path(root) / "kanban"
-    return [Path(p) for p in sorted(glob.glob(str(base / "sync-shadow" / "*.db")))]
+    """Compatibility census: local replicas are no longer a source."""
+    return []
 
 
 def parse_claim(payload: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -312,29 +298,7 @@ def learn_boot_map(votes: Iterable[tuple[str, Optional[str]]], known: Optional[s
 _CLAIM_CHUNK = 500  # bound parameters per statement (old SQLite builds allow 999)
 
 
-def _last_claims(conn: sqlite3.Connection, task_ids: list[str]) -> dict[str, Optional[str]]:
-    """``{task_id: payload of its last 'claimed' event or None}`` for tasks of this replica, one batched statement
-    per ``_CLAIM_CHUNK`` ids (a first build looks up every done card of the window: ~5k on the hub board)."""
-    out: dict[str, Optional[str]] = {}
-    for i in range(0, len(task_ids), _CLAIM_CHUNK):
-        part = task_ids[i:i + _CLAIM_CHUNK]
-        marks = ",".join("?" * len(part))
-        out.update((tid, payload) for tid, payload in batch_rows(
-            conn, "SELECT t.id, (SELECT payload FROM task_events WHERE task_id=t.id AND kind='claimed' "
-                  f"ORDER BY created_at DESC, id DESC LIMIT 1) FROM tasks t WHERE t.id IN ({marks})", 2, part))
-    return out
 
-
-_BODY_PREFIX_SQL = "SUBSTR(COALESCE(body, ''), 1, 256)"
-
-_TASK_META_VARIANTS: tuple[tuple[str, str, str, str, bool], ...] = (
-    ("title", _BODY_PREFIX_SQL, "lane", "tags", True),
-    ("title", _BODY_PREFIX_SQL, "lane", "labels", True),
-    ("title", _BODY_PREFIX_SQL, "lane", "NULL", True),
-    ("title", _BODY_PREFIX_SQL, "NULL", "NULL", True),
-    ("title", "NULL", "NULL", "NULL", True),
-    ("NULL", "NULL", "NULL", "NULL", False),
-)
 
 
 class Cards:
@@ -425,100 +389,12 @@ class Cards:
         return out
 
     def _build(self, now: float) -> dict:
-        known = self.known()
-        if self.replica_dir is None:
-            aurora = _aurora_cards_config(self.root)
-            if aurora is not None:
-                try:
-                    return self._build_aurora(aurora[0], aurora[1], now, known)
-                except (OSError, ValueError, RuntimeError):
-                    if _is_aurora_primary(self.root):
-                        raise
-        since = now - RETENTION_S
-        created, done_raw, votes = [], [], []
-        has_classification = False
-        dbs = sorted(self.replica_dir.glob("*.db")) if self.replica_dir else replica_paths(self.root)
-        for db in dbs:
-            try:
-                c = ro_connect(db)
-            except sqlite3.Error:
-                continue
-            # All or nothing per replica: a read error anywhere below leaves this replica out of the build entirely
-            # (its created rows, done rows and new claim memos), and the other replicas still count.
-            try:
-                c.execute("BEGIN")  # one read snapshot: the done rows and the claims looked up for them
-                db_key = str(db)
-                start_idx = self._schema_variant.get(db_key, 0)
-                rows = None
-                done = None
-                for v_idx in range(start_idx, len(_TASK_META_VARIANTS)):
-                    title_col, body_col, lane_col, tags_col, variant_classifies = _TASK_META_VARIANTS[v_idx]
-                    try:
-                        rows = batch_rows(
-                            c,
-                            f"SELECT created_at, created_on, {title_col}, {body_col}, {lane_col}, {tags_col} "
-                            "FROM tasks WHERE created_at >= ?",
-                            6,
-                            (since,),
-                        )
-                        done = batch_rows(
-                            c,
-                            f"SELECT id, completed_at, created_on, {title_col}, {body_col}, {lane_col}, {tags_col} "
-                            "FROM tasks WHERE completed_at >= ? AND status IN ('done','archived')",
-                            7,
-                            (since,),
-                        )
-                        self._schema_variant[db_key] = v_idx
-                        if variant_classifies:
-                            has_classification = True
-                        break
-                    except sqlite3.OperationalError as exc:
-                        if "no such column" in str(exc).lower() and v_idx + 1 < len(_TASK_META_VARIANTS):
-                            continue
-                        raise
-                if rows is None or done is None:
-                    continue
-                fresh = _last_claims(c, [tid for tid, t, *_ in done if (db_key, tid, float(t)) not in self._claims])
-            except sqlite3.Error:
-                continue
-            finally:
-                c.close()
-            for t, on, title, body, lane, tags in rows:
-                category, reason = classify_card_category(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                created.append((t, on, category, lane, reason))
-            for tid, t, on, title, body, lane, tags in done:
-                key = (str(db), tid, float(t))
-                claim = self._claims.get(key)
-                if claim is None:
-                    claim = self._claims[key] = parse_claim(fresh.get(tid))
-                category, reason = classify_card_category(str(title or ""), str(body or ""), lane=lane, tags=tags)
-                done_raw.append((t, claim, category, lane, reason))
-                if boot_uuid(claim[1]) and not claim[0]:
-                    votes.append((boot_uuid(claim[1]), on))
-        self._claims = {k: v for k, v in self._claims.items() if k[2] >= since}  # drop cards out of the window
-        bmap = learn_boot_map(votes, known)
-        self._advisory_known = None if known is None else frozenset(known)
-        created_events = [
-            CardEvent(t, classify(on, known), category=category, lane=lane, overhead_reason=reason)
-            for t, on, category, lane, reason in created
-        ]
-        done_events = [
-            CardEvent(t, attribute(h, lk, bmap, known), category=category, lane=lane, overhead_reason=reason)
-            for t, (h, lk), category, lane, reason in done_raw
-        ]
-        return {
-            "created": created_events,
-            "done": done_events,
-            "product_created": [e for e in created_events if e.category == "product"],
-            "overhead_created": [e for e in created_events if e.is_overhead],
-            "product_done": [e for e in done_events if e.category == "product"],
-            "overhead_done": [e for e in done_events if e.is_overhead],
-            **{f"{category}_{kind}": [e for e in events if e.category == category]
-               for category in ("platform", "ceremony")
-               for kind, events in (("created", created_events), ("done", done_events))},
-            "has_classification": has_classification,
-            "boot_map": bmap,
-        }
+        if self.replica_dir is not None:
+            raise RuntimeError("Local card replicas are retired; Aurora is required")
+        aurora = _aurora_cards_config(self.root)
+        if aurora is None:
+            raise RuntimeError("Aurora card configuration required")
+        return self._build_aurora(aurora[0], aurora[1], now, self.known())
 
 
 def per_minute(

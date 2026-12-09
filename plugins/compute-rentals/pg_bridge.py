@@ -1,13 +1,31 @@
 """SQLite-compatible CP ledgers: compute registry and worker scaler only.
 
-Explicit non-live paths remain SQLite fixtures. Primary live paths fail closed:
-missing credentials and CP outages must never create a new local ledger.
+Only canonical ledger paths are admitted. Missing Aurora authority, credentials
+and CP outages fail closed; local ledgers are never opened.
 """
 from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_sys.modules[_storage_spec.name] = storage
+    try:
+        _storage_spec.loader.exec_module(storage)
+    except BaseException:
+        if _storage_sys.modules.get(_storage_spec.name) is storage:
+            _storage_sys.modules.pop(_storage_spec.name, None)
+        raise
+else:
+    storage = _storage_sys.modules[_storage_name]
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -66,19 +84,19 @@ def ledger_config(path, schema):
             matching = candidate
             break
     if matching is None:
-        return None
+        raise storage.OperationalError('Aurora canonical ledger path is required; SQLite fallback refused')
     # Match configuration to the owning home and retain shared pytest isolation.
     primary_keys = ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES')
     if not _SHARED['is_flag_enabled'](matching, primary_keys):
-        raise sqlite3.OperationalError('Live ledger requires Aurora primary; SQLite fallback refused')
+        raise storage.OperationalError('Live ledger requires Aurora primary; SQLite fallback refused')
     cfg = _SHARED['config'](matching, enable_keys=primary_keys)
     if cfg is None:
-        raise sqlite3.OperationalError('Aurora primary ledger requires a CP token; SQLite fallback refused')
+        raise storage.OperationalError('Aurora primary ledger requires a CP token; SQLite fallback refused')
     return cfg
 
 
 class PGRow:
-    """sqlite3.Row-compatible sequence/mapping row."""
+    """DB-API sequence/mapping row."""
 
     __slots__ = ("_cols", "_vals", "_map")
 
@@ -165,7 +183,7 @@ _CTAS_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.I)
 
 
 class CPPostgresConnection:
-    """sqlite3.Connection drop-in backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
+    """DB-API connection backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
 
     def __init__(
         self,
@@ -194,7 +212,7 @@ class CPPostgresConnection:
         if _SHARED['is_real_urlopen'](urllib.request.urlopen):
             refusal = _SHARED['live_cp_refusal_message'](self.base_url)
             if refusal:
-                raise sqlite3.OperationalError(refusal)
+                raise storage.OperationalError(refusal)
         data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:
@@ -212,13 +230,13 @@ class CPPostgresConnection:
             ecls = err.get("error_class")
             detail = err.get("detail") or body_text
             if ecls == "IntegrityError" or exc.code == 409:
-                raise sqlite3.IntegrityError(detail) from None
-            raise sqlite3.OperationalError(detail) from None
+                raise storage.IntegrityError(detail) from None
+            raise storage.OperationalError(detail) from None
         except urllib.error.URLError as exc:
-            raise sqlite3.OperationalError(str(exc)) from None
+            raise storage.OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:
-        return self.row_factory is sqlite3.Row
+        return self.row_factory is storage.Row
 
     def begin(self, *, read_only: Optional[bool] = None) -> None:
         if self._tx_id is not None:
@@ -291,7 +309,7 @@ class CPPostgresConnection:
     def executescript(self, script: str) -> PGCursor:
         # Only schema bootstrap scripts are supported. Never silently discard data writes.
         if not all(_DDL_NOOP_RE.match(statement.strip()) for statement in script.split(';') if statement.strip()):
-            raise sqlite3.OperationalError('only schema bootstrap scripts are supported by the ledger bridge')
+            raise storage.OperationalError('only schema bootstrap scripts are supported by the ledger bridge')
         return PGCursor([], [], 0, self._use_row_factory())
 
     def commit(self) -> None:
@@ -336,7 +354,5 @@ class ClosingCPConnection(CPPostgresConnection):
 
 def open_ledger_pg(path, schema, *, read_only=False, timeout=5, closing=False):
     config = ledger_config(path, schema)
-    if config is None:
-        return None
     cls = ClosingCPConnection if closing else CPPostgresConnection
     return cls(*config, schema=schema, read_only=read_only, timeout=max(timeout, 5) if schema == "compute_rentals" else timeout)

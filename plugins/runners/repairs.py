@@ -36,7 +36,6 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import sqlite3
 import threading
 import time
 import uuid
@@ -89,35 +88,7 @@ def _time(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
 
 
-_SCHEMA = '''
-CREATE TABLE IF NOT EXISTS repair_domain_records (
- id TEXT PRIMARY KEY, scope TEXT NOT NULL, principal TEXT NOT NULL,
- owner TEXT NOT NULL, payload TEXT NOT NULL, brief TEXT NOT NULL,
- attempted INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1
-);
-CREATE UNIQUE INDEX IF NOT EXISTS repair_domain_active_scope
- ON repair_domain_records(scope) WHERE active=1;
-CREATE TABLE IF NOT EXISTS repair_domain_aliases (
- owner TEXT NOT NULL, principal TEXT NOT NULL, key TEXT NOT NULL,
- fingerprint TEXT NOT NULL, repair_id TEXT NOT NULL,
- PRIMARY KEY(owner,principal,key)
-);
-CREATE TABLE IF NOT EXISTS repair_domain_maintenance (
- entity_id TEXT PRIMARY KEY, payload TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS repair_domain_revision (
- singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS repair_domain_verification_requests (
- owner TEXT NOT NULL, principal TEXT NOT NULL, key TEXT NOT NULL,
- repair_id TEXT NOT NULL, requested_at REAL NOT NULL,
- collection_id TEXT, response TEXT,
- PRIMARY KEY(owner,principal,key)
-);
-CREATE TABLE IF NOT EXISTS repair_domain_verification (
- repair_id TEXT PRIMARY KEY, requested_at REAL NOT NULL, payload TEXT NOT NULL
-);
-'''
+
 
 
 def core_gateway_id():
@@ -139,27 +110,15 @@ class RepairService:
         self._lock = threading.RLock()
         self._cp_lock_state = threading.local()
         aurora = aurora_runners_config(self.path)
-        self._cp: RunnersCPClient | None = RunnersCPClient(*aurora) if aurora is not None else None
-        if self._cp is not None:
-            self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/init",
-                payload={"namespace": self._cp.namespace, "config_revision": service.config['config_revision']},
-            )
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._db() as db:
-            db.execute('PRAGMA journal_mode=WAL').fetchone()
-            db.executescript(_SCHEMA)
-            if 'absent_since' not in {r[1] for r in db.execute('PRAGMA table_info(repair_domain_records)')}:
-                try:
-                    db.execute('ALTER TABLE repair_domain_records ADD COLUMN absent_since REAL')
-                except sqlite3.OperationalError as error:  # concurrent collector/backend migration
-                    if 'duplicate column' not in str(error):
-                        raise
-            db.execute('INSERT OR IGNORE INTO repair_domain_revision VALUES (1,?)',
-                       (service.config['config_revision'],))
-        self.path.chmod(0o600)
+        if aurora is None:
+            raise RuntimeError('Aurora runners route is required; local fallback retired')
+        self._cp = RunnersCPClient(*aurora)
+        self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/init",
+            payload={"namespace": self._cp.namespace, "config_revision": service.config['config_revision']},
+        )
+        return
 
     @contextmanager
     def _cp_serialized(self):
@@ -210,27 +169,12 @@ class RepairService:
 
     @contextmanager
     def _db(self, *, transaction=False):
-        if self._cp is not None:
-            # No sqlite connection. Read-modify-write sections ask for transaction=True and
-            # are serialized across processes; plain reads and single atomic calls are not.
-            if transaction:
-                with self._cp_serialized():
-                    yield None
-            else:
+        if transaction:
+            with self._cp_serialized():
                 yield None
-            return
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            if transaction:
-                db.execute('BEGIN IMMEDIATE')
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        else:
+            yield None
+        return
 
     def _owner(self):
         c = self.service.config
@@ -264,14 +208,11 @@ class RepairService:
         if principal is None:
             raise PermissionError('unauthorized')
         validate('OpaqueID', repair_id)
-        if self._cp is not None:
-            row = self._cp.request(
-                "GET",
-                f"/v1/stores/runners/repairs/records/{urllib.parse.quote(repair_id, safe='')}",
-                params={"namespace": self._cp.namespace},
-            ).get("row")
-        else:
-            row = db.execute('SELECT * FROM repair_domain_records WHERE id=?', (repair_id,)).fetchone()
+        row = self._cp.request(
+            "GET",
+            f"/v1/stores/runners/repairs/records/{urllib.parse.quote(repair_id, safe='')}",
+            params={"namespace": self._cp.namespace},
+        ).get("row")
         if row is None:
             raise KeyError('not_found')
         if row['principal'] != principal:
@@ -291,64 +232,44 @@ class RepairService:
             raise PermissionError('unauthorized')
         if entity_id is not None:
             validate('OpaqueID', entity_id)
-        if self._cp is not None:
-            payloads = self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/records/query",
-                payload={"namespace": self._cp.namespace, "mode": "by_principal_owner",
-                         "principal": principal, "owner": _dump(self._owner()), "limit": 100},
-            ).get("rows", [])
-            repairs = [json.loads(p) for p in payloads]
-            return [r for r in repairs if entity_id is None or r['entity_id'] == entity_id]
-        with self._db() as db:
-            rows = db.execute('SELECT payload FROM repair_domain_records WHERE principal=? AND owner=? ORDER BY active DESC,rowid DESC LIMIT 100',
-                              (principal, _dump(self._owner()))).fetchall()
-        repairs = [json.loads(row['payload']) for row in rows]
+        payloads = self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/records/query",
+            payload={"namespace": self._cp.namespace, "mode": "by_principal_owner",
+                     "principal": principal, "owner": _dump(self._owner()), "limit": 100},
+        ).get("rows", [])
+        repairs = [json.loads(p) for p in payloads]
         return [r for r in repairs if entity_id is None or r['entity_id'] == entity_id]
 
     def reconcile_all(self):
         """Trusted owner-local collector hook; never creates or sends a turn."""
         self._check()
-        if self._cp is not None:
-            rows = self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/records/query",
-                payload={"namespace": self._cp.namespace, "mode": "active"},
-            ).get("rows", [])
-            rows = [row for row in rows if self._same_authority(json.loads(row['owner']))]
-            return [self.reconcile(row['id'], principal=row['principal']) for row in rows]
-        with self._db() as db:
-            rows = db.execute('SELECT id,principal,owner FROM repair_domain_records WHERE active=1 ORDER BY rowid').fetchall()
-            rows = [row for row in rows if self._same_authority(json.loads(row['owner']))]
+        rows = self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/records/query",
+            payload={"namespace": self._cp.namespace, "mode": "active"},
+        ).get("rows", [])
+        rows = [row for row in rows if self._same_authority(json.loads(row['owner']))]
         return [self.reconcile(row['id'], principal=row['principal']) for row in rows]
 
     def verification_targets(self):
         self._check()
-        if self._cp is not None:
-            rows = self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/records/query",
-                payload={"namespace": self._cp.namespace, "mode": "verification_targets",
-                         "owner": _dump(self._owner()), "cutoff": self.service.clock() - 300},
-            ).get("rows", [])
-            return [json.loads(p)['entity_id'] for p in rows]
-        with self._db() as db:
-            return [json.loads(r['payload'])['entity_id'] for r in db.execute(
-                "SELECT r.payload FROM repair_domain_records r JOIN repair_domain_verification v ON r.id=v.repair_id WHERE r.active=1 AND r.owner=? AND v.requested_at>? AND json_extract(r.payload,'$.state')!='restored_unverified_build'",
-                (_dump(self._owner()), self.service.clock()-300))]
+        rows = self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/records/query",
+            payload={"namespace": self._cp.namespace, "mode": "verification_targets",
+                     "owner": _dump(self._owner()), "cutoff": self.service.clock() - 300},
+        ).get("rows", [])
+        return [json.loads(p)['entity_id'] for p in rows]
 
     def reconcile_verifications(self):
         self._check()
-        if self._cp is not None:
-            rows = self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/records/query",
-                payload={"namespace": self._cp.namespace, "mode": "reconcile_verifications",
-                         "owner": _dump(self._owner())},
-            ).get("rows", [])
-            return [self.reconcile_verification(r['id'], principal=r['principal']) for r in rows]
-        with self._db() as db:
-            rows=db.execute('SELECT r.id,r.principal FROM repair_domain_records r JOIN repair_domain_verification v ON r.id=v.repair_id WHERE r.active=1 AND r.owner=?',(_dump(self._owner()),)).fetchall()
+        rows = self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/records/query",
+            payload={"namespace": self._cp.namespace, "mode": "reconcile_verifications",
+                     "owner": _dump(self._owner())},
+        ).get("rows", [])
         return [self.reconcile_verification(r['id'], principal=r['principal']) for r in rows]
 
     def brief(self, repair_id, *, principal):
@@ -363,117 +284,65 @@ class RepairService:
             raise PermissionError('unauthorized')
         owner = _dump(self._owner())
         fingerprint = _dump({k: request[k] for k in ('entity_id', 'incident_id', 'mode')})
-        if self._cp is not None:
-            inv = self.service.inventory()
-            if inv['meta']['owner'] != self._owner():
-                raise ValueError('owner_conflict')
-            runner = next((r for r in inv['data']['runners'] if r['id'] == request['entity_id']), None)
-            host = next((h for h in inv['data']['hosts'] if h['resource_id'] == request['entity_id'] or
-                         (runner and h['id'] == runner.get('host_id'))), None)
-            if runner is None and host is None:
-                raise KeyError('not_found')
-            if runner is not None:
-                detail = self.service.inspect(runner['id'], 20)['data']
-                contexts = detail['incidents']
-            else:
-                detail = {}
-                contexts = self._cp.request(
-                    "GET",
-                    "/v1/stores/runners/records/by-entity",
-                    params={"namespace": self._cp.namespace, "kind": "Incident",
-                            "entity_id": request['entity_id'], "limit": 1000},
-                ).get("records", [])
-            if not any(i['id'] == request['incident_id'] and i['entity_id'] == request['entity_id']
-                       and not i['resolved_at'] for i in contexts):
-                raise ValueError('incident_conflict')
-            host_id = runner.get('host_id') if runner else host['id']
-            scope = 'host:' + host_id if host_id else 'runner:' + request['entity_id']
-            repair = dict(id=_id('repair'), entity_id=request['entity_id'], incident_id=request['incident_id'],
-                          reservation_id=_id('reserve'), owner=self._owner(), requester=requester,
-                          idempotency_key=request['idempotency_key'], mode=request['mode'], state='creating',
-                          session=dict(start_request_id=_id('start'), stored_session_id=None, lineage_tip_id=None,
-                                       runtime_session_id=None, initial_turn_id=None, state='reserved'),
-                          verification_observation_ids=[])
-            validate('Repair', repair)
-            brief = self._make_brief(repair, inv, runner, host, detail)
-            try:
-                res = self._cp.request(
-                    "POST",
-                    "/v1/stores/runners/repairs/records/reserve",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "owner": owner,
-                        "principal": principal,
-                        "idempotency_key": request['idempotency_key'],
-                        "fingerprint": fingerprint,
-                        "scope": scope,
-                        "repair_id": repair['id'],
-                        "payload": _dump(repair),
-                        "brief": _dump(brief),
-                        "max_active": MAX_ACTIVE,
-                        "max_audit": MAX_AUDIT,
-                    },
-                )
-            except CPHTTPError as exc:
-                if exc.status == 403:
-                    raise PermissionError('unauthorized') from exc
-                if exc.status == 409:
-                    raise ValueError(exc.detail or 'owner_conflict') from exc
-                if exc.status == 429:
-                    raise RuntimeError('rate_limited') from exc
-                raise
-            return json.loads(res['row']['payload'])
-        with self._db(transaction=True) as db:
-            alias = db.execute('SELECT * FROM repair_domain_aliases WHERE owner=? AND principal=? AND key=?',
-                               (owner, principal, request['idempotency_key'])).fetchone()
-            if alias:
-                if alias['fingerprint'] != fingerprint:
-                    raise ValueError('idempotency_conflict')
-                return json.loads(self._row(db, alias['repair_id'], principal)['payload'])
-            if db.execute('SELECT count(*) FROM repair_domain_aliases').fetchone()[0] >= MAX_AUDIT:
-                raise RuntimeError('rate_limited')
-            inv = self.service.inventory()
-            if inv['meta']['owner'] != self._owner():
-                raise ValueError('owner_conflict')
-            runner = next((r for r in inv['data']['runners'] if r['id'] == request['entity_id']), None)
-            host = next((h for h in inv['data']['hosts'] if h['resource_id'] == request['entity_id'] or
-                         (runner and h['id'] == runner.get('host_id'))), None)
-            if runner is None and host is None:
-                raise KeyError('not_found')
-            if runner is not None:
-                detail = self.service.inspect(runner['id'], 20)['data']
-                contexts = detail['incidents']
-            else:
-                detail = {}
-                contexts = [json.loads(r[0]) for r in db.execute("SELECT payload FROM runner_records WHERE kind='Incident' AND json_extract(payload,'$.entity_id')=?", (request['entity_id'],))]
-            if not any(i['id'] == request['incident_id'] and i['entity_id'] == request['entity_id']
-                       and not i['resolved_at'] for i in contexts):
-                raise ValueError('incident_conflict')
-            # Do not include principal/profile in physical scope: a competing
-            # owner must be rejected, not granted a parallel host repair.
-            host_id = runner.get('host_id') if runner else host['id']
-            scope = 'host:' + host_id if host_id else 'runner:' + request['entity_id']
-            existing = db.execute('SELECT * FROM repair_domain_records WHERE scope=? AND active=1', (scope,)).fetchone()
-            if existing:
-                row = self._row(db, existing['id'], principal)
-                repair = json.loads(row['payload'])
-            else:
-                if (db.execute('SELECT count(*) FROM repair_domain_records WHERE active=1').fetchone()[0] >= MAX_ACTIVE or
-                        db.execute('SELECT count(*) FROM repair_domain_records').fetchone()[0] >= MAX_AUDIT):
-                    raise RuntimeError('rate_limited')
-                repair = dict(id=_id('repair'), entity_id=request['entity_id'], incident_id=request['incident_id'],
-                    reservation_id=_id('reserve'), owner=self._owner(), requester=requester,
-                    idempotency_key=request['idempotency_key'], mode=request['mode'], state='creating',
-                    session=dict(start_request_id=_id('start'), stored_session_id=None, lineage_tip_id=None,
-                                 runtime_session_id=None, initial_turn_id=None, state='reserved'),
-                    verification_observation_ids=[])
-                validate('Repair', repair)
-                brief = self._make_brief(repair, inv, runner, host, detail)
-                db.execute('INSERT INTO repair_domain_records(id,scope,principal,owner,payload,brief) VALUES (?,?,?,?,?,?)',
-                           (repair['id'], scope, principal, owner, _dump(repair), _dump(brief)))
-            db.execute('INSERT INTO repair_domain_aliases VALUES (?,?,?,?,?)',
-                       (owner, principal, request['idempotency_key'], fingerprint, repair['id']))
-            return repair
+        inv = self.service.inventory()
+        if inv['meta']['owner'] != self._owner():
+            raise ValueError('owner_conflict')
+        runner = next((r for r in inv['data']['runners'] if r['id'] == request['entity_id']), None)
+        host = next((h for h in inv['data']['hosts'] if h['resource_id'] == request['entity_id'] or
+                     (runner and h['id'] == runner.get('host_id'))), None)
+        if runner is None and host is None:
+            raise KeyError('not_found')
+        if runner is not None:
+            detail = self.service.inspect(runner['id'], 20)['data']
+            contexts = detail['incidents']
+        else:
+            detail = {}
+            contexts = self._cp.request(
+                "GET",
+                "/v1/stores/runners/records/by-entity",
+                params={"namespace": self._cp.namespace, "kind": "Incident",
+                        "entity_id": request['entity_id'], "limit": 1000},
+            ).get("records", [])
+        if not any(i['id'] == request['incident_id'] and i['entity_id'] == request['entity_id']
+                   and not i['resolved_at'] for i in contexts):
+            raise ValueError('incident_conflict')
+        host_id = runner.get('host_id') if runner else host['id']
+        scope = 'host:' + host_id if host_id else 'runner:' + request['entity_id']
+        repair = dict(id=_id('repair'), entity_id=request['entity_id'], incident_id=request['incident_id'],
+                      reservation_id=_id('reserve'), owner=self._owner(), requester=requester,
+                      idempotency_key=request['idempotency_key'], mode=request['mode'], state='creating',
+                      session=dict(start_request_id=_id('start'), stored_session_id=None, lineage_tip_id=None,
+                                   runtime_session_id=None, initial_turn_id=None, state='reserved'),
+                      verification_observation_ids=[])
+        validate('Repair', repair)
+        brief = self._make_brief(repair, inv, runner, host, detail)
+        try:
+            res = self._cp.request(
+                "POST",
+                "/v1/stores/runners/repairs/records/reserve",
+                payload={
+                    "namespace": self._cp.namespace,
+                    "owner": owner,
+                    "principal": principal,
+                    "idempotency_key": request['idempotency_key'],
+                    "fingerprint": fingerprint,
+                    "scope": scope,
+                    "repair_id": repair['id'],
+                    "payload": _dump(repair),
+                    "brief": _dump(brief),
+                    "max_active": MAX_ACTIVE,
+                    "max_audit": MAX_AUDIT,
+                },
+            )
+        except CPHTTPError as exc:
+            if exc.status == 403:
+                raise PermissionError('unauthorized') from exc
+            if exc.status == 409:
+                raise ValueError(exc.detail or 'owner_conflict') from exc
+            if exc.status == 429:
+                raise RuntimeError('rate_limited') from exc
+            raise
+        return json.loads(res['row']['payload'])
 
     @staticmethod
     def _make_brief(repair, inv, runner, host, detail):
@@ -527,55 +396,7 @@ class RepairService:
         self._check(principal)
         if principal is None:
             raise PermissionError('unauthorized')
-        if self._cp is not None:
-            # No supported Aurora create+first-turn or closed-toolset contract.
-            # A leftover legacy module is not permission to use SQLite authority.
-            raise RuntimeError('repair_core_unavailable')
-        try:
-            from tui_gateway.session_start_requests import StartOwner, StartIntent, get_service
-        except ImportError as exc:
-            raise RuntimeError('repair_core_unavailable') from exc
-        with self._lock:
-            key = (_dump(self._owner()), principal)
-            if key in self._registrations:
-                return self._registrations[key][0]
-            o = self._owner()
-            owner = StartOwner(self._core_gateway or core_gateway_id(), o['profile'], principal)
-            core = (self.core_factory or get_service)(o['profile'])
-
-            def resolve(caller, request_id):
-                if caller != owner:
-                    raise PermissionError('unauthorized')
-                self._check(principal, o, fresh=True)
-                with self._db() as db:
-                    if self._cp is not None:
-                        rid = self._cp.request(
-                            "POST",
-                            "/v1/stores/runners/repairs/records/query",
-                            payload={"namespace": self._cp.namespace, "mode": "by_start_request",
-                                     "start_request_id": request_id},
-                        ).get("id")
-                        if rid is None:
-                            raise KeyError('not_found')
-                        row = {'id': rid}
-                    else:
-                        row = db.execute("SELECT id FROM repair_domain_records WHERE json_extract(payload,'$.session.start_request_id')=?",
-                                         (request_id,)).fetchone()
-                        if row is None:
-                            raise KeyError('not_found')
-                    brief = json.loads(self._row(db, row['id'], principal)['brief'])
-                try:
-                    # Closed allowlist enforced by core for the whole session lineage: no terminal, sudo,
-                    # files, delegation or kanban, so the agent cannot go around the broker.
-                    return StartIntent(title=brief['title'], text=brief['text'], source='desktop',
-                                       metadata={'runner_repair_id': row['id']}, toolsets=list(REPAIR_TOOLSETS))
-                except TypeError as exc:
-                    # An older core would silently start a full-toolset chat: refuse instead.
-                    raise RuntimeError('repair_toolsets_unsupported: core cannot restrict repair chats') from exc
-
-            unregister = core.register(owner, NAMESPACE, resolve)
-            self._registrations[key] = (owner, core, unregister)
-            return owner
+        raise RuntimeError('repair_core_unavailable')
 
     def _core(self, principal):
         owner = self.register(principal)
@@ -590,33 +411,20 @@ class RepairService:
             return self._start(repair_id, principal=principal)
 
     def _update_record(self, db, repair_id, *, payload=None, active=None, attempted=None, absent_since=None, set_absent_since=False):
-        if self._cp is not None:
-            self._cp.request(
-                "POST",
-                "/v1/stores/runners/repairs/records/update",
-                payload={
-                    "namespace": self._cp.namespace,
-                    "repair_id": repair_id,
-                    "payload": payload,
-                    "active": active,
-                    "attempted": attempted,
-                    "absent_since": absent_since,
-                    "set_absent_since": set_absent_since,
-                },
-            )
-            return
-        sets, params = [], []
-        if payload is not None:
-            sets.append('payload=?'); params.append(payload)
-        if active is not None:
-            sets.append('active=?'); params.append(int(active))
-        if attempted is not None:
-            sets.append('attempted=?'); params.append(int(attempted))
-        if set_absent_since:
-            sets.append('absent_since=?'); params.append(absent_since)
-        if sets:
-            params.append(repair_id)
-            db.execute(f"UPDATE repair_domain_records SET {','.join(sets)} WHERE id=?", params)
+        self._cp.request(
+            "POST",
+            "/v1/stores/runners/repairs/records/update",
+            payload={
+                "namespace": self._cp.namespace,
+                "repair_id": repair_id,
+                "payload": payload,
+                "active": active,
+                "attempted": attempted,
+                "absent_since": absent_since,
+                "set_absent_since": set_absent_since,
+            },
+        )
+        return
 
     def _start(self, repair_id, *, principal):
         # Register/support lookup failures occur before attempt so unsupported
@@ -656,86 +464,7 @@ class RepairService:
         with self._db() as db:
             repair = json.loads(self._row(db, repair_id, principal, historical=True)['payload'])
         historical = repair['owner'] != self._owner()
-        if self._cp is not None:
-            # Historical revisions have the same canonical-authority restriction.
-            raise RuntimeError('repair_core_unavailable')
-        if historical:
-            try:
-                from tui_gateway.session_start_requests import StartOwner, get_service
-            except ImportError as exc:
-                raise RuntimeError('repair_core_unavailable') from exc
-            old = repair['owner']
-            owner = StartOwner(self._core_gateway or core_gateway_id(), old['profile'], principal)
-        else:
-            owner, core = self._core(principal)
-        try:
-            if historical:
-                # Core.status invokes the start resolver. NEVER relax that
-                # resolver for old intents: use the owner-keyed read-only ledger
-                # seam, with no registration, accept, claim or dispatch.
-                core = (self.core_factory or get_service)(owner.profile)
-                status = core.store.status(owner, NAMESPACE, repair['session']['start_request_id'])
-            else:
-                status = core.status(owner, NAMESPACE, repair['session']['start_request_id'])
-        except Exception:
-            return self._unknown(repair_id, principal, historical=True)
-        if status is None:
-            with self._db(transaction=True) as db:
-                row = self._row(db, repair_id, principal, historical=True)
-                repair = json.loads(row['payload'])
-                if row['active'] and historical:
-                    # Old-revision reservation core never accepted. The fresh-
-                    # config resolver refuses old revisions, so after a second
-                    # absent read past the grace window no chat can appear:
-                    # release the host instead of stranding it forever.
-                    now = self.service.clock()
-                    if row['absent_since'] is None:
-                        self._update_record(db, repair_id, absent_since=now, set_absent_since=True)
-                    elif now - row['absent_since'] >= ABSENT_GRACE_SECONDS:
-                        repair['state'], repair['session']['state'] = 'closed', 'cancelled'
-                        self._update_record(db, repair_id, payload=_dump(repair), active=0)
-                        return repair
-                # Successful owner-local lookup proves no accepted request yet.
-                # Only this fact permits an explicit same-ID RPC retry.
-                if row['active']:
-                    repair['state'], repair['session']['state'] = 'creating', 'reserved'
-                    self._update_record(db, repair_id, payload=_dump(repair))
-                return repair
-        if status.get('gateway_id') != owner.gateway_id or status.get('profile') != owner.profile:
-            raise ValueError('owner_conflict')
-        with self._db(transaction=True) as db:
-            row = self._row(db, repair_id, principal, historical=True)
-            repair = json.loads(row['payload'])
-            if not row['active']:
-                return repair
-            session = repair['session']
-            verification_state = repair['state'] if repair['state'] in ('verifying', 'restored_unverified_build') else None
-            session.update(stored_session_id=status.get('stored_session_id'),
-                           lineage_tip_id=status.get('resolved_session_id'), initial_turn_id=status.get('first_turn_id'))
-            active = True
-            state = status.get('reconciliation')
-            # Active turn takes precedence over a terminal initial turn: the
-            # user may have resumed the same chat for further diagnosis.
-            if status.get('active_turn'):
-                repair['state'], session['state'] = 'active', 'running'
-            elif status.get('archived'):
-                repair['state'], session['state'], active = 'closed', 'archived', False
-            elif state in ('failed', 'cancelled'):
-                repair['state'] = 'failed' if state == 'failed' else 'closed'
-                session['state'], active = state, False
-            elif not status.get('exists') or state == 'unknown_outcome':
-                repair['state'], session['state'] = 'unknown_outcome', 'unknown'
-            elif state == 'completed':
-                repair['state'], session['state'] = 'paused', 'completed'
-            elif state == 'queued':
-                repair['state'], session['state'] = 'creating', 'queued'
-            else:
-                repair['state'], session['state'] = 'unknown_outcome', 'unknown'
-            if active and verification_state:
-                repair['state'] = verification_state
-            validate('Repair', repair)
-            self._update_record(db, repair_id, payload=_dump(repair), active=int(active), attempted=1)
-            return repair
+        raise RuntimeError('repair_core_unavailable')
 
     def verify(self, request, *, principal):
         """Persist intent before bounded refresh; retries reuse the refresh key.
@@ -746,40 +475,7 @@ class RepairService:
         """
         request = validate('VerifyRequest', request)
         self._check(principal, request['expected_owner'])
-        if self._cp is not None:
-            # Service.refresh cannot atomically complete on the current CP
-            # contract. Refuse BEFORE persisting a verifying state or intent.
-            raise RuntimeError('aurora_transaction_refresh_unsupported')
-        key = (_dump(self._owner()), principal, request['idempotency_key'])
-        with self._lock:
-            with self._db(transaction=True) as db:
-                row = self._row(db, request['repair_id'], principal)
-                repair = json.loads(row['payload'])
-                old = db.execute('SELECT * FROM repair_domain_verification_requests WHERE owner=? AND principal=? AND key=?', key).fetchone()
-                if old and old['repair_id'] != repair['id']:
-                    raise ValueError('idempotency_conflict')
-                if old and old['response']:
-                    return json.loads(old['response'])
-                if not old:
-                    if db.execute('SELECT count(*) FROM repair_domain_verification_requests').fetchone()[0] >= MAX_AUDIT:
-                        raise RuntimeError('rate_limited')
-                    if not row['active']:
-                        raise ValueError('repair_terminal')
-                    now = self.service.clock()
-                    db.execute('INSERT INTO repair_domain_verification_requests VALUES (?,?,?,?,?,NULL,NULL)',
-                               (*key, repair['id'], now))
-                    db.execute('INSERT OR IGNORE INTO repair_domain_verification VALUES (?,?,?)',
-                               (repair['id'], now, _dump({'bundles': []})))
-                    db.execute('UPDATE repair_domain_verification SET requested_at=?,payload=? WHERE repair_id=? AND requested_at<=?',
-                               (now, _dump({'bundles': []}), repair['id'], now-300))
-                    repair['state'] = 'verifying'
-                    db.execute('UPDATE repair_domain_records SET payload=? WHERE id=?', (_dump(repair), repair['id']))
-            response = self.service.refresh(dict(target_ids=[repair['entity_id']], idempotency_key=request['idempotency_key']))
-            with self._db(transaction=True) as db:
-                self._row(db, repair['id'], principal)
-                db.execute('UPDATE repair_domain_verification_requests SET collection_id=?,response=? WHERE owner=? AND principal=? AND key=?',
-                           (response['data'].get('id'), _dump(response), *key))
-            return response
+        raise RuntimeError('aurora_transaction_refresh_unsupported')
 
     def _verification_bundle(self, db, repair, since, now):
         """Read one atomic collector snapshot plus referenced Store observations.
@@ -789,18 +485,10 @@ class RepairService:
         Configured capabilities without independent Store evidence fail closed.
         """
         from .collector import readiness
-        if self._cp is not None:
-            cached_payload = self._cp.get_cache('snapshot').get('payload')
-            if not cached_payload:
-                return None
-            snap = json.loads(cached_payload)
-        else:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_cache'").fetchone():
-                return None
-            cached = db.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
-            if not cached:
-                return None
-            snap = json.loads(cached['payload'])
+        cached_payload = self._cp.get_cache('snapshot').get('payload')
+        if not cached_payload:
+            return None
+        snap = json.loads(cached_payload)
         c = self.service.config
         if snap['owner'] != {k: c[k] for k in ('owner_gateway_id', 'owner_profile', 'owner_epoch', 'config_revision')}:
             raise ValueError('owner_conflict')
@@ -812,19 +500,13 @@ class RepairService:
         ids, stamps, cycles, expiries = [], {}, {}, []
 
         def observation(oid, entity, dimension, value, source, stamp):
-            if self._cp is not None:
-                o = self._cp.request(
-                    "GET",
-                    "/v1/stores/runners/records/get",
-                    params={"namespace": self._cp.namespace, "kind": "Observation", "key": oid},
-                ).get("payload")
-                if o is None:
-                    return False
-            else:
-                stored = db.execute("SELECT payload FROM runner_records WHERE kind='Observation' AND record_key=?", (oid,)).fetchone()
-                if stored is None:
-                    return False
-                o = json.loads(stored['payload'])
+            o = self._cp.request(
+                "GET",
+                "/v1/stores/runners/records/get",
+                params={"namespace": self._cp.namespace, "kind": "Observation", "key": oid},
+            ).get("payload")
+            if o is None:
+                return False
             if (o['entity_id'] != entity or o['dimension'] != dimension or o['value'] != value or
                     o['source_id'] != source or o['error_class'] is not None or
                     abs(_time(o['collected_at']) - stamp) > 0.000001 or
@@ -877,19 +559,13 @@ class RepairService:
             required.update(cap for workflow in c.get('allowed_workflows', []) if workflow['scope_id'] == sid
                             for cap in workflow['required_capability_ids'])
             for cid in sorted(required):
-                if self._cp is not None:
-                    cap = self._cp.request(
-                        "GET",
-                        "/v1/stores/runners/records/get",
-                        params={"namespace": self._cp.namespace, "kind": "Capability", "key": cid},
-                    ).get("payload")
-                    if cap is None:
-                        return None
-                else:
-                    stored = db.execute("SELECT payload FROM runner_records WHERE kind='Capability' AND record_key=?", (cid,)).fetchone()
-                    if stored is None:
-                        return None
-                    cap = json.loads(stored['payload'])
+                cap = self._cp.request(
+                    "GET",
+                    "/v1/stores/runners/records/get",
+                    params={"namespace": self._cp.namespace, "kind": "Capability", "key": cid},
+                ).get("payload")
+                if cap is None:
+                    return None
                 if (cap['state'] != 'available' or cap['verifier'] not in (host['resource_id'], sid) or
                         not cap['observed_at'] or not cap['expires_at']):
                     return None
@@ -913,14 +589,11 @@ class RepairService:
         with self._db(transaction=True) as db:
             row = self._row(db, repair_id, principal)
             repair = json.loads(row['payload'])
-            if self._cp is not None:
-                verification = self._cp.request(
-                    "GET",
-                    f"/v1/stores/runners/repairs/verification/{urllib.parse.quote(repair_id, safe='')}",
-                    params={"namespace": self._cp.namespace},
-                ).get("row")
-            else:
-                verification = db.execute('SELECT * FROM repair_domain_verification WHERE repair_id=?', (repair_id,)).fetchone()
+            verification = self._cp.request(
+                "GET",
+                f"/v1/stores/runners/repairs/verification/{urllib.parse.quote(repair_id, safe='')}",
+                params={"namespace": self._cp.namespace},
+            ).get("row")
             if not verification or not row['active'] or repair['state'] in ('closed', 'failed'):
                 return repair
             progress = json.loads(verification['payload'])
@@ -945,32 +618,24 @@ class RepairService:
             repair['state'] = 'restored_unverified_build' if len(bundles) == 2 else 'verifying'
             repair['verification_observation_ids'] = list(dict.fromkeys(oid for b in bundles for oid in b['ids']))
             validate('Repair', repair)
-            if self._cp is not None:
-                self._cp.request(
-                    "POST",
-                    "/v1/stores/runners/repairs/verification/update",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "repair_id": repair_id,
-                        "verification_payload": _dump({'bundles': bundles}),
-                        "repair_payload": _dump(repair),
-                    },
-                )
-            else:
-                db.execute('UPDATE repair_domain_verification SET payload=? WHERE repair_id=?', (_dump({'bundles': bundles}), repair_id))
-                db.execute('UPDATE repair_domain_records SET payload=? WHERE id=?', (_dump(repair), repair_id))
+            self._cp.request(
+                "POST",
+                "/v1/stores/runners/repairs/verification/update",
+                payload={
+                    "namespace": self._cp.namespace,
+                    "repair_id": repair_id,
+                    "verification_payload": _dump({'bundles': bundles}),
+                    "repair_payload": _dump(repair),
+                },
+            )
             return repair
 
     def maintenance_revision(self):
-        if self._cp is not None:
-            revision = self._cp.request(
-                "GET",
-                "/v1/stores/runners/repairs/revision",
-                params={"namespace": self._cp.namespace},
-            ).get("revision", 0)
-            return max(revision, self.service.config['config_revision'])
-        with self._db() as db:
-            revision = db.execute('SELECT revision FROM repair_domain_revision WHERE singleton=1').fetchone()[0]
+        revision = self._cp.request(
+            "GET",
+            "/v1/stores/runners/repairs/revision",
+            params={"namespace": self._cp.namespace},
+        ).get("revision", 0)
         return max(revision, self.service.config['config_revision'])
 
     def maintenance(self, request):
@@ -984,48 +649,34 @@ class RepairService:
         result = dict(state=request['state'], reason=request['reason'] if request['state'] == 'active' else None,
                       expires_at=request['expires_at'] if request['state'] == 'active' else None)
         validate('Maintenance', result)
-        if self._cp is not None:
-            try:
-                self._cp.request(
-                    "POST",
-                    "/v1/stores/runners/repairs/maintenance/set",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "entity_id": request['entity_id'],
-                        "payload": _dump(result),
-                        "min_revision": self.service.config['config_revision'],
-                        "expected_revision": request['expected_config_revision'],
-                    },
-                )
-            except CPHTTPError as exc:
-                if exc.status == 409:
-                    raise ValueError('revision_conflict') from exc
-                raise
-            return result
-        with self._db(transaction=True) as db:
-            revision = max(db.execute('SELECT revision FROM repair_domain_revision WHERE singleton=1').fetchone()[0],
-                           self.service.config['config_revision'])
-            if revision != request['expected_config_revision']:
-                raise ValueError('revision_conflict')
-            db.execute('INSERT OR REPLACE INTO repair_domain_maintenance VALUES (?,?)', (request['entity_id'], _dump(result)))
-            db.execute('UPDATE repair_domain_revision SET revision=? WHERE singleton=1', (revision + 1,))
+        try:
+            self._cp.request(
+                "POST",
+                "/v1/stores/runners/repairs/maintenance/set",
+                payload={
+                    "namespace": self._cp.namespace,
+                    "entity_id": request['entity_id'],
+                    "payload": _dump(result),
+                    "min_revision": self.service.config['config_revision'],
+                    "expected_revision": request['expected_config_revision'],
+                },
+            )
+        except CPHTTPError as exc:
+            if exc.status == 409:
+                raise ValueError('revision_conflict') from exc
+            raise
         return result
 
     def maintenance_for(self, entity_id):
         host = next((h for h in self.service.config['hosts'] if h['resource_id'] == entity_id), None)
         if host is None:
             raise KeyError('not_found')
-        if self._cp is not None:
-            payload = self._cp.request(
-                "GET",
-                "/v1/stores/runners/repairs/maintenance",
-                params={"namespace": self._cp.namespace, "entity_id": entity_id},
-            ).get("payload")
-            result = json.loads(payload) if payload else dict(host['maintenance'])
-        else:
-            with self._db() as db:
-                row = db.execute('SELECT payload FROM repair_domain_maintenance WHERE entity_id=?', (entity_id,)).fetchone()
-            result = json.loads(row['payload']) if row else dict(host['maintenance'])
+        payload = self._cp.request(
+            "GET",
+            "/v1/stores/runners/repairs/maintenance",
+            params={"namespace": self._cp.namespace, "entity_id": entity_id},
+        ).get("payload")
+        result = json.loads(payload) if payload else dict(host['maintenance'])
         if result['state'] == 'active' and _time(result['expires_at']) <= self.service.clock():
             result = dict(state='inactive', reason=None, expires_at=None)
         return result

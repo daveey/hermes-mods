@@ -8,7 +8,7 @@ and sends ``relayed_human = {session, message_id, at}``; the receiving core stor
 budget counts it as a human answer. ``writer_kind`` stays ``agent``: no operator authority is gained.
 
 Verified here: an interactive chat (not a Kanban worker, not a delegate_task child), whose newest message a
-person typed is in this gateway's ``state.db``, and that message not already relayed to the same target (one
+person typed is in this gateway's Control Plane transcript, and that message not already relayed to the same target (one
 relay per user turn per card; ledger under the relay root). Only a plain or ``steer`` user row counts, with
 the same filter as core ``hermes_cli/kanban_relayed_human._latest_user_message`` (its synthetic openings and
 running ``/loop`` tick read from core when importable, else mirrored): never a synthetic ``role='user'`` row (the
@@ -28,11 +28,14 @@ it.
 from __future__ import annotations
 
 import json
+import math
 import os
-import sqlite3
+
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 LEDGER = "relayed-human.json"
 LEDGER_KEEP_SECONDS = 30 * 86400
@@ -59,6 +62,11 @@ MODS_SYNTHETIC_MARKERS = ("\n---\n[coach] restarted clean from ", "\n---\n[coach
 PROBE_PREFIX = "[selfheal-probe]"
 # The receiving core's HTTP 400 detail for a relay it will not store.
 REFUSED_MARKER = "relayed_human refused:"
+UNAVAILABLE_REFUSAL = "relays_user_message refused: Control Plane relay provenance is unavailable"
+
+
+class ProvenanceUnavailable(RuntimeError):
+    """The transcript or loop state could not be authoritatively observed."""
 
 
 def requested(args: dict) -> bool:
@@ -107,168 +115,198 @@ def is_probe(content: object) -> bool:
     return str(content or "").lstrip().lower().startswith(PROBE_PREFIX)
 
 
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+@contextmanager
+def cp_reader(scope, *, loop_provenance: bool = False):
+    """Bind the selected profile to explicit Aurora repositories, never a file reader."""
+    from persistence_assembly import store_location
 
-    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
-    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
-    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
-    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
-    """
-    import importlib.util
-    import os
-    import sys
-    import uuid
+    if store_location(scope) is not None:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    from persistence.aurora import AuroraBackend
 
-    path = os.fspath(path)
-    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load helper %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+    if loop_provenance:
+        from persistence.aurora._backend import _physical_owner_disabled
+
+        # In rollback mode, Aurora's ordinary state_meta repository is local.
+        if _physical_owner_disabled(scope):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    backend = AuroraBackend(read_only=True)
     try:
-        spec.loader.exec_module(module)
+        yield backend.open_physical(scope) if loop_provenance else backend.open(scope)
     finally:
-        sys.modules.pop(name, None)
-    return vars(module)
+        backend.close()
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+def _loop_state(state_db: Path, session_id: str) -> dict:
+    """Read loop provenance from the canonical CP store, never local SQL."""
+    from persistence_assembly import profile_scope
+
+    scope = profile_scope(home=state_db.parent.resolve())
+    with cp_reader(scope, loop_provenance=True) as store:
+        value = store.state_meta.get(f'loop:{session_id}')
+    state = json.loads(value) if value is not None else {}
+    if not isinstance(state, dict) or (value is not None and type(state.get('awaiting_response')) is not bool):
+        raise ValueError('malformed loop provenance')
+    return state
 
 
-def _connect(state_db: Path) -> Optional[sqlite3.Connection]:
-    if not state_db.is_file():
-        return None
+def _checked_loop_state(state_db: Path, session_id: str) -> dict:
+    state = _loop_state(state_db, session_id)
+    if (not isinstance(state, dict) or (state and 'awaiting_response' not in state)
+            or type(state.get('awaiting_response', False)) is not bool):
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    if state.get('awaiting_response'):
+        if not isinstance(state.get('prompt'), str) or not state['prompt'].strip():
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        raw = state.get('last_fired_at')
+        if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        fired = float(raw)
+        if not math.isfinite(fired) or fired <= 0:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    return state
+
+
+def _message_page(session_id: str, *, profile_name: str, limit: int, offset: int,
+                  order: str, include_ancestors: bool, include_inactive: bool,
+                  include_compacted: bool) -> dict:
+    """Validate wire identity before core's display adapter coerces IDs with int().
+
+    Reuse the canonical authenticated CP client and row adapter, but not the
+    lossy get_messages wrapper: a display-compatible ID is not relay evidence.
+    """
     try:
-        return _sqlite_ro_connect(state_db, timeout=2.0)
-    except sqlite3.Error:
-        return None
+        from hermes_cli import aurora_sessions as sessions
+    except ImportError as exc:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL) from exc
+
+    params = dict(channel='all', limit=limit, offset=offset, order=order,
+        include_ancestors=str(include_ancestors).lower(),
+        include_inactive=str(include_inactive).lower(),
+        include_compacted=str(include_compacted).lower())
+    if profile_name and profile_name != 'all':
+        params['profile_name'] = profile_name
+    response = sessions._get_client().get(
+        f'/v1/sessions/{quote(session_id, safe="")}/messages', params=params)
+    response.raise_for_status()
+    data = response.json()
+    if (not isinstance(data, dict) or data.get('session_found') is False
+            or data.get('session_id', session_id) != session_id
+            or not isinstance(data.get('messages'), list) or len(data['messages']) > limit):
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+    messages = []
+    for row in data['messages']:
+        if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= 0
+                or row.get('session_id', session_id) != session_id
+                or row.get('role') not in ('system', 'developer', 'user', 'assistant', 'tool', 'function')
+                or not isinstance(row.get('created_at'), str)
+                or not isinstance(row.get('metadata'), dict)):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        meta = row['metadata']
+        for key in ('active', 'compacted', '_compressed_summary'):
+            if key in meta and not (type(meta[key]) in (bool, int) and meta[key] in (0, 1)):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        if meta.get('display_kind') is not None and not isinstance(meta['display_kind'], str):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        message = sessions.aurora_message_to_desktop_row(row, session_id=session_id)
+        # The display adapter defaults an unparseable/missing timestamp to zero.
+        # That is useful for rendering, but cannot establish relay provenance.
+        if not math.isfinite(message['timestamp']) or message['timestamp'] <= 0:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        messages.append(message)
+    return dict(session_id=session_id, messages=messages)
 
 
-def _slash_loop_tick_since(con: sqlite3.Connection, session_id: str) -> Optional[float]:
-    """Core ``_slash_loop_tick_since``: when this session's slash-command ``/loop`` tick (``/loop 10m /recap``)
-    fired, while it is in flight (``awaiting_response``); its prompt is stored as an untyped row, the loop's, not a
-    reply. A wakeup-framed loop's row is caught by its frame instead. ``None`` otherwise."""
-    fn = getattr(_core(), "_slash_loop_tick_since", None)
-    if callable(fn):
-        try:
-            return fn(con, session_id)
-        except Exception:
-            pass
+def _user_evidence(state_db: Path, session_id: str, *, mods: bool = True) -> tuple[Optional[tuple[int, float, str]], bool]:
+    """Classify canonical CP rows; core's legacy SQL helper is never called.
+
+    Keep synthetic/coach filtering and slash-loop custody independent of the
+    transport. Failed loop observations refuse rather than guessing a human row.
+    """
     try:
-        row = con.execute("SELECT value FROM state_meta WHERE key = ?", (f"loop:{session_id}",)).fetchone()
-        state = json.loads(row[0]) if row and row[0] else None
-        if not isinstance(state, dict) or not state.get("awaiting_response"):
-            return None
-        if not str(state.get("prompt") or "").lstrip().startswith("/"):
-            return None
-        return float(state.get("last_fired_at") or 0) or None
-    except (sqlite3.Error, TypeError, ValueError):
-        return None
-
-
-def _slash_loop_tick_row(con: sqlite3.Connection, session_id: str, prefixes: tuple[str, ...]) -> Optional[int]:
-    """Id of an in-flight slash ``/loop`` tick's own prompt row, picked as core picks it: the OLDEST untyped,
-    uncompressed, non-synthetic row at/after the fire. ``awaiting_response`` outlives an interrupted tick, so every
-    later untyped row is the person's."""
-    since = _slash_loop_tick_since(con, session_id)
-    if since is None:
-        return None
-    for row_id, content in con.execute(
-            "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' "
-            "AND COALESCE(display_kind, '') = '' AND COALESCE(_compressed_summary, 0) = 0 "
-            "AND timestamp >= ? ORDER BY id ASC", (session_id, since - 1)):
-        if not str(content or "").lstrip().startswith(prefixes):
-            return int(row_id)
-    return None
-
-
-def _user_rows(con: sqlite3.Connection, session_id: str):
-    """Untyped/steer, uncompressed ``role='user'`` rows newest first: ``(id, timestamp, content, kind)``."""
-    kinds = ", ".join("?" for _ in _TYPED_KINDS)
-    return con.execute("SELECT id, timestamp, content, COALESCE(display_kind, '') FROM messages WHERE session_id = ? "
-                       f"AND role = 'user' AND (COALESCE(display_kind, '') = '' OR display_kind IN ({kinds})) "
-                       "AND COALESCE(_compressed_summary, 0) = 0 ORDER BY id DESC", (session_id, *_TYPED_KINDS))
-
-
-def latest_user_row(state_db: Path, session_id: str, *, mods: bool = True) -> Optional[tuple[int, float, str]]:
-    """``(id, timestamp, content)`` of the session's newest row a person typed, by core's filter
-    (``kanban_relayed_human._latest_user_message``: its synthetic openings and in-flight slash ``/loop`` tick
-    row, from core when importable) plus, with ``mods``, the hermes-mods rows core does not know
-    (``is_mods_synthetic``). ``mods=False`` is exactly core's pick (the row core ``verify()`` would name)."""
-    con = _connect(state_db)
-    if con is None:
-        return None
-    prefixes = core_synthetic_prefixes()
-    try:
-        tick_id = _slash_loop_tick_row(con, session_id, prefixes)
-        for message_id, at, content, _kind in _user_rows(con, session_id):
-            text = str(content or "")
-            if text.lstrip().startswith(prefixes):
+        from hermes_cli import aurora_sessions as sessions
+        if not sessions.is_aurora_primary_enabled():
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        state = _checked_loop_state(state_db, session_id)
+        prefixes = core_synthetic_prefixes()
+        # The opener can be inactive or compacted, but it still identifies a
+        # scripted session. Page through this session's full canonical history.
+        rows = []
+        offset = 0
+        last_id = 0
+        profile = sessions.profile_name_for_state_path(state_db)
+        for _ in range(16):
+            page = _message_page(session_id,
+                profile_name=profile, limit=1000, offset=offset, order='oldest',
+                include_ancestors=False, include_inactive=True, include_compacted=True)
+            if (not isinstance(page, dict) or not isinstance(page.get("messages"), list)
+                    or page.get("session_id", session_id) != session_id):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            batch = page["messages"]
+            if len(batch) > 1000:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            for row in batch:
+                if not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= last_id:
+                    raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+                last_id = int(row['id'])
+            # State and transcript are separate CP reads. Never certify rows
+            # under an observation that changed while paging the transcript.
+            if _checked_loop_state(state_db, session_id) != state:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            rows.extend(batch)
+            if len(batch) < 1000:
+                break
+            offset += len(batch)
+        else:
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+        first_user = next((r for r in rows if r.get("role") == "user"), None)
+        probe = first_user is not None and is_probe(first_user.get("content"))
+        # Historical rows establish the opener, not a relayable reply or tick.
+        active_rows = [r for r in rows if r.get('active', True) and not r.get('compacted')]
+        candidates = [r for r in active_rows if r.get('role') == 'user'
+            and not r.get('_compressed_summary')
+            and r.get('display_kind') in (None, '', *_TYPED_KINDS)]
+        tick_id = None
+        if state.get('awaiting_response') and str(state.get('prompt') or '').lstrip().startswith('/'):
+            raw_since = state.get('last_fired_at')
+            since = float(raw_since) if not isinstance(raw_since, bool) else float('nan')
+            if not math.isfinite(since) or since <= 0:
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            if any(not math.isfinite(float(r.get('timestamp'))) for r in active_rows):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            typed_tick = any(r.get('role') == 'user' and r.get('display_kind') == 'loop_tick'
+                and float(r.get('timestamp') or 0) >= since - 1 for r in active_rows)
+            if since and not typed_tick:
+                ticks = [r for r in candidates if not r.get('display_kind')
+                    and float(r.get('timestamp') or 0) >= since - 1
+                    and not str(r.get('content') or '').lstrip().startswith(prefixes)]
+                if ticks:
+                    tick_id = min(int(r['id']) for r in ticks)
+        for row in sorted(candidates, key=lambda r: int(r['id']), reverse=True):
+            text = str(row.get('content') or '')
+            if int(row['id']) == tick_id or text.lstrip().startswith(prefixes):
                 continue
-            if tick_id is not None and int(message_id) == tick_id:
-                continue  # an in-flight slash /loop tick's own prompt row
             if mods and is_mods_synthetic(text):
                 continue
-            return int(message_id), float(at), text
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    return None
+            timestamp = float(row['timestamp'])
+            if isinstance(row['timestamp'], bool) or not math.isfinite(timestamp):
+                raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
+            return (row['id'], timestamp, text), probe or is_probe(text)
+        return None, probe
+    except ProvenanceUnavailable:
+        raise
+    except Exception as exc:
+        raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL) from exc
 
 
 def latest_user_message(state_db: Path, session_id: str) -> Optional[tuple[int, float]]:
-    row = latest_user_row(state_db, session_id)
+    row, _ = _user_evidence(state_db, session_id)
     return (row[0], row[1]) if row else None
 
 
-def probe_session(state_db: Path, session_id: str) -> bool:
-    """True for a ``[selfheal-probe]`` session: its first user prompt opens with the tag (its later turns are
-    scripted too, coach self_heal.PROBE_RE)."""
-    con = _connect(state_db)
-    if con is None:
-        return False
-    try:
-        row = con.execute("SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
-                          (session_id,)).fetchone()
-    except sqlite3.Error:
-        return False
-    finally:
-        con.close()
-    return bool(row) and is_probe(row[0])
-
-
-def _probe_refusal(sid: str, row: Optional[tuple[int, float, str]], state_db: Path) -> Optional[str]:
-    if (row and is_probe(row[2])) or probe_session(state_db, sid):
-        return (f"relays_user_message refused: session {sid} is a [selfheal-probe] session; its prompts are "
-                "scripted, not a person's reply")
-    return None
-
-
-def core_pick(state_db: Path, session_id: str) -> Optional[tuple[int, float, str]]:
-    """The row core ``verify()`` would name: core's own ``_latest_user_message`` when importable, else the mirror
-    (``latest_user_row(mods=False)``); ``(id, timestamp, content)``."""
-    fn = getattr(_core(), "_latest_user_message", None)
-    if not callable(fn):
-        return latest_user_row(state_db, session_id, mods=False)
-    try:
-        got = fn(session_id, str(state_db))
-    except Exception:
-        return latest_user_row(state_db, session_id, mods=False)
-    if not got:
-        return None
-    con = _connect(state_db)
-    if con is None:
-        return None
-    try:
-        row = con.execute("SELECT content FROM messages WHERE id = ?", (int(got[0]),)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    return int(got[0]), float(got[1]), str((row or ("",))[0] or "")
+def _probe_refusal(sid: str) -> str:
+    return (f"relays_user_message refused: session {sid} is a [selfheal-probe] session; its prompts are "
+            "scripted, not a person's reply")
 
 
 def core_relay_refusal(state_db: Path, session_id: Optional[str]) -> Optional[str]:
@@ -279,12 +317,14 @@ def core_relay_refusal(state_db: Path, session_id: Optional[str]) -> Optional[st
     sid = str(session_id or "").strip()
     if not sid or os.environ.get("HERMES_KANBAN_TASK", "").strip():
         return None  # core refuses these itself
-    picked = core_pick(state_db, sid)
+    try:
+        picked, probe = _user_evidence(state_db, sid, mods=False)
+    except ProvenanceUnavailable:
+        return UNAVAILABLE_REFUSAL
+    if probe:
+        return _probe_refusal(sid)
     if picked is None:
         return None  # core finds no user message and refuses
-    probe = _probe_refusal(sid, picked, state_db)
-    if probe:
-        return probe
     if is_mods_synthetic(picked[2]):
         return (f"relays_user_message refused: the newest user row in session {sid} (message {picked[0]}) is a "
                 "coach nudge or brief, not the user's words. Post the comment without the flag; relay with it "
@@ -320,10 +360,12 @@ def stamp(target: str, session_id: Optional[str], *, base: Path, state_db: Path,
     sid = str(session_id or "").strip()
     if not sid:
         return None, "relays_user_message needs an interactive chat session (no session id here)"
-    msg = latest_user_row(state_db, sid)
-    probe = _probe_refusal(sid, msg, state_db)
+    try:
+        msg, probe = _user_evidence(state_db, sid)
+    except ProvenanceUnavailable:
+        return None, UNAVAILABLE_REFUSAL
     if probe:
-        return None, probe
+        return None, _probe_refusal(sid)
     if msg is None:
         return None, f"relays_user_message refused: session {sid} has no user message to relay"
     message_id, at, _text = msg

@@ -5,6 +5,10 @@ import pytest
 
 from throughput_under_test import value_scorer as S, value_store as V
 
+# Exercise production scoring and SQL transaction logic through the test-only CP
+# reference backend. Routing/outage controls live in separate, uninjected tests.
+pytestmark = pytest.mark.usefixtures('sqlite_stores')
+
 NOW = 1_800_000_000.0
 
 
@@ -78,7 +82,7 @@ def test_late_revert_is_reconciled_once_by_real_ticks(tmp_path, monkeypatch):
     def llm(*args):
         calls.append(1)
         return json.dumps({'score': 5, 'delivery_factor': 1}), 'fake'
-    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path / 'no-replicas',
+    scorer = S.ValueScorer(tmp_path, store,
                           aurora_fetcher=fetch, clock=lambda: NOW, llm=llm)
     scorer.tick()
     assert store.item_net_delta('card:t_ship') == 5
@@ -139,7 +143,7 @@ def test_late_delivery_evidence_adjusts_credit_once(tmp_path, late_facts, expect
     def llm(*args):
         calls.append(1)
         return json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'
-    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas',
+    scorer = S.ValueScorer(tmp_path, store,
                           aurora_fetcher=fetch, clock=lambda: NOW, llm=llm)
     scorer.tick()
     assert store.item_net_delta('card:t_ship') == 1.5
@@ -159,7 +163,7 @@ def test_top_level_pr_url_caps_real_tick(tmp_path):
                 pr_url='https://github.com/example/project/pull/1')]}
         return {}
     store = V.ValueStore(tmp_path/'value.sqlite')
-    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas', aurora_fetcher=fetch,
+    scorer = S.ValueScorer(tmp_path, store, aurora_fetcher=fetch,
                           clock=lambda: NOW, llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'))
     scorer.tick()
     assert store.get_item('card:t_pr')['delivery_factor'] == .25
@@ -266,7 +270,7 @@ def test_verified_merge_survives_efficiency_outage_and_window_expiry(tmp_path, m
         return {}
     path = tmp_path/'value.sqlite'
     store = V.ValueStore(path)
-    scorer = S.ValueScorer(tmp_path, store, replica_dir=tmp_path/'no-replicas',
+    scorer = S.ValueScorer(tmp_path, store,
         aurora_fetcher=fetch, clock=lambda: NOW,
         llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': .8}), 'fake'))
     scorer.tick()
@@ -311,22 +315,21 @@ def test_retained_delivery_adjustments_use_current_item_balance(tmp_path, monkey
 
 
 @pytest.mark.parametrize('regression', [False, True])
-def test_archived_legacy_replica_preserves_delivery(tmp_path, regression):
-    import sqlite3
-    replicas = tmp_path/'replicas'
-    replicas.mkdir()
-    conn = sqlite3.connect(replicas/'fixture.db')
-    try:
-        conn.execute('CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, created_at REAL, completed_at REAL, result TEXT)')
-        conn.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',
-            ('t_legacy', 'Ship feature', 'Implement feature', 'archived', NOW-100, NOW-1, 'Done'))
-        conn.commit()
-    finally:
-        conn.close()
+def test_archived_cp_evidence_preserves_delivery(tmp_path, regression):
+    # Archived delivery remains covered through canonical evidence, not the
+    # retired replica engine. Objective revert, never advisory judge prose,
+    # controls the clawback on CP paths.
+    def fetch(path, params=None):
+        if path == '/v1/cards':
+            return {'cards': [dict(id='t_legacy', title='Ship feature', status='archived',
+                created_at=NOW-100, completed_at=NOW-1, result='Done', lease_owner='hub')]}
+        if path == '/v1/cards/efficiency-ledger':
+            return {'cards_by_id': {'t_legacy': {'merged_sha': 'abc123', 'reverted': regression}}}
+        return {}
     store = V.ValueStore(tmp_path/'value.sqlite')
-    scorer = S.ValueScorer(tmp_path, store, replica_dir=replicas, clock=lambda: NOW,
-        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': 1, 'is_self_regression': regression}), 'fake'))
-    cards, *_ = scorer._read_cards_and_penalties(NOW-1000, NOW)
+    scorer = S.ValueScorer(tmp_path, store, aurora_fetcher=fetch, clock=lambda: NOW,
+        llm=lambda *_: (json.dumps({'score': 6, 'delivery_factor': 1}), 'fake'))
+    cards, *_ = scorer._read_cards_aurora(NOW-1000, NOW)
     assert len(cards) == 1
     assert scorer._score_settle(cards[0], [], NOW)
     assert store.get_item('card:t_legacy')['delivery_factor'] == 1

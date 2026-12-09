@@ -34,7 +34,7 @@ def _no_real_hub_link(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def local_api_stores(monkeypatch):
+def local_api_stores(monkeypatch, sqlite_stores):
     """UI/business tests use explicit nonlive paths, never a live backend opt-out.
 
     Storage admission and CP failure tests deliberately do not request this fixture.
@@ -43,9 +43,104 @@ def local_api_stores(monkeypatch):
     """
     import importlib
     def install(package):
+        sqlite_stores(package)
         sampler = importlib.import_module(package.__name__ + '.sampler')
         values = importlib.import_module(package.__name__ + '.value_store')
         monkeypatch.setattr(sampler, 'series_path', lambda root: Path(root) / 'cache/throughput/fixture-series.sqlite')
         monkeypatch.setattr(values, 'value_path', lambda root: Path(root) / 'cache/throughput/fixture-value.sqlite')
+        cards = importlib.import_module(package.__name__ + '.cards')
+        def card_snapshot(_url, _token, method, path, **kwargs):
+            assert method == 'GET' and path == '/v1/cards/throughput'
+            return {'created': [], 'done': []}
+        monkeypatch.setattr(cards, '_cp_request', card_snapshot)
+    install(sys.modules[NAME])
+    return install
+
+@pytest.fixture
+def sqlite_stores(monkeypatch, tmp_path):
+    """Explicit test-only CP reference backend. Production never admits these paths.
+
+    This fixture is opted into by consumer/algorithm tests. Authority, routing,
+    transport and cutover tests do not use it. The production Store methods still
+    execute their CP forwarding/response shaping, with a local reference service.
+    """
+    import importlib
+    import sqlite3
+    from urllib.parse import unquote
+    from series_backend import Store as ReferenceStore
+    from throughput_under_test import value_store
+
+    backends = {}
+
+    def install(package):
+        store = importlib.import_module(package.__name__ + '.store')
+        values = importlib.import_module(package.__name__ + '.value_store')
+
+        def config(path):
+            path = Path(path).resolve()
+            if not path.is_relative_to(tmp_path):
+                raise AssertionError('test backend refuses nonfixture path')
+            return ('http://fixture.invalid', 'fixture', str(path))
+
+        def request(self, method, endpoint, *, payload=None, params=None):
+            path = self.path.resolve()
+            config(path)
+            backend = backends.setdefault(str(path), ReferenceStore(path))
+            args = payload if payload is not None else params or {}
+            if '/meta/' in endpoint:
+                key = unquote(endpoint.split('/meta/', 1)[1])
+                if method == 'GET':
+                    return {'value': backend.get_meta(key)}
+                backend.set_meta(key, args['value'])
+                return {}
+            route = endpoint.rsplit('/', 1)[-1]
+            if route == 'put':
+                backend.put(args['gateway'], args['metric'], args['rows'], replace=args['replace'])
+            elif route == 'observe-counter':
+                backend.observe_counter(args['gateway'], args['metric'], args['minute'], args['value'], args['at'])
+            elif route == 'observe-token-counter':
+                backend.observe_token_counter(args['gateway'], args['kind'], args['minute'], args['value'], args['at'], args['models'])
+            elif route == 'prune':
+                backend.prune(args['cutoff'] + store.RETENTION_S)
+            elif route == 'reporters':
+                return {'reporters': sorted(backend.reporters(args['cutoff'] + store.RETENTION_S))}
+            elif route == 'model-minutes':
+                return {'kinds': backend.model_minutes(args['since'], args['until'])}
+            elif route == 'bucketed-sampled':
+                sums, sampled = backend.bucketed_sampled(args['since'], args['until'], args['bucket_s'])
+                return {'rows': [[g, m, i, total, sampled[g, m][i]]
+                                 for (g, m), arr in sums.items() for i, total in enumerate(arr)]}
+            else:
+                raise AssertionError('unknown test CP route: ' + endpoint)
+            return {}
+
+        def open_value(path, *args, **kwargs):
+            path = Path(path).resolve()
+            config(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            c = sqlite3.connect(path, timeout=10, isolation_level=None)
+            c.row_factory = sqlite3.Row
+            # SQLite's context manager cannot emulate the bridge's BEGIN-on-enter;
+            # explicitly start multi-statement transactions in the wrapper below.
+            class Connection:
+                def __getattr__(self, name):
+                    return getattr(c, name)
+                def execute(self, sql, params=(), **ignored):
+                    return c.execute(sql, params)
+                def __enter__(self):
+                    c.execute('BEGIN IMMEDIATE')
+                    return self
+                def __exit__(self, typ, exc, tb):
+                    c.rollback() if typ else c.commit()
+            return Connection()
+
+        cards = importlib.import_module(package.__name__ + '.cards')
+        monkeypatch.setattr(cards, '_aurora_throughput_config', config)
+        monkeypatch.setattr(store, '_aurora_throughput_config', config)
+        monkeypatch.setattr(store.Store, '_cp', request)
+        monkeypatch.setitem(values._PG, 'open_store', open_value)
+        scorer = importlib.import_module(package.__name__ + '.value_scorer')
+        monkeypatch.setattr(scorer, 'aurora_config', lambda root=None: ('http://fixture.invalid', 'fixture'))
+
     install(sys.modules[NAME])
     return install

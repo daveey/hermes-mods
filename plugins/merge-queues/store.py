@@ -7,7 +7,20 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
 import threading
 import time
 from pathlib import Path
@@ -77,7 +90,7 @@ class Store:
             return CPConnection(*cfg)
         if self._connection_factory is not None:
             return self._connection_factory(self.path)
-        raise sqlite3.OperationalError('merge-queues Aurora configuration required; SQLite runtime backend removed')
+        raise storage.OperationalError('merge-queues Aurora configuration required; SQLite runtime backend removed')
 
     # -- writes ----------------------------------------------------------------------------------------------
     def record(self, snap: Dict) -> None:

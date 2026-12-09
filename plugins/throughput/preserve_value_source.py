@@ -34,24 +34,8 @@ def call(url, token, path, body=None):
 
 
 def preserve(path, *, identity_home, source_id, host, url, token, expected_sha256, commit=False):
-    payload, document = codec.capture(path, host=host, home=str(identity_home), source_id=source_id)
-    if document['files']['']['sha256'] != expected_sha256:
-        raise RuntimeError('main source SHA256 differs from approved original')
-    result = call(url, token, PREFIX, dict(payload, commit=commit))
-    if result.get('generation_id') != payload['generation_id'] or result.get('committed') is not commit:
-        raise RuntimeError('invalid preservation receipt')
-    if result.get('operational_parity') is not False or result.get('operational_imported_rows') != 0:
-        raise RuntimeError('unexpected operational authority claim')
-    if commit:
-        remote = call(url, token, PREFIX + '/' + payload['generation_id'])
-        if (remote.get('identity') != payload['identity'] or remote.get('bundle') != payload['bundle']
-                or remote.get('document') != document or remote.get('generation_id') != payload['generation_id']):
-            raise RuntimeError('complete source readback differs')
-        result['full_readback_verified'] = True
-        result['comparison'] = call(url, token, PREFIX + '/' + payload['generation_id'] + '/comparison')
-    result['files'] = document['files']
-    result['retirement_authorized'] = False
-    return result
+    """Retired source capture entry point; never reads local files or writes CP."""
+    raise RuntimeError("SQLite source preservation is retired; use existing Aurora custody receipts")
 
 
 def main():

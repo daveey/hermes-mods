@@ -19,7 +19,6 @@ def test_core_readers_linked_and_done_include_running_todo_triage(monkeypatch):
     seen = []
     reader._explicit_home = lambda: Path("/tmp")
     reader._session_tasks = lambda ids, statuses: (seen.append(tuple(statuses)), [])[1]
-    reader._with_run_stats = lambda tasks: tasks
     reader.linked(["sess-1"])
     reader.done(["sess-1"])
 

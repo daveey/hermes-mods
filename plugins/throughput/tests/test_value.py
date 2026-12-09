@@ -197,120 +197,7 @@ def test_is_human_message_strips_runtime_notices():
     assert value_scorer.is_human_message("[OOB steer] stop and pivot", None) == (True, "stop and pivot")
 
 
-def test_scorer_cards_sessions_penalties_and_regression_clawback(tmp_path):
-    now = 1_800_000_000.0
-    rep_dir = tmp_path / "kanban" / "sync-shadow"
-    c = _make_replica(rep_dir / "default.db")
-    # 1) Normal shipped feature card
-    c.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
-        ("t_feat", "Build value ledger", "Implement SQLite ledger and API", "done", now - 1200, now - 300, "hub", "", 0),
-    )
-    c.execute(
-        "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-        ("t_feat", "claimed", json.dumps({"holder": "worker-1"}), now - 1000),
-    )
-    c.execute(
-        "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-        ("t_feat", "completed", json.dumps({"summary": "Shipped ledger + tests"}), now - 300),
-    )
-    # 2) Pure overhead review card -> deterministic 0 (must NOT invoke LLM)
-    c.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
-        ("t_rev", "Independent exact-head review PR #42 @abcdef (core-wt ship review required)", "", "done", now - 900, now - 600, "hub", "", 0),
-    )
-    # 3) Frozen replica regression accounting retains its pre-CP contract.
-    c.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
-        ("t_reg", "Revert broken cache invalidation from t_feat", "Fixes regression introduced earlier", "done", now - 500, now - 120, "hub", "Reverted and added test", 0),
-    )
-    # 4) Open card with one hard crash + one infra rate_limit (only hard crash penalized!)
-    c.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
-        ("t_open", "Optimize query planner", "Reduce latency", "running", now - 400, None, "hub", "", 1),
-    )
-    c.execute(
-        "INSERT INTO task_runs(task_id, status, claim_lock, started_at, ended_at) VALUES (?,?,?,?,?)",
-        ("t_open", "crashed", "hermes-worker-2:99", now - 350, now - 300),
-    )
-    c.execute(
-        "INSERT INTO task_runs(task_id, status, claim_lock, started_at, ended_at) VALUES (?,?,?,?,?)",
-        ("t_open", "rate_limited", "hermes-worker-2:99", now - 250, now - 240),
-    )
-    # 5) Link s_deleg to t_feat so s_deleg is deduplicated as delegated (0 direct value)
-    c.execute("INSERT INTO task_chat_links(task_id, chat_session, kind) VALUES (?,?,?)", ("t_feat", "s_deleg", "created"))
-    c.commit()
-    c.close()
 
-    # Local state.db with 1 direct completed session (with 1 rewind), 1 delegated session, 1 notice-only session
-    sc = _make_state_db(tmp_path / "state.db")
-    sc.execute(
-        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
-        ("s_direct", "desktop", "Diagnose flaky test", now - 800, now - 200, json.dumps({"kind": "done", "summary": "Fixed race condition", "at": now - 200}), now - 200, 1),
-    )
-    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_direct", "user", "Why is test_foo flaking?", None))
-    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_direct", "assistant", "Found race in lock teardown.", None))
-
-    sc.execute(
-        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
-        ("s_deleg", "desktop", "Delegate build", now - 1300, now - 100, json.dumps({"kind": "done", "summary": "Tracked t_feat", "at": now - 100}), now - 100, 0),
-    )
-    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_deleg", "user", "Kick off value ledger card", None))
-
-    sc.execute(
-        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
-        ("s_notice", "desktop", "Auto notice only", now - 700, now - 500, json.dumps({"kind": "done", "summary": "ok", "at": now - 500}), now - 500, 0),
-    )
-    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_notice", "user", "[Automatic notice] cron tick", "kanban_notice"))
-    sc.commit()
-    sc.close()
-
-    prompts_seen: list[str] = []
-
-    def fake_llm(system: str, user: str) -> tuple[str, str]:
-        prompts_seen.append(user)
-        if "Build value ledger" in user:
-            return json.dumps({"score": 8, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Major new subsystem"}), "fake-fast"
-        if "Revert broken cache" in user:
-            return json.dumps({"score": 5, "delivery_factor": 1.0, "is_self_regression": True, "caused_by": "t_feat", "rationale": "Fixed regression from t_feat"}), "fake-fast"
-        if "Diagnose flaky test" in user:
-            return json.dumps({"score": 4, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Solid root-cause debug"}), "fake-fast"
-        if "Optimize query planner" in user:
-            return json.dumps({"score": 6, "rationale": "Meaningful perf work"}), "fake-fast"
-        raise AssertionError(f"unexpected prompt: {user}")
-
-    vs = value_store.ValueStore(tmp_path / "cache" / "throughput" / "value.sqlite")
-    # Seed a calibration anchor and assert it appears in judge prompts.
-    vs.apply_override("card:t_cal", 7.0, "Anchor example", title="Calibration anchor", now=now - 5000)
-
-    scorer = value_scorer.ValueScorer(
-        tmp_path, store=vs, llm=fake_llm, replica_dir=rep_dir,
-        local_gateway=lambda: "macbook", clock=lambda: now, max_llm_per_pass=10,
-    )
-    res = scorer.tick(lookback_s=3600)
-    assert res["settled"] == 3  # t_feat, t_reg, s_direct
-    assert res["estimated"] == 1  # t_open
-    assert res["overhead"] == 1  # t_rev skipped deterministically
-    assert res["penalties"] == 2  # t_open crash + s_direct rewind (rate_limited excluded!)
-    assert all("Calibration anchor" in p for p in prompts_seen)
-    assert not any("Independent exact-head review" in p for p in prompts_seen)
-
-    # Delegated session & notice-only session must not earn direct credit.
-    assert vs.get_item("session:s_deleg")["status"] == "delegated"
-    assert vs.get_item("session:s_notice")["status"] == "skipped"
-    assert vs.item_net_delta("session:s_deleg") == 0.0
-
-    # Legacy source contract: regression clawback (-5) plus settlement (+5) nets zero.
-    assert vs.item_net_delta("card:t_reg") == pytest.approx(0.0)
-    evs = vs.events_in(now - 3600, now + 60)
-    kinds = {e["event_kind"] for e in evs}
-    assert {"settled", "failure", "rework", "regression_clawback"} <= kinds
-
-    # Re-running tick is completely idempotent (0 new LLM calls, 0 new penalties).
-    prompts_seen.clear()
-    res2 = scorer.tick(lookback_s=3600)
-    assert prompts_seen == []
-    assert res2["settled"] == 0 and res2["penalties"] == 0
 
 
 def test_value_series_rolling_rate_cum_and_efficiency(tmp_path):
@@ -417,6 +304,7 @@ def test_value_api_and_cli(tmp_path, monkeypatch, local_api_stores):
 
 
 def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch, local_api_stores):
+    import importlib
     fastapi = pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -437,7 +325,9 @@ def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch, lo
     vs.record_event("settled:card:t_child1", item_id="card:t_child1", item_kind="card", event_kind="settled", delta=7.0, raw_score=7.0, gateway="hub", title="Ship API", rationale="Delivered cleanly", created_at=now - 100)
     vs.upsert_item("card:t_child2", kind="card", title="Add UI", gateway="hub", created_at=now - 300, est_value=5.0, status="estimated", rationale="In flight", now=now)
 
-    detail = value_series.item_detail(vs, "s_parent", replica_dir=rep_dir)
+    monkeypatch.setattr(value_series, "_linked_cards_for_session",
+                        lambda _root, sid, **kw: _fixture_linked_cards(rep_dir, sid))
+    detail = value_series.item_detail(vs, "s_parent", root=tmp_path)
     assert detail["item_id"] == "session:s_parent"
     assert detail["found"] is True
     assert len(detail["linked_cards"]) == 2
@@ -452,6 +342,11 @@ def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch, lo
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     local_api_stores(api.pkg())
+    api_values = importlib.import_module(api.pkg().__name__ + ".value_series")
+    monkeypatch.setattr(api_values, "_linked_cards_for_session",
+                        lambda _root, sid, **kw: _fixture_linked_cards(rep_dir, sid))
+    api._services()
+    api._state["value_store"] = vs
 
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/throughput")
@@ -1209,7 +1104,9 @@ def test_item_detail_batches_net_deltas_preserves_aged_settled_and_flags_unsettl
     # Guard against N+1 per-card item_net_delta calls.
     monkeypatch.setattr(vs, "item_net_delta", lambda _iid: (_ for _ in ()).throw(AssertionError("N+1 item_net_delta called")))
 
-    detail = value_series.item_detail(vs, "s_lane", replica_dir=rep_dir)
+    monkeypatch.setattr(value_series, "_linked_cards_for_session",
+                        lambda _root, sid, **kw: _fixture_linked_cards(rep_dir, sid))
+    detail = value_series.item_detail(vs, "s_lane", root=tmp_path)
     # Aged settled card retains its +6.0 credit even with 0 remaining rows in value_events.
     assert detail["linked_net_delta"] == pytest.approx(6.0)
     # Only the truly open card counts in linked_est_total; the done-but-estimated card counts in linked_pending_count!
@@ -1218,3 +1115,18 @@ def test_item_detail_batches_net_deltas_preserves_aged_settled_and_flags_unsettl
 
 
 
+
+# Explicit test-only CP reference backend.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")
+
+
+def _fixture_linked_cards(rep_dir, session_id):
+    """Test data provider for item-detail aggregation; production source is Aurora."""
+    with sqlite3.connect(rep_dir / 'default.db') as db:
+        return [dict(task_id=tid, item_id='card:' + tid, title=title, task_status=status,
+                     created_at=created, completed_at=completed)
+                for tid, title, status, created, completed in db.execute(
+                    "SELECT t.id,t.title,t.status,t.created_at,t.completed_at "
+                    "FROM tasks t JOIN task_chat_links l ON l.task_id=t.id "
+                    "WHERE l.chat_session=? AND l.kind='created'", (session_id,))]

@@ -1,7 +1,18 @@
 """Snapshot/result retention is bounded without changing freshness semantics."""
-import shutil
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
+import sqlite3
+from plugins.runners.tests.cp_reference import reference_path, reference_database
 from plugins.runners import service as S
 from test_inventory_memo import env, svc, comparable
+
+
+def clone_snapshot(path, clone):
+    # Include WAL-resident pages of the fake CP namespace, not just its main file.
+    with reference_database(path) as (_, source), sqlite3.connect(reference_path(clone)) as destination:
+        source.backup(destination)
 
 
 def test_path_cache_evicts_read_and_result_together(env, monkeypatch, tmp_path):
@@ -11,7 +22,7 @@ def test_path_cache_evicts_read_and_result_together(env, monkeypatch, tmp_path):
     paths = [path]
     for i in range(4):
         clone = tmp_path / f'copy-{i}.sqlite'
-        shutil.copy(path, clone)
+        clone_snapshot(path, clone)
         paths.append(clone)
     expected = svc(cfg, path, 1001).inventory()
     for clone in paths[1:]:
@@ -31,7 +42,7 @@ def test_inflight_build_cannot_resurrect_evicted_path(env, monkeypatch, tmp_path
     others = []
     for i in range(4):
         clone = tmp_path / f'concurrent-{i}.sqlite'
-        shutil.copy(path, clone)
+        clone_snapshot(path, clone)
         others.append(clone)
     original = S.Service._inventory
     def interleaved(service, *args, **kwargs):

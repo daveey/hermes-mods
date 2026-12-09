@@ -210,57 +210,23 @@ def test_aurora_throughput_config_reads_aurora_cp_env_and_kanban(tmp_path: Path,
 
 
 def test_plugin_api_upgrades_sqlite_store_and_serves_sweeper_route(tmp_path: Path, monkeypatch):
-    fastapi = pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    spec = importlib.util.spec_from_file_location("throughput_api_sweeper_test", API)
+    """Retired local stores cannot bootstrap or regain authority through API construction."""
+    spec = importlib.util.spec_from_file_location('throughput_api_sweeper_test', API)
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
-
-    hermes_root = tmp_path / "hermes-upgrade"
-    hermes_root.mkdir(parents=True)
-    monkeypatch.setenv("HERMES_HOME", str(hermes_root))
-    for k in (
-        "HERMES_AURORA_THROUGHPUT",
-        "HERMES_AURORA_STORES_FORCE",
-        "HERMES_AURORA_PRIMARY",
-        "HERMES_AURORA_STORES",
-        "HERMES_AURORA_KANBAN",
-        "HERMES_AURORA_CP_URL",
-        "HERMES_AURORA_CP_TOKEN",
-        "HERMES_CP_API_TOKEN",
-        "HERMES_CONTROL_PLANE_TOKEN",
-    ):
-        monkeypatch.delenv(k, raising=False)
-
-    # Simulate an already-loaded pre-cutover backend using explicit nonlive
-    # fixtures. New live service construction no longer opens SQLite, even
-    # before aurora-cp.env exists.
-    p = api.pkg()
-    pkg_store = importlib.import_module(p.__name__ + ".store")
-    value_store = importlib.import_module(p.__name__ + ".value_store")
-    api._state.update(root=hermes_root, store=pkg_store.Store(tmp_path / "legacy-series.sqlite"),
-                      value_store=value_store.ValueStore(tmp_path / "legacy-value.sqlite"))
-    assert getattr(api._state["store"], "_aurora", None) is None
-
-    # Writing aurora-cp.env with HERMES_AURORA_PRIMARY=1 upgrades _state["store"] in place on next _services().
-    (hermes_root / "aurora-cp.env").write_text(
-        "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:18780\nHERMES_AURORA_CP_TOKEN=tok-up\n",
-        encoding="utf-8",
-    )
-    p = api.pkg()
-    pkg_store = importlib.import_module(p.__name__ + ".store")
-    pkg_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
-    api._services()
-    assert getattr(api._state["store"], "_aurora", None) == ("http://127.0.0.1:18780", "tok-up", "default")
-
-    monkeypatch.setattr(api, "sweeper_build", lambda r, now=None: {"ok": True, "range": r, "has_series": True})
-    app = fastapi.FastAPI()
-    app.include_router(api.router, prefix="/api/plugins/throughput")
-    c = TestClient(app)
-    assert c.get("/api/plugins/throughput/v1/sweeper?range=24h").json() == {
-        "ok": True,
-        "range": "24h",
-        "has_series": True,
-    }
-    assert c.get("/api/plugins/throughput/v1/sweeper?range=2d").status_code == 400
+    hermes_root = tmp_path / 'hermes-refusal'
+    hermes_root.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(hermes_root))
+    for key in ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'):
+        monkeypatch.delenv(key, raising=False)
+    pkg = api.pkg()
+    store = importlib.import_module(pkg.__name__ + '.store')
+    values = importlib.import_module(pkg.__name__ + '.value_store')
+    with pytest.raises(RuntimeError, match='exact default/profile path'):
+        store.Store(tmp_path / 'legacy-series.sqlite')
+    with pytest.raises(RuntimeError, match='exact default/profile path'):
+        values.ValueStore(tmp_path / 'legacy-value.sqlite')
+    with pytest.raises(RuntimeError, match='token is missing'):
+        api._services()
+    assert not list(tmp_path.rglob('*.sqlite'))
+    assert not list(tmp_path.rglob('*.db'))

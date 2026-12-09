@@ -10,6 +10,8 @@ import zipfile
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners import jobs as J
 from plugins.runners.models import runner_id as provider_runner_key
 
@@ -116,7 +118,7 @@ class FakeGitHub:
         # Intent is durable and registered with the broker before GitHub sees anything.
         rid = inputs['request_id']
         assert rid in claims.intents and claims.intents[rid]['source_sha'] == inputs['source_sha']
-        with domain._db() as db:
+        with domain._cp.adapter.database(domain._cp.namespace) as (_, db):
             self.seen_state.append(db.execute("SELECT state FROM jobs_domain_requests WHERE payload LIKE ?",
                                               ('%' + rid + '%',)).fetchone()[0])
         self.dispatches.append(dict(repo=repo, path=path, ref=ref, inputs=dict(inputs)))
@@ -175,7 +177,7 @@ class Env:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, runners_cp):
     return Env(tmp_path)
 
 
@@ -508,7 +510,7 @@ def test_reconcile_leaves_fresh_dispatching_record_to_submitter(env):
     def racing_dispatch(*args):
         # A concurrent GET reconciles while the submitter is mid-dispatch.
         rid = args[-1]['request_id']
-        with env.domain._db() as db:
+        with env.domain._cp.adapter.database(env.domain._cp.namespace) as (_, db):
             jid = db.execute('SELECT id FROM jobs_domain_requests WHERE payload LIKE ?', ('%' + rid + '%',)).fetchone()[0]
         calls.append(env.domain.reconcile(jid)['data']['status'])
         return original(*args)

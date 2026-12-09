@@ -3,6 +3,8 @@ import json
 from math import ceil
 import pytest
 
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from plugins.runners.collector import Collector
 from plugins.runners.store import Store
 from plugins.runners.providers.github_actions import GitHubActions
@@ -84,12 +86,12 @@ def test_shared_credential_bounds_discovery_and_active_refresh(
             row = deepcopy(F['Runner'])
             row.update(id='runner_' + scope['id'].split('_')[1], scope_id=scope['id'])
             store.put('Runner', row, at=now[0])
-        c = Collector(store, cfg, adapter(), clock=lambda: now[0], max_scopes=max_scopes)
+        c = Collector(store, cfg, adapter(), budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
         ticks = 2 * ceil((count - active_count) / slots) + 2
         for tick in range(ticks):
             # Fairness must survive process restarts, not reset to active first.
             if tick % 7 == 0:
-                c = Collector(store, cfg, adapter(), clock=lambda: now[0], max_scopes=max_scopes)
+                c = Collector(store, cfg, adapter(), budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
             c.tick()
             now[0] += 31
         assert {sid for sid, _ in calls} == {s['id'] for s in cfg['scopes']}
@@ -128,16 +130,19 @@ def test_continuous_refresh_cannot_monopolize_shared_credential(tmp_path, max_sc
             adapter = GitHubActions(transport=transport,
                 credential_resolver=lambda _: Credential('shared', 'fake'),
                 clock=lambda: now[0], pace_requests=True, pacing_window=30)
-            c = Collector(store, cfg, adapter, clock=lambda: now[0], max_scopes=max_scopes)
-            with store.transaction():
-                store.connection.execute('INSERT INTO collector_refresh VALUES (?,?,?,?)',
-                    (f'refresh-{tick}', json.dumps([] if refresh_all else [refresh]), 'pending', now[0]))
+            c = Collector(store, cfg, adapter, budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
+            from plugins.runners.service import Service
+            with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
+                Service(store.path, cfg).refresh(dict(
+                    target_ids=[] if refresh_all else [refresh],
+                    idempotency_key='request_' + format(tick, '032x')))
+
             before = len(calls)
             c.tick()
             assert len(calls) - before == 1
             now[0] += 31
         assert {sid for sid, _ in calls} == {s['id'] for s in cfg['scopes']}
-        for sid in ((active,) if refresh_all else (active, refresh)):
+        for sid in (active,):  # rejected refreshes never become priority work
             observed = [1000] + [at for key, at in calls if key == sid] + [now[0]]
             assert max(b - a for a, b in zip(observed, observed[1:])) <= 3 * 31
 
@@ -172,7 +177,7 @@ def test_deferred_credential_cannot_starve_independent_credential(
                 clock=lambda: now[0], pace_requests=True, pacing_window=30)
             adapter.restore_state({'cred_' + 'b' * 32: {budget_field: 10000}})
             # Recreate on every tick: both fairness and backoff must persist.
-            c = Collector(store, cfg, adapter, clock=lambda: now[0], max_scopes=max_scopes)
+            c = Collector(store, cfg, adapter, budget_flush_interval_s=0, clock=lambda: now[0], max_scopes=max_scopes)
             before = len(calls)
             snap = c.tick()
             assert len(calls) - before <= 1

@@ -1,6 +1,8 @@
 """Repair overlays are cached, scoped and do not change provider evidence."""
 from copy import deepcopy
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.collector import Collector, iso
 from plugins.runners.store import Store
 from plugins.runners.service import Service

@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import math
-import sqlite3
 import threading
 import time
 import uuid
@@ -122,7 +121,7 @@ def make_item_id(kind: str, raw_id: str) -> str:
 
 
 class ValueStore:
-    """Thread-safe CP/SQLite store for Value Throughput items, events, and calibrations."""
+    """Thread-safe Aurora store for Value Throughput items, events, and calibrations."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -135,7 +134,7 @@ class ValueStore:
             c.execute("SELECT 1").fetchone()
 
     @contextlib.contextmanager
-    def _conn(self, *, read_only: bool = False, single_shot: bool = False) -> Iterator[sqlite3.Connection]:
+    def _conn(self, *, read_only: bool = False, single_shot: bool = False) -> Iterator[Any]:
         c = _PG['open_store'](
             self.path,
             'cache/throughput/value.sqlite',
@@ -144,13 +143,10 @@ class ValueStore:
             read_only=read_only,
             timeout=20,
         )
-        is_pg = c is not None
         if c is None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            c = sqlite3.connect(str(self.path), timeout=10)
-        c.row_factory = sqlite3.Row
+            raise RuntimeError("Aurora value store configuration required")
         try:
-            if is_pg and (read_only or single_shot):
+            if read_only or single_shot:
                 yield c
             else:
                 with c:

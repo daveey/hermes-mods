@@ -370,8 +370,7 @@ _TRANSIENT_CP_MARKERS = (
 
 
 def _is_transient_cp_error(exc, *, allow_connection_refused=True, commit_stage=False):
-    import sqlite3
-    if isinstance(exc, (SelectionRejected, SelectionConflict, LeaseMissing, NotSelectable, sqlite3.IntegrityError)):
+    if isinstance(exc, (SelectionRejected, SelectionConflict, LeaseMissing, NotSelectable, _storage.IntegrityError)):
         return False
     msg = str(exc).lower()
     if any(m in msg for m in _PERMANENT_CP_MARKERS):
@@ -433,7 +432,6 @@ class PendingStore:
     Tombstones preserve revision monotonicity after cancel/consume (no ABA race).
     """
     def __init__(self, path):
-        import sqlite3
         from pathlib import Path
         self.path = Path(path)
         key = str(self.path.resolve())
@@ -441,30 +439,20 @@ class PendingStore:
             return
         from contextlib import closing
         with closing(self._connection()) as db:
-            if isinstance(db, sqlite3.Connection):
-                with db:
-                    db.execute('''CREATE TABLE IF NOT EXISTS selection (
-                        profile TEXT NOT NULL, session TEXT NOT NULL, provider TEXT NOT NULL,
-                        revision INTEGER NOT NULL, model TEXT, account_id TEXT, state TEXT NOT NULL,
-                        PRIMARY KEY(profile, session, provider))''')
-            else:
-                # Tables are managed by CP Postgres migrations; verify CP connectivity
-                # once per live path via a stateless single-shot query instead of
-                # opening a stateful tx/begin on every LLM call.
-                _retry_transient_cp(
-                    lambda: db.execute('SELECT 1 FROM selection LIMIT 1').fetchone(),
-                    allow_connection_refused=False,
-                )
-                _ensured_cp_paths.add(key)
+            # Tables are managed by CP Postgres migrations; verify CP connectivity
+            # once per live path via a stateless single-shot query instead of
+            # opening a stateful tx/begin on every LLM call.
+            _retry_transient_cp(
+                lambda: db.execute('SELECT 1 FROM selection LIMIT 1').fetchone(),
+                allow_connection_refused=False,
+            )
+            _ensured_cp_paths.add(key)
 
     def _connection(self):
-        import sqlite3
         db = _storage.open_store(self.path, 'account_usage_selection.sqlite3',
                                  'HERMES_AURORA_ACCOUNT_USAGE', 'account_usage')
         if db is None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
+            raise SelectionRejected('Aurora account selection store is required')
         return db
 
     @staticmethod
@@ -762,31 +750,11 @@ def _runtime_server(server=None):
     return server
 
 
-def _load_sqlite_ro():
-    import importlib.util
-    from pathlib import Path
-    import sys
-    import uuid
-    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
-    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod.ro_connect
 
 
-_sqlite_ro_connect = _load_sqlite_ro()
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open via shared ``plugins/sqlite_ro.py``."""
-    import sqlite3
-    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
+
 
 
 def _is_explicit_fork_child_row(session, *, include_reset=False):
@@ -823,7 +791,6 @@ def _continuation_chains(home, ids):
     No SessionDB constructor/migration, and no inference from titles or timestamps.
     """
     import json
-    import sqlite3
     from pathlib import Path
     from contextlib import closing
     path = Path(home) / 'state.db'
@@ -897,51 +864,7 @@ def _continuation_chains(home, ids):
         raise
     except Exception:
         raise SelectionRejected('Chat metadata is unavailable; retry') from None
-    if not path.exists():
-        return {sid: [sid] for sid in ids}
-    with closing(_ro_connect(path, timeout=5)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('BEGIN')
-        def row(sid):
-            result = db.execute('SELECT id,parent_session_id,source,model_config,end_reason '
-                                'FROM sessions WHERE id=?', (sid,)).fetchone()
-            return dict(result) if result else None
-        chains = {}
-        for sid in ids:
-            chain, current = [sid], row(sid)
-            while current:
-                cfg = current.get('model_config')
-                if isinstance(cfg, str):
-                    try:
-                        current['model_config'] = json.loads(cfg)
-                    except ValueError:
-                        raise SelectionRejected('Chat continuation metadata is unreadable') from None
-                parent_id = current.get('parent_session_id')
-                if not parent_id or _is_explicit_fork_child_row(current, include_reset=True):
-                    break
-                parent = row(parent_id)
-                if not parent or parent.get('end_reason') != 'compression':
-                    break
-                children = db.execute('SELECT id,parent_session_id,source,model_config,end_reason '
-                                      'FROM sessions WHERE parent_session_id=?', (parent_id,)).fetchall()
-                continuation_ids = []
-                for child in children:
-                    child = dict(child)
-                    if isinstance(child.get('model_config'), str):
-                        try:
-                            child['model_config'] = json.loads(child['model_config'])
-                        except ValueError:
-                            raise SelectionRejected('Chat continuation metadata is unreadable') from None
-                    if not _is_explicit_fork_child_row(child, include_reset=True):
-                        continuation_ids.append(child['id'])
-                if continuation_ids != [current['id']]:
-                    raise SelectionRejected('Chat has ambiguous compression continuations')
-                if parent_id in chain or len(chain) >= 256:
-                    raise SelectionRejected('Chat continuation metadata is ambiguous')
-                chain.append(parent_id)
-                current = parent
-            chains[sid] = chain
-        return chains
+    raise SelectionRejected('Aurora session metadata is required; local fallback retired')
 
 
 def _mirror_route(home, session):
@@ -950,7 +873,6 @@ def _mirror_route(home, session):
     an agent or invoke default credential resolvers just to answer a click.
     """
     import json
-    import sqlite3
     from contextlib import closing
     from pathlib import Path
     from types import SimpleNamespace
@@ -981,18 +903,7 @@ def _mirror_route(home, session):
         raise
     except Exception:
         raise SelectionRejected('Compute chat metadata is unavailable; retry') from None
-    if not path.exists():
-        raise SelectionRejected('Compute chat metadata is not ready; retry after the first turn')
-    with closing(_ro_connect(path, timeout=5)) as db:
-        row = db.execute('SELECT model,model_config FROM sessions WHERE id=?', (key,)).fetchone()
-    if not row:
-        raise SelectionRejected('Compute chat metadata is unavailable')
-    config = json.loads(row[1] or '{}')
-    if (not isinstance(config, dict) or not config.get('base_url')
-            or mirror.get('provider') != config.get('provider') or mirror.get('model') != row[0]):
-        raise SelectionRejected('Compute chat route is changing; retry after metadata settles')
-    return SimpleNamespace(session_id=key, provider=mirror['provider'], model=mirror['model'],
-                           base_url=config['base_url'])
+    raise SelectionRejected('Aurora session metadata is required; local fallback retired')
 
 
 LEASE_UNAVAILABLE = 'Chat ownership lease is unavailable'

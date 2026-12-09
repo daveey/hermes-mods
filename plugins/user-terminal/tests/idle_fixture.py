@@ -1,4 +1,4 @@
-"""Historical job inputs on an isolated, current-core initialized board.
+"""Historical job inputs on an isolated inert SQLite witness.
 
 The board is a read-only no-action witness, never completion authority. Positive
 completion tests must use cp_fixture and explicit typed enrollment instead.
@@ -26,11 +26,16 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setattr(ut, '_kill_command', lambda *a: None)
     # Keep the original rollback-journal baseline through actual core reopens.
     (tmp_path / 'config.yaml').write_text('database:\n  journal_mode: delete\n')
-    from hermes_cli.kanban_db_connect import connect
+    from sqlite3 import connect
     from contextlib import closing
     path = tmp_path / 'observation.db'
     with closing(connect(path)) as con:
         assert con.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
+        con.executescript("""
+          CREATE TABLE tasks(id,title,status,created_at,current_run_id);
+          CREATE TABLE task_events(id);
+          CREATE TABLE task_comments(id);
+        """)
         con.execute("INSERT INTO tasks (id,title,status,created_at,current_run_id) "
                     "VALUES ('t_card','read-only observation fixture','blocked',1,NULL)")
         con.commit()

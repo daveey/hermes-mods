@@ -110,6 +110,7 @@ def test_aurora_throughput_store_never_creates_sqlite(tmp_path: Path, monkeypatc
         monkeypatch.setenv("HERMES_AURORA_STORE_NAMESPACE", "tp_unit")
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "fixture")
         sqlite_path = tmp_path / "cache" / "throughput" / "series.sqlite"
         st = store_mod.Store(sqlite_path)
         st.observe_counter("hub", "messages", 6000, 10.0, at=6010.0)
@@ -133,7 +134,8 @@ def test_force_cannot_enroll_arbitrary_series_path(tmp_path, monkeypatch, flag):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv(flag, '1')
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
-    assert store_mod._aurora_throughput_config(tmp_path / 'fixture-series.sqlite') is None
+    with pytest.raises(RuntimeError, match='exact default/profile path'):
+        store_mod._aurora_throughput_config(tmp_path / 'fixture-series.sqlite')
 
 
 def test_sampler_skips_sqlite_state_db_under_aurora_primary(tmp_path: Path, monkeypatch):
@@ -149,5 +151,5 @@ def test_sampler_skips_sqlite_state_db_under_aurora_primary(tmp_path: Path, monk
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
     assert sampler_mod.state_dbs(tmp_path) == []
-    with pytest.raises(sqlite3.OperationalError, match="aurora_primary_sqlite_disabled"):
+    with pytest.raises(RuntimeError, match="retired"):
         sampler_mod.ro_connect(state_db)

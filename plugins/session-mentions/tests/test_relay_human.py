@@ -34,6 +34,54 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr(sm, "_sender_info", lambda sid: {"session_id": sid or ""})
     monkeypatch.setattr(sm.bt, "enabled", lambda: False)  # the courier path, whatever this host's config says
+    # SQL is a test-only CP reference service; production calls the Aurora
+    # messages and typed state-meta boundaries, never this fixture database.
+    import types
+    from contextlib import contextmanager
+    def get_messages(session_id, *, order='latest', limit=1000, offset=0,
+                     include_inactive=False, include_compacted=False, **kwargs):
+        path = home / 'state.db'
+        if not path.exists():
+            return {'messages': []}
+        with sqlite3.connect(path) as con:
+            con.row_factory = sqlite3.Row
+            active = '' if include_inactive else ' AND active=1'
+            compacted = '' if include_compacted else ' AND compacted=0'
+            rows = con.execute('SELECT * FROM messages WHERE session_id=?' + active + compacted + ' ORDER BY id ' +
+                ('DESC' if order == 'latest' else 'ASC') + ' LIMIT ? OFFSET ?',
+                (session_id, limit, offset)).fetchall()
+        return {'messages': [dict(r) for r in rows]}
+    sessions = types.ModuleType('hermes_cli.aurora_sessions')
+    sessions.is_aurora_primary_enabled = lambda: True
+    sessions.profile_name_for_state_path = lambda path: 'default'
+    sessions.get_messages = get_messages
+    monkeypatch.setattr(sm.rh, '_message_page', get_messages)
+    try:
+        import hermes_cli as pkg
+    except ImportError:
+        pkg = types.ModuleType('hermes_cli')
+        pkg.__path__ = []
+    monkeypatch.setattr(pkg, 'aurora_sessions', sessions, raising=False)
+    monkeypatch.setitem(sys.modules, 'hermes_cli', pkg)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', sessions)
+    assembly = types.ModuleType('persistence_assembly')
+    assembly.profile_scope = lambda home: types.SimpleNamespace(profile_dir=home)
+    def meta(key):
+        path = home / 'state.db'
+        if not path.exists():
+            return None
+        with sqlite3.connect(path) as con:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name='state_meta'").fetchone():
+                return None
+            row = con.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+            return row[0] if row else None
+    @contextmanager
+    def reader(scope, *, loop_provenance):
+        assert loop_provenance and scope.profile_dir == home
+        yield types.SimpleNamespace(state_meta=types.SimpleNamespace(get=meta))
+    monkeypatch.setattr(sm.rh, "cp_reader", reader)
+    monkeypatch.setitem(sys.modules, 'persistence_assembly', assembly)
+    monkeypatch.setattr(sm.rh, '_core', lambda: None)
     stop = threading.Event()
 
     def courier():
@@ -52,12 +100,14 @@ def relay(tmp_path, monkeypatch):
 
 
 def _user_message(home: Path, session: str, at: float, content: str = "left", display_kind: str | None = None,
-                  compressed: int = 0) -> int:
+                  compressed: int = 0, *, active: bool = True, compacted: bool = False) -> int:
     db = sqlite3.connect(home / "state.db")
     db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
-               "role TEXT, content TEXT, timestamp REAL, display_kind TEXT, _compressed_summary INTEGER DEFAULT 0)")
-    cur = db.execute("INSERT INTO messages (session_id, role, content, timestamp, display_kind, _compressed_summary) "
-                     "VALUES (?, 'user', ?, ?, ?, ?)", (session, content, at, display_kind, compressed))
+               "role TEXT, content TEXT, timestamp REAL, display_kind TEXT, _compressed_summary INTEGER DEFAULT 0, "
+               "active INTEGER NOT NULL, compacted INTEGER NOT NULL)")
+    cur = db.execute("INSERT INTO messages (session_id, role, content, timestamp, display_kind, _compressed_summary, "
+                     "active, compacted) VALUES (?, 'user', ?, ?, ?, ?, ?, ?)",
+                     (session, content, at, display_kind, compressed, active, compacted))
     db.commit()
     db.close()
     return int(cur.lastrowid or 0)
@@ -79,6 +129,42 @@ def test_relay_is_stamped_once_per_user_message(relay):
     _user_message(home, "chat-1", 1800.0)  # David's next reply may be relayed
     assert json.loads(sm.handle_task({"action": "comment", "target": TARGET, "message": "next",
                                       "relays_user_message": True}, session_id="chat-1")) == {"ok": True}
+
+
+def test_cp_outage_never_reopens_local_human_history(relay, monkeypatch):
+    _sent, home = relay
+    _user_message(home, 'chat-1', 1700.0)
+    from hermes_cli import aurora_sessions
+    # The reference service is deliberately removed for this routing control.
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: {})
+    def unavailable(*a, **kw):
+        raise ConnectionError('canonical session authority unavailable')
+    monkeypatch.setattr(sm.rh, '_message_page', unavailable)
+    def veto(*a, **kw):
+        raise AssertionError('local history engine was opened')
+    monkeypatch.setattr(sqlite3, 'connect', veto)
+    assert _guard()['message'] == sm.rh.UNAVAILABLE_REFUSAL
+    assert 'provenance is unavailable' in _comment()
+    assert _sent == []
+
+
+def test_cp_loop_provenance_outage_cannot_guess_human_reply(relay, monkeypatch):
+    _sent, home = relay
+    _user_message(home, 'chat-1', 1700.0)
+    def unavailable(*a):
+        raise ConnectionError('loop provenance unavailable')
+    monkeypatch.setattr(sm.rh, '_loop_state', unavailable)
+    assert _guard()['message'] == sm.rh.UNAVAILABLE_REFUSAL
+    assert 'provenance is unavailable' in _comment() and _sent == []
+
+
+@pytest.mark.parametrize("page", [None, {}, {"messages": None}, {"session_id": "foreign", "messages": []}])
+def test_guard_blocks_incomplete_transcript_but_accepts_authoritative_empty(relay, monkeypatch, page):
+    from hermes_cli import aurora_sessions
+
+    assert _guard() is None  # a successful empty transcript, so core may decide
+    monkeypatch.setattr(sm.rh, '_message_page', lambda *args, **kwargs: page)
+    assert _guard()["message"] == sm.rh.UNAVAILABLE_REFUSAL
 
 
 def test_worker_and_sessionless_relays_are_refused(relay, monkeypatch):
@@ -212,6 +298,60 @@ def which_core(request, monkeypatch):
     return request.param
 
 
+@pytest.mark.parametrize('fired', [None, 0, -1, float('nan'), float('inf'), True])
+def test_slash_loop_malformed_fire_time_cannot_certify_a_prompt(relay, fired):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    _loop_meta(home, 'chat-1', fired)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert sent == []
+
+
+def test_loop_state_change_during_message_read_refuses(relay, monkeypatch):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    calls = []
+    def state(*args):
+        calls.append(1)
+        return {} if len(calls) == 1 else dict(awaiting_response=True, prompt='/recap', last_fired_at=1800.0)
+    monkeypatch.setattr(sm.rh, '_loop_state', state)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert len(calls) == 2 and sent == []
+
+
+@pytest.mark.parametrize('repeated', [True, False])
+def test_transcript_paging_is_bounded_and_rejects_replayed_pages(relay, monkeypatch, repeated):
+    sent, home = relay
+    from hermes_cli import aurora_sessions
+    calls = []
+    def page(*args, **kw):
+        calls.append(kw['offset'])
+        start = 0 if repeated else kw['offset']
+        return {'messages': [dict(id=start + i + 1, role='assistant', content='script', timestamp=1800)
+                             for i in range(1000)]}
+    monkeypatch.setattr(sm.rh, '_message_page', page)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert len(calls) == (2 if repeated else 16) and sent == []
+
+
+@pytest.mark.parametrize('malformed', ['fractional-id', 'string-id', 'bool-id', 'oversized-page'])
+def test_malformed_transcript_page_never_certifies_a_reply(relay, monkeypatch, malformed):
+    sent, home = relay
+    from hermes_cli import aurora_sessions
+    ids = {'fractional-id': 1.9, 'string-id': '1', 'bool-id': True}
+    if malformed == 'oversized-page':
+        rows = [dict(id=i + 1, role='user', timestamp=1800, content='reply') for i in range(1001)]
+    else:
+        rows = [dict(id=ids[malformed], role='user', timestamp=1800, content='reply')]
+    monkeypatch.setattr(sm.rh, '_message_page', lambda *a, **kw: {'messages': rows})
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+                       state_db=home / 'state.db')[1] == sm.rh.UNAVAILABLE_REFUSAL
+    assert sent == []
+
+
 def test_running_loop_tick_prompt_is_not_the_reply(relay, which_core):
     sent, home = relay
     reply = _user_message(home, "chat-1", 1700.0)
@@ -277,6 +417,44 @@ def test_newest_probe_prompt_in_a_chat_is_refused(relay):
     _user_message(home, "chat-1", 1600.0, "a real question")
     _user_message(home, "chat-1", 1700.0, "[selfheal-probe] Reply with just: ok")
     assert "[selfheal-probe] session" in _comment() and sent == []
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_inactive_probe_opener_blocks_active_followup(relay, compacted):
+    sent, home = relay
+    _user_message(home, "probe-1", 1600.0, "[selfheal-probe] scripted opener",
+                  active=False, compacted=compacted)
+    _user_message(home, "probe-1", 1700.0, "scripted followup")
+
+    assert "[selfheal-probe] session" in _comment(session="probe-1") and sent == []
+    out = _guard(session="probe-1")
+    assert out["action"] == "block" and "[selfheal-probe] session" in out["message"]
+
+
+def test_only_active_human_reply_relays_from_genuine_chat(relay):
+    sent, home = relay
+    _user_message(home, "chat-1", 1600.0, "a real question", active=False)
+    reply = _user_message(home, "chat-1", 1700.0, "use the left one")
+    _user_message(home, "chat-1", 1800.0, "inactive newer row", active=False)
+    _user_message(home, "chat-1", 1900.0, "compacted newer row", compacted=True)
+
+    assert _guard() is None
+    assert json.loads(_comment()) == {"ok": True}
+    assert sent[0]["args"]["relayed_human"]["message_id"] == reply
+
+
+def test_cp_transcript_outage_refuses_without_local_fallback(relay, monkeypatch):
+    from hermes_cli import aurora_sessions
+
+    sent, home = relay
+    _user_message(home, "chat-1", 1700.0, "use the left one")
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("CP transcript unavailable")
+
+    monkeypatch.setattr(sm.rh, '_message_page', unavailable)
+    assert sm.rh.UNAVAILABLE_REFUSAL in _comment() and sent == []
+    assert _guard() == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
 
 
 def test_coach_nudge_after_the_reply_is_skipped(relay):
@@ -390,3 +568,157 @@ def test_real_core_verify_is_guarded(relay, monkeypatch):
         assert named["message_id"] > 0  # core alone would mark this relay ...
         assert _guard(session=session)["action"] == "block"  # ... the guard refuses it first
         assert "refused" in _comment(session=session)  # and the mods cross_task path refuses it too
+
+
+@pytest.mark.parametrize('raw_id', [1.9, '1', True, 1])
+def test_raw_cp_ids_are_checked_before_desktop_normalization(tmp_path, monkeypatch, raw_id):
+    sessions = pytest.importorskip('hermes_cli.aurora_sessions')
+    import httpx
+
+    monkeypatch.delenv('HERMES_KANBAN_TASK', raising=False)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setattr(sm.rh, '_delegated_child', lambda: False)
+    monkeypatch.setattr(sm.rh, '_core', lambda: None)
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: {})
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json={'session_id': 'chat/1', 'messages': [
+            dict(id=raw_id, role='user', created_at='1970-01-01T00:30:00Z', metadata={}, content='reply')]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url='http://cp.test') as client:
+        monkeypatch.setattr(sessions, '_get_client', lambda: client)
+        stamp, refusal = sm.rh.stamp(TARGET, 'chat/1', base=tmp_path,
+                                    state_db=tmp_path / 'profiles' / 'ops' / 'state.db')
+    assert len(calls) == 1
+    assert calls[0].url.raw_path.startswith(b'/v1/sessions/chat%2F1/messages?')
+    assert dict(calls[0].url.params) == dict(channel='all', limit='1000', offset='0', order='oldest',
+        profile_name='ops', include_ancestors='false', include_inactive='true', include_compacted='true')
+    if type(raw_id) is int:
+        assert stamp == dict(session='chat/1', message_id=1, at=1800) and refusal is None
+    else:
+        assert stamp is None and refusal == sm.rh.UNAVAILABLE_REFUSAL
+
+
+@pytest.mark.parametrize('bad', [
+    {'role': None}, {'role': ''}, {'role': 1}, {'role': 'user '}, {'role': 'unknown'}, {'created_at': 'invalid'},
+    {'created_at': None}, {'created_at': True}, {'metadata': []}, {'metadata': None},
+    {'metadata': {'active': 'false'}}, {'metadata': {'compacted': '0'}},
+    {'metadata': {'_compressed_summary': []}}, {'metadata': {'display_kind': 1}},
+])
+def test_raw_cp_provenance_cannot_be_repaired_by_display_defaults(tmp_path, monkeypatch, bad):
+    sessions = pytest.importorskip('hermes_cli.aurora_sessions')
+    import httpx
+
+    monkeypatch.delenv('HERMES_KANBAN_TASK', raising=False)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setattr(sm.rh, '_delegated_child', lambda: False)
+    monkeypatch.setattr(sm.rh, '_core', lambda: None)
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: {})
+    row = dict(id=1, role='user', created_at='1970-01-01T00:30:00Z', metadata={}, content='reply')
+    row.update(bad)
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200,
+            json={'session_id': 'chat-1', 'messages': [row]})), base_url='http://cp.test') as client:
+        monkeypatch.setattr(sessions, '_get_client', lambda: client)
+        assert sm.rh.stamp(TARGET, 'chat-1', base=tmp_path,
+            state_db=tmp_path / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+
+
+@pytest.mark.parametrize('state', [
+    {'prompt': '/recap', 'last_fired_at': 1800},
+    {'awaiting_response': True, 'prompt': None, 'last_fired_at': 1800},
+    {'awaiting_response': True, 'last_fired_at': 1800},
+    {'awaiting_response': True, 'prompt': '', 'last_fired_at': 1800},
+    {'awaiting_response': 'false', 'prompt': '/recap', 'last_fired_at': 1800},
+    {'awaiting_response': True, 'prompt': ['/recap'], 'last_fired_at': 1800},
+])
+def test_malformed_loop_state_cannot_certify_scripted_tick(relay, monkeypatch, state):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800.0, '/recap')
+    monkeypatch.setattr(sm.rh, '_loop_state', lambda *a: state)
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+        state_db=home / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+    assert _guard() == {'action': 'block', 'message': sm.rh.UNAVAILABLE_REFUSAL}
+    assert sent == []
+
+
+@pytest.mark.parametrize('stored', [{}, {'prompt': '/recap', 'last_fired_at': 1800}])
+def test_stored_loop_object_is_not_absent_loop_provenance(relay, stored):
+    sent, home = relay
+    _user_message(home, 'chat-1', 1800, '/recap')
+    _loop_meta(home, 'chat-1', 1800)
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute('UPDATE state_meta SET value=?', (json.dumps(stored),))
+    assert sm.rh.stamp(TARGET, 'chat-1', base=home.parent,
+        state_db=home / 'state.db') == (None, sm.rh.UNAVAILABLE_REFUSAL)
+    assert _guard() == {'action': 'block', 'message': sm.rh.UNAVAILABLE_REFUSAL}
+    assert sent == []
+
+
+@pytest.mark.parametrize("mode", ["optout", "physical-optout", "offline", "loop-outage", "transcript-outage", "empty"])
+def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
+    pytest.importorskip("persistence_assembly")
+    pytest.importorskip("persistence.aurora.coordination_cp.metadata")
+    pytest.importorskip("hermes_cli.aurora_sessions")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0" if mode == "optout" else "1")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0" if mode == "physical-optout" else "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "fixture-token")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "fixture-token")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    _user_message(tmp_path, "chat-1", 1700.0, "[coach] scripted nudge")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    if mode in {"optout", "physical-optout", "offline"}:
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:1")
+        assert _guard() == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+        return
+    calls = []
+
+    class CP(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            calls.append(path)
+            if path == "/v1/coordination/state-meta":
+                status, payload = (503, {}) if mode == "loop-outage" else (200, {"value": None})
+            elif path == "/v1/sessions/chat-1/messages":
+                status, payload = (503, {}) if mode == "transcript-outage" else (200, {"messages": []})
+            else:
+                status, payload = 404, {}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CP) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", url)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = _guard()
+        finally:
+            server.shutdown()
+            thread.join()
+    if mode == "empty":
+        assert result is None
+    else:
+        assert result == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
+    if mode == "loop-outage":
+        assert calls and set(calls) == {"/v1/coordination/state-meta"}
+    else:
+        expected = ["/v1/coordination/state-meta", "/v1/sessions/chat-1/messages"]
+        if mode == 'empty':
+            expected.append('/v1/coordination/state-meta')
+        assert calls == expected
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before

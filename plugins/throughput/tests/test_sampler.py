@@ -76,11 +76,7 @@ def test_gap_fill_never_erases_data(store):
     assert dict(rows(store, "hub", "tokens_io"))[M + 60] == 5.0
 
 
-def test_snapshot_delta_deleted_session():
-    prev = {("a", "s1"): (100, 10), ("a", "s2"): (50, 0)}
-    cur = {("a", "s1"): (130, 25), ("a", "s3"): (7, 1)}  # s2 deleted, s3 new
-    assert S.snapshot_delta(prev, cur) == (30 + 7, 15 + 1)
-    assert S.snapshot_delta({("a", "s1"): (100, 10)}, {("a", "s1"): (90, 10)}) == (0, 0)  # rewritten lower
+
 
 
 def make_state_db(path, sessions):
@@ -102,63 +98,10 @@ class Clock:
         return self.t
 
 
-def test_local_sampler_tokens_and_sessions(tmp_path):
-    root = tmp_path / "home"
-    make_state_db(root / "state.db", [("s1", "cli", M - 3600, M - 3000, 100, 50, 1000, 0),
-                                      ("s2", "cli", M + 10, None, 0, 0, 0, 0)])
-    make_state_db(root / "profiles" / "coach" / "state.db", [("p1", "cron", M + 20, M + 70, 5, 5, 0, 2)])
-    clock = Clock(M + 2)
-    reg = {"me": "hub", "machines": {"hub": {"metrics": {}}, "worker-1": {"metrics": {"at": 1}}}}
-    smp = S.Sampler(root, Store(tmp_path / "s.sqlite"), registry=lambda: reg, clock=clock)
-    smp.tick()
-    st = smp.store
-    assert rows(st, "hub", "tokens_io") == []  # first pass is the baseline
-    # sessions are counted from started_at/ended_at, backfilled over the retention window
-    sess_in = dict(rows(st, "hub", "sess_in"))
-    sess_out = dict(rows(st, "hub", "sess_out"))
-    assert sess_in[M - 3600] == 1 and sess_out[M - 3000] == 1
-    assert sum(sess_in.values()) == 1  # s2/p1 started in the current, unfinished minute
-    # a minute later: s2 used tokens, p1 ended, s1 was deleted
-    c = sqlite3.connect(root / "state.db")
-    c.execute("UPDATE sessions SET input_tokens=400, output_tokens=100, cache_read_tokens=3000 WHERE id='s2'")
-    c.execute("DELETE FROM sessions WHERE id='s1'")
-    c.commit()
-    c.close()
-    clock.t = M + 62
-    smp.tick()
-    assert rows(st, "hub", "tokens_io") == [(M, 500.0)]  # s1's deletion never subtracts
-    assert rows(st, "hub", "tokens_cache") == [(M, 3000.0)]
-    assert dict(rows(st, "hub", "sess_in"))[M] == 2
-    assert dict(rows(st, "hub", "sess_out")).get(M + 60) is None  # p1 ended in the still-running minute
-    assert ("worker-1", "tokens_io") not in st.reporters(M + 62)  # no counters reported: nothing stored
 
 
-def test_unreadable_or_new_profile_db_never_spikes(tmp_path):
-    root = tmp_path / "home"
-    make_state_db(root / "state.db", [("s1", "cli", M - 600, None, 10, 0, 0, 0)])
-    prof = root / "profiles" / "coach" / "state.db"
-    make_state_db(prof, [("p1", "cron", M - 600, None, 1_000_000, 0, 0, 0)])
-    good = prof.read_bytes()
-    clock = Clock(M + 2)
-    st = Store(tmp_path / "s.sqlite")
-    smp = S.Sampler(root, st, registry=lambda: {"me": "hub", "machines": {}}, clock=clock)
-    smp.tick()
-    prof.write_bytes(b"not a database" * 100)  # unreadable for a minute
-    c = sqlite3.connect(root / "state.db")
-    c.execute("UPDATE sessions SET input_tokens=20 WHERE id='s1'")
-    c.commit()
-    c.close()
-    clock.t = M + 62
-    smp.tick()
-    prof.write_bytes(good)  # back, with 5 more tokens
-    c = sqlite3.connect(prof)
-    c.execute("UPDATE sessions SET input_tokens=1000005 WHERE id='p1'")
-    c.commit()
-    c.close()
-    make_state_db(root / "profiles" / "new" / "state.db", [("n1", "cli", M - 600, None, 777, 0, 0, 0)])
-    clock.t = M + 122
-    smp.tick()
-    assert rows(st, "hub", "tokens_io") == [(M, 10.0), (M + 60, 5.0)]
+
+
 
 
 def test_registry_counters_skip_self_and_bad_values(tmp_path):
@@ -179,17 +122,7 @@ def test_registry_counters_skip_self_and_bad_values(tmp_path):
     assert rows(st, "hub", "tokens_io") == []  # the local gateway comes from its state.db, not the registry
 
 
-def test_registry_unreachable_still_samples_local(tmp_path):
-    root = tmp_path / "home"
-    make_state_db(root / "state.db", [("s1", "cli", M - 120, None, 1, 1, 0, 0)])
 
-    def boom():
-        raise OSError("down")
-
-    st = Store(tmp_path / "s.sqlite")
-    st.set_meta("me", "macbook")
-    S.Sampler(root, st, registry=boom, clock=Clock(M + 2)).tick()
-    assert dict(rows(st, "macbook", "sess_in"))[M - 120] == 1
 
 
 def test_eligible_process():
@@ -242,3 +175,4 @@ def test_tick_writes_the_fleet_limit_file_for_the_worker_autoscaler(tmp_path, mo
     S.Sampler(root, st, registry=lambda: {"me": "hub", "machines": {}}, clock=Clock(M + 2)).tick()
     data = json.loads(slotgate.fleet_limit_path(root).read_text())
     assert data["at"] == M + 2 and data["cap_per_s"] == 300.0 and data["version"] == 1
+pytestmark = pytest.mark.usefixtures("sqlite_stores")

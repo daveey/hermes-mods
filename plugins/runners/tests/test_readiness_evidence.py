@@ -1,6 +1,8 @@
 """Per-check projection must never hide an independent readiness failure."""
 from copy import deepcopy
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.collector import iso
 from plugins.runners.models import validate
 from test_lifecycle_projection import build

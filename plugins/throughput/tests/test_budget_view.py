@@ -143,3 +143,7 @@ def test_project_after_rate_never_exceeds_a_capped_plan_rate():
     assert out["rate_after"] == pytest.approx(10.0 * 928_000 / 964_000)
     assert out["rate_after"] <= out["rate_now"]
     assert out["exceeds_5h_cap"] is True
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

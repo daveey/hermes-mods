@@ -36,28 +36,10 @@ def _replica(tmp_path, runs, name="default.db"):
     return db
 
 
-def test_busy_seconds_clips_to_the_window_and_attributes_by_claim(tmp_path):
-    db = _replica(tmp_path, [
-        ("a", "done", START + 100, START + 400, {"holder": "worker-1"}, False),          # 300 s inside
-        ("b", "done", START - 500, START + 200, {"lock": "hermes-worker-1:77"}, False),   # clipped at the start: 200
-        ("c", "running", END - 60, None, {"holder": "worker-a1"}, True),                  # open, current: 60
-        ("d", "done", END - 30, None, {"holder": "worker-a1"}, False),                    # dangling open row: 0
-        ("e", "done", START - 900, START - 10, {"holder": "worker-1"}, False),            # before the window: 0
-        ("f", "done", START + 10, START + 20, None, False),                               # no claim: unattributed
-        ("g", "done", START + 10, START + 110, {"lock": "hwp-probe:1"}, False),           # ephemeral: skipped
-    ])
-    assert S.busy_seconds([db], START, END) == {"worker-1": 500.0, "worker-a1": 60.0}
-    assert S.busy_seconds([tmp_path / "missing.db"], START, END) == {}
 
 
-def test_busy_seconds_takes_the_claim_at_the_run_start_not_a_later_one(tmp_path):
-    db = _replica(tmp_path, [("a", "done", START + 100, START + 400, {"holder": "worker-1"}, False)])
-    c = sqlite3.connect(db)
-    c.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES ('a','claimed',?,?)",
-              (json.dumps({"holder": "worker-2"}), START + 500))  # a later run's claim on another machine
-    c.commit()
-    c.close()
-    assert S.busy_seconds([db], START, END) == {"worker-1": 300.0}
+
+
 
 
 def test_plan_hand_computed():
@@ -87,34 +69,11 @@ def test_plan_no_cap_zero_cap_and_unknown_cost():
     assert cold["tokens_per_slot_per_s"] is None and cold["cost_source"] is None and cold["allowed"] is None
 
 
-def test_pacing_holds_counts_distinct_cards_in_the_window(tmp_path):
-    db = _replica(tmp_path, [])
-    c = sqlite3.connect(db)
-    for task, at in (("a", NOW - 10), ("a", NOW - 20), ("b", NOW - 299), ("c", NOW - 301), ("d", NOW - 5)):
-        c.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                  (task, "claimed" if task == "d" else "llm_paced", "{}", at))
-    c.commit()
-    c.close()
-    assert S.pacing_holds([db], NOW - 300, NOW + 1) == 2  # a (twice) and b; c is too old, d is not a pacing hold
-    assert S.pacing_holds([tmp_path / "missing.db"], NOW - 300, NOW + 1) == 0
 
 
-def test_payload_reads_series_and_replicas(tmp_path):
-    S.advisory.start()
-    st = Store(tmp_path / "series.sqlite")
-    st.put("worker-1", "tokens_io", [(END - 60 * m, 60_000.0) for m in range(1, 16)])  # 900k in the window
-    db = _replica(tmp_path, [(f"t{n}", "done", START, END, {"holder": "worker-1"}, False) for n in range(10)])
-    c = sqlite3.connect(db)
-    c.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES ('t0','llm_paced','{}',?)", (NOW - 30,))
-    c.commit()
-    c.close()
-    got = S.payload(tmp_path, tmp_path / "series.sqlite", 500.0, now=NOW, replicas=[db])
-    assert got is None
-    S.advisory._owners[str(tmp_path)].thread.join(3)
-    got = S.payload(tmp_path, tmp_path / "series.sqlite", 500.0, now=NOW, replicas=[db])
-    assert got["window_s"] == 900 and got["pacing"]["held_starts"] == 1
-    assert got["pacing"]["window_s"] == 300.0
-    row = got["gateways"]["worker-1"]
-    assert row["tokens_per_slot_per_s"] == 100.0 and row["avg_busy"] == 10.0 and row["share"] == 1.0
-    assert row["by_throttle"] == 5 and row["allowed"] == 5 and row["rate_per_s"] == 1000.0
-    S.stop()
+
+
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

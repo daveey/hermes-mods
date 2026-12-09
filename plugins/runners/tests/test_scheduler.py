@@ -1,4 +1,8 @@
 """Bounded scheduling must not fabricate freshness or refresh completion."""
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from copy import deepcopy
 from plugins.runners.collector import Collector
 from plugins.runners.service import Service
@@ -45,11 +49,11 @@ def test_refresh_deferred_target_not_reported_complete(tmp_path):
         c.tick()
         request=dict(target_ids=[cfg['scopes'][2]['id']],idempotency_key='request_'+'a'*16)
         s=Service(path,cfg,clock=lambda:clock[0])
-        ticket=s.refresh(request)['data']['id']
-        clock[0]+=1
-        c.tick()
-        assert a.calls[-1]==cfg['scopes'][2]['id']
-        assert s.refresh(request)['data']['state']=='complete'
+        before = len(a.calls)
+        with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
+            s.refresh(request)
+        assert len(a.calls) == before
+        assert s.supports_refresh() is False
         assert s.inventory()['data']['state']=='partial'
 
 
@@ -59,10 +63,10 @@ def test_refresh_at_same_timestamp_forces_new_observation(tmp_path):
         c=Collector(store,cfg,a,clock=lambda:clock[0]); c.tick()
         s=Service(path,cfg,clock=lambda:clock[0])
         request=dict(target_ids=[cfg['scopes'][0]['id']],idempotency_key='request_'+'c'*16)
-        s.refresh(request)
+        with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
+            s.refresh(request)
         c.tick()
-        assert len(a.calls)==2
-        assert s.refresh(request)['data']['state']=='complete'
+        assert len(a.calls)==1  # refusal cannot bypass the scheduled freshness window
 
 
 def test_old_provenance_stales_while_owner_keeps_ticking(tmp_path):

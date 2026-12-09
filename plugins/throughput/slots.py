@@ -26,7 +26,6 @@ measurements return null rather than presenting missing observations as zero usa
 from __future__ import annotations
 
 import math
-import sqlite3
 import statistics
 import time
 from pathlib import Path
@@ -34,7 +33,6 @@ from typing import Iterable, Optional
 
 from . import cards as cards_mod
 from . import throttle
-from .sampler import ro_connect
 
 MIN_BUSY_S = 300.0  # under five busy slot-minutes in the window a gateway's own cost per slot is noise
 CLAIM_SLACK_S = 5.0  # a run's ``claimed`` event is written just before the run row
@@ -46,66 +44,11 @@ from . import advisory
 
 def busy_seconds(replicas: Iterable[Path], since: float, until: float, boot_map: Optional[dict] = None,
                  known: Optional[set] = None, *, strict: bool = False) -> dict[str, float]:
-    """Busy slot-seconds per gateway in ``[since, until)``: every card run overlapping the window, clipped to it.
-
-    A run with no end counts only while its card is still running on that run (a dangling open run row would
-    otherwise count as busy for ever)."""
-    out: dict[str, float] = {}
-    for db in replicas:
-        try:
-            c = ro_connect(db)
-        except sqlite3.Error:
-            if strict:
-                raise
-            continue
-        try:
-            rows = c.execute(
-                "SELECT r.started_at, r.ended_at, "
-                "(SELECT e.payload FROM task_events e WHERE e.task_id = r.task_id AND e.kind = 'claimed' "
-                " AND e.created_at <= r.started_at + ? ORDER BY e.created_at DESC, e.id DESC LIMIT 1) "
-                "FROM task_runs r JOIN tasks t ON t.id = r.task_id "
-                "WHERE r.started_at < ? AND (r.ended_at > ? OR (r.ended_at IS NULL AND t.status = 'running' "
-                "AND t.current_run_id = r.id))", (CLAIM_SLACK_S, until, since)).fetchall()
-        except sqlite3.Error:
-            if strict:
-                raise
-            rows = []
-        finally:
-            c.close()
-        for started, ended, payload in rows:
-            holder, lock = cards_mod.parse_claim(payload)
-            if strict and not holder and cards_mod.boot_uuid(lock) and cards_mod.boot_uuid(lock) not in (boot_map or {}):
-                raise ValueError("boot attribution unavailable")
-            gateway = cards_mod.attribute(holder, lock, boot_map or {}, known)
-            if gateway in (cards_mod.UNATTRIBUTED, cards_mod.EPHEMERAL):
-                continue
-            span = min(until, float(ended) if ended is not None else until) - max(since, float(started))
-            if span > 0:
-                out[gateway] = out.get(gateway, 0.0) + span
-    return out
+    raise RuntimeError("Local replica slot measurements are retired; use Aurora worker usage")
 
 
 def pacing_holds(replicas: Iterable[Path], since: float, until: float, *, strict: bool = False) -> int:
-    """Cards whose start the pacing governor held in ``[since, until)`` (distinct cards with an ``llm_paced`` event)."""
-    held = set()
-    for db in replicas:
-        try:
-            c = ro_connect(db)
-        except sqlite3.Error:
-            if strict:
-                raise
-            continue
-        try:
-            held.update((str(db), r[0]) for r in c.execute(
-                "SELECT DISTINCT task_id FROM task_events WHERE kind = 'llm_paced' AND created_at >= ? "
-                "AND created_at < ?", (since, until)))
-        except sqlite3.Error:
-            if strict:
-                raise
-            pass
-        finally:
-            c.close()
-    return len(held)
+    raise RuntimeError("Local replica slot measurements are retired; use Aurora worker usage")
 
 
 def plan(cap_per_s: Optional[float], usage: dict[str, float], busy: dict[str, float],
@@ -137,29 +80,7 @@ def plan(cap_per_s: Optional[float], usage: dict[str, float], busy: dict[str, fl
 
 
 def collect(request: dict) -> dict:
-    """Read a complete measurement in the disposable worker; errors are not zeros."""
-    now = request["now"]
-    until = int(now) // 60 * 60
-    since = until - throttle.SHARE_WINDOW_S
-    paths = request["replicas"]
-    if paths is None:
-        paths = cards_mod.replica_paths(Path(request["root"]))
-    if not paths:
-        raise ValueError("no replica observations")
-    busy = busy_seconds(paths, since, until, request["boot_map"],
-                        None if request.get("known") is None else set(request["known"]), strict=True)
-    held = pacing_holds(paths, now - PACING_WINDOW_S, now + 1, strict=True)
-    conn = ro_connect(Path(request["series_db"]))
-    try:
-        rows = conn.execute("SELECT gateway, SUM(value) FROM minutes WHERE metric='tokens_io' AND minute>=? AND minute<? "
-                            "AND value IS NOT NULL GROUP BY gateway", (since, until)).fetchall()
-    finally:
-        conn.close()
-    usage = {str(g): float(v) for g, v in rows}
-    if not usage or set(busy) - set(usage):
-        raise ValueError("missing usage observations")
-    return {"observed_at": now, "window_since": since, "window_until": until,
-            "usage": usage, "busy": busy, "held": held}
+    raise RuntimeError("Local replica slot measurements are retired; use Aurora worker usage")
 
 
 def payload(root: Path, series_db: Path, cap_per_s: Optional[float], cards=None,

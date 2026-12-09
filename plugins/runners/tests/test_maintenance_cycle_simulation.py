@@ -1,4 +1,8 @@
 """Count real maintenance transport and bounded Collector sweeps, offline."""
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import urlsplit, parse_qs
@@ -57,9 +61,8 @@ def test_full_day_discovery_debt_deletion_and_revision_churn(tmp_path, monkeypat
         # Shared durable collector debt denies three hourly maintenance cycles.
         if hour in (4, 11, 18):
             with Store(tmp_path / 'state.sqlite') as store:
-                Collector(store, source.load(), Inventory())
-                store.connection.execute("INSERT OR REPLACE INTO collector_cache VALUES ('provider_budget',?)",
-                    (json.dumps({'shared': {'next_at': now[0] + 60}}),))
+                store.cp.put_cache('provider_budget',
+                    json.dumps({'shared': {'next_at': now[0] + 60}}))
         before = len(calls)
         report = cli._run(args, source, source.load(), runtime, broker, [('example', ref)])
         reports.append(report)

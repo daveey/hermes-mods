@@ -180,3 +180,7 @@ def test_lifespan_shutdown_stops_the_pusher(api, tmp_path, monkeypatch):
         p = api.pusher()
         assert not p.stopped.is_set()
     assert p.stopped.is_set() and "p" not in api._pusher
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

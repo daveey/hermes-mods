@@ -17,7 +17,7 @@ def test_registration_has_real_tools_and_no_inventory_side_effects(tmp_path, mon
     assert list(tmp_path.iterdir())==[]
 
 
-def test_default_store_path_and_durable_health_state(tmp_path,monkeypatch):
+def test_default_store_path_and_durable_health_state(tmp_path,monkeypatch,request):
     from plugins.runners.store import Store
     from plugins.runners.health import State,Sample,advance
     monkeypatch.setenv('HERMES_HOME',str(tmp_path))
@@ -30,6 +30,11 @@ def test_default_store_path_and_durable_health_state(tmp_path,monkeypatch):
         Store()
     assert not (tmp_path/'runners/state.sqlite').exists()
     fixture = tmp_path/'offline.sqlite'
+    from plugins.runners.store import StoreError
+    with pytest.raises(StoreError, match='SQLite fallback retired'):
+        Store(fixture)
+    assert not fixture.exists()
+    request.getfixturevalue('runners_cp')  # explicit CP boundary, not local fallback
     with Store(fixture) as db:
         db.save_health('runner_'+'1'*16,s)
         assert db.path == fixture

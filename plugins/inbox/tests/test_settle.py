@@ -214,7 +214,10 @@ def crash(*a,**kw):
     original(*a,**kw)
     os._exit(73)
 SessionDB.append_message=crash
-m.Inbox().settle(sys.argv[2],key="draft:example",poster="cli",outcome="posted",body="Result")
+sys.path.insert(0, str(__import__("pathlib").Path(sys.argv[1]).parent / "tests"))
+from sqlite_fixture import install_in_child
+with install_in_child(m):
+    m.Inbox().settle(sys.argv[2],key="draft:example",poster="cli",outcome="posted",body="Result")
 '''
     run = subprocess.run([sys.executable, "-c", script, str(HERE / "store.py"), sid],
                          env=dict(os.environ, HERMES_HOME=str(inbox.home)), capture_output=True, timeout=40)

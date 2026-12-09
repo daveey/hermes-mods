@@ -176,3 +176,7 @@ def test_default_registry_ingests_aurora_workers_usage_when_legacy_module_absent
     assert w_rows['tokens_cache:gpt-5.4'] == 50
     assert w_rows['sess_in'] == 2
     assert w_rows['sess_out'] == 2
+
+# Explicit test-only CP reference backend.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

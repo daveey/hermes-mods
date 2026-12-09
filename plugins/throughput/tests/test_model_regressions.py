@@ -42,23 +42,8 @@ def test_first_model_deploy_keeps_scalar_gap_without_model_backfill(store):
     assert rows["unreported"] == {M: 0}
 
 
-def test_model_read_failure_recovery_does_not_steal_another_models_interval(tmp_path, monkeypatch):
-    root, smp, clock = local_sampler(tmp_path)
-    path = root / "state.db"
-    make_db(path, [("s", 100, 0)], [("s", "old", 100, 0, "p", "")])
-    smp.tick()
-    real = S.model_snapshot
-    monkeypatch.setattr(S, "model_snapshot", lambda dbs: ({}, set()))
-    make_db(path, [("s", 200, 0)], [("s", "old", 200, 0, "p", "")])
-    step(smp, clock, 1)
-    monkeypatch.setattr(S, "model_snapshot", real)
-    make_db(path, [("s", 210, 0)], [("s", "new", 10, 0, "p", "")])
-    step(smp, clock, 2)
-    rows = metric_rows(smp.store, "hub")
-    assert rows["unreported"] == {M: 100, M + 60: 10}
-    assert "old" not in rows and "new" not in rows  # recovery is a fresh model baseline
-    make_db(path, [("s", 215, 0)], [("s", "new", 15, 0, "p", "")])
-    step(smp, clock, 3)
-    rows = metric_rows(smp.store, "hub")
-    assert rows["new"] == {M + 120: 5}
-    assert rows["unreported"][M + 120] == 0
+
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

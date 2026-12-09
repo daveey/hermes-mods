@@ -1,15 +1,17 @@
 """Current-core custody controls; real handles, gateway admission and durable rows."""
 import asyncio
 import json
-from pathlib import Path
 import pytest
 from test_closed_asks import ut
-from test_legacy_completion import (legacy_home, make_owner, native_actor, legacy_job, expire_backoff)
+from test_legacy_completion import (make_owner, native_actor, legacy_job, expire_backoff)
+
+from cp_fixture import cp_home, cp_service
 
 pytestmark = pytest.mark.requires_core
 
 
-def test_exact_receipt_survives_cold_unpublished_gateway_and_rejects_payload_rewrite(legacy_home, monkeypatch):
+def test_exact_receipt_survives_cold_unpublished_gateway_and_rejects_payload_rewrite(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_local_migration import resolve_local_target
         from hermes_cli import plugins
@@ -41,7 +43,8 @@ def test_exact_receipt_survives_cold_unpublished_gateway_and_rejects_payload_rew
     asyncio.run(scenario())
 
 
-def test_real_gateway_drain_gate_leaves_no_admission_then_retry_commits_once(legacy_home, monkeypatch):
+def test_real_gateway_drain_gate_leaves_no_admission_then_retry_commits_once(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_local_migration import resolve_local_target
         store, authority, sid = await make_owner(legacy_home, monkeypatch)
@@ -66,7 +69,8 @@ def test_real_gateway_drain_gate_leaves_no_admission_then_retry_commits_once(leg
     asyncio.run(scenario())
 
 
-def test_foreign_profile_same_session_id_never_receives_completion(legacy_home, monkeypatch):
+def test_foreign_profile_same_session_id_never_receives_completion(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_local_migration import resolve_local_target
         from persistence_assembly import open_persistence, profile_scope
@@ -74,7 +78,7 @@ def test_foreign_profile_same_session_id_never_receives_completion(legacy_home, 
         store, authority, sid = await make_owner(legacy_home, monkeypatch)
         foreign = legacy_home / 'profiles' / 'other'
         foreign.mkdir(parents=True)
-        with open_persistence(profile_scope(home=foreign)) as other:
+        with open_persistence(profile_scope(home=foreign), physical=True) as other:
             other.sessions.create(NewSession(session_id=sid, source='tui'))
             try:
                 resolve_local_target(authority, native_actor(authority), sid)
@@ -82,7 +86,8 @@ def test_foreign_profile_same_session_id_never_receives_completion(legacy_home, 
                 # The job's explicit home selects another real store containing the same id.
                 comp = ut._completion_module()
                 status = json.loads((job / 'status.json').read_text())
-                with pytest.raises(comp.Blocked, match='producer_ingress_unavailable'):
+                from persistence import AuthorityRefusal
+                with pytest.raises(AuthorityRefusal, match='store_inline_owner_missing_or_expired'):
                     await asyncio.to_thread(comp.deliver, job, status, {'kind': 'session', 'session_id': sid}, foreign, ut.clean_output)
                 assert not (job / 'completion-receipt.json').exists()
                 assert other.admissions.list(session_id=sid, pending_only=False) == []

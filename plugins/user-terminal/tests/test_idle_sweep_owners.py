@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 
 import pytest
-from board_sqlite import transaction
+from contextlib import closing
+import sqlite3
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -78,7 +79,7 @@ def test_unchanged_nondeliverable_final_job_inspected_once(board, shape, status)
     path, job, _ = board
     set_owner(job, shape)
     end(job, status)
-    with transaction(path) as con:
+    with closing(sqlite3.connect(path)) as con:
         before = con.execute('SELECT count(*) FROM task_events').fetchone()[0]
     a, b, c = counters()
     with a as status_reads, b as owner_reads, c as watch:
@@ -97,7 +98,7 @@ def test_unchanged_nondeliverable_final_job_inspected_once(board, shape, status)
         assert owner_reads.call_count == 1
         assert watch.call_count == 0
         assert job in ut._SWEEP_FINAL
-    with transaction(path) as con:  # and is truly no-action: the board is untouched
+    with closing(sqlite3.connect(path)) as con:  # and is truly no-action: the board is untouched
         assert con.execute('SELECT count(*) FROM task_events').fetchone()[0] == before
         assert con.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 0
 
@@ -205,9 +206,8 @@ def test_card_gaining_db_reconciles_next_sweep(cp_board):
     ut.sweep_jobs()
     assert job not in ut._SWEEP_FINAL
     assert b.snapshot() == before
-    from hermes_cli.kanban_db_connect import connect
     path = b.home / 'historical.db'
-    connect(path).close()
+    path.write_bytes(b'retired local locator')
     meta = json.loads((job / 'meta.json').read_text())
     meta['board_db'] = str(path)
     (job / 'meta.json').write_text(json.dumps(meta))

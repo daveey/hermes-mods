@@ -271,3 +271,7 @@ def test_watch_swr_latency_and_generation_guard(api, tmp_path, monkeypatch):
             time.sleep(0.01)
 
         assert client.post("/p/v1/watch", json=body).json()["throttle"]["seq"] == 99
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

@@ -1,6 +1,8 @@
 """Fleet view: one test per data path (registry, live leases, CI runners, unreachable machine)."""
 import sqlite3
 
+import pytest
+
 from plugins.runners import fleet
 
 NOW = 1_800_000_000_000
@@ -119,49 +121,18 @@ def test_held_machine_reports_hold_owner_only_while_draining():
     assert m['live']['hold_owner'] is None  # released: never a current owner
 
 
-def test_live_leases_fill_slots_across_boards(tmp_path):
-    _shadow(tmp_path, 'default', [
-        ('t_a', 'Card A', 'running', 100, 'hub', NOW + MIN),
-        ('t_b', 'Card B', 'running', 200, 'worker-1', NOW + MIN),
-        ('t_old', 'Expired', 'running', 50, 'hub', NOW - 1),
-        ('t_free', 'Ready', 'ready', None, None, None)])
-    _shadow(tmp_path, 'ops', [('t_c', 'Card C', 'running', 300, 'hub', NOW + MIN)])
-    leases = fleet.live_leases(tmp_path, NOW)
-    assert sorted(l['task'] for l in leases) == ['t_a', 't_b', 't_c']
+def test_live_leases_fill_slots_across_boards():
+    # Canonical lease rows, already filtered by the CP.
+    leases = [
+        dict(board='default', task='t_a', title='Card A', started_at=100, holder='hub'),
+        dict(board='default', task='t_b', title='Card B', started_at=200, holder='worker-1'),
+        dict(board='ops', task='t_c', title='Card C', started_at=300, holder='hub'),
+    ]
     out = fleet.gateway_workers(_registry(hub={}, **{'worker-1': dict(max_card_runs=16)}), leases, NOW, local_cap=16)
     m = {r['name']: r for r in out['machines']}
     assert [(r['board'], r['task'], r['title']) for r in m['hub']['running']] == [
         ('default', 't_a', 'Card A'), ('ops', 't_c', 'Card C')]
     assert [r['task'] for r in m['worker-1']['running']] == ['t_b']
-
-
-def test_waiting_cards_excludes_non_dispatched_assignees(tmp_path):
-    db = sqlite3.connect(tmp_path / 'default.db')
-    db.execute('CREATE TABLE tasks (id TEXT, assignee TEXT, status TEXT, lease_holder TEXT, '
-               'runs_on TEXT, created_on TEXT, workspace_kind TEXT)')
-    db.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)', [
-        ('t_any', 'default', 'ready', None, '[]', 'hub', 'scratch'),
-        ('t_hub', 'reviewer', 'ready', None, '["machine:hub", "skill:build"]', 'hub', 'scratch'),
-        ('t_held', 'default', 'ready', 'hub', None, None, None),
-        ('t_todo', 'default', 'todo', None, None, None, None),
-        ('t_run', 'default', 'running', 'hub', None, None, None),
-        *[(f't_{i}', assignee, 'ready', None, None, None, None)
-          for i, assignee in enumerate(['queue', 'dev', 'nobody', 'coach', None, ''])]])
-    db.commit()
-    db.close()
-    _shadow(tmp_path, 'legacy', [('t_unknown', 'No assignee column', 'ready', None, None, None)])
-    db = sqlite3.connect(tmp_path / 'old.db')
-    db.execute('CREATE TABLE tasks (id TEXT, assignee TEXT, status TEXT, lease_holder TEXT)')
-    db.execute("INSERT INTO tasks VALUES ('t_old', 'default', 'ready', NULL)")
-    db.commit()
-    db.close()
-    waiting = fleet.waiting_cards(tmp_path, lambda p: p in {'default', 'reviewer'})
-    assert sorted(w['task'] for w in waiting) == ['t_any', 't_hub', 't_old']
-    pinned = next(w for w in waiting if w['task'] == 't_hub')
-    assert pinned['runs_on'] == '["machine:hub", "skill:build"]'
-    assert pinned['created_on'] == 'hub' and pinned['workspace_kind'] == 'scratch'
-    assert fleet.waiting_cards(tmp_path, lambda p: False) == []
-    assert fleet.waiting_cards(tmp_path, None) is None
 
 
 def test_waiting_split_uses_core_placement_and_skill_labels():
@@ -362,6 +333,19 @@ NOW_S = NOW / 1000
 HOUR = 3600
 
 
+@pytest.fixture
+def event_ledger(tmp_path, monkeypatch):
+    # SQL execution is on the test side of the CP ledger boundary. Opening it
+    # read-only also catches unexpected mutations by the fleet projection.
+    fixture = tmp_path / 'remote-events.db'
+    monkeypatch.setattr(fleet, '_scaler_pg', lambda _: sqlite3.connect(fixture.as_uri() + '?mode=ro', uri=True))
+    def seed(rows, schema=None):
+        _ledger(fixture, rows, schema)
+        return tmp_path / 'retired-local-events.db'
+
+    return seed
+
+
 def _ledger(path, rows, schema=None):
     db = sqlite3.connect(path)
     db.execute(schema or 'CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, '
@@ -377,8 +361,8 @@ def _untouched(path):
     return path.read_bytes(), stat.st_mtime_ns, sorted(p.name for p in path.parent.iterdir())
 
 
-def test_worker_events_in_window_oldest_first_known_kinds_only(tmp_path):
-    path = _ledger(tmp_path / 'scaler.db', [
+def test_worker_events_in_window_oldest_first_known_kinds_only(event_ledger):
+    path = event_ledger([
         (NOW_S - 2 * HOUR, 'worker-2', 'i-0b', 'ready', 'bootstrap finished'),
         (NOW_S - 3 * HOUR, 'worker-2', 'i-0b', 'launched', '6 cards waiting'),
         (NOW_S - 30 * HOUR, 'worker-1', 'i-0a', 'launched', 'before the window'),
@@ -387,7 +371,6 @@ def test_worker_events_in_window_oldest_first_known_kinds_only(tmp_path):
         (NOW_S - HOUR, 'worker-3', 'i-0c', 'rebooted', 'a kind this view does not know'),
         (NOW_S + HOUR, 'worker-3', 'i-0c', 'ready', 'after now'),
         (NOW_S - 24 * HOUR, 'worker-1', 'i-0a', 'removed', 'exactly at the window start')])
-    before = _untouched(path)
     out = fleet.worker_events(path, NOW_S - 24 * HOUR, NOW_S)
     assert out == [
         dict(at=NOW_S - 24 * HOUR, worker='worker-1', kind='removed', reason='exactly at the window start', instance='i-0a'),
@@ -396,11 +379,11 @@ def test_worker_events_in_window_oldest_first_known_kinds_only(tmp_path):
         dict(at=NOW_S - HOUR, worker='worker-2', kind='draining', reason='consolidating spare capacity', instance=None),
         dict(at=NOW_S - HOUR / 2, worker='worker-2', kind='removed', reason='drained', instance=None)]
     assert all(isinstance(e['at'], float) for e in out)
-    assert _untouched(path) == before  # read-only: same bytes, same mtime, no new files beside it
+    assert not path.exists()
 
 
-def test_worker_events_limit_keeps_the_newest(tmp_path):
-    path = _ledger(tmp_path / 'scaler.db', [(NOW_S - 100 + i, f'worker-{i}', None, 'ready', f'r{i}') for i in range(10)])
+def test_worker_events_limit_keeps_the_newest(event_ledger):
+    path = event_ledger([(NOW_S - 100 + i, f'worker-{i}', None, 'ready', f'r{i}') for i in range(10)])
     out = fleet.worker_events(path, NOW_S - HOUR, NOW_S, limit=3)
     assert [e['worker'] for e in out] == ['worker-7', 'worker-8', 'worker-9']  # newest three, oldest first
     assert len(fleet.worker_events(path, NOW_S - HOUR, NOW_S)) == 10
@@ -408,77 +391,58 @@ def test_worker_events_limit_keeps_the_newest(tmp_path):
     assert fleet.worker_events(path, NOW_S - HOUR, NOW_S, limit='many') == []
 
 
-def test_worker_events_missing_file_or_table_is_no_events_and_creates_nothing(tmp_path):
+@pytest.mark.parametrize('failure', [None, TimeoutError('CP deadline'), RuntimeError('CP unavailable')])
+def test_worker_events_refuse_local_fallback(tmp_path, monkeypatch, failure):
+    path = _ledger(tmp_path / 'local.db', [(NOW_S - 5, 'worker-1', None, 'ready', 'up')])
+    before = _untouched(path)
+
+    def connect(_):
+        if failure is not None:
+            raise failure
+        return None
+
+    opened = []
+    monkeypatch.setattr(sqlite3, 'connect', lambda *args, **kwargs: opened.append(args))
+    monkeypatch.setattr(fleet, '_scaler_pg', connect)
+    assert fleet.worker_events(path, 0, NOW_S) == []
     missing = tmp_path / 'state' / 'worker-scaler.db'
     assert fleet.worker_events(missing, 0, NOW_S) == []
-    assert not missing.exists() and not missing.parent.exists()
-    assert fleet.worker_events(tmp_path, 0, NOW_S) == []  # a directory
-    assert fleet.worker_events(None, 0, NOW_S) == []
-    db = sqlite3.connect(tmp_path / 'old.db')  # the ledger before the scaler writes events
-    db.execute('CREATE TABLE launches (id INTEGER)')
-    db.commit()
-    db.close()
-    before = _untouched(tmp_path / 'old.db')
-    assert fleet.worker_events(tmp_path / 'old.db', 0, NOW_S) == []
-    assert _untouched(tmp_path / 'old.db') == before
-    (tmp_path / 'junk.db').write_bytes(b'not a sqlite database')
-    assert fleet.worker_events(tmp_path / 'junk.db', 0, NOW_S) == []
-    assert (tmp_path / 'junk.db').read_bytes() == b'not a sqlite database'
-    # An events table of another shape (a column this reader selects is absent).
-    db = sqlite3.connect(tmp_path / 'shape.db')
-    db.execute('CREATE TABLE events (id INTEGER PRIMARY KEY, at REAL, slot TEXT, iid TEXT, kind TEXT)')
-    db.execute("INSERT INTO events (at, slot, kind) VALUES (?, 'worker-1', 'ready')", (NOW_S - 5,))
-    db.commit()
-    db.close()
-    assert fleet.worker_events(tmp_path / 'shape.db', 0, NOW_S) == []
+    assert not missing.parent.exists()
+    assert not opened
+    assert _untouched(path) == before
 
 
-def test_worker_events_malformed_rows_are_no_events(tmp_path):
+def test_worker_events_query_failure_closes_cp_ledger(tmp_path, monkeypatch):
+    class BrokenLedger:
+        closed = False
+
+        def execute(self, *args):
+            raise RuntimeError('events table unavailable on CP')
+
+        def close(self):
+            self.closed = True
+
+    ledger = BrokenLedger()
+    monkeypatch.setattr(fleet, '_scaler_pg', lambda _: ledger)
+    path = tmp_path / 'retired-local.db'
+    assert fleet.worker_events(path, 0, NOW_S) == []
+    assert ledger.closed
+    assert not path.exists()
+
+
+def test_worker_events_filters_malformed_cp_rows(event_ledger):
     loose = 'CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at, slot, iid, kind, reason)'
     bad = [('yesterday', 'worker-1', None, 'ready', 'text time'), (None, 'worker-1', None, 'ready', 'no time'),
            (NOW_S - 5, None, None, 'ready', 'no worker'), (NOW_S - 5, '  ', None, 'ready', 'blank worker'),
            (NOW_S - 5, 7, None, 'ready', 'numeric worker'), (NOW_S - 5, 'worker-1', None, 'ready', None),
            (NOW_S - 5, 'worker-1', None, None, 'no kind'), (NOW_S - 5, 'worker-1', None, b'ready', 'blob kind')]
-    path = _ledger(tmp_path / 'bad.db', bad, schema=loose)
-    assert fleet.worker_events(path, NOW_S - HOUR, NOW_S) == []
-    # Beside well-formed rows only the malformed ones are left out; a non-text instance id is dropped, not the event.
-    mixed = _ledger(tmp_path / 'mixed.db', bad + [(NOW_S - 9, 'worker-2', 12, 'launched', 'ok')], schema=loose)
-    assert fleet.worker_events(mixed, NOW_S - HOUR, NOW_S) == [
+    path = event_ledger(bad + [(NOW_S - 9, 'worker-2', 12, 'launched', 'ok')], schema=loose)
+    assert fleet.worker_events(path, NOW_S - HOUR, NOW_S) == [
         dict(at=NOW_S - 9, worker='worker-2', kind='launched', reason='ok', instance=None)]
 
 
-def test_worker_events_locked_ledger_is_no_events_within_about_a_second(tmp_path):
-    import time
-    path = _ledger(tmp_path / 'scaler.db', [(NOW_S - 5, 'worker-1', None, 'ready', 'up')])
-    writer = sqlite3.connect(path, isolation_level=None)
-    writer.execute('BEGIN EXCLUSIVE')
-    try:
-        started = time.monotonic()
-        assert fleet.worker_events(path, NOW_S - HOUR, NOW_S) == []
-        assert time.monotonic() - started < 1.5
-    finally:
-        writer.execute('ROLLBACK')
-        writer.close()
-    assert [e['worker'] for e in fleet.worker_events(path, NOW_S - HOUR, NOW_S)] == ['worker-1']  # released: read again
-
-
-def test_worker_events_survive_a_failed_mode_ro_open_without_writing(tmp_path, monkeypatch):
-    path = _ledger(tmp_path / 'scaler.db', [(NOW_S - 5, 'worker-1', None, 'ready', 'up')])
-    before = _untouched(path)
-    real = sqlite3.connect
-
-    def connect(target, *a, **kw):
-        if 'mode=ro' in str(target):
-            raise sqlite3.OperationalError('unable to open database file')
-        return real(target, *a, **kw)
-    monkeypatch.setattr(sqlite3, 'connect', connect)
-    assert [e['kind'] for e in fleet.worker_events(path, NOW_S - HOUR, NOW_S)] == ['ready']
-    assert fleet.worker_events(tmp_path / 'missing.db', 0, NOW_S) == [] and not (tmp_path / 'missing.db').exists()
-    assert _untouched(path) == before
-
-
-def test_gateway_section_carries_events_and_the_window_start(tmp_path):
-    path = _ledger(tmp_path / 'scaler.db', [
+def test_gateway_section_carries_events_and_the_window_start(event_ledger, tmp_path, monkeypatch):
+    path = event_ledger([
         (NOW_S - 25 * HOUR, 'worker-1', None, 'launched', 'older than the window'),
         (NOW_S - 60, 'worker-1', 'i-0a', 'draining', 'idle for 20 min')])
     section = fleet.gateway_workers(_registry(hub={}), [], NOW)
@@ -487,12 +451,13 @@ def test_gateway_section_carries_events_and_the_window_start(tmp_path):
     assert out['events'] == [dict(at=NOW_S - 60, worker='worker-1', kind='draining', reason='idle for 20 min', instance='i-0a')]
     assert {k: v for k, v in out.items() if k not in ('events', 'events_since', 'launch_ready_s', 'hidden_probes', 'hidden_stopped')} == section  # nothing else changes
     assert 'events' not in section  # a new dict, not a mutation
+    monkeypatch.setattr(fleet, '_scaler_pg', lambda _: None)
     none = fleet.with_worker_events(section, tmp_path / 'absent.db', NOW_S)
     assert (none['events'], none['events_since']) == ([], NOW_S - 24 * HOUR)
 
 
-def test_registered_enrolling_worker_keeps_launch_clock_without_duplicate(tmp_path):
-    path = _ledger(tmp_path / 'scaler.db', [
+def test_registered_enrolling_worker_keeps_launch_clock_without_duplicate(event_ledger):
+    path = event_ledger([
         (NOW_S - 600, 'worker-new', 'i-example', 'launched', 'boot')])
     row = dict(name='worker-new', slots=6, state='draining', running=[],
                hold_reason='worker-scaler: enrolling i-example: readiness pending')
@@ -536,27 +501,19 @@ def test_scaler_ledger_path_env_override_else_home_state(tmp_path):
     assert fleet.scaler_ledger_path({'HERMES_WORKER_SCALER_LEDGER': ''}) == fleet.scaler_ledger_path({})
 
 
-def test_unsynced_board_replica_is_not_waiting_or_running(tmp_path):
-    """A board dropped from kanban.sync.boards keeps a frozen replica in the shadow dir (hub, 2026-11-21: an
-    archived askeve card still 'ready' there). Only synced boards count toward waiting and running."""
+@pytest.mark.parametrize('boards', [None, {'default'}])
+def test_retired_board_replicas_are_not_waiting_or_running(tmp_path, boards):
     _shadow(tmp_path, 'default', [('t_live', 'Live', 'ready', None, None, None),
                                   ('t_run', 'Running', 'running', 100, 'hub', NOW + MIN)])
-    _shadow(tmp_path, 'dropped', [('t_frozen', 'Frozen', 'ready', None, None, None),
-                                  ('t_ghost', 'Ghost', 'running', 100, 'hub', NOW + MIN)])
-    for board in ('default', 'dropped'):
-        db = sqlite3.connect(tmp_path / f'{board}.db')
+    with sqlite3.connect(tmp_path / 'default.db') as db:
         db.execute('ALTER TABLE tasks ADD COLUMN assignee TEXT')
         db.execute("UPDATE tasks SET assignee = 'default'")
-        db.commit()
-        db.close()
-    assert [w['task'] for w in fleet.waiting_cards(tmp_path, lambda p: True, boards={'default'})] == ['t_live']
-    assert [l['task'] for l in fleet.live_leases(tmp_path, NOW, boards={'default'})] == ['t_run']
-    # Unknown synced set: the old every-replica scan, never zero.
-    assert sorted(w['task'] for w in fleet.waiting_cards(tmp_path, lambda p: True)) == ['t_frozen', 't_live']
-    assert sorted(l['task'] for l in fleet.live_leases(tmp_path, NOW)) == ['t_ghost', 't_run']
-    # An unreadable replica of an unsynced board no longer blanks the count.
-    (tmp_path / 'broken.db').write_bytes(b'not a sqlite database')
-    assert [w['task'] for w in fleet.waiting_cards(tmp_path, lambda p: True, boards={'default'})] == ['t_live']
+    path = tmp_path / 'default.db'
+    before = _untouched(path)
+    assert fleet.waiting_cards(tmp_path, lambda p: True, boards=boards) is None
+    with pytest.raises(RuntimeError, match='Local board replicas retired; use Aurora CP leases'):
+        fleet.live_leases(tmp_path, NOW, boards=boards)
+    assert _untouched(path) == before
 
 
 def _epoch_of(iso_s):

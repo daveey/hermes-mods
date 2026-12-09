@@ -3,6 +3,8 @@ import json
 from copy import deepcopy
 from types import SimpleNamespace
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners import register, tool_view
 from plugins.runners.collector import Collector
 from plugins.runners.providers.base import ProviderResult

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -38,9 +39,12 @@ PACING_STATES = ("open", "paced", "held")
 
 
 def pacing_path(root: Path) -> Path:
+    override = os.environ.get('HERMES_KANBAN_HOME', '').strip()
+    if override:
+        return Path(override).expanduser() / 'llm_pacing.json'
     try:
-        from hermes_cli import kanban_db
-        return Path(kanban_db.kanban_home()) / "llm_pacing.json"
+        from hermes_constants import get_default_hermes_root
+        return get_default_hermes_root() / 'llm_pacing.json'
     except Exception:  # outside a Hermes runtime, or an older core
         return Path(root) / "llm_pacing.json"
 

@@ -164,8 +164,7 @@ def _poster_for(session_id: str | None) -> tuple[str | None, str | None]:
     if not session_id:
         return None, None
     try:
-        from hermes_state import SessionDB
-        db = SessionDB(read_only=True)
+        db = store_module().Inbox()._reader()
         try:
             row = db.get_session(session_id) or {}
         finally:

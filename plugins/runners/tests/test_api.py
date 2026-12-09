@@ -9,6 +9,8 @@ import sys
 import types
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from plugins.runners.config import normalize
@@ -98,7 +100,7 @@ def test_canonical_core_source_beats_inherited_checkout(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def api(monkeypatch, tmp_path):
+def api(monkeypatch, tmp_path, runners_cp):
     # Execute the exact core auth implementation, not a permissive mock.
     core = resolve_core_auth_source()
     # Keep the selected core ahead of any installed checkout, but behind mods'
@@ -169,13 +171,13 @@ def test_enrollment_omits_unsupported_aurora_refresh_and_verify(disk_api, monkey
     assert 'verify' not in response.json()['capabilities']
 
 
-@pytest.mark.parametrize('error', ['cp', 'sqlite', 'os'])
+@pytest.mark.parametrize('error', ['cp', 'storage', 'os'])
 def test_enrollment_capability_outage_is_503(api, monkeypatch, error):
     from plugins.runners.pg_client import CPHTTPError
     import sqlite3
     module, client, backend = api
     errors = {'cp': CPHTTPError(503, 'private backend detail'),
-              'sqlite': sqlite3.OperationalError('private backend detail'),
+              'storage': RuntimeError('private backend detail'),
               'os': OSError('private backend detail')}
     def unavailable():
         raise errors[error]
@@ -187,11 +189,11 @@ def test_enrollment_capability_outage_is_503(api, monkeypatch, error):
 
 def test_enrollment_discovery_reports_owner_without_store(disk_api):
     _, client, path, _, config, _ = disk_api
-    (path.parent / 'runners/state.sqlite').unlink()
+    assert not (path.parent / 'runners/state.sqlite').exists()
     response = client.get(PREFIX + '/enrollment', headers=TOKEN)
     assert response.status_code == 200
     assert response.json() == {'contract_version': 1, 'profile': 'example', 'enrolled': True,
-                               'capabilities': ['inventory', 'inspect', 'refresh'], 'features': {'repair_sessions': False},
+                               'capabilities': ['inventory', 'inspect'], 'features': {'repair_sessions': False},
                                'repair_session_policy': 'retired'}
     assert not (path.parent / 'runners/state.sqlite').exists()
 
@@ -245,10 +247,13 @@ def test_validation_and_safe_errors(api):
     assert client.post(PREFIX + '/refresh', headers=TOKEN, json={'target_ids': [], 'idempotency_key': 'bad'}).status_code == 400
 
 
-def test_missing_store_is_unavailable(api):
+def test_empty_cp_namespace_is_loading_without_a_local_store(api):
     _, client, service = api
     service.path = Path(service.path).parent / 'absent.sqlite'
-    assert client.get(PREFIX + '/inventory', headers=TOKEN).status_code == 503
+    service.config['scopes'] = [F['Scope']]  # configured, but no CP snapshot yet
+    response = client.get(PREFIX + '/inventory', headers=TOKEN)
+    assert response.status_code == 200
+    assert response.json()['data']['state'] == 'loading'
     assert not service.path.exists()
 
 
@@ -273,14 +278,14 @@ def test_cached_inspect_and_refresh_round_trip(api):
     payload = dict(target_ids=[F['Scope']['id']], idempotency_key='request_' + 'a' * 16)
     cookie = {'test-session': 'verified', 'origin': 'http://testserver'}
     first = client.post(PREFIX + '/refresh', headers=cookie, json=payload)
-    assert first.status_code == 200
-    validate('RefreshResponse', first.json())
+    assert first.status_code == 503
     second = client.post(PREFIX + '/refresh', headers=TOKEN, json=payload)
-    assert second.status_code == 200
-    assert first.json()['data']['id'] == second.json()['data']['id']
-    assert second.json()['data']['state'] == 'pending'
+    assert second.status_code == 503
+    # The CP batch cannot atomically finish refreshes; refuse both auth paths
+    # before reserving any refresh or invoking provider IO.
     with Store(service.path) as store:
-        assert store.connection.execute('SELECT count(*) FROM collector_refresh').fetchone()[0] == 1
+        assert store.cp.adapter.calls
+        assert not any('/refresh/' in call[2] for call in store.cp.adapter.calls)
     assert adapter.calls == 1  # HTTP never calls the provider or runs the collector.
 
 
@@ -291,7 +296,8 @@ def disk_api(api, monkeypatch, tmp_path):
     module, client, backend = api
     home = tmp_path / 'home'
     (home / 'runners').mkdir(parents=True)
-    backend.path.replace(home / 'runners/state.sqlite')
+    with Store(home / 'runners/state.sqlite'):
+        pass
     path = home / 'runners.yaml'
     path.write_text(yaml.safe_dump(backend.config))
     core = resolve_core_auth_source()
@@ -500,9 +506,7 @@ def test_cached_config_preserves_snapshot_owner_fence(disk_api, field, value):
     snapshot = {'owner': {k: cfg[k] for k in
                 ('owner_gateway_id', 'owner_profile', 'owner_epoch', 'config_revision')}}
     with Store(path.parent / 'runners/state.sqlite') as store:
-        store.connection.execute("INSERT OR REPLACE INTO collector_cache(key,payload) VALUES ('snapshot',?)",
-                                 (json.dumps(snapshot),))
-        store.connection.commit()
+        store.cp.put_cache('snapshot', json.dumps(snapshot))
     module.service()  # warm old config without reading the deliberately minimal snapshot
     cfg[field] = value
     path.write_text(yaml.safe_dump(cfg))
@@ -631,6 +635,17 @@ def test_fleet_route_reports_each_section_and_isolates_failures(disk_api, monkey
     assert 'machines' in body['ci']
 
 
+def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
+    import time
+    cp = dict(module._aurora_cp())
+    cp['config'] = lambda *a, **kw: ('http://cp.invalid', 'fixture')
+    cp['get'] = lambda *a, **kw: {'workers': [dict(worker_id='hub', max_slots=4,
+        last_seen_at=time.time(), capabilities=['profile:default'])]}
+    cp['list_cards'] = lambda *a, status, **kw: list(running if status == 'running' else ready)
+    monkeypatch.setattr(module, '_aurora_cp', lambda: cp)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+
+
 def test_fleet_route_gateway_section_carries_worker_events_from_the_scaler_ledger(disk_api, monkeypatch, tmp_path):
     """REST path: the real ``_gateway_section`` reads the autoscaler ledger named by the environment."""
     import sqlite3, time
@@ -658,6 +673,13 @@ def test_fleet_route_gateway_section_carries_worker_events_from_the_scaler_ledge
     ledger = tmp_path / 'worker-scaler.db'
     monkeypatch.setenv('HERMES_WORKER_SCALER_LEDGER', str(ledger))
     now = time.time()
+    _cp_fleet_fixture(module, monkeypatch)
+    # Inject only the remote ledger boundary; local client fallback remains absent.
+    def ledger_service(path):
+        if not Path(path).is_file():
+            raise ConnectionError('fixture ledger not published')
+        return sqlite3.connect(path)
+    monkeypatch.setattr(module._fleet(), '_scaler_pg', ledger_service)
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     assert gateways['state'] == 'ready' and gateways['events'] == []  # no ledger on this host
     assert now - 24 * 3600 - 5 <= gateways['events_since'] <= time.time() - 24 * 3600
@@ -681,8 +703,9 @@ def test_fleet_route_gateway_section_carries_worker_events_from_the_scaler_ledge
     db.commit()
     db.close()
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
-    assert gateways['machines'][-1] == dict(name='worker-3', state='launching',
-                                          launched_at=now - 10, slots=6, running=[])
+    # Canonical registry membership wins over scaler launch history.
+    assert 'worker-3' not in {m['name'] for m in gateways['machines']}
+    assert gateways['events'][-1]['worker'] == 'worker-3'
 
 
 def test_production_fleet_loader_reads_remote_without_sqlite(disk_api, monkeypatch, tmp_path):
@@ -704,7 +727,8 @@ def test_production_fleet_loader_reads_remote_without_sqlite(disk_api, monkeypat
         return io.BytesIO(json.dumps(result).encode())
     monkeypatch.setattr(urllib.request, 'urlopen', post)
     fleet = module._fleet()
-    monkeypatch.setattr(fleet, '_ro_connect', lambda *a, **kw: pytest.fail('SQLite opened'))
+    import sqlite3
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('SQLite opened'))
     path = tmp_path / 'state/worker-scaler.db'
     assert fleet.worker_events(path, 0, 20) == [
         dict(at=10., worker='fixture', instance='i-fixture', kind='ready', reason='fixture')]
@@ -754,11 +778,14 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
     seen = []
     monkeypatch.setattr(module, '_classify_queue', lambda fleet, shadow_dir, boards=None, **kw: seen.append(boards) or
                         fleet.classify_queue(shadow_dir, lambda p: True, boards=boards, **kw))
+    _cp_fleet_fixture(module, monkeypatch,
+        running=[dict(id='cp_run', lane='default', lease_owner='hub', started_at=time.time())],
+        ready=[dict(id='cp_ready', lane='default', assignee='hub')])
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     hub = next(m for m in gateways['machines'] if m['name'] == 'hub')
     assert gateways['waiting'] == 1 and hub['waiting'] == 1
-    assert [(r['board'], r['task']) for r in hub['running']] == [('default', 'default_run')]
-    assert seen == [{'default'}]
+    assert [(r['board'], r['task']) for r in hub['running']] == [('default', 'cp_run')]
+    assert seen == []  # no local replica classifier is reached
 
 
 def test_fleet_route_without_runner_config_still_serves_gateways(disk_api, monkeypatch):
@@ -1161,41 +1188,16 @@ def test_fleet_gateway_section_failure_is_shared_for_the_window_not_retried_per_
     assert all(v == {'state': 'unavailable', 'reason': 'ImportError', 'machines': []} for v in out.values())
 
 
-def test_waiting_policy_uses_kanban_home_and_restores_context(api, monkeypatch, tmp_path):
+def test_retired_waiting_policy_never_imports_core_board(api, monkeypatch, tmp_path):
     module, _, _ = api
-    hc = pytest.importorskip('hermes_constants')
-    dispatch = pytest.importorskip('hermes_cli.kanban_db_dispatch')
-    kdb = pytest.importorskip('hermes_cli.kanban_db')
-    monkeypatch.setattr(kdb, 'kanban_home', lambda: tmp_path)
-    def predicate():
-        assert hc.get_hermes_home() == tmp_path
-        return lambda name: hc.get_hermes_home() == tmp_path and name == 'default'
-    monkeypatch.setattr(dispatch, '_profile_exists_fn', predicate)
-    def collect(path, allowed, boards=None):
-        assert path == tmp_path / 'replicas' and boards == {'default'}
-        assert allowed('default') and not allowed('queue')
-        return ['fixture']
-    token = hc.set_hermes_home_override(tmp_path / 'profiles' / 'other')
-    try:
-        assert module._waiting_cards(types.SimpleNamespace(waiting_cards=collect), tmp_path / 'replicas', {'default'}) == ['fixture']
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-        def broken(*args, **kwargs):
-            raise RuntimeError('probe')
-        with pytest.raises(RuntimeError, match='probe'):
-            module._waiting_cards(types.SimpleNamespace(waiting_cards=broken), tmp_path / 'replicas')
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-    finally:
-        hc.reset_hermes_home_override(token)
+    with pytest.raises(RuntimeError, match='retired'):
+        module._waiting_cards(types.SimpleNamespace(), tmp_path / 'replicas', {'default'})
 
 
 def test_local_cap_parses_config_once_until_it_changes(api, monkeypatch, tmp_path):
     module, _, _ = api
-    kdb = types.ModuleType('hermes_cli.kanban_db')
-    kdb.kanban_home = lambda: tmp_path
-    dispatch = types.ModuleType('hermes_cli.kanban_db_dispatch')
-    dispatch.resolve_max_in_progress = lambda configured: configured if configured is not None else 8
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db', kdb)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db_dispatch', dispatch)
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_default_local_cap', lambda: 8)
     import yaml
     parsed = []
     real = yaml.safe_load
@@ -1211,12 +1213,8 @@ def test_local_cap_parses_config_once_until_it_changes(api, monkeypatch, tmp_pat
 
 def test_local_cap_reads_the_kanban_home_config_for_every_profile(api, monkeypatch, tmp_path):
     module, _, _ = api
-    kdb = types.ModuleType('hermes_cli.kanban_db')
-    kdb.kanban_home = lambda: tmp_path
-    dispatch = types.ModuleType('hermes_cli.kanban_db_dispatch')
-    dispatch.resolve_max_in_progress = lambda configured: configured if configured is not None else 8
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db', kdb)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db_dispatch', dispatch)
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_default_local_cap', lambda: 8)
     (tmp_path / 'config.yaml').write_text('kanban:\n  max_in_progress: 16\n')
     # A profile's own config (no kanban section) must not matter.
     (tmp_path / 'profiles' / 'other').mkdir(parents=True)
@@ -1244,27 +1242,10 @@ def test_fleet_route_carries_feed_and_the_push_hash(disk_api, monkeypatch):
     assert 'feed' not in module._fleet_cache[body['profile']]['value'], 'the cached build is never mutated'
 
 
-def test_synced_boards_reads_core_board_paths_under_kanban_home(api, monkeypatch, tmp_path):
+def test_retired_synced_boards_never_scans_local_files(api, monkeypatch, tmp_path):
     module, _, _ = api
-    hc = pytest.importorskip('hermes_constants')
-    ksc = pytest.importorskip('hermes_cli.kanban_sync_client')
-    kdb = pytest.importorskip('hermes_cli.kanban_db')
-    monkeypatch.setattr(kdb, 'kanban_home', lambda: tmp_path)
-    def board_paths():
-        assert hc.get_hermes_home() == tmp_path
-        return [('default', tmp_path / 'kanban.db'), ('bb', tmp_path / 'kanban/boards/bb/kanban.db')]
-    monkeypatch.setattr(ksc, 'board_paths', board_paths)
-    token = hc.set_hermes_home_override(tmp_path / 'profiles' / 'other')
-    try:
-        assert module._synced_boards() == {'default', 'bb'}
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-        def broken():
-            raise RuntimeError('config')
-        monkeypatch.setattr(ksc, 'board_paths', broken)
-        assert module._synced_boards() is None  # unknown: fall back to every replica, never zero
-        assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
-    finally:
-        hc.reset_hermes_home_override(token)
+    with pytest.raises(RuntimeError, match='retired'):
+        module._synced_boards()
 
 
 def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(api, monkeypatch):

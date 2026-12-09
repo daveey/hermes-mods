@@ -57,23 +57,6 @@ def test_status_only_feed_invalidation_and_error_recovery(remote):
 
 
 
-def test_local_unsupported_outcome_stays_none(tmp_path, monkeypatch):
-    import sqlite3
-    from test_event_recovery import api_module
-    api = api_module()
-    reader = api.CoreReaders(state_db=tmp_path / 'state.db')
-    from test_core_readers import seed_sessions
-    seed_sessions(tmp_path, {'chat': None})
-    monkeypatch.setattr(reader, '_aurora_requests_for_session', lambda *a: [])
-    monkeypatch.setattr(reader, '_aurora_requests_many', lambda groups: {s: [] for s in groups})
-    try:
-        assert reader.runtime_inputs('chat', ['chat'])['outcome_json'] is None
-        assert reader.decision_inputs('chat', ['chat'])['outcome_json'] is None
-        assert reader.decision_inputs_many({'chat': ['chat']})['chat']['outcome_json'] is None
-    finally:
-        reader.release()
-
-
 def test_endpoint_switch_fences_cached_outcome(remote, monkeypatch):
     api, reader, cp, seen, token = remote
     put(cp, outcome=outcome())

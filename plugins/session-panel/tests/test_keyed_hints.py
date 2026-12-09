@@ -1,18 +1,7 @@
 """Native hints are admission, not a replacement publisher or action writer."""
-import importlib.util
-import json
-import sqlite3
 from pathlib import Path
 
-import pytest
 from test_feed import make
-
-
-def load():
-    spec = importlib.util.spec_from_file_location('panel_keyed_test', Path(__file__).parents[1] / 'dashboard/keyed_hints.py')
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def test_keyed_refresh_changes_only_named_session_and_preserves_recovery():
@@ -75,15 +64,14 @@ def test_keyed_deferred_canonical_writer_retains_obligation():
     assert f._reconcile_retry_at is not None
 
 
-def test_off_retains_legacy_watcher_wakes(monkeypatch, tmp_path):
+def test_watcher_preserves_regular_source_wakes(tmp_path):
     from test_routes import load as load_api
     api = load_api('_panel_keyed_off', Path(__file__).parents[1] / 'dashboard/plugin_api.py')
-    monkeypatch.setenv('HERMES_FACTS_PANEL', '0')
     f, _, _, _ = make()
     class Watch:
         stale = False
         calls = 0
-        changed_paths = {tmp_path / 'hub.db-wal'}
+        changed_paths = {tmp_path / 'processes.json'}
         def set_paths(self, *args, **kwargs):
             pass
         def wait(self, timeout):
@@ -93,6 +81,6 @@ def test_off_retains_legacy_watcher_wakes(monkeypatch, tmp_path):
             return True
         def close(self):
             pass
-    api._watch(f, Watch(), lambda: [tmp_path / 'hub.db'])
+    api._watch(f, Watch(), lambda: [tmp_path / 'processes.json'])
     assert f._wake.is_set() and f._board.is_set() and f._decide.is_set()
     assert not getattr(f, '_keyed_pending', set())

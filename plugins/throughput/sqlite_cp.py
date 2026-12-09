@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import sqlite3
 from functools import lru_cache
 from pathlib import Path
 
@@ -45,7 +44,7 @@ def config(path, relative, feature, *, require_token=True):
     Environment overrides aurora-cp.env, which overrides .env. For named
     profiles, profile settings override root settings. Live paths are permanently
     CP-backed: legacy feature/primary flags cannot restore SQLite after cutover.
-    Only nonlive fixture paths return None.
+    Unrecognized paths are refused too; tests must inject their own backend.
     """
     path = Path(path).expanduser().resolve()
     roots = [Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve(),
@@ -65,7 +64,7 @@ def config(path, relative, feature, *, require_token=True):
             base, root = candidate, candidate / 'profiles' / rel.parts[0]
             break
     if root is None or base is None:
-        return None
+        raise _load('throughput/pg_bridge.py').OperationalError('Aurora store requires an exact default/profile path')
     guard = _load('aurora_cp.py')
     # Resolve aliases within each precedence layer, not key-by-key across
     # merged files: an environment token alias must beat any file token alias.
@@ -82,7 +81,7 @@ def config(path, relative, feature, *, require_token=True):
     url = resolve(guard.URL_KEYS, guard.DEFAULT_CP_URL).rstrip('/')
     token = resolve(guard.TOKEN_KEYS)
     if require_token and not token:
-        raise sqlite3.OperationalError('Aurora primary selected but CP token is missing')
+        raise _load('throughput/pg_bridge.py').OperationalError('Aurora primary selected but CP token is missing')
     return url, token
 
 
@@ -101,7 +100,7 @@ def connection_type():
             guard = _load('aurora_cp.py')
             refusal = guard.live_cp_refusal_message(self.base_url)
             if refusal:
-                raise sqlite3.OperationalError(refusal)
+                raise _load('throughput/pg_bridge.py').OperationalError(refusal)
             return super()._post(path, payload, **kwargs)
 
         def begin(self, *, read_only=None):
@@ -125,6 +124,8 @@ def connection_type():
 
 def open_store(path, relative, feature, schema, *, read_only=False, timeout=10):
     cfg = config(path, relative, feature)
-    if cfg is None:
-        return None
     return connection_type()(*cfg, schema=schema, read_only=read_only, timeout=timeout)
+
+
+OperationalError = _load('throughput/pg_bridge.py').OperationalError
+IntegrityError = _load('throughput/pg_bridge.py').IntegrityError

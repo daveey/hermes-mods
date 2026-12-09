@@ -13,5 +13,6 @@ def test_aurora_events_do_not_require_or_open_sqlite(tmp_path, monkeypatch):
         def execute(self, *args): return Cursor()
         def close(self): pass
     monkeypatch.setattr(fleet, '_scaler_pg', lambda path: Connection(), raising=False)
-    monkeypatch.setattr(fleet, '_ro_connect', lambda *a, **k: (_ for _ in ()).throw(AssertionError('SQLite opened')))
+    import sqlite3
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: (_ for _ in ()).throw(AssertionError('SQLite opened')))
     assert fleet.worker_events(tmp_path / 'state/worker-scaler.db', 0, 20) == [dict(at=10.,worker='fixture',instance='i-fixture',kind='ready',reason='fixture')]

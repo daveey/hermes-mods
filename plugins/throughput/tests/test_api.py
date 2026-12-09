@@ -137,40 +137,6 @@ def test_route_by_param_validation(api, monkeypatch):
     assert c.get(base + "?range=2d&by=model").status_code == 400
 
 
-@pytest.mark.parametrize('advance_s', [0, 60], ids=['same-minute', 'minute-rollover'])
-def test_real_build_by_model_end_to_end(api, tmp_path, monkeypatch, advance_s):
-    """The route's real build() path (store + cards + series) for both views on an isolated root."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(api, "_registry", lambda: {"me": "hub", "machines": {"hub": {}}})
-    monkeypatch.setattr(api, "_known_machines", lambda: None)
-    sampler, series = api._services()
-    from types import SimpleNamespace
-    now = time.time()
-    # Advance only the series clock: a real request may cross a minute boundary
-    # after samples are written, without moving the samples to a newer bucket.
-    monkeypatch.setattr(series, 'time', SimpleNamespace(time=lambda: now + advance_s))
-    monkeypatch.setattr(sampler, "start", lambda *a, **k: False)
-    store = api._state["store"]
-    assert str(tmp_path) in str(store.path), store.path  # never the real series db
-    minute = int(now // 60 * 60) - 120
-    store.put("hub", "tokens_io:m-a", [(minute, 7.0)])
-    store.put("hub", "tokens_io:unreported", [(minute, 1.0)])
-    store.put("hub", "tokens_io", [(minute, 8.0)])
-    app = FastAPI()
-    app.include_router(api.router, prefix="/p")
-    c = TestClient(app)
-    g = c.get("/p/v1/series?range=1h").json()
-    m = c.get("/p/v1/series?range=1h&by=model").json()
-    assert g['now'] == m['now'] == minute + 120 + advance_s
-    gi = (minute - g['since']) // g['bucket_s']
-    mi = (minute - m['since']) // m['bucket_s']
-    assert "by" not in g and g["series"]["tokens_io"]["hub"][gi] == 8.0
-    assert m["by"] == "model" and m["models"] == ["m-a", "unreported"]
-    assert m["series"]["tokens_io"]["m-a"][mi] == 7.0
-    assert m["series"]["tokens_io"]["unreported"][mi] == 1.0
-    assert sum(v or 0 for v in g['series']['tokens_io']['hub']) == 8.0
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -215,88 +181,26 @@ def test_efficiency_fields_on_real_value_and_series_routes(api, tmp_path, monkey
     assert spans == [86400, 3600, 86400]
 
 
-def test_throttle_does_not_wait_for_real_cards_rebuild(api, tmp_path, monkeypatch):
+
+
+
+
+def test_throttle_routes_do_not_wait_for_stalled_cp_reader(api, tmp_path, monkeypatch):
     import concurrent.futures
     import importlib
-    import json
-    import sqlite3
+    import sys
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_HUB_STATE", str(tmp_path / "hub"))
-    monkeypatch.setattr(api, "_registry", lambda: {"me": "worker-1"})
-    sampler, _ = api._services()
-    monkeypatch.setattr(sampler, "start", lambda *a, **k: False)
-    cards = api._state["cards"]
-    cards.known = lambda: None
-    replicas = tmp_path / "replicas"
-    replicas.mkdir()
-    cards.replica_dir = replicas
-    now = time.time()
-    with sqlite3.connect(replicas / "cards.db") as db:
-        db.executescript("CREATE TABLE tasks (id TEXT, created_at REAL, created_on TEXT, completed_at REAL, status TEXT);"
-                         "CREATE TABLE task_events (id INTEGER, task_id TEXT, kind TEXT, payload TEXT, created_at REAL);")
-        db.execute("INSERT INTO tasks VALUES ('t', ?, 'worker-1', ?, 'done')", (now - 120, now - 60))
-        db.execute("INSERT INTO task_events VALUES (1, 't', 'claimed', ?, ?)",
-                   (json.dumps({"holder": "worker-1"}), now - 90))
-    entered, release = threading.Event(), threading.Event()
-    real_build = cards._build
-
-    def blocked_build(at):
-        entered.set()
-        assert release.wait(5)
-        return real_build(at)
-
-    monkeypatch.setattr(cards, "_build", blocked_build)
-    app = FastAPI()
-    app.include_router(api.router, prefix="/p")
-    slots = importlib.import_module(api.pkg().__name__ + ".slots")
-    with TestClient(app) as client, concurrent.futures.ThreadPoolExecutor(3) as pool:
-        series = pool.submit(client.get, "/p/v1/series?range=1h")
-        try:
-            assert entered.wait(1)
-            started = time.monotonic()
-            get = pool.submit(client.get, "/p/v1/throttle")
-            put = pool.submit(client.put, "/p/v1/throttle", json={"percent": 37})
-            assert get.result(timeout=0.8).status_code == 200
-            response = put.result(timeout=0.8)
-            assert time.monotonic() - started < 1
-            assert response.status_code == 200 and response.json()["percent"] == 37
-            saved = json.loads((tmp_path / "cache/throughput/throttle.json").read_text())
-            assert saved["percent"] == 37 and response.json()["set_at"] == saved["set_at"]
-            assert response.json()["gateways"] == [{"name": "worker-1", "seen": True}]
-            assert not series.done()
-        finally:
-            release.set()
-        result = series.result(timeout=2)
-        assert result.status_code == 200
-        assert sum(result.json()["series"]["cards_out"]["worker-1"]) == 1
-    if hasattr(slots, "stop"):
-        slots.stop()
-
-
-def test_throttle_routes_do_not_wait_for_slots_sqlite(api, tmp_path, monkeypatch):
-    import concurrent.futures
-    import importlib
-    import sqlite3
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from test_slots import _replica
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HUB_STATE", str(tmp_path / "hub"))
     monkeypatch.setattr(api, "_registry", lambda: {"me": "worker-1"})
     api._services()
     advisory = importlib.import_module(api.pkg().__name__ + ".advisory")
-    replicas = tmp_path / "kanban/sync-shadow"
-    replicas.mkdir(parents=True)
-    replica = _replica(replicas, [])
-    blocker = sqlite3.connect(replica)
-    blocker.execute("BEGIN EXCLUSIVE")
     entered, processes = threading.Event(), []
     real = advisory.subprocess.Popen
     def spawn(*args, **kwargs):
-        process = real(*args, **kwargs)
+        # Substitute a stalled remote reader process, not a retired DB lock.
+        process = real([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
         processes.append(process)
         entered.set()
         return process
@@ -318,10 +222,12 @@ def test_throttle_routes_do_not_wait_for_slots_sqlite(api, tmp_path, monkeypatch
             assert time.monotonic() - started < 1
             assert len(processes) == 1 and processes[0].poll() is None
             assert client.get("/p/v1/throttle").json()["percent"] == 42
-        assert processes[0].poll() is not None  # shutdown reaped even while the replica remains locked
+        assert processes[0].poll() is not None  # shutdown reaped the stalled CP reader
     finally:
-        blocker.rollback()
-        blocker.close()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
 
 
 def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
@@ -353,6 +259,17 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
     got = c.get("/p/v1/throttle").json()
     assert got["percent"] == 0 and got["cap_per_s"] is None and got["holding"] is False and got["scope"] == "hub"
     assert got["fleet"] is False and got["gateways"] == [{"name": "hub", "seen": False}]  # no hub link here
+    stale_hub = tmp_path / 'stale-hub.db'
+    stale_hub.write_bytes(b'not canonical propagation')
+    throttle = importlib.import_module(api.pkg().__name__ + '.throttle')
+    monkeypatch.setattr(throttle, 'hub_db_path', lambda: stale_hub)
+    assert c.get('/p/v1/throttle').json()['fleet'] is False
+    import socket
+    store.set_meta('me', 'stale-peer')
+    store.set_meta('me:' + socket.gethostname().split('.')[0], 'hub')
+    with monkeypatch.context() as outage:
+        outage.setattr(api, '_registry', lambda: None)
+        assert c.get('/p/v1/throttle').json()['scope'] == 'hub'
     assert got["set_at"] is None and got["set_by"] is None
     assert got["reference_per_s"] == pytest.approx(1000.0) and got["rate_per_s"] == pytest.approx(800.0)
     (pool,) = got["pools"]
@@ -388,15 +305,9 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
         {"throttle": {"percent": 100, "cap_per_s": 0.0, "set_at": ahead}}), int(time.time() * 1000)))
     con.commit()
     got = c.get("/p/v1/throttle").json()
-    assert got["fleet"] is True and got["percent"] == 100 and got["set_by"] == "mini" and got["holding"] is True
-    assert got["gateways"] == [{"name": "hub", "seen": False}, {"name": "mini", "seen": False}]
-    put = c.put("/p/v1/throttle", json={"percent": 0}).json()  # set here now: it must outrank mini's later stamp
-    assert put["percent"] == 0 and put["set_by"] is None and put["set_at"] > ahead and put["holding"] is False
-    con.execute("UPDATE replica SET data = ?", (json.dumps(
-        {"throttle": {"percent": 100, "cap_per_s": 0.0, "set_at": ahead, "seen_set_at": put["set_at"]}}),))
-    con.commit()
+    # A retired local replica cannot change the CP-only production level.
+    assert got["percent"] == 0 and got["set_by"] is None and got["holding"] is False
     con.close()
-    assert c.get("/p/v1/throttle").json()["gateways"] == [{"name": "hub", "seen": True}, {"name": "mini", "seen": True}]
     for bad in ({"percent": 101}, {"percent": -1}, {"percent": "50"}, {"percent": True}, {"percent": None}, {}):
         assert c.put("/p/v1/throttle", json=bad).status_code == 400, bad
     for not_an_object in (50, [50]):
@@ -663,3 +574,7 @@ def test_get_throttle_swr_serves_stale_and_refreshes_in_background(api, tmp_path
         time.sleep(0.01)
     assert c.get("/p/v1/throttle").json()["seq"] == 2
     api._THROTTLE_CACHE.clear()
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

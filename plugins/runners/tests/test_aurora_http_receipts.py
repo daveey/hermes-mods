@@ -31,7 +31,7 @@ def test_missing_aurora_receipt_bridge_never_opens_stale_sqlite(tmp_path, monkey
     monkeypatch.setenv('HERMES_AURORA_USER_STEPS', '1')
     monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
     result = receipts.verify_receipt('00000000-0000-4000-8000-000000000001', store_path=tmp_path/'actions.sqlite3', owner_profile='default', subject_names=['runner'])
-    assert result['reason'] == 'receipt_store_unavailable'
+    assert result['reason'] == 'receipt_bridge_unavailable'
 
 
 @pytest.mark.parametrize('primary,explicit_off', [(True, False), (False, False), (True, True)])
@@ -44,9 +44,10 @@ def test_named_profile_checks_aurora_fence_before_sqlite(tmp_path, monkeypatch, 
     if explicit_off:
         monkeypatch.setenv('HERMES_AURORA_USER_STEPS', '0')
     result = verify(store, profile='testing')
-    assert result['verified'] is (not primary or explicit_off), result
+    assert result['verified'] is False, result
+    assert result['authorized_operations'] == []
     if primary and not explicit_off:
-        assert result['reason'] == 'receipt_store_unavailable'
+        assert result['reason'] == 'receipt_bridge_unavailable'
         assert result['authorized_operations'] == []
 
 
@@ -73,37 +74,34 @@ def test_named_profile_missing_bridge_fails_closed_with_aurora_primary(tmp_path,
     if where == 'root_dotenv':
         (tmp_path / 'hermes' / '.env').write_text('HERMES_AURORA_STORES=true\n')
     monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
-    with pytest.raises(sqlite3.OperationalError, match='receipt_bridge_unavailable'):
-        receipts._ro_connect(store)
+    _assert_refused(store)
     result = receipts.verify_receipt('00000000-0000-4000-8000-000000000001', store_path=store, owner_profile='worker', subject_names=['runner'])
-    assert result['verified'] is False and result['reason'] == 'receipt_store_unavailable'
+    assert result['verified'] is False and result['reason'] == 'receipt_bridge_unavailable'
 
 
-def test_named_profile_without_aurora_keeps_sqlite_control(tmp_path, monkeypatch):
+def test_named_profile_without_aurora_cannot_restore_sqlite_control(tmp_path, monkeypatch):
     store = _profile_store(tmp_path, monkeypatch)
-    con = receipts._ro_connect(store)
-    con.close()
+    _assert_refused(store)
     explicit_off = _profile_store(tmp_path / 'off', monkeypatch, 'HERMES_AURORA_PRIMARY=1\n', name='other')
     monkeypatch.setenv('HERMES_AURORA_USER_STEPS', '0')
-    receipts._ro_connect(explicit_off).close()
+    _assert_refused(explicit_off)
 
 
-def test_outside_live_path_keeps_sqlite_control_with_aurora_primary(tmp_path, monkeypatch):
+def test_outside_live_path_cannot_restore_sqlite_control_with_aurora_primary(tmp_path, monkeypatch):
     _profile_store(tmp_path, monkeypatch)
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     for rel in ('elsewhere/user-steps/actions.sqlite3', 'hermes/profiles/a/b/user-steps/actions.sqlite3'):
         outside = tmp_path / rel
         outside.parent.mkdir(parents=True)
         sqlite3.connect(outside).close()
-        receipts._ro_connect(outside).close()
+        _assert_refused(outside)
 
 
 def test_aurora_cp_env_primary_and_missing_retired_store_fail_closed(tmp_path, monkeypatch):
     store = _profile_store(tmp_path, monkeypatch, name='cp_env')
     (tmp_path / 'hermes' / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
     monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
-    with pytest.raises(sqlite3.OperationalError, match='receipt_bridge_unavailable'):
-        receipts._ro_connect(store)
+    _assert_refused(store)
     missing = tmp_path / 'absent-user-steps' / 'actions.sqlite3'
     res = receipts.verify_receipt(
         '00000000-0000-4000-8000-000000000001',
@@ -111,4 +109,11 @@ def test_aurora_cp_env_primary_and_missing_retired_store_fail_closed(tmp_path, m
         owner_profile='default',
         subject_names=['runner'],
     )
-    assert res['verified'] is False and res['reason'] == 'receipt_store_unavailable'
+    assert res['verified'] is False and res['reason'] == 'receipt_bridge_unavailable'
+
+def _assert_refused(store):
+    before = store.read_bytes() if store.exists() else None
+    result = receipts.verify_receipt('00000000-0000-4000-8000-000000000001',
+        store_path=store, owner_profile='worker', subject_names=['runner'])
+    assert result == dict(verified=False, reason='receipt_bridge_unavailable', authorized_operations=[])
+    assert (store.read_bytes() if store.exists() else None) == before

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from cp_fixtures import CoreCP
 from core_path import use_core
 use_core()
 sys.path.insert(0, str(Path(__file__).parent))
@@ -30,19 +31,26 @@ def remote_lease(home, ready, release):
 
 
 class Backend(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, cp=None, selection_module=None):
         unmanaged(self)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.home = Path(self.tmp.name)
-        self.root = self.home / 'global'
-        self.root.mkdir()
-        root_patch = patch('hermes_constants.get_default_hermes_root', return_value=self.root)
-        root_patch.start()
-        self.addCleanup(root_patch.stop)
+        if cp is None:
+            self.tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.tmp.cleanup)
+            cp = CoreCP(Path(self.tmp.name))
+            self.addCleanup(cp.close)
+            root_patch = patch('hermes_constants.get_default_hermes_root', return_value=cp.root)
+            root_patch.start()
+            self.addCleanup(root_patch.stop)
+        self.home = cp.root / 'profiles' / ('primary' if selection_module is None else 'other')
+        self.home.mkdir(parents=True)
+        self.cp = cp
+        self.cp.add_home(self.home)
+        self.root = cp.root
         self.scope = set_hermes_home_override(str(self.home))
         self.addCleanup(reset_hermes_home_override, self.scope)
-        self.s = selection()
+        self.s = selection_module if selection_module is not None else selection()
+        if selection_module is None:
+            self.cp.install(self, self.s)
         # The installed constructor, not an invented runtime record schema.
         saved_stdout = sys.stdout
         from tui_gateway import server
@@ -81,14 +89,22 @@ class Backend(unittest.TestCase):
 
     def database(self):
         from hermes_state import SessionDB
-        db = SessionDB(self.home / 'state.db')
+        # Local persistence is only a seed for the CP session projection.
+        # Keep its assembly on the disposable SQLite backend regardless of CI flags.
+        path = self.home / 'state.db'
+        from hermes_cli import aurora_sessions
+        with patch.dict(os.environ, {'HERMES_AURORA_PRIMARY': '0', 'HERMES_AURORA_SESSIONS': '0'}), \
+                patch.object(aurora_sessions, 'is_aurora_primary_enabled', return_value=False):
+            db = SessionDB(path)
+            if not hasattr(db, 'publish_compression_child'):
+                from persistence_assembly import open_persistence, profile_scope
+                store = open_persistence(profile_scope(home=self.home), eager=True)
+                self.addCleanup(store.close)
+        self.cp.seed_from(self.home, db, path)
         self.addCleanup(db.close)
         db.create_session('durable-A', source='desktop', model=self.agent.model)
         if hasattr(db, 'publish_compression_child'):
             return db
-        from persistence_assembly import open_persistence, profile_scope
-        store = open_persistence(profile_scope(home=self.home), eager=True)
-        self.addCleanup(store.close)
 
         class _PersistenceAdapter:
             def publish_compression_child(self, *, parent_session_id, child_session_id, source,
@@ -427,6 +443,7 @@ class Backend(unittest.TestCase):
         with self.assertRaises(self.s.SelectionRejected):
             service.get('runtime-A')
         self.assertFalse((self.home/'account_usage_selection.sqlite3').exists())
+        self.assertFalse(self.cp.stores[self.home.name].queries)
 
     # --- self-heal agent-c46bf512ae: a lease id missing from the registry killed every turn of the chat ---
     def _registry(self):

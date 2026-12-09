@@ -67,40 +67,38 @@ def test_kill_only_a_finished_cards_leftover(c):
     assert c.kill_verdict(t, TAGS, 210, status_fn={"t_aaaa1111": "blocked"}.get)[0] is True
 
 
-def test_card_status_reads_board_replicas(c, tmp_path):
-    (tmp_path / "kb" / "sync-shadow").mkdir(parents=True)
-    db = sqlite3.connect(tmp_path / "kb/sync-shadow/default.db")
-    db.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
-    db.execute("INSERT INTO tasks VALUES ('t_done0001', 'done')")
-    db.commit()
-    assert c.card_status("t_done0001", [tmp_path / "kb"]) == "done"
-    assert c.card_status("t_missing01", [tmp_path / "kb"]) is None
-    assert c.card_status("'; drop", [tmp_path / "kb"]) is None
+def _cp_cards(monkeypatch, lookup):
+    import types, sys
+    module = types.ModuleType('hermes_cli.aurora_kanban')
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def get_card(self, task):
+            return lookup(task)
+    module.AuroraKanbanClient = Client
+    monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
-def test_card_status_survives_ro_open_failure_and_stays_read_only(c, tmp_path, monkeypatch):
-    (tmp_path / "kb").mkdir()
-    db = sqlite3.connect(tmp_path / "kb/default.db")
-    db.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
-    db.execute("INSERT INTO tasks VALUES ('t_done0001', 'done')")
-    db.commit(); db.close()
-    real = sqlite3.connect
+def test_card_status_reads_cp_not_board_replicas(c, tmp_path, monkeypatch):
+    (tmp_path / 'kb/sync-shadow').mkdir(parents=True)
+    with sqlite3.connect(tmp_path / 'kb/sync-shadow/default.db') as db:
+        db.execute('CREATE TABLE tasks (id TEXT, status TEXT)')
+        db.execute("INSERT INTO tasks VALUES ('t_done0001', 'done')")
+    _cp_cards(monkeypatch, lambda task: {'card': {'status': 'blocked'}} if task == 't_done0001' else {})
+    assert c.card_status('t_done0001', [tmp_path / 'kb']) == 'blocked'
+    assert c.card_status('t_missing01', [tmp_path / 'kb']) is None
+    assert c.card_status("'; drop", [tmp_path / 'kb']) is None
 
-    def connect(target, *a, **kw):
-        if "mode=ro" in str(target):
-            raise sqlite3.OperationalError("unable to open database file")
-        return real(target, *a, **kw)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    assert c.card_status("t_done0001", [tmp_path / "kb"]) == "done"
-    con = c._ro_connect(tmp_path / "kb/default.db")
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            con.execute("INSERT INTO tasks VALUES ('x', 'y')")
-    finally:
-        con.close()
-    with pytest.raises(sqlite3.OperationalError):
-        c._ro_connect(tmp_path / "nope.db")
-    assert not (tmp_path / "nope.db").exists()
+
+def test_card_status_cp_outage_never_opens_local_fallback(c, tmp_path, monkeypatch):
+    def unavailable(task):
+        raise ConnectionError('CP unavailable')
+    _cp_cards(monkeypatch, unavailable)
+    def veto(*args, **kwargs):
+        raise AssertionError('local engine used')
+    monkeypatch.setattr(sqlite3, 'connect', veto)
+    assert c.card_status('t_done0001', [tmp_path]) is None
+    assert not (tmp_path / 'kanban.db').exists()
 
 
 def _fill(path: Path, mb: int):
@@ -174,24 +172,14 @@ def test_report_no_du_never_walks_caches(c, monkeypatch, tmp_path):
     assert "largest_in_home" not in d
 
 
-def test_card_status_does_not_walk_deep_trees(c, tmp_path):
-    """workspaces/ and evidence/ hold huge trees (and build.db files); only board DBs at depth <= 2 are read."""
-    root = tmp_path / "kb"
-    deep = root / "workspaces/t_x/.build/out"
-    deep.mkdir(parents=True)
-    con = sqlite3.connect(deep / "build.db")
-    con.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
-    con.execute("INSERT INTO tasks VALUES ('t_deep0001', 'done')")
-    con.commit()
-    con.close()
-    (root / "boards/b").mkdir(parents=True)
-    con = sqlite3.connect(root / "boards/b/kanban.db")
-    con.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
-    con.execute("INSERT INTO tasks VALUES ('t_board001', 'blocked')")
-    con.commit()
-    con.close()
-    assert c.card_status("t_deep0001", [root]) is None
-    assert c.card_status("t_board001", [root]) == "blocked"
+def test_card_status_does_not_walk_deep_trees(c, tmp_path, monkeypatch):
+    _cp_cards(monkeypatch, lambda task: {'card': {'status': 'blocked'}} if task == 't_board001' else {})
+    def veto(*args, **kwargs):
+        raise AssertionError('filesystem board discovery attempted')
+    monkeypatch.setattr(Path, 'rglob', veto)
+    monkeypatch.setattr(Path, 'glob', veto)
+    assert c.card_status('t_deep0001', [tmp_path]) is None
+    assert c.card_status('t_board001', [tmp_path]) == 'blocked'
 
 
 THREAD_PS = """\

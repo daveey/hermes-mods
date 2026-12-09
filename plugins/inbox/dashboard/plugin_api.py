@@ -339,12 +339,7 @@ def _signature(paths, *, cached=False) -> tuple:
                     conn.close()
             out.append((str(path), 'postgres', remote_versions[cfg]))
             continue
-        for f in (Path(path), Path(f"{path}-wal"), Path(f"{path}-journal")):
-            try:
-                st = f.stat()
-                out.append((str(f), st.st_mtime_ns, st.st_size))
-            except OSError:
-                out.append((str(f), None))
+        raise RuntimeError('Aurora CP Inbox watermark required; local sidecars retired')
     if paths:
         asks_sig = _asks_signature(Path(paths[0]).parent.parent, cached=cached)
         if asks_sig is not None:
@@ -733,7 +728,7 @@ async def riff(session_id: str, payload: Dict[str, Any] = Body(...), profile: Op
             if res is None:
                 raise _Conflict("inbox message is no longer open")
             return res, True
-        if not inbox._can_open_local_sessions():
+        if not inbox._can_read_sessions():
             return None, False
         db = inbox._reader()
         try:
@@ -1083,7 +1078,7 @@ async def vetting_feedback(
 
 @router.get("/peek")
 async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
-    """Return the last 8 active user/assistant messages for a session (local SessionDB or Aurora CP)."""
+    """Return the last 8 active user/assistant messages for a session (Aurora CP)."""
     sid = str(session or "").strip()
     if not sid:
         raise HTTPException(status_code=400, detail="session is required")
@@ -1091,15 +1086,15 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
     st = _store()
 
     def _read_peek():
-        found_local = False
+        found_session = False
         messages: list[Dict[str, Any]] = []
-        if inbox._can_open_local_sessions():
+        if inbox._can_read_sessions():
             try:
                 db = inbox._reader()
                 try:
                     sess = db.get_session(sid)
                     if sess is not None:
-                        found_local = True
+                        found_session = True
                         raw_msgs = db.get_messages(sid) or []
                         active = [
                             m for m in raw_msgs
@@ -1122,9 +1117,9 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                 finally:
                     inbox._close(db)
             except Exception:
-                log.debug("inbox: local peek failed for %s", sid, exc_info=True)
+                log.debug("inbox: profile session peek failed for %s", sid, exc_info=True)
 
-        if not found_local and _aurora_allowed_in_items():
+        if not found_session and _aurora_allowed_in_items():
             try:
                 remote = _aurora_remote_session_reader(inbox.home, sid, limit=8)
                 raw_remote = remote.get("messages") if isinstance(remote, dict) else None
@@ -1162,7 +1157,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
 
 
 def _aurora_remote_session_reader(home: Path, sid: str, *, limit: int = 40) -> Optional[Dict[str, Any]]:
-    """Read session metadata + recent messages from Aurora CP when not found in local state.db."""
+    """Read session metadata + recent messages from Aurora CP through the shared CP API."""
     if not _aurora_allowed_in_items():
         return None
     aa = _aurora_asks()

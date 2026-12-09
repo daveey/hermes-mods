@@ -70,7 +70,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -441,41 +440,8 @@ def _aurora_primary_active() -> bool:
 
 
 def published(hub_db: Path) -> dict[str, dict]:
-    """``{gateway: {"throttle": block or None, "updated_at": epoch s}}`` from the link's replica of each gateway's
-    ``gateway/info`` record, without this gateway's own row (its level is the local file; the replica's copy of
-    it can be older). ``{}`` when this host has no link, or its replica cannot be read: the gateway then obeys
-    its own stored level alone."""
-    if _aurora_primary_active():
-        return {}
-    if not Path(hub_db).is_file():
-        return {}
-    from .sampler import ro_connect  # mode=rw + query_only: never creates, never writes
-    try:
-        c = ro_connect(hub_db)
-    except sqlite3.Error:
-        return {}
-    try:
-        rows = c.execute("SELECT gw, data, updated_at FROM replica WHERE coll='gateway' AND key='info'").fetchall()
-        try:
-            own = c.execute("SELECT v FROM meta WHERE k='gateway'").fetchone()
-        except sqlite3.Error:  # a replica without the link's meta table
-            own = None
-    except sqlite3.Error:
-        return {}
-    finally:
-        c.close()
-    out = {}
-    for gw, data, updated_at in rows:
-        if own is not None and gw == own[0]:
-            continue
-        try:
-            info = json.loads(data or "null")
-        except ValueError:
-            continue
-        block = info.get("throttle") if isinstance(info, dict) else None
-        out[str(gw)] = {"throttle": block if isinstance(block, dict) else None,
-                        "updated_at": (_number(updated_at) or 0.0) / 1000.0}
-    return out
+    """Retired hub replica propagation; only the local/explicitly supplied level is used."""
+    return {}
 
 
 def effective(root: Path, hub_db: Optional[Path], now: float, records: Optional[dict] = None) -> dict:
@@ -540,35 +506,19 @@ def should_hold(percent: float, rate: Optional[float], reference: Optional[float
 def _fleet_minutes(series_db: Path, since: int, until: int) -> dict[int, float]:
     """Fleet in+out tokens per sampled minute in ``[since, until)`` (read-only; a missing db has no minutes)."""
     from . import store as _store_mod
-    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
-        try:
-            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
-            out: dict[int, float] = {}
-            for (_, metric), arr in sums.items():
-                if metric != "tokens_io":
-                    continue
-                for i, val in enumerate(arr):
-                    if val is not None:
-                        m = int(since) + i * 60
-                        out[m] = out.get(m, 0.0) + float(val)
-            return out
-        except Exception:
-            return {}
-    if not Path(series_db).is_file():
-        return {}
-    from .sampler import ro_connect  # mode=rw + query_only: also opens a WAL db whose -wal/-shm are gone
     try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
+        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
+        out: dict[int, float] = {}
+        for (_, metric), arr in sums.items():
+            if metric != "tokens_io":
+                continue
+            for i, val in enumerate(arr):
+                if val is not None:
+                    m = int(since) + i * 60
+                    out[m] = out.get(m, 0.0) + float(val)
+        return out
+    except Exception:
         return {}
-    try:
-        rows = c.execute("SELECT minute, SUM(value) FROM minutes WHERE metric='tokens_io' AND minute>=? AND minute<? "
-                         "AND value IS NOT NULL GROUP BY minute", (since, until)).fetchall()
-    except sqlite3.Error:
-        return {}
-    finally:
-        c.close()
-    return {int(m): float(v) for m, v in rows}
 
 
 _reference_cache: dict[str, tuple[float, Optional[float]]] = {}
@@ -667,45 +617,19 @@ def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:
     and ``other`` tokens belong to no provider. None when no minute in the window was sampled by model."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
-    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
-        try:
-            io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
-        except Exception:
-            return None
-        minutes = {int(m) for per_m in io.values() for m in per_m}
-        if not minutes:
-            return None
-        totals: dict[str, float] = {}
-        for model, per_m in io.items():
-            if model in ("unreported", "other"):
-                continue
-            provider = provider_of_model(model)
-            totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
-        return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
-    if not Path(series_db).is_file():
-        return None
-    from .sampler import ro_connect
     try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
+        io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
+    except Exception:
         return None
-    try:
-        rows = c.execute("SELECT minute, substr(metric, 11), SUM(value) FROM minutes WHERE substr(metric, 1, 10) = "
-                         "'tokens_io:' AND minute>=? AND minute<? AND value IS NOT NULL GROUP BY minute, metric",
-                         (until - RATE_MINUTES * 60, until)).fetchall()
-    except sqlite3.Error:
-        return None
-    finally:
-        c.close()
-    minutes = {int(m) for m, _, _ in rows}
+    minutes = {int(m) for per_m in io.values() for m in per_m}
     if not minutes:
         return None
     totals: dict[str, float] = {}
-    for _, model, value in rows:
+    for model, per_m in io.items():
         if model in ("unreported", "other"):
             continue
         provider = provider_of_model(model)
-        totals[provider] = totals.get(provider, 0.0) + float(value)
+        totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
     return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
 
 
@@ -823,57 +747,26 @@ def pace_path(root: Path) -> Path:
 def local_name(series_db: Path) -> Optional[str]:
     """The name this gateway's sampler stores its own minutes under (``meta.me``); None before it has run."""
     from . import store as _store_mod
-    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
-        try:
-            val = _store_mod.Store(Path(series_db)).get_meta("me")
-            return str(val) if val else None
-        except Exception:
-            return None
-    if not Path(series_db).is_file():
-        return None
-    from .sampler import ro_connect
     try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
+        val = _store_mod.Store(Path(series_db)).get_meta("me:" + __import__("socket").gethostname().split(".")[0])
+        return str(val) if val else None
+    except Exception:
         return None
-    try:
-        row = c.execute("SELECT value FROM meta WHERE key='me'").fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        c.close()
-    return str(row[0]) if row and row[0] else None
 
 
 def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
     """In+out tokens each gateway used in the last ``SHARE_WINDOW_S`` (gateways with a sampled minute only)."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
-    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
-        try:
-            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
-            return {
-                str(gw): float(arr[0] or 0.0)
-                for (gw, metric), arr in sums.items()
-                if metric == "tokens_io" and arr and arr[0] is not None
-            }
-        except Exception:
-            return {}
-    if not Path(series_db).is_file():
-        return {}
-    from .sampler import ro_connect
     try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
+        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
+        return {
+            str(gw): float(arr[0] or 0.0)
+            for (gw, metric), arr in sums.items()
+            if metric == "tokens_io" and arr and arr[0] is not None
+        }
+    except Exception:
         return {}
-    try:
-        rows = c.execute("SELECT gateway, SUM(value) FROM minutes WHERE metric='tokens_io' AND minute>=? AND minute<? "
-                         "AND value IS NOT NULL GROUP BY gateway", (until - SHARE_WINDOW_S, until)).fetchall()
-    except sqlite3.Error:
-        return {}
-    finally:
-        c.close()
-    return {str(g): float(v or 0.0) for g, v in rows}
 
 
 def local_share(usage: dict[str, float], me: Optional[str]) -> float:

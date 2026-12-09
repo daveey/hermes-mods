@@ -27,13 +27,9 @@ def test_parked_held_and_stale_replica(tmp_path):
     replica(tmp_path/'b.db', [('stale','default','running','default')])
     out = fleet.classify_queue(tmp_path, lambda p: True, now_ms=NOW,
         holds={('a','paced'):'llm_paced'})
-    assert [r['task'] for r in out['waiting']] == ['waiting']
-    assert {r['task'] for r in out['parked']} == {'scheduled','child'}
-    assert {r['hold_reason'] for r in out['held']} == {'llm_paced'}
-    reg = dict(me='hub', machines={'hub':dict(state='active', labels=[], last_seen=NOW, max_card_runs=4)})
-    section = fleet.gateway_workers(reg, [], NOW, waiting=out['waiting'], parked=out['parked'], held=out['held'])
-    assert section['waiting'] == 1
-    assert section['parked'] == 2 and section['held'] == 1
+    # Local replicas are not canonical scheduling authority, even when populated
+    # and internally consistent. A CP outage must not turn them into work.
+    assert out is None
 
 
 @pytest.fixture
@@ -79,11 +75,9 @@ def test_governor_snapshot_freshness_and_status(queue_context, age, status, boun
     if bound is not None:
         doc['freshness_bound_s'] = bound
     Path(str(live / 'b.db') + kg.SUFFIX).write_text(json.dumps(doc))
-    out = api._classify_queue(fleet, shadow, {'b'}, now_ms=NOW, leases=[])
-    assert bool(out['held']) is expected
-    assert bool(out['waiting']) is (not expected)
-    if expected:
-        assert out['held'][0]['hold_reason'] == 'llm_paced'
+    # No freshness/status combination revives the retired local authority.
+    with pytest.raises(RuntimeError, match='retired'):
+        api._classify_queue(fleet, shadow, {'b'}, now_ms=NOW, leases=[])
 
 
 def test_governor_status_matches_authoritative_not_replica(tmp_path):
@@ -91,5 +85,5 @@ def test_governor_status_matches_authoritative_not_replica(tmp_path):
     out = fleet.classify_queue(tmp_path, lambda p: True, now_ms=NOW,
         board_statuses={('b', 'c1'): {'status': 'ready'}},
         holds={('b', 'c1'): {'status': 'scheduled', 'governor': 'llm_pool'}})
-    assert not out['held'] and not out['parked']
-    assert [row['task'] for row in out['waiting']] == ['c1']
+    # Partial status/hold hints cannot supply the missing canonical CP census.
+    assert out is None

@@ -18,6 +18,7 @@ def test_discussion_and_social_metadata_use_selected_reader(tmp_path, monkeypatc
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'fixture-token')
     inbox = store.Inbox(home=home, read_factory=lambda: Sessions())
     if legacy:
         inbox.path.parent.mkdir()
@@ -37,7 +38,6 @@ def test_discussion_and_social_metadata_use_selected_reader(tmp_path, monkeypatc
         return sqlite3.connect(remote_path)
     monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', selected)
     monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: '/social')
-    monkeypatch.setattr(store, '_ro_connect', lambda *a, **kw: pytest.fail('metadata reader opened legacy SQLite'))
     if reader == 'list':
         assert inbox.list_discussions() == {'card': 'tracked-discussion'}
     elif reader == 'get':

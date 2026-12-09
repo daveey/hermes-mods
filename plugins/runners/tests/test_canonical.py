@@ -100,7 +100,7 @@ def test_service_manifest_matches_installer():
     assert manifest['service_restart_safe'] is True
 
 
-def test_generator_cli_dry_run_then_cas_apply(tmp_path, monkeypatch, capsys):
+def test_generator_cli_dry_run_then_cas_apply(tmp_path, monkeypatch, capsys, runners_cp):
     from plugins.runners.config import ConfigFile
     from plugins.runners.scripts import reconcile_scopes as cli
     source = ConfigFile(tmp_path / 'runners.yaml')

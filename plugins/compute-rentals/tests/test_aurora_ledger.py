@@ -1,6 +1,20 @@
 """All CP targets are a dead local port, never a live Aurora endpoint."""
 from pathlib import Path
 import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).resolve().parents[1] / "mods_db_errors.py"
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    assert _storage_spec is not None and _storage_spec.loader is not None
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
+
 import pytest
 from test_ownership import load
 
@@ -17,7 +31,7 @@ def test_primary_refuses_sqlite_on_cp_outage(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     path = tmp_path / 'compute-rentals/registry.db'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(storage.OperationalError):
         load('ownership').OwnershipStore(path)
     assert not path.exists()
 
@@ -27,7 +41,7 @@ def test_primary_from_aurora_env_file(tmp_path, monkeypatch):
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
     (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
     path = tmp_path / 'compute-rentals/registry.db'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(storage.OperationalError):
         load('ownership').OwnershipStore(path)
     assert not path.exists()
 
@@ -35,8 +49,9 @@ def test_primary_from_aurora_env_file(tmp_path, monkeypatch):
 def test_unrelated_explicit_path_stays_sqlite(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'home'))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    store = load('ownership').OwnershipStore(tmp_path / 'fixture.db')
-    assert store.path.exists()
+    with pytest.raises(storage.OperationalError, match='canonical ledger path'):
+        load('ownership').OwnershipStore(tmp_path / 'fixture.db')
+    assert not (tmp_path / 'fixture.db').exists()
 
 
 def test_primary_without_token_fails_closed(tmp_path, monkeypatch):
@@ -44,7 +59,7 @@ def test_primary_without_token_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     for key in ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'):
         monkeypatch.delenv(key, raising=False)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(storage.OperationalError):
         load('ownership').OwnershipStore(tmp_path / 'compute-rentals/registry.db')
     assert not (tmp_path / 'compute-rentals/registry.db').exists()
 
@@ -62,7 +77,7 @@ def test_live_path_without_primary_never_recreates_sqlite(tmp_path, monkeypatch,
     else:
         monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
     path = tmp_path / relative
-    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+    with pytest.raises(storage.OperationalError, match='SQLite fallback refused'):
         load('pg_bridge').open_ledger_pg(path, schema)
     assert not path.exists()
 
@@ -82,7 +97,7 @@ def test_shared_config_precedence_and_stores_alternative(tmp_path, monkeypatch, 
     path = tmp_path / relative
     assert bridge.ledger_config(path, schema) == ('http://127.0.0.1:1', 'cp-token')
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+    with pytest.raises(storage.OperationalError, match='SQLite fallback refused'):
         bridge.ledger_config(path, schema)
     monkeypatch.setenv('HERMES_AURORA_STORES', '1')
     assert bridge.ledger_config(path, schema) == ('http://127.0.0.1:1', 'cp-token')
@@ -100,7 +115,7 @@ def test_cp_transport_checks_shared_pytest_guard_before_io(monkeypatch):
         raise AssertionError('guard must refuse before I/O')
     monkeypatch.setattr(bridge.urllib.request, 'urlopen', forbidden_io)
     client = bridge.CPPostgresConnection('http://example.invalid:8780', 'offline-fixture')
-    with pytest.raises(sqlite3.OperationalError, match='Refusing live Aurora'):
+    with pytest.raises(storage.OperationalError, match='Refusing live Aurora'):
         client.execute('SELECT 1')
     assert not calls
 
@@ -128,7 +143,7 @@ def test_shared_config_never_reads_protected_default_home_files_under_pytest(tmp
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
     monkeypatch.delenv('HERMES_AURORA_STORES', raising=False)
     (home / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
-    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+    with pytest.raises(storage.OperationalError, match='SQLite fallback refused'):
         load('pg_bridge').ledger_config(home / 'compute-rentals/registry.db', 'compute_rentals')
 
 
@@ -154,7 +169,7 @@ def test_named_profile_uses_root_config_without_sqlite(tmp_path, monkeypatch, sc
     monkeypatch.setattr(sqlite3, 'connect', forbidden_sqlite)
     connection = bridge.open_ledger_pg(path, schema)
     assert connection is not None
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(storage.OperationalError):
         connection.execute('SELECT 1')
     assert not path.exists()
     assert not profile.exists()
@@ -169,6 +184,6 @@ def test_named_profile_missing_primary_refuses_instead_of_sqlite(tmp_path, monke
     else:
         monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
     path = tmp_path / 'profiles/example/compute-rentals/registry.db'
-    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+    with pytest.raises(storage.OperationalError, match='SQLite fallback refused'):
         load('ownership').OwnershipStore(path)
     assert not path.exists()

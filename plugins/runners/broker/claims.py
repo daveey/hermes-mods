@@ -32,7 +32,7 @@ import pwd
 import re
 import signal
 import socket
-import sqlite3
+
 import stat
 import struct
 import sys
@@ -215,18 +215,6 @@ def load_policy(raw):
 
 # ---------------------------------------------------------------- ledger
 
-_SCHEMA = '''
-CREATE TABLE IF NOT EXISTS intents (
-  request_id TEXT PRIMARY KEY, repository TEXT NOT NULL, workflow_path TEXT NOT NULL,
-  ref TEXT NOT NULL, source_sha TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS claims (
-  request_id TEXT PRIMARY KEY REFERENCES intents(request_id), claim_id TEXT NOT NULL UNIQUE,
-  run_id TEXT NOT NULL, run_attempt TEXT NOT NULL, workflow_sha TEXT NOT NULL,
-  repository TEXT NOT NULL, workflow_path TEXT NOT NULL, claimed_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS refusals (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, code TEXT NOT NULL,
-  run_id TEXT, run_attempt TEXT, at REAL NOT NULL);
-'''
 
 
 class RateLimiter:
@@ -248,196 +236,9 @@ class RateLimiter:
 
 
 class Ledger:
-    """Durable unique-key claim ledger (SQLite, one connection per call)."""
-
-    def __init__(self, path, policy, *, jwks, clock=time.time):
-        self.path, self.policy, self.jwks, self.clock = str(path), policy, jwks, clock
-        self.rates = RateLimiter(clock)
-        with self._db() as db:
-            db.executescript(_SCHEMA)
-
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        db.execute('PRAGMA journal_mode=WAL').fetchone()
-        db.execute('PRAGMA synchronous=FULL')
-        return _Closing(db)
-
-    def _workflow(self, repository, workflow_path, ref):
-        for w in self.policy['workflows']:
-            if w['repository'] == repository and w['workflow_path'] == workflow_path and ref in w['refs']:
-                return w
-        raise Refused('workflow_not_allowlisted')
-
-    # ---- owner-side intent API (Unix socket) ----
-    def register(self, body):
-        if not self.rates.allow('intents', self.policy['rate']['intents_per_minute']):
-            raise Refused('rate_limited', 429)
-        if set(body) - {'api', 'op', 'request_id', 'repository', 'workflow_path', 'ref', 'source_sha', 'ttl_seconds'}:
-            raise Refused('unknown_field', 400)
-        rid, repo, path, ref, sha = (body.get(k) for k in ('request_id', 'repository', 'workflow_path', 'ref', 'source_sha'))
-        ttl = body.get('ttl_seconds', 86400)
-        if (type(rid) is not str or not REQUEST_ID.fullmatch(rid) or type(sha) is not str or not SHA.fullmatch(sha)
-                or type(repo) is not str or type(path) is not str or type(ref) is not str
-                or type(ttl) is not int or not 60 <= ttl <= INTENT_TTL_MAX):
-            raise Refused('invalid_request', 400)
-        self._workflow(repo, path, ref)
-        now = self.clock()
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                row = db.execute('SELECT repository, workflow_path, ref, source_sha FROM intents WHERE request_id=?',
-                                 (rid,)).fetchone()
-                if row is None:
-                    db.execute('INSERT INTO intents VALUES (?,?,?,?,?,?,?)', (rid, repo, path, ref, sha, now, now + ttl))
-                elif tuple(row) != (repo, path, ref, sha):
-                    raise Refused('intent_conflict', 409)
-                db.execute('COMMIT')
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
-        return dict(ok=True, request_id=rid, registered=True)
-
-    def status(self, body):
-        rid = body.get('request_id')
-        if type(rid) is not str or not REQUEST_ID.fullmatch(rid):
-            raise Refused('invalid_request', 400)
-        with self._db() as db:
-            intent = db.execute('SELECT repository, workflow_path, ref, source_sha, expires_at FROM intents WHERE request_id=?',
-                                (rid,)).fetchone()
-            claim = db.execute('SELECT claim_id, run_id, run_attempt, workflow_sha, claimed_at FROM claims WHERE request_id=?',
-                               (rid,)).fetchone()
-            refused = db.execute('SELECT COUNT(*) FROM refusals WHERE request_id=?', (rid,)).fetchone()[0]
-        if intent is None:
-            return dict(ok=True, request_id=rid, intent=None, claim=None, refusals=refused)
-        return dict(ok=True, request_id=rid, refusals=refused,
-                    intent=dict(repository=intent[0], workflow_path=intent[1], ref=intent[2], source_sha=intent[3],
-                                expires_at=intent[4]),
-                    claim=None if claim is None else dict(claim_id=claim[0], run_id=claim[1], run_attempt=claim[2],
-                                                          workflow_sha=claim[3], claimed_at=claim[4]))
-
-    def reachability(self, body):
-        """Latest successful claim per allowlisted workflow: proof runners reach and authenticate here."""
-        with self._db() as db:
-            rows = db.execute('SELECT repository, workflow_path, MAX(claimed_at) FROM claims GROUP BY repository, workflow_path').fetchall()
-        return dict(ok=True, audience=self.policy['audience'],
-                    workflows=[dict(repository=r[0], workflow_path=r[1], last_claim_at=r[2]) for r in rows])
-
-    def revoke(self, body):
-        """Retire an UNCLAIMED intent so no late run can ever claim it (explicit retry path)."""
-        rid = body.get('request_id')
-        if type(rid) is not str or not REQUEST_ID.fullmatch(rid):
-            raise Refused('invalid_request', 400)
-        now = self.clock()
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                if db.execute('SELECT 1 FROM intents WHERE request_id=?', (rid,)).fetchone() is None:
-                    db.execute('ROLLBACK')
-                    return dict(ok=True, request_id=rid, revoked=True, intent=False)
-                if db.execute('SELECT 1 FROM claims WHERE request_id=?', (rid,)).fetchone() is not None:
-                    db.execute('ROLLBACK')
-                    raise Refused('claim_exists', 409)
-                db.execute('UPDATE intents SET expires_at=? WHERE request_id=? AND expires_at>?', (now - 1, rid, now - 1))
-                db.execute('COMMIT')
-            except Refused:
-                raise
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
-        return dict(ok=True, request_id=rid, revoked=True, intent=True)
-
-    def handle_owner(self, body):
-        op = body.get('op')
-        if op == 'register':
-            return self.register(body)
-        if op == 'status':
-            return self.status(body)
-        if op == 'revoke':
-            return self.revoke(body)
-        if op == 'reachability':
-            return self.reachability(body)
-        if op == 'health':
-            return dict(ok=True, audience=self.policy['audience'], workflows=len(self.policy['workflows']))
-        raise Refused('unknown_op', 400)
-
-    # ---- workflow-facing claim API (HTTP) ----
-    def _refuse(self, code, rid=None, run_id=None, attempt=None, status=403):
-        try:
-            with self._db() as db:
-                db.execute('INSERT INTO refusals (request_id, code, run_id, run_attempt, at) VALUES (?,?,?,?,?)',
-                           (rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else None, code,
-                            run_id, attempt, self.clock()))
-        except sqlite3.Error:
-            pass
-        raise Refused(code, status)
-
-    def claim(self, token, body, *, source='unknown'):
-        rate = self.policy['rate']
-        # Per-source before verification; the global bucket is charged only for verified tokens,
-        # so junk from a few sources cannot starve real claims.
-        if not self.rates.allow('source:' + source, rate['per_source_per_minute']):
-            raise Refused('rate_limited', 429)
-        claims = verify_token(token, jwks=self.jwks, audience=self.policy['audience'], now=self.clock())
-        if not self.rates.allow('global', rate['global_per_minute']):
-            raise Refused('rate_limited', 429)
-        if not isinstance(body, dict) or set(body) - {'request_id', 'source_sha'}:
-            raise Refused('invalid_request', 400)
-        rid, sha = body.get('request_id'), body.get('source_sha')
-        if type(rid) is not str or not REQUEST_ID.fullmatch(rid) or type(sha) is not str or not SHA.fullmatch(sha):
-            raise Refused('invalid_request', 400)
-        run_id, attempt = str(claims.get('run_id', '')), str(claims.get('run_attempt', ''))
-        if not DIGITS.fullmatch(run_id) or not DIGITS.fullmatch(attempt):
-            self._refuse('token_run_identity_invalid', rid)
-        workflow_sha = claims.get('sha')
-        if type(workflow_sha) is not str or not SHA.fullmatch(workflow_sha):
-            self._refuse('token_sha_invalid', rid, run_id, attempt)
-        with self._db() as db:
-            intent = db.execute('SELECT repository, workflow_path, ref, source_sha, expires_at FROM intents WHERE request_id=?',
-                                (rid,)).fetchone()
-        if intent is None:
-            self._refuse('request_unknown', rid, run_id, attempt)
-        repo, path, ref, intended_sha, expires_at = intent
-        try:
-            self._workflow(repo, path, ref)
-        except Refused:
-            self._refuse('workflow_not_allowlisted', rid, run_id, attempt)
-        if claims.get('repository') != repo:
-            self._refuse('repository_mismatch', rid, run_id, attempt)
-        expected_ref = '%s/%s@%s' % (repo, path, ref)
-        if claims.get('workflow_ref') != expected_ref or claims.get('job_workflow_ref', expected_ref) != expected_ref:
-            self._refuse('workflow_mismatch', rid, run_id, attempt)
-        if claims.get('ref') != ref:
-            self._refuse('ref_mismatch', rid, run_id, attempt)
-        if claims.get('event_name') != 'workflow_dispatch':
-            self._refuse('event_mismatch', rid, run_id, attempt)
-        if claims.get('runner_environment') != 'self-hosted':
-            self._refuse('runner_environment_mismatch', rid, run_id, attempt)
-        if not hmac.compare_digest(sha, intended_sha):
-            self._refuse('source_sha_mismatch', rid, run_id, attempt)
-        now = self.clock()
-        expired = now > expires_at
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                row = db.execute('SELECT claim_id, run_id, run_attempt, workflow_sha, claimed_at FROM claims WHERE request_id=?',
-                                 (rid,)).fetchone()
-                if row is None and not expired:
-                    claim_id = 'claim_' + uuid.uuid4().hex
-                    db.execute('INSERT INTO claims VALUES (?,?,?,?,?,?,?,?)',
-                               (rid, claim_id, run_id, attempt, workflow_sha, repo, path, now))
-                    db.execute('COMMIT')
-                    return dict(ok=True, claim_id=claim_id, request_id=rid, source_sha=sha, run_id=run_id,
-                                run_attempt=attempt, workflow_sha=workflow_sha, replay=False)
-                db.execute('COMMIT')
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
-        if row is None:
-            self._refuse('intent_expired', rid, run_id, attempt)
-        if row[1] == run_id and row[2] == attempt and row[3] == workflow_sha:
-            return dict(ok=True, claim_id=row[0], request_id=rid, source_sha=sha, run_id=run_id,
-                        run_attempt=attempt, workflow_sha=workflow_sha, replay=True)
-        self._refuse('claim_already_used', rid, run_id, attempt, status=409)
+    """Retired local broker; claim authority must be provided by Aurora CP."""
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError('Local claim ledger retired; use the Aurora CP claim authority')
 
 
 class _Closing:
@@ -504,7 +305,7 @@ class OwnerSocket:
                 except ValueError:
                     result = dict(ok=False, refusal='invalid_request')
             conn.sendall(json.dumps(result).encode())
-        except (OSError, sqlite3.Error):
+        except (OSError, RuntimeError):
             pass
         finally:
             conn.close()
@@ -580,7 +381,7 @@ def make_http_server(address, ledger, *, max_concurrent=32, io_timeout=10, total
                 self._send(200, result)
             except Refused as exc:
                 self._send(exc.status, dict(ok=False, refusal=exc.code))
-            except (sqlite3.Error, OSError):
+            except (RuntimeError, OSError):
                 try:
                     self._send(503, dict(ok=False, refusal='ledger_unavailable'))
                 except OSError:

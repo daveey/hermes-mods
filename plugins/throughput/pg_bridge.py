@@ -6,11 +6,18 @@ from __future__ import annotations
 import http.client
 import json
 import re
-import sqlite3
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Iterable, Optional
+
+class OperationalError(RuntimeError):
+    """Aurora transport or storage refusal."""
+
+
+class IntegrityError(OperationalError):
+    """Aurora constraint violation."""
+
 
 _TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 _TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (0.2, 0.5, 1.0)
@@ -30,7 +37,7 @@ def _is_transient_transport_error(exc: BaseException) -> bool:
     return False
 
 class PGRow:
-    """sqlite3.Row-compatible sequence/mapping row."""
+    """PGRow-compatible sequence/mapping row."""
 
     __slots__ = ("_cols", "_vals", "_map")
 
@@ -117,7 +124,7 @@ _CTAS_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.I)
 
 
 class CPPostgresConnection:
-    """sqlite3.Connection drop-in backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
+    """DB-API connection drop-in backed by `hermes-control-plane` `/v1/stores/pg-schema/<schema>/*`."""
 
     def __init__(
         self,
@@ -133,7 +140,7 @@ class CPPostgresConnection:
         self.schema = schema
         self.read_only = read_only
         self.timeout = timeout
-        self.row_factory: Any = sqlite3.Row
+        self.row_factory: Any = PGRow
         self.isolation_level: Any = None
         self._tx_id: Optional[str] = None
         self._closed = False
@@ -170,17 +177,17 @@ class CPPostgresConnection:
                 if detail == "transaction_not_found":
                     self._tx_id = None
                 if ecls == "IntegrityError" or exc.code == 409:
-                    raise sqlite3.IntegrityError(detail) from None
-                raise sqlite3.OperationalError(detail) from None
+                    raise IntegrityError(detail) from None
+                raise OperationalError(detail) from None
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 if _is_transient_transport_error(exc) and attempt < len(delays):
                     time.sleep(delays[attempt])
                     attempt += 1
                     continue
-                raise sqlite3.OperationalError(str(exc)) from None
+                raise OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:
-        return self.row_factory is sqlite3.Row
+        return self.row_factory is PGRow
 
     def begin(self, *, read_only: Optional[bool] = None) -> None:
         if self._tx_id is not None:

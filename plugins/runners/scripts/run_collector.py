@@ -148,7 +148,6 @@ def configure_core(root, *, repair=True):
     try:
         if repair:
             from tui_gateway import session_start_requests as core
-        from hermes_state import SessionDB
         from hermes_cli.profiles import get_profile_dir
         if not repair:
             return

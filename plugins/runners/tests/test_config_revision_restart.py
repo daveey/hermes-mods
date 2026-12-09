@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.config import normalize
 from plugins.runners.store import Store
 from plugins.runners.providers.base import ProviderResult

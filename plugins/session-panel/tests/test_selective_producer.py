@@ -358,19 +358,13 @@ def test_run_loop_writes_the_timing_file_after_every_pass_and_a_write_is_publish
 # ── real readers ─────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('settle_capture', [False, True])
-def test_current_reader_board_write_publishes_changed_chat_only(tmp_path, monkeypatch, settle_capture):
+def test_current_reader_cp_hint_publishes_changed_chat_only(tmp_path, monkeypatch, settle_capture):
     """The removed local reconciliation producer stays a no-op; real input changes still publish."""
-    kanban_db = pytest.importorskip('hermes_cli.kanban_db')
-    from hermes_cli.kanban_db_connect import connect
-    from test_core_readers import seed_sessions
-    api = load_api()
+    from test_cards_batch import CountingCP, _current_core_reader
+    cp = CountingCP(6)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
     chats = [f'S{i}' for i in range(6)]
-    seed_sessions(tmp_path, {s: None for s in chats})
-    path = tmp_path / 'kanban.db'
-    conn = connect(path)
-    cards = {s: kanban_db.create_task(conn, title=f'Work of {s}', initial_status='running', session_id=s) for s in chats}
-    r = api.CoreReaders(state_db=tmp_path / 'state.db')
-    monkeypatch.setattr(r, 'boards', lambda: [('default', path)])
+    monkeypatch.setattr(r, 'lineage', lambda s: [s])
     assert r.reconcile_sources(chats) == set()
     pushed = []
     now = {'value': time.time()}
@@ -378,28 +372,26 @@ def test_current_reader_board_write_publishes_changed_chat_only(tmp_path, monkey
     try:
         f.watch(chats)
         f.tick()
-        assert all(cards[s] in [t['id'] for t in f.bundles[s]['bundle']['tasks']] for s in chats)
+        assert all(f'S{i}-a' in f.bundles[s]['bundle']['cards'] for i, s in enumerate(chats))
         if settle_capture:
             f.tick()
         before = {s: f.bundles[s]['rev'] for s in chats}
         for n in range(3):
             now['value'] += 3
-            conn.execute('UPDATE tasks SET title=? WHERE id=?', (f'new {n}', cards['S3']))
-            conn.commit()
-            f.tick()
-            assert f.bundles['S3']['bundle']['tasks'][0]['title'] == f'new {n}'
+            cp.cards['S3-a']['card'].update(title=f'new {n}', version=n + 2)
+            f.queue_keyed({'S3'})
+            f.refresh_keyed()
+            assert f.bundles['S3']['bundle']['cards']['S3-a']['detail']['task']['title'] == f'new {n}'
             assert all(f.bundles[s]['rev'] == before[s] for s in chats if s != 'S3')
         assert f.bundles['S3']['rev'] > before['S3']
-        # Heartbeats move native stamps but not the panel's published meaning.
         revision = f.rev
-        conn.execute('UPDATE tasks SET last_heartbeat_at=123 WHERE id=?', (cards['S3'],))
-        conn.commit()
-        f.tick()
+        cp.cards['S3-a']['card']['last_heartbeat_at'] = 123
+        f.queue_keyed({'S3'})
+        f.refresh_keyed()
         assert f.rev == revision
     finally:
         f.stopped.set()
         r.release()
-        conn.close()
 
 
 

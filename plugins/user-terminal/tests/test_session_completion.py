@@ -8,12 +8,14 @@ import pytest
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 from test_closed_asks import ut
+from cp_fixture import cp_home, cp_service
 
 
 @pytest.mark.parametrize('surface', ['cli', 'gui'])
 @pytest.mark.parametrize('compressed', [False, True])
 @pytest.mark.parametrize('final', ['ran', 'declined', 'failed', 'withdrawn', 'abandoned'])
-def test_session_completion_commits_once_after_tool_turn(tmp_path, monkeypatch, surface, final, compressed):
+def test_session_completion_commits_once_after_tool_turn(cp_home, monkeypatch, surface, final, compressed):
+    tmp_path = cp_home
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_USER_TERMINAL_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setenv('HERMES_DISABLE_LAZY_INSTALLS', '1')
@@ -39,7 +41,8 @@ async def scenario(tmp_path, monkeypatch, surface, final, compressed):
     # Real owner policy/profile checks are part of the public routed API.
     runner = run.GatewayRunner(GatewayConfig())
     store = runner.session_store
-    assert str(store_location(store.persistence.scope)).startswith(str(tmp_path))
+    assert store_location(store.persistence.scope) is None
+    assert store.persistence.scope.profile_dir == tmp_path
     runner._running = True
     runner._gateway_loop = asyncio.get_running_loop()
     authority = await initialize_session_authority(runner, profile_id=str(get_hermes_home()), instance_id='owner')
@@ -64,14 +67,16 @@ async def scenario(tmp_path, monkeypatch, surface, final, compressed):
     owner_sid = ref.session_id
     if compressed:
         from tests.gateway.test_local_resume_compression_child import _compress
+        from uuid import uuid4
+        child = 'compressed-' + uuid4().hex
         live = authority.sessions[ref.session_id]
         store._record_gateway_session_peer(ref.session_id, live.route, live.source)
-        _compress(authority.persistence, ref.session_id, 'compressed-child', authority.persistence.sessions.get(ref.session_id).source)
-        store._record_gateway_session_peer('compressed-child', live.route, live.source)
+        _compress(authority.persistence, ref.session_id, child, authority.persistence.sessions.get(ref.session_id).source)
+        store._record_gateway_session_peer(child, live.route, live.source)
         # Simulate the production turn's route advancing with its physical transcript.
         from gateway.session_detached import route_entry
-        route_entry(authority, live.route).session_id = 'compressed-child'
-        owner_sid = 'compressed-child'
+        route_entry(authority, live.route).session_id = child
+        owner_sid = child
     job = ut.create_job('true', 'fixture', str(tmp_path), owner={'kind': 'session', 'session_id': owner_sid})
     (job / 'output.log').write_text('x' * 50000 + 'RESULT-END')
     ut._take_final(job, {'status': final, 'exit_code': 0 if final == 'ran' else None})

@@ -159,6 +159,7 @@ def test_http_get_and_resource_helpers():
 
 
 def test_value_scorer_aurora_primary_enables_aurora_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from throughput_under_test import value_scorer
 
     for k in (
@@ -227,7 +228,7 @@ def test_request_json_etag_304_roundtrip():
     assert seen_headers == [None, '"etag-w1"']
 
 
-def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses_summary_view(tmp_path, monkeypatch):
+def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses_summary_view(tmp_path, monkeypatch, sqlite_stores):
     import sqlite3
     from throughput_under_test import sampler, value_scorer, value_series, value_store
 
@@ -242,6 +243,7 @@ def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses
         value_scorer,
         "state_dbs",
         lambda _root: (_ for _ in ()).throw(AssertionError("state_dbs must not run on Aurora-primary host")),
+        raising=False,
     )
     monkeypatch.setattr(
         sampler,

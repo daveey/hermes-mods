@@ -74,5 +74,9 @@ def test_control_plane_resolution_never_deadlocks_and_is_cached(api, tmp_path, m
     t.start()
     t.join(10)
     assert not t.is_alive(), "_control_plane deadlocked"
-    assert out == [None]  # a scratch root is not on Aurora: no control plane
-    assert "cp" in api._state and api._control_plane(sampler, tmp_path) is None
+    assert len(out) == 1 and callable(out[0])
+    assert "cp" in api._state and api._control_plane(sampler, tmp_path) is out[0]
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

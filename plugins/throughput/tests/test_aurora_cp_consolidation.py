@@ -126,10 +126,10 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     assert store_mod._aurora_throughput_config(mac_series) == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert cards_mod._aurora_cards_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
     assert value_scorer.aurora_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
-    # Local interactive sessions on MacBook/Mini stay in local SQLite and ARE sampled locally!
-    assert sampler_mod._aurora_primary_enabled_for(mac_root) is False
-    assert sampler_mod.state_dbs(mac_root) == [mac_root / "state.db"]
-    assert sampler_mod.token_state_dbs(mac_root) == [mac_root / "state.db"]
+    # Legacy flags cannot restore local session sampling after cutover.
+    assert sampler_mod._aurora_primary_enabled_for(mac_root) is True
+    assert sampler_mod.state_dbs(mac_root) == []
+    assert sampler_mod.token_state_dbs(mac_root) == []
     mac_store = store_mod.Store(mac_series)
     assert mac_store._aurora == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert api.check_storage_consistency(mac_root, mac_store) is True
@@ -145,15 +145,17 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(eph_root))
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     eph_series = sampler_mod.series_path(eph_root)
-    assert store_mod.Store(eph_series)._aurora == ("http://127.0.0.1:8780", "", "default")
+    with pytest.raises(RuntimeError, match="token is missing"):
+        store_mod.Store(eph_series)
     assert not eph_series.exists()
-    isolated_store = store_mod.Store(tmp_path / "scratch_series.sqlite")
-    assert isolated_store._aurora is None
+    with pytest.raises(RuntimeError, match="exact default/profile path"):
+        store_mod.Store(tmp_path / "scratch_series.sqlite")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18781")
     monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-worker")
     monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
     assert store_mod._aurora_throughput_config(eph_series) == ("http://127.0.0.1:18781", "tok-worker", "default")
-    assert store_mod._aurora_throughput_config(tmp_path / "scratch_series.sqlite") is None
+    with pytest.raises(RuntimeError, match="exact default/profile path"):
+        store_mod._aurora_throughput_config(tmp_path / "scratch_series.sqlite")
 
 def test_env_precedence_os_environ_over_aurora_cp_env_over_dotenv(tmp_path: Path, monkeypatch):
     _scrub_aurora_env(monkeypatch)
@@ -248,13 +250,16 @@ def test_ephemeral_worker_force_never_leaks_host_default_hermes_env(tmp_path: Pa
 
     # 1) Under standard pytest guard (HERMES_AURORA_ALLOW_IN_PYTEST unset):
     monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
-    assert store_mod._aurora_throughput_config(tmp_path / "isolated_series.sqlite") is None
+    with pytest.raises(RuntimeError, match="exact default/profile path"):
+        store_mod._aurora_throughput_config(tmp_path / "isolated_series.sqlite")
     # Protected default-home env files remain blocked under pytest; no token
     # means fail closed rather than selecting SQLite or leaking host credentials.
-    assert store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes)) == ("http://127.0.0.1:8780", "", "default")
+    with pytest.raises(RuntimeError, match="token is missing"):
+        store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes))
 
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
-    assert store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home)) == ("http://127.0.0.1:8780", "", "default")
+    with pytest.raises(RuntimeError, match="token is missing"):
+        store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home))
 
 def test_sampler_aurora_primary_blocks_protected_default_home_under_pytest(tmp_path: Path, monkeypatch):
     """P1 regression: sampler._aurora_primary_enabled_for must respect pytest env-file guard on ~/.hermes."""
@@ -272,31 +277,23 @@ def test_sampler_aurora_primary_blocks_protected_default_home_under_pytest(tmp_p
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_user))
     monkeypatch.setattr(sampler_mod, "hermes_root", lambda: host_hermes)
 
-    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is False
+    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is True
     monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
-    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is False
+    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is True
 
 
-def test_storage_consistency_logs_warning_on_divergence(tmp_path: Path, monkeypatch, caplog):
+def test_storage_construction_refuses_missing_token_before_divergence(tmp_path, monkeypatch):
     _scrub_aurora_env(monkeypatch)
-    api = _load_api()
-    monkeypatch.setattr(api, "pkg", lambda: SimpleNamespace(__name__="throughput_under_test"))
-
-    root = tmp_path / "divergent_home"
+    root = tmp_path / 'home'
     root.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(root))
-    # Enable KANBAN without a token: store/cards allow empty token, but value_scorer requires a token -> diverges!
-    (root / "aurora-cp.env").write_text(
-        "HERMES_AURORA_KANBAN=1\n"
-        "HERMES_AURORA_CP_URL=http://127.0.0.1:19100\n",
-        encoding="utf-8",
-    )
-    st = store_mod.Store(sampler_mod.series_path(root))
-    assert st._aurora is not None
-    with caplog.at_level(logging.WARNING, logger="hermes.plugins.throughput"):
-        ok = api.check_storage_consistency(root, st)
-    assert ok is False
-    assert any("storage backend mismatch" in rec.message for rec in caplog.records)
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    (root / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=0\n')
+    for constructor in (lambda: store_mod.Store(sampler_mod.series_path(root)),
+                        lambda: cards_mod._aurora_cards_config(root),
+                        lambda: value_scorer.aurora_config(root)):
+        with pytest.raises(RuntimeError, match='token is missing'):
+            constructor()
+    assert not (root / 'cache').exists()
 
 
 def _is_test_path(path: Path) -> bool:

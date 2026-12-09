@@ -1,5 +1,19 @@
 """Regression boundaries: singleton CP owner and autonomous collector recovery."""
 import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).resolve().parents[1] / "mods_db_errors.py"
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    assert _storage_spec is not None and _storage_spec.loader is not None
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_spec.loader.exec_module(storage)
+    storage = _storage_sys.modules.setdefault(_storage_name, storage)
+else:
+    storage = _storage_sys.modules[_storage_name]
+
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +28,7 @@ from merge_queues_under_test.store import Store
 def primary(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'fixture')
     monkeypatch.setenv('HERMES_MERGE_QUEUES_AURORA_HOME', str(tmp_path / 'home'))
 
 
@@ -27,12 +42,12 @@ def test_two_active_homes_only_explicit_owner_uses_shared_cp(tmp_path, monkeypat
     monkeypatch.setenv('HERMES_HOME', str(other))
     assert aurora_config(other / 'merge-queues/history.sqlite') is None
     with patch('urllib.request.urlopen', side_effect=AssertionError('foreign home reached CP')):
-        s = Store(other / 'merge-queues/history.sqlite')
-        s.set_meta('profile_marker', 'other')
-        assert s.get_meta('profile_marker') == 'other'
+        with pytest.raises(storage.OperationalError, match='configuration required'):
+            Store(other / 'merge-queues/history.sqlite')
+        assert not (other / 'merge-queues/history.sqlite').exists()
     monkeypatch.setenv('HERMES_HOME', str(owner))
     assert aurora_config(owner / 'merge-queues/history.sqlite') is not None
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(storage.OperationalError):
         Store(owner / 'merge-queues/history.sqlite')
     assert not (owner / 'merge-queues/history.sqlite').exists()
 
@@ -54,10 +69,12 @@ def test_collector_retries_when_poll_and_error_record_cp_are_down(tmp_path, monk
     def post(self, suffix, body):
         calls.append(suffix)
         if outage[0]:
-            raise sqlite3.OperationalError('offline')
+            raise storage.OperationalError('offline')
         if suffix == 'tx/begin':
             return {'tx_id': 'fixture'}
-        return {'results': [], 'rows': [], 'rowcount': 1}
+        if suffix == 'exec':
+            return {'results': [{'rows': [], 'rowcount': 1} for _ in body.get('statements', [])]}
+        return {'rows': [], 'rowcount': 1}
 
     def poll(cfg):
         attempts.append(1)
@@ -92,7 +109,7 @@ def test_idle_meta_failure_preserves_local_interruptible_backoff(tmp_path, monke
         def get_meta(self, *args):
             reads.append(1)
             if len(reads) == fail_at:
-                raise sqlite3.OperationalError('offline')
+                raise storage.OperationalError('offline')
             return 0
 
     class Wake:

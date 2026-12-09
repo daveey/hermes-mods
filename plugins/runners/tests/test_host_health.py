@@ -1,5 +1,7 @@
 from copy import deepcopy
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.collector import Collector
 from plugins.runners.service import Service
 from plugins.runners.store import Store

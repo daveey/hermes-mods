@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.config import normalize
 from plugins.runners.store import Store
 from plugins.runners.models import validate
@@ -121,9 +123,13 @@ def test_refresh_singleflight_and_validation(tmp_path):
     with Store(path) as store: Collector(store, config(), Adapter(), clock=lambda:1000).tick()
     s=Service(path,config(),clock=lambda:1001)
     r=dict(target_ids=[F['Scope']['id']],idempotency_key='request_'+'a'*16)
-    a=s.refresh(r); b=s.refresh(dict(r,idempotency_key='request_'+'b'*16))
-    assert a['data']['id']==b['data']['id']
-    validate('RefreshResponse',a)
-    with pytest.raises(ValueError): s.refresh(dict(r,target_ids=['scope_'+'f'*16]))
-    with Store(path) as store: Collector(store,config(),Adapter(),clock=lambda:1031).tick()
-    assert s.refresh(r)['data']['state']=='complete'
+    assert s.supports_refresh() is False
+    for request in (r, dict(r, idempotency_key='request_' + 'b' * 16),
+                    dict(r, target_ids=['scope_' + 'f' * 16])):
+        with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
+            s.refresh(request)
+    from plugins.runners.models import ModelError
+    with pytest.raises(ModelError):
+        s.refresh(dict(r, idempotency_key='bad'))
+    with Store(path) as store:
+        assert not any('/refresh/' in call[2] for call in store.cp.adapter.calls)

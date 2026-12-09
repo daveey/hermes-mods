@@ -8,24 +8,27 @@ it. ``kanban_unblock`` returns only status/queue/priority fields, so nothing tol
 
 ``transform_unblock_result`` is the plugin's ``transform_tool_result`` hook body for ``kanban_unblock``. In a chat (no
 Kanban worker identity in the environment), after a successful unblock (status ``ready``), it reads the task's latest
-``blocked`` event (the unblock already cleared ``tasks.human_request``). When that ask was an owner-terminal step
+``blocked`` event (the unblock already cleared the current request). When that ask was an owner-terminal step
 (``interaction == "user_terminal"``, or its text names host_only / the owner-terminal flow) and nothing shows the step
 ran after the block, it adds ``next_step`` (and ``owner_step``: the ask's action/scope) to the result. Proof the step
 ran is either a local user-terminal job for the task (meta owner card == task, or the task id in its reason/command)
 whose final status is ``ran`` and whose final status file is newer than the block, or a card comment after the
 block carrying a user-terminal job id (a screenless gateway relays the job to the Mac, so the job store is not
-local; the asking-the-user skill has the chat comment the job id and log path). Read-only (``mode=ro`` +
-``query_only``); any read error logs a warning and leaves the result unchanged.
+local; the asking-the-user skill has the chat comment the job id and log path).
+Card history comes only from the Aurora Control Plane. If it is disabled or unavailable, the already committed
+unblock result is left unchanged.
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
-import sqlite3
+
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 log = logging.getLogger("user_terminal")
 
@@ -65,11 +68,34 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
-
-
-def _ro(path: str) -> sqlite3.Connection:
-    return _sqlite_ro_connect(path, timeout=2)
+def _card_history(task: str) -> tuple[dict, Callable[[Any], float | None]]:
+    """Admit only configured CP Kanban, before making any storage request."""
+    cp = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        home = os.environ.get("HERMES_HOME") or Path.home() / ".hermes"
+    else:
+        home = get_hermes_home()
+    # A successful canonical unblock may use URL/token-only configuration.
+    env = cp["read_root_env"](home)
+    env.update(os.environ)
+    if str(env.get("HERMES_AURORA_KANBAN") or "").strip().lower() in cp["FALSY"]:
+        raise RuntimeError("Aurora CP Kanban is required; local board readers are retired")
+    try:
+        from hermes_cli.control_plane import configured_url, configured_token
+    except ImportError:
+        # Portable plugin-only installs retain the same no-local contract.
+        env["HERMES_AURORA_PRIMARY"] = "1"
+        config = cp["config"](home, env=env, default_url="")
+        url, token = config or ("", "")
+    else:
+        url = configured_url(read_file=True)
+        token = configured_token(read_file=True)
+    if not url or not token:
+        raise RuntimeError("Aurora CP Kanban is required; local board readers are retired")
+    detail = cp["get_card"](url, token, quote(task, safe=""), timeout=2.0)
+    return detail, cp["parse_ts"]
 
 
 def owner_terminal_request(payload: dict) -> dict | None:
@@ -113,39 +139,59 @@ def _job_ran_for(task: str, jobs: Path, since: float) -> bool:
     return False
 
 
-def transform_unblock_result(tool_name: str, args: Any, result: Any, *, db_path: Callable[[str | None], str],
-                             jobs_root: Callable[[], Path]) -> str | None:
+def transform_unblock_result(tool_name: str, args: Any, result: Any, *, jobs_root: Callable[[], Path],
+                             db_path: Callable[[str | None], str] | None = None) -> str | None:
     """New result string for a chat's kanban_unblock of an unrun owner-terminal step, else None (unchanged)."""
+    # The registered hook still passes db_path. Never resolve it, even during a CP outage.
     if tool_name != "kanban_unblock" or any(os.environ.get(k) for k in WORKER_ENV):
         return None
     try:
         res = json.loads(result) if isinstance(result, str) else None
     except ValueError:
         return None
-    if not isinstance(res, dict) or res.get("ok") is not True or res.get("status") != "ready":
+    if not isinstance(res, dict) or res.get("ok") is not True or res.get("source") not in (None, "aurora"):
+        return None
+    card = res.get("card")
+    status = res.get("status") or (card.get("status") if isinstance(card, dict) else None)
+    if status != "ready":
         return None
     task = str((args or {}).get("task_id") or res.get("task_id") or "")
     if not task:
         return None
     try:
-        con = _ro(db_path((args or {}).get("board")))
-        try:
-            row = con.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND kind='blocked' "
-                              "ORDER BY id DESC LIMIT 1", (task,)).fetchone()
-            if not row:
+        detail, parse_ts = _card_history(task)
+        card = detail.get("card", detail)
+        if not isinstance(card, dict) or card.get("id") != task:
+            return None
+        events = detail.get("events", card.get("events"))
+        comments = detail.get("comments", card.get("comments"))
+        if not isinstance(events, list) or not isinstance(comments, list):
+            return None
+        blocks = [event for event in events if isinstance(event, dict)
+                  and event.get("kind") in ("blocked", "card.blocked")]
+        if not blocks:
+            return None
+
+        def event_key(event):
+            created = parse_ts(event.get("created_at"))
+            if created is None or not math.isfinite(created):
+                raise ValueError("invalid CP block timestamp")
+            # Canonical event IDs break timestamp ties when available.
+            return created, int(event.get("id") or 0)
+
+        block = max(reversed(blocks), key=event_key)
+        payload = block.get("payload")
+        req = owner_terminal_request(payload) if isinstance(payload, dict) else None
+        if req is None:
+            return None
+        blocked_at, _ = event_key(block)
+        for comment in comments:
+            if not isinstance(comment, dict) or not JOB_ID.search(str(comment.get("body") or "")):
+                continue
+            posted_at = parse_ts(comment.get("created_at"))
+            if posted_at is not None and math.isfinite(posted_at) and posted_at > blocked_at:
                 return None
-            payload = json.loads(row[0] or "{}")
-            req = owner_terminal_request(payload if isinstance(payload, dict) else {})
-            if req is None:
-                return None
-            blocked_at = float(row[1] or 0)
-            # Strictly later second: comments and events are separate tables, so a comment in the block's own
-            # second may predate the block.
-            comments = [b for (b,) in con.execute(
-                "SELECT body FROM task_comments WHERE task_id=? AND created_at>?", (task, int(blocked_at)))]
-        finally:
-            con.close()
-        if any(JOB_ID.search(str(b or "")) for b in comments) or _job_ran_for(task, Path(jobs_root()), blocked_at):
+        if _job_ran_for(task, Path(jobs_root()), blocked_at):
             return None
     except Exception as exc:  # fail open: the unblock already committed; this is advisory
         log.warning("user_terminal owner_step: could not check kanban_unblock of %s: %s", task, exc)

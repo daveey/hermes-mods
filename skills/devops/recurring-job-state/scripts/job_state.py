@@ -26,7 +26,7 @@ import datetime as _dt
 import json
 import os
 import re
-import sqlite3
+
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -321,92 +321,10 @@ def cmd_lessons(a) -> int:
     return 0
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
-    try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
-        c.execute("select 1 from sqlite_master limit 1")
-        return c
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
-        c.execute("PRAGMA query_only=ON")
-        return c
 
 
 def cmd_harvest(a) -> int:
-    path = resolve(a.job)
-    cursor_path = os.path.join(os.path.dirname(path), f".{job_name(path)}.harvest.json")
-    marker = '<!-- harvest-v2 '
-    source = [os.path.realpath(a.db), sorted(a.key_prefix)]
-    # Cursor and visible state share ONE atomic replacement under the same lock.
-    # Run IDs are allocated at start, not completion: a high-water ID loses late runs.
-    with locked(path):
-        st = load(path)
-        entries = [p for p in st.preamble if p.startswith(marker)]
-        if len(entries) > 1:
-            raise ValueError('duplicate harvest cursor')
-        if entries:
-            if not entries[0].endswith(' -->'):
-                raise ValueError('invalid harvest cursor')
-            cursor = json.loads(entries[0][len(marker):-4])
-            if cursor['source'] != source:
-                raise ValueError('harvest source changed; use a separate state slice')
-            seen = set(cursor['seen'])
-        else:
-            seen = set()
-        con = _ro_connect(a.db, timeout=10)
-        try:
-            where = " or ".join("t.idempotency_key like ? escape '\\'" for _ in a.key_prefix)
-            params = [p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for p in a.key_prefix]
-            rows = con.execute(
-                "select r.id, t.id, t.idempotency_key, r.outcome, r.summary, r.metadata, r.ended_at from task_runs r "
-                f"join tasks t on t.id = r.task_id where r.ended_at is not null and ({where}) order by r.ended_at, r.id",
-                params).fetchall()
-        finally:
-            con.close()
-        if not entries and os.path.exists(cursor_path):
-            # Preserve legacy counts; already-missed historic completions cannot be
-            # distinguished from pruned Tried entries. Do not fabricate a repair.
-            # Open low-ID runs are NOT seeded, so later finishes remain eligible.
-            with open(cursor_path) as f:
-                legacy = json.load(f)['last_run_id']
-            if not isinstance(legacy, int) or legacy < 0:
-                raise ValueError('invalid legacy harvest cursor')
-            seen = {r[0] for r in rows if r[0] <= legacy}
-        rows = [r for r in rows if r[0] not in seen]
-        if not rows and entries:
-            print(f"job_state: harvest {job_name(path)}: nothing new")
-            return 0
-        n_meta = n_used = 0
-        for run_id, task_id, key, outcome, summary, meta, ended in rows:
-            stamp = _dt.datetime.fromtimestamp(float(ended), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-            try:
-                md = json.loads(meta) if meta else {}
-            except ValueError:
-                md = {}
-            js = md.get("job_state") if isinstance(md, dict) else None
-            if outcome not in HARVEST_OUTCOMES and not isinstance(js, dict):
-                continue
-            n_used += 1
-            st.set_last_run(f"{task_id} ({key}) {outcome or '?'}", stamp)
-            if isinstance(js, dict):
-                n_meta += 1
-                js = {k: v for k, v in js.items() if k != "last_run"}
-                js["tried"] = [f"{task_id} {outcome or '?'}: {t}" for t in _as_list(js.get("tried"))]
-                apply_update(st, js, stamp)
-            if not (isinstance(js, dict) and js.get("tried")):
-                text = one_line(summary or "")[:220] or "(no summary)"
-                st.add_tried(f"{task_id} {outcome or '?'}: {text}", stamp)
-        seen.update(r[0] for r in rows)
-        st.preamble = [p for p in st.preamble if not p.startswith(marker)]
-        st.preamble.append(marker + json.dumps({'source': source, 'seen': sorted(seen)}, separators=(',', ':')) + ' -->')
-        dropped = st.prune(a.max_lines)
-        save(path, st)
-    print(f"job_state: harvest {job_name(path)}: {n_used} of {len(rows)} new run(s), {n_meta} with metadata.job_state"
-          + (f", pruned {dropped}" if dropped else ""))
-    print_promotions(st, path)
-    return 0
+    raise RuntimeError('SQLite harvest retired; record current Aurora CP outcomes with the record command')
 
 
 def main(argv=None) -> int:

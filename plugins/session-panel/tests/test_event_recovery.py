@@ -34,72 +34,79 @@ def idle(f, t, seconds=120):
 
 
 def lineage_feed(tmp_path, rows):
-    """Real SQLite lineage and the production stamp/lineage readers; everything else controlled."""
-    api = api_module()
-    path = tmp_path / 'state.db'
-    from test_core_readers import seed_sessions
-    seed_sessions(tmp_path, dict(rows))
-    c = sqlite3.connect(path)
-    c.row_factory = sqlite3.Row
-    cr = api.CoreReaders(state_db=path)
+    """Exercise event admission with the production CP row-to-lineage mapping."""
     r = Readers()
-    r.lineage = lambda s: api.CoreReaders.lineage(cr, s)
-    r.panel_stamps = cr.panel_stamps
-    r.panel_files_stamp = lambda: api.CoreReaders._stat(path)
+    parents = dict(rows)
+    reader = api_module().CoreReaders(state_db=tmp_path / 'state.db')
+
+    def rows_for(ids, *, include_lineage=False):
+        result = {}
+        for sid in ids:
+            if sid not in parents:
+                continue
+            row = result[sid] = {'parent_session_id': parents[sid]}
+            if include_lineage:
+                lineage, cur = [], sid
+                while cur in parents and cur not in lineage:
+                    lineage.append(cur)
+                    cur = parents[cur]
+                row['_lineage_ids'] = lineage
+        return result
+
+    reader._aurora_session_rows = rows_for
+    r.lineage = reader.lineage
+    r.panel_stamps = reader.panel_stamps
+    r.panel_files_stamp = lambda: r.stamp
     r.board_stamps = lambda: 0
     t = {'now': 1000.0}
     f = test_feed.feedmod.Feed(r, emit=lambda x: None, clock=lambda: t['now'])
     f.watch(['S1'])
     f.tick()
-    # Prime the held lineage's stamps with a write that changes none of them.
-    c.execute("insert into sessions(id,source,started_at) values ('unrelated', 'desktop', 1)")
-    c.commit()
     r.stamp += 1
     f.tick()
-    return f, r, c, t
-
-
-def write(c, r, *statements):
-    for sql in statements:
-        c.execute(sql)
-    c.commit()
-    r.stamp += 1
+    return f, r, parents, t
 
 
 def test_parent_detached_and_deleted_reaches_the_bundle_on_the_event(tmp_path):
-    f, r, c, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
+    f, r, parents, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
     assert f.bundles['S1']['bundle']['lineage'] == ['S1', 'P']
-    write(c, r, "update sessions set parent_session_id=NULL where parent_session_id='P'", "delete from sessions where id='P'")
+    parents['S1'] = None
+    del parents['P']
+    r.stamp += 1
     f.tick()
     assert f.bundles['S1']['bundle']['lineage'] == r.lineage('S1') == ['S1']
     assert idle(f, t) == 0, 'the event pass repaired it: nothing is left for a timer'
 
 
 def test_parent_attached_reaches_the_bundle_on_the_event(tmp_path):
-    f, r, c, t = lineage_feed(tmp_path, [('S1', None), ('P', None)])
+    f, r, parents, t = lineage_feed(tmp_path, [('S1', None), ('P', None)])
     r.links['P'] = [{'id': 't_parent1', 'status': 'running', 'board': 'default'}]
     assert f.bundles['S1']['bundle']['lineage'] == ['S1']
-    write(c, r, "update sessions set parent_session_id='P' where id='S1'")
+    parents['S1'] = 'P'
+    r.stamp += 1
     f.tick()
     b = f.bundles['S1']['bundle']
     assert b['lineage'] == ['S1', 'P'] and 't_parent1' in [x['id'] for x in b['tasks']]
 
 
 def test_deleted_ancestor_alone_invalidates_the_held_lineage(tmp_path):
-    f, r, c, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', 'G'), ('G', None)])
+    f, r, parents, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', 'G'), ('G', None)])
     assert f.bundles['S1']['bundle']['lineage'] == ['S1', 'P', 'G']
     held = f.bundles['S1']['bundle']
-    write(c, r, "update sessions set parent_session_id=NULL where id='P'", "delete from sessions where id='G'")
+    parents['P'] = None
+    del parents['G']
+    r.stamp += 1
     f.tick()
     assert f.bundles['S1']['bundle'] is not held
     assert f.bundles['S1']['bundle']['lineage'] == ['S1', 'P']
 
 
 def test_unrelated_state_writes_never_rehydrate_an_unchanged_lineage(tmp_path):
-    f, r, c, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
+    f, r, parents, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
     held = f.bundles['S1']['bundle']
     for i in range(10):
-        write(c, r, f"insert into sessions(id,source,started_at) values ('other{i}', 'desktop', 1)")
+        parents[f'other{i}'] = None
+        r.stamp += 1
         f.tick()
     assert f.bundles['S1']['bundle'] is held
 

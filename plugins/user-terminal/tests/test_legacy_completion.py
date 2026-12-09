@@ -31,7 +31,6 @@ async def make_owner(home, monkeypatch, surface='tui'):
     from gateway import run
     from persistence_assembly import store_location
     from gateway.config import GatewayConfig
-    from gateway.session import SessionStore
     from gateway.session_authority import initialize_session_authority
     from hermes_cli import plugins
 
@@ -39,7 +38,8 @@ async def make_owner(home, monkeypatch, surface='tui'):
     # Real owner policy/profile checks are part of the public routed API.
     runner = run.GatewayRunner(GatewayConfig())
     store = runner.session_store
-    assert str(store_location(store.persistence.scope)).startswith(str(home))
+    assert store_location(store.persistence.scope) is None
+    assert store.persistence.scope.profile_dir == home
     runner._running = True
     runner._gateway_loop = asyncio.get_running_loop()
     authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='fixture')
@@ -51,7 +51,8 @@ async def make_owner(home, monkeypatch, surface='tui'):
     legacy_home_path = home
     runner._plugin_injection_scope = scope
     monkeypatch.setattr(plugins, '_published_gateway_message_injector', (runner, None))
-    sid = '20260101_120000_abcdef'
+    from uuid import uuid4
+    sid = '20260101_120000_' + uuid4().hex[:6]
     from persistence.conversation.sessions import NewSession
     from persistence.conversation.messages import NewMessage
     authority.persistence.sessions.create(NewSession(session_id=sid, source=surface, model='saved-model', cwd=str(home)))
@@ -71,7 +72,8 @@ def native_actor(authority):
 
 
 @pytest.mark.parametrize('surface', ['tui', 'cli'])
-def test_previously_adopted_legacy_completion_is_durable_and_cold_restorable(legacy_home, monkeypatch, surface):
+def test_previously_adopted_legacy_completion_is_durable_and_cold_restorable(cp_home, monkeypatch, surface):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_local_migration import resolve_local_target, unbind_native_transport
         from typed_storage import list_session_admissions
@@ -195,41 +197,37 @@ def test_unadopted_legacy_queues_trusted_notice(cp_home, cp_service, monkeypatch
 @pytest.mark.parametrize('active', [False, True])
 @pytest.mark.parametrize('entry', ['sweep', 'watch_once'])
 def test_sqlite_inline_is_unsupported_without_manufactured_authority(legacy_home, monkeypatch, surface, published, active, entry):
-    """Retain the old matrix as negative SQLite controls, not CP equivalence."""
-    async def scenario():
-        from hermes_cli import plugins
-        from hermes_cli.active_sessions import try_acquire_active_session, release_active_session
-        from typed_storage import list_session_admissions
-        from persistence import CapabilityUnsupported
-        store, authority, sid = await make_owner(legacy_home, monkeypatch, surface)
-        lease = None
-        try:
-            if not published:
-                monkeypatch.setattr(plugins, '_published_gateway_message_injector', None)
-            if active:
-                lease, refusal = try_acquire_active_session(session_id=sid, surface=surface,
-                    registry_home=legacy_home, config={})
-                assert lease is not None, refusal
-            original = authority.persistence.sessions.get(sid)
-            with pytest.raises(CapabilityUnsupported):
-                authority.persistence.completions.capabilities()
-            job = legacy_job(legacy_home, sid)
-            if entry == 'watch_once':
-                await asyncio.to_thread(ut.watch_once, job, {})
-            else:
-                await asyncio.to_thread(ut.sweep_jobs)
-            assert not (job / 'completion-receipt.json').exists()
-            pending = json.loads((job / 'completion-pending.json').read_text())
-            assert pending['reason'] == 'producer_ingress_unavailable'
-            assert pending['kind'] == 'blocked'
-            assert authority.persistence.sessions.get(sid) == original
-            assert list_session_admissions(authority.persistence, session_id=sid, pending_only=False) == []
-            assert not (job / 'opened').exists()
-        finally:
-            if lease is not None:
-                release_active_session(lease)
-            store.close_all_db_handles()
-    asyncio.run(scenario())
+    """A historical file, published owner, and active viewer give no authority."""
+    from hermes_cli import plugins
+    from hermes_cli.active_sessions import try_acquire_active_session, release_active_session
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.setattr(plugins, '_published_gateway_message_injector',
+                        (object(), None) if published else None)
+    sid = '20260101_120000_abcdef'
+    stale = legacy_home / 'state.db'
+    with closing(sqlite3.connect(stale)) as con, con:
+        con.execute('CREATE TABLE sessions (id, source)')
+        con.execute('INSERT INTO sessions VALUES (?, ?)', (sid, surface))
+    before = stale.read_bytes()
+    lease = None
+    try:
+        if active:
+            lease, refusal = try_acquire_active_session(session_id=sid, surface=surface,
+                registry_home=legacy_home, config={})
+            assert lease is not None, refusal
+        job = legacy_job(legacy_home, sid)
+        ut.watch_once(job, {}) if entry == 'watch_once' else ut.sweep_jobs()
+        assert not (job / 'completion-receipt.json').exists()
+        pending = json.loads((job / 'completion-pending.json').read_text())
+        assert (pending['kind'], pending['reason']) == ('blocked', 'producer_ingress_unavailable')
+        assert stale.read_bytes() == before
+        assert not (job / 'opened').exists()
+    finally:
+        if lease is not None:
+            release_active_session(lease)
 
 
 @pytest.mark.parametrize('failure', ['before_commit', 'lost_readback', 'conflicting_readback'])
@@ -306,7 +304,8 @@ def expire_backoff(job):
 
 
 @pytest.mark.parametrize('failure', ['lost_reply', 'retry'])
-def test_legacy_retry_recovers_one_frozen_core_notice(legacy_home, monkeypatch, failure):
+def test_legacy_retry_recovers_one_frozen_core_notice(cp_home, monkeypatch, failure):
+    legacy_home = cp_home
     async def scenario():
         from hermes_cli import plugins
         from gateway.session_local_migration import resolve_local_target
@@ -345,7 +344,8 @@ def test_legacy_retry_recovers_one_frozen_core_notice(legacy_home, monkeypatch, 
     asyncio.run(scenario())
 
 
-def test_missing_legacy_without_gateway_is_terminal(legacy_home, monkeypatch):
+def test_missing_legacy_without_gateway_is_terminal(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from hermes_cli import plugins
         store, authority, sid = await make_owner(legacy_home, monkeypatch)
@@ -365,7 +365,8 @@ def test_missing_legacy_without_gateway_is_terminal(legacy_home, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['missing_api', 'readback_retry', 'payload_mismatch'])
-def test_legacy_admission_fails_closed_until_recovered(legacy_home, monkeypatch, fault):
+def test_legacy_admission_fails_closed_until_recovered(cp_home, monkeypatch, fault):
+    legacy_home = cp_home
     async def scenario():
         import sys
         from dataclasses import replace
@@ -406,7 +407,8 @@ def test_legacy_admission_fails_closed_until_recovered(legacy_home, monkeypatch,
     asyncio.run(scenario())
 
 
-def test_queued_legacy_reroutes_same_identity_after_adoption(legacy_home, monkeypatch):
+def test_queued_legacy_reroutes_same_identity_after_adoption(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_local_migration import resolve_local_target
         from hermes_cli import plugins
@@ -437,7 +439,8 @@ def test_queued_legacy_reroutes_same_identity_after_adoption(legacy_home, monkey
     asyncio.run(scenario())
 
 
-def test_existing_adoption_requires_authenticated_transport_and_refuses_live_inline_owner(legacy_home, monkeypatch):
+def test_existing_adoption_requires_authenticated_transport_and_refuses_live_inline_owner(cp_home, monkeypatch):
+    legacy_home = cp_home
     async def scenario():
         from gateway.session_contract import SessionActor
         from gateway.session_local_migration import resolve_local_target
@@ -453,7 +456,7 @@ def test_existing_adoption_requires_authenticated_transport_and_refuses_live_inl
                 resolve_local_target(authority, producer, sid)
             actor = native_actor(authority)
             lease, refusal = try_acquire_active_session(session_id=sid, surface='tui',
-                                                       registry_home=legacy_home, config={})
+                                                       registry_home=cp_home, config={})
             assert lease is not None, refusal
             with pytest.raises(RuntimeStoreError, match='runtime_coordination_required'):
                 resolve_local_target(authority, actor, sid)

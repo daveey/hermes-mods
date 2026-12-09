@@ -12,7 +12,8 @@ from pathlib import Path
 def _scope(owner, home):
     from persistence_assembly import profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
-    if store_location(scope) is not None:
+    target = scope.profile_dir
+    if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise PermissionError('CP card lifecycle unavailable: profile is not CP-backed')
     if owner.get('profile_home') != str(scope.profile_dir) or owner.get('profile_name') != scope.name:
         raise PermissionError('CP card lifecycle unavailable: exact profile home/name missing or changed')
@@ -49,7 +50,8 @@ def prepare(owner, home):
     """Bind a new file job to current capability identity and one initial cut."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
-    if store_location(scope) is not None:
+    target = scope.profile_dir
+    if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise PermissionError('CP card lifecycle unavailable: profile is not CP-backed')
     with open_persistence_reader(scope.profile_dir) as store:
         caps = store.completions.capabilities()

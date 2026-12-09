@@ -1,40 +1,66 @@
 """Independent collector evidence only; no runtime/network credentials."""
+from plugins.runners.tests.cp_reference import reference_database
 import copy
 import json
 
 import pytest
 
-from plugins.runners.collector import initialize, iso
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
+from plugins.runners.collector import iso
 from plugins.runners.repairs import RepairService
 from plugins.runners.store import Store
 from plugins.runners.models import validate
-from test_repairs import env, core_types, reserve, PRINCIPAL
+from plugins.runners.tests.test_repairs import F, cp_row, env, core_types, reserve, PRINCIPAL
 
 
 @pytest.fixture
-def verified_env(env):
+def verification_ledger(runners_cp, monkeypatch):
+    """Extend the test CP server for existing progress reads and atomic updates.
+
+    Seed historical progress on the server, not through the disabled verify API.
+    No request/refresh endpoint is emulated.
+    """
+    dispatch = runners_cp._request
+
+    def request(store, db, method, route, data):
+        prefix = 'repairs/verification/'
+        if method == 'GET' and route.startswith(prefix):
+            row = db.execute('SELECT * FROM repair_domain_verification WHERE repair_id=?',
+                             (route.removeprefix(prefix),)).fetchone()
+            return {'row': dict(row) if row else None}
+        if (method, route) == ('POST', prefix + 'update'):
+            with store.transaction():
+                assert db.execute('UPDATE repair_domain_verification SET payload=? WHERE repair_id=?',
+                                  (data['verification_payload'], data['repair_id'])).rowcount == 1
+                assert db.execute('UPDATE repair_domain_records SET payload=? WHERE id=?',
+                                  (data['repair_payload'], data['repair_id'])).rowcount == 1
+            return {'ok': True}
+        return dispatch(store, db, method, route, data)
+
+    monkeypatch.setattr(runners_cp, '_request', request)
+
+
+def seed_progress(domain, repair, at):
+    with reference_database(domain.path) as (store, db), store.transaction():
+        db.execute('INSERT INTO repair_domain_verification VALUES (?,?,?)',
+                   (repair['id'], at, json.dumps({'bundles': []})))
+        db.execute('UPDATE repair_domain_records SET payload=? WHERE id=?',
+                   (json.dumps({**repair, 'state': 'verifying'}), repair['id']))
+
+
+@pytest.fixture
+def verified_env(env, verification_ledger):
     e = env
-    # Initialize the real collector storage before the repair domain schema.
-    # Store v1 may coexist with the additive repair tables.
-    e.store = Store(e.service.path)
-    initialize(e.store)
     e.now = 1900000000
     e.service.clock = lambda: e.now
     e.service.config.update(bindings=[dict(runner_id=e.runner['id'], host_id=e.host['id'],
         service_ref=e.host['service_refs'][0], verification_observation_id='obs_0000000000000001')],
         thresholds=dict(inventory_stale_seconds=120, host_stale_seconds=180,
                         disk_warn_gib=20, disk_fail_gib=5), execution_targets=[], allowed_workflows=[])
-    e.refresh_calls = []
-    def refresh(request):
-        e.refresh_calls.append(request)
-        return {'data': {'id': 'collection_0000000000000099', 'state': 'pending',
-                         'target_ids': request['target_ids']}}
-    e.service.refresh = refresh
     e.repair = reserve(e)
-    e.request_verify = dict(repair_id=e.repair['id'], expected_owner=e.request['expected_owner'],
-                            idempotency_key='request_0000000000000010')
-    yield e
-    e.store.close()
+    with Store(e.service.path) as e.store:
+        yield e
 
 
 def cycle(e, n, *, registration='online', management='reachable', service='running',
@@ -62,8 +88,7 @@ def cycle(e, n, *, registration='online', management='reachable', service='runni
                        tools={'compiler':'1.0'} if tools is None else tools))},
         scope_results={row['scope_id']: dict(complete=complete, error=None, observed_at=at,
             provenance=dict(collection_id=f'collection_{n:016x}'))})
-    with e.store.transaction():
-        e.store.connection.execute('INSERT OR REPLACE INTO collector_cache VALUES (?,?)', ('snapshot', json.dumps(snap)))
+    e.store.cp.put_cache('snapshot', json.dumps(snap))
     return ids
 
 
@@ -73,7 +98,7 @@ def reconcile(e):
 
 def test_two_distinct_fresh_cycles_persist_and_never_claim_build(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     first = cycle(e, 1)
     assert reconcile(e)['state'] == 'verifying'
@@ -94,7 +119,7 @@ def test_two_distinct_fresh_cycles_persist_and_never_claim_build(verified_env):
     dict(service='stopped'), dict(tools={'compiler':None}), dict(complete=False)])
 def test_unhealthy_cycle_breaks_streak(verified_env, change):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     cycle(e, 1); reconcile(e)
     e.now += 30
@@ -108,7 +133,7 @@ def test_unhealthy_cycle_breaks_streak(verified_env, change):
 def test_pre_request_and_reused_host_evidence_are_not_two_cycles(verified_env):
     e = verified_env
     cycle(e, 1)
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     assert reconcile(e)['verification_observation_ids'] == []
     e.now += 1
     cycle(e, 2); reconcile(e)
@@ -120,7 +145,7 @@ def test_pre_request_and_reused_host_evidence_are_not_two_cycles(verified_env):
 
 def test_expired_first_cycle_cannot_complete(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     cycle(e, 1); reconcile(e)
     e.now += 181
@@ -130,27 +155,62 @@ def test_expired_first_cycle_cannot_complete(verified_env):
     assert result['verification_observation_ids'] == ids
 
 
-def test_verify_linkage_idempotency_and_authorization(verified_env):
+def test_verify_refuses_retries_without_cp_writes_or_refresh(env, runners_cp, monkeypatch):
+    e = env
+    row = reserve(e)
+    request = dict(repair_id=row['id'], expected_owner=e.request['expected_owner'],
+                   idempotency_key='request_0000000000000010')
+    monkeypatch.setattr(e.service, 'refresh', lambda _: pytest.fail('refresh was enqueued'), raising=False)
+    before = cp_row(e, row['id'])
+    for key in ('request_0000000000000010', 'request_0000000000000010', 'request_0000000000000011'):
+        calls = list(runners_cp.calls)
+        with pytest.raises(RuntimeError, match='^aurora_transaction_refresh_unsupported$'):
+            e.domain.verify({**request, 'idempotency_key': key}, principal=PRINCIPAL)
+        assert runners_cp.calls == calls
+    assert cp_row(e, row['id']) == before
+    assert e.domain.verification_targets() == []
+
+
+@pytest.mark.parametrize('patch,principal,error,message', [
+    ({'healthy': True}, PRINCIPAL, ValueError, None),
+    ({'repair_id': 'bad/id'}, PRINCIPAL, ValueError, None),
+    ({'expected_owner': {**F['Owner'], 'profile': 'other'}}, PRINCIPAL, ValueError, 'owner_conflict'),
+    ({}, ' ', PermissionError, 'unauthorized'),
+])
+def test_verify_validates_before_refusing(env, runners_cp, patch, principal, error, message):
+    request = dict(repair_id=reserve(env)['id'], expected_owner=env.request['expected_owner'],
+                   idempotency_key='request_0000000000000010')
+    calls = list(runners_cp.calls)
+    with pytest.raises(error, match=message):
+        env.domain.verify({**request, **patch}, principal=principal)
+    assert runners_cp.calls == calls
+
+
+def test_reducer_does_not_invent_progress_without_intent(verified_env, runners_cp):
     e = verified_env
-    first = e.domain.verify(e.request_verify, principal=PRINCIPAL)
-    e.domain.close()
-    e.domain = RepairService(e.service, core_factory=lambda profile:e.core)
-    assert e.domain.verify(e.request_verify, principal=PRINCIPAL) == first
-    assert len(e.refresh_calls) == 1
-    with e.domain._db() as db:
-        row = db.execute('SELECT * FROM repair_domain_verification_requests').fetchone()
-        assert row['repair_id'] == e.repair['id']
-        assert row['collection_id'] == first['data']['id']
-    with pytest.raises(PermissionError):
+    cycle(e, 1)
+    offset = len(runners_cp.calls)
+    assert reconcile(e) == e.repair
+    assert [method for _, method, _, _ in runners_cp.calls[offset:]] == ['GET', 'GET']
+    assert e.domain.verification_targets() == []
+
+
+def test_reducer_checks_principal_before_verification_lookup(verified_env, runners_cp):
+    e = verified_env
+    seed_progress(e.domain, e.repair, e.now)
+    before = cp_row(e, e.repair['id'])
+    offset = len(runners_cp.calls)
+    with pytest.raises(PermissionError, match='unauthorized'):
         e.domain.reconcile_verification(e.repair['id'], principal='other')
-    with pytest.raises(ValueError):
-        e.domain.verify({**e.request_verify, 'healthy': True}, principal=PRINCIPAL)
+    assert [(method, route.rsplit('/', 1)[1]) for _, method, route, _ in runners_cp.calls[offset:]] == [
+        ('GET', e.repair['id'])]
+    assert cp_row(e, e.repair['id']) == before
 
 
 def test_missing_required_capability_blocks_even_with_readiness_pass(verified_env):
     e = verified_env
     e.service.config['execution_targets'] = [dict(runner_id=e.runner['id'], capability_ids=['cap_0000000000000001'])]
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     for n in (1, 2):
         e.now += 30
         cycle(e, n)
@@ -173,7 +233,7 @@ def capability(e, n, *, stamp=None):
 
 def test_capabilities_need_new_independent_evidence_in_both_cycles(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     cycle(e, 1); first = capability(e, 1)
     assert first in reconcile(e)['verification_observation_ids']
@@ -190,12 +250,13 @@ def test_capabilities_need_new_independent_evidence_in_both_cycles(verified_env)
 @pytest.mark.parametrize('mutation', ['missing', 'wrong_entity', 'wrong_source', 'error', 'future', 'expired'])
 def test_observations_must_exist_match_and_be_fresh(verified_env, mutation):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     ids = cycle(e, 1)
     o = e.store.get('Observation', ids[0])
     if mutation == 'missing':
-        e.store.connection.execute("DELETE FROM runner_records WHERE kind='Observation' AND record_key=?", (o['id'],))
+        with reference_database(e.domain.path) as (_, db):
+            db.execute("DELETE FROM runner_records WHERE kind='Observation' AND record_key=?", (o['id'],))
     else:
         if mutation == 'wrong_entity': o['entity_id'] = 'runner_0000000000000002'
         if mutation == 'wrong_source': o['source_id'] = 'scope_0000000000000002'
@@ -206,27 +267,9 @@ def test_observations_must_exist_match_and_be_fresh(verified_env, mutation):
     assert reconcile(e)['verification_observation_ids'] == []
 
 
-def test_refresh_failure_retains_intent_and_retry_key(verified_env):
-    e = verified_env
-    refresh = e.service.refresh
-    def fail(request):
-        raise ConnectionError('lost acknowledgement')
-    e.service.refresh = fail
-    with pytest.raises(ConnectionError):
-        e.domain.verify(e.request_verify, principal=PRINCIPAL)
-    e.service.refresh = refresh
-    e.now += 1
-    cycle(e, 1)
-    assert reconcile(e)['state'] == 'verifying'
-    result = e.domain.verify(e.request_verify, principal=PRINCIPAL)
-    assert result['data']['state'] == 'pending'
-    assert len(e.refresh_calls) == 1
-    assert e.refresh_calls[0]['idempotency_key'] == e.request_verify['idempotency_key']
-
-
 def test_terminal_repair_and_owner_conflict_are_not_promoted(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     cycle(e, 1); reconcile(e)
     e.now += 30
@@ -235,7 +278,7 @@ def test_terminal_repair_and_owner_conflict_are_not_promoted(verified_env):
     with pytest.raises(ValueError, match='owner_conflict'):
         reconcile(e)
     e.service.config['owner_epoch'] -= 1
-    with e.domain._db(transaction=True) as db:
+    with reference_database(e.domain.path) as (_, db):
         repair = e.domain.get(e.repair['id'], principal=PRINCIPAL)
         repair['state'] = 'closed'
         db.execute('UPDATE repair_domain_records SET active=0,payload=? WHERE id=?',
@@ -245,7 +288,7 @@ def test_terminal_repair_and_owner_conflict_are_not_promoted(verified_env):
 
 def test_relabelled_observations_in_same_cycle_do_not_count_twice(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     first = cycle(e, 1); reconcile(e)
     e.now += 30
@@ -257,16 +300,12 @@ def test_relabelled_observations_in_same_cycle_do_not_count_twice(verified_env):
 def test_host_target_and_concurrent_reads_consume_cycle_once(verified_env):
     from concurrent.futures import ThreadPoolExecutor
     e = verified_env
-    # Use the host target on a new physical reservation fixture.
-    with e.domain._db(transaction=True) as db:
-        db.execute('DELETE FROM repair_domain_aliases')
-        db.execute('DELETE FROM repair_domain_records')
-    from test_repairs import F
+    # Seed a host-target reservation after explicitly retiring the fixture's runner row.
+    e.domain._update_record(None, e.repair['id'], active=0)
     e.store.put('Incident', {**F['Incident'], 'id': e.request['incident_id'],
         'entity_id': e.host['resource_id'], 'resolved_at': None}, at=e.now)
-    e.repair = reserve(e, entity_id=e.host['resource_id'])
-    e.request_verify['repair_id'] = e.repair['id']
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    e.repair = reserve(e, entity_id=e.host['resource_id'], idempotency_key='request_0000000000000002')
+    seed_progress(e.domain, e.repair, e.now)
     e.now += 1
     first = cycle(e, 1)
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -277,9 +316,8 @@ def test_host_target_and_concurrent_reads_consume_cycle_once(verified_env):
     assert reconcile(e)['state'] == 'restored_unverified_build'
 
 
-def test_real_collector_refresh_and_reconcile(tmp_path):
+def test_real_collector_evidence_reconciles_existing_progress(tmp_path, verification_ledger):
     from test_host_health import setup
-    from test_repairs import F, FakeCore
     from plugins.runners.collector import Collector
     from plugins.runners.providers.base import ProviderResult
     from plugins.runners.service import Service
@@ -294,16 +332,13 @@ def test_real_collector_refresh_and_reconcile(tmp_path):
         collector = Collector(store, cfg, adapter, clock=lambda:clock[0], host_probe=probe)
         adapter.result = ProviderResult((F['Runner'],), True, None, clock[0], 1)
         collector.tick()
-        core = FakeCore()
-        domain = RepairService(service, core_factory=lambda profile:core)
+        domain = RepairService(service)
         collector.repair_service = domain
         owner = service.inventory()['meta']['owner']
         row = domain.reserve(dict(entity_id=F['Runner']['id'], incident_id=service.inspect(F['Runner']['id'])['data']['incidents'][0]['id'],
             idempotency_key='request_0000000000000001', mode='diagnose', expected_owner=owner),
             F['Requester'], principal=PRINCIPAL)
-        response = domain.verify(dict(repair_id=row['id'], expected_owner=owner,
-            idempotency_key='request_0000000000000002'), principal=PRINCIPAL)
-        validate('RefreshResponse', response)
+        seed_progress(domain, row, clock[0])
         for expected in ['verifying', 'restored_unverified_build']:
             clock[0] += 31
             adapter.result = ProviderResult((F['Runner'],), True, None, clock[0], 1)
@@ -312,16 +347,14 @@ def test_real_collector_refresh_and_reconcile(tmp_path):
             assert result['state'] == expected
         assert len(result['verification_observation_ids']) == 6
         assert all(store.get('Observation', oid) for oid in result['verification_observation_ids'])
-        assert domain.verification_targets() == []
-        assert core.calls == 0
+        assert domain.get(row['id'], principal=PRINCIPAL)['state'] == 'restored_unverified_build'
         domain.close()
 
 
-def test_verification_force_window_is_bounded_and_explicit_retry_reopens(verified_env):
+def test_existing_verification_force_window_is_bounded(verified_env):
     e = verified_env
-    e.domain.verify(e.request_verify, principal=PRINCIPAL)
+    seed_progress(e.domain, e.repair, e.now)
     assert e.domain.verification_targets() == [e.runner['id']]
     e.now += 301
     assert e.domain.verification_targets() == []
-    e.domain.verify({**e.request_verify, 'idempotency_key':'request_0000000000000011'}, principal=PRINCIPAL)
-    assert e.domain.verification_targets() == [e.runner['id']]
+    assert reconcile(e)['state'] == 'verifying'  # expiry stops forcing probes, not progress reads

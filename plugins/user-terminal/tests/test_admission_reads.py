@@ -4,9 +4,10 @@ The removed inline-ingress equivalence oracle is retained in the baseline eviden
 current core has no inline admission implementation against which to run it.
 """
 import json
-import os
-import sqlite3
-from pathlib import Path
+from uuid import uuid4
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,7 +15,7 @@ pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Her
 from test_closed_asks import ut
 
 comp = ut._completion_module()
-SID_ROUTED, SID_LOCAL = 'routed-session', 'local-session'
+SID_ROUTED = 'fixture-session'
 
 
 @pytest.fixture
@@ -31,19 +32,48 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def make_store(home):
-    from persistence_assembly import open_persistence, profile_scope
-    from persistence.conversation.sessions import NewSession
-    with open_persistence(profile_scope(home=home)) as db:
-        db.sessions.create(NewSession(session_id=SID_ROUTED, source='telegram', session_key='agent:main:telegram:dm:1'))
-        db.sessions.create(NewSession(session_id=SID_LOCAL, source='tui'))
+@pytest.fixture
+def routed_store(home, monkeypatch):
+    """In-process CP observations at the assembly boundary, no local writer."""
+    import persistence_assembly as assembly
+    from hermes_cli import plugin_completions as api
+    from persistence import AuthorityRefusal
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '1')
+    routed, local = uuid4().hex, uuid4().hex
+    scope = assembly.profile_scope(home=home)
+    rows = {
+        routed: SimpleNamespace(session_key='agent:main:telegram:dm:1'),
+        local: SimpleNamespace(session_key=None),
+    }
+    completions = SimpleNamespace(
+        capabilities=lambda: SimpleNamespace(producer_completions_v1=True),
+        admit=Mock(side_effect=AuthorityRefusal('store_inline_owner_missing_or_expired')),
+        get=Mock(side_effect=AssertionError('no receipt after refused admission')),
+    )
+    view = SimpleNamespace(scope=scope, read_only=True,
+        sessions=SimpleNamespace(get=rows.get),
+        lineage=SimpleNamespace(lineage=lambda sid: (sid,), tip=lambda sid: sid,
+                                conversation_root=lambda sid: sid),
+        bindings=SimpleNamespace(lineage_owner=lambda sid: sid, receipt=Mock(side_effect=AuthorityRefusal('not_found'))),
+        admissions=SimpleNamespace(list=lambda **kwargs: []),
+        completions=completions)
 
+    @contextmanager
+    def reader(target):
+        assert target == home
+        yield view
 
-def route(home, sid):
-    con = sqlite3.connect(home / 'state.db')
-    con.execute('UPDATE sessions SET session_key = ? WHERE id = ?', ('agent:main:telegram:dm:9', sid))
-    con.commit()
-    con.close()
+    @contextmanager
+    def writer(target, *, physical):
+        assert target == scope and physical
+        yield SimpleNamespace(scope=scope, completions=completions)
+
+    monkeypatch.setattr(assembly, 'store_location', lambda target: None if target == scope else pytest.fail('foreign scope'))
+    monkeypatch.setattr(assembly, 'open_persistence_reader', reader)
+    monkeypatch.setattr(api, 'open_persistence_reader', reader)
+    monkeypatch.setattr(assembly, 'open_persistence', writer)
+    return routed, local, completions
 
 
 def count_opens(monkeypatch):
@@ -70,9 +100,9 @@ def expire_backoff(job):
 
 
 @pytest.mark.parametrize('entry', ['sweep', 'watch_once'])
-def test_routed_retry_bounds_supported_store_reads_per_attempt(home, monkeypatch, entry):
-    make_store(home)
-    job = ut.create_job('true', 'routed fixture', str(home), owner={'kind': 'session', 'session_id': SID_ROUTED})
+def test_routed_retry_bounds_supported_store_reads_per_attempt(home, routed_store, monkeypatch, entry):
+    routed, _, completions = routed_store
+    job = ut.create_job('true', 'routed fixture', str(home), owner={'kind': 'session', 'session_id': routed})
     (job / 'output.log').write_text('routed result')
     ut._take_final(job, {'status': 'ran', 'exit_code': 0})
     opens = count_opens(monkeypatch)
@@ -90,32 +120,39 @@ def test_routed_retry_bounds_supported_store_reads_per_attempt(home, monkeypatch
         run()  # inside the backoff: no core access at all
         assert len(opens) == 3 * attempt
         expire_backoff(job)
+    completions.admit.assert_not_called()
+    assert not (home / 'state.db').exists()
 
 
 
-@pytest.mark.parametrize('sid, expected', [(SID_ROUTED, None), ('missing-session', 'missing'), (SID_LOCAL, 'blocked')])
-def test_profile_classification_is_read_only_and_exact(home, monkeypatch, sid, expected):
-    from contextlib import closing
-    make_store(home)
-    # Independent raw-row oracle catches unexpected writes, including admissions.
-    def snapshot():
-        with closing(sqlite3.connect(home / 'state.db')) as con:
-            return tuple(con.iterdump())
-    before = snapshot()
+@pytest.mark.parametrize('kind', ['routed', 'missing', 'local'])
+def test_profile_classification_is_read_only_and_exact(home, routed_store, monkeypatch, kind):
+    routed, local, completions = routed_store
+    sid = {'routed': routed, 'local': local, 'missing': uuid4().hex}[kind]
+
     opens = count_opens(monkeypatch)
-    payload = {'session_id': sid, 'identity': '["user-terminal","j","final"]', 'text': 'result'}
-    if expected == 'blocked':
-        with pytest.raises(comp.Blocked, match='producer_ingress_unavailable'):
+    payload = {'session_id': sid, 'identity': json.dumps(['user-terminal', uuid4().hex, 'final']),
+               'text': 'result'}
+    if kind == 'local':
+        from persistence import AuthorityRefusal
+        with pytest.raises(AuthorityRefusal, match='store_inline_owner_missing_or_expired'):
             comp.admit_producer(payload, home)
     else:
         result = comp.admit_producer(payload, home)
-        assert result is None if expected is None else result['status'] == expected
-    assert snapshot() == before
-    assert opens == [str(home)] * (1 if expected == 'missing' else 2)
+        assert result is None if kind == 'routed' else result == {'status': 'missing', 'session_id': sid}
+    assert completions.admit.call_count == (1 if kind == 'local' else 0)
+    completions.get.assert_not_called()
+    assert opens == [str(home)] * (1 if kind == 'missing' else 2)
+    assert not (home / 'state.db').exists()
 
-def test_unavailable_store_is_not_missing_and_does_not_create(home):
-    from hermes_cli.plugin_completions import RoutedCompletionRefusal
+
+def test_disabled_store_is_not_missing_and_does_not_create(home, monkeypatch):
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    from hermes_cli import plugin_completions as api
+    def forbidden(**kwargs):
+        pytest.fail('disabled backend must refuse before routed readback')
+    monkeypatch.setattr(api, 'read_routed_completion', forbidden)
     payload = {'session_id': 'absent', 'identity': '["user-terminal","j","final"]', 'text': 'result'}
-    with pytest.raises(RoutedCompletionRefusal, match='storage_unavailable'):
+    with pytest.raises(comp.Blocked, match='producer_ingress_unavailable'):
         comp.admit_producer(payload, home)
     assert not (home / 'state.db').exists()

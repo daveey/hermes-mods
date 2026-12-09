@@ -1,3 +1,7 @@
+import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
+
 from copy import deepcopy
 
 from plugins.runners.collector import Collector

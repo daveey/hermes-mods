@@ -1,11 +1,12 @@
 """Forecast model: burn rate from history, refills at resets, run-out time, learning state, REST shape."""
 import importlib.util
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from cp_fixtures import CPStore
 
 _here = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location('account_usage_forecast_t', _here / 'forecast.py')
@@ -77,6 +78,11 @@ class ForecastTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='au-forecast-')
         self.home = Path(self.tmp.name)
         fc._last_record.clear()
+        self.cp = CPStore()
+        self.addCleanup(self.cp.close)
+        self.cp_patch = self.cp.install(fc)
+        self.cp_patch.start()
+        self.addCleanup(self.cp_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -111,53 +117,31 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(len(fc.history_path(self.home).read_text().splitlines()), 2)
 
     def test_merges_core_pacing_history_read_only(self):
-        db = sqlite3.connect(self.home / fc.PACING_DB)
-        db.execute('CREATE TABLE samples (ts REAL, provider TEXT, account_hash TEXT, kind TEXT, used REAL, reset_at REAL)')
         h = fc.account_hash('x')
-        db.executemany('INSERT INTO samples VALUES (?,?,?,?,?,?)', [
+        self.cp.samples([
             (NOW - 10 * H, 'openai-codex', h, 'seven_day', 10.0, NOW + 150 * H),
             (NOW - 10 * H, 'openai-codex', h, 'five_hour', 99.0, NOW + 1 * H),
             (NOW, 'openai-codex', h, 'seven_day', 15.0, NOW + 150 * H)])
-        db.commit(); db.close()
+        self.cp.samples([(NOW - 20 * H, 'openai-codex', h, 'seven_day', 99.0, None)],
+                        source='profile:other')
         out = fc.forecast(self.home, 'openai-codex', [acct('x', used=15, week_reset=NOW + 150 * H)], NOW)
         self.assertEqual(out['verdict'], 'ok')
         self.assertAlmostEqual(out['burn_per_h'], 0.5)
         self.assertEqual(out['history_h'], 10.0)
 
-    def test_pacing_wal_fallback_reads_without_allowing_writes(self):
+    def test_pacing_cp_reads_without_allowing_writes(self):
+        self.cp.samples([(NOW, 'openai-codex', 'hashed', 'seven_day', 15.0, None)])
+        self.assertEqual(fc.read_samples(self.home, 'openai-codex', NOW),
+                         [(NOW, 'hashed', 15.0, None)])
+        self.assertTrue(self.cp.connections[-1].read_only)
+        self.assertTrue(self.cp.connections[-1].closed)
+        self.assertTrue(all(sql.startswith('SELECT ') for sql, _ in self.cp.queries))
+        self.assertFalse((self.home / fc.PACING_DB).exists())
+
+    def test_pacing_cp_empty_result_does_not_create_a_missing_database(self):
         path = self.home / fc.PACING_DB
-        with sqlite3.connect(path) as db:
-            db.execute('PRAGMA journal_mode=WAL')
-            db.execute('CREATE TABLE samples (ts, provider, account_hash, kind, used, reset_at)')
-            db.execute('INSERT INTO samples VALUES (?,?,?,?,?,?)',
-                       (NOW, 'openai-codex', 'hashed', 'seven_day', 15.0, None))
-        db.close()
-        self.assertFalse(Path(str(path) + '-wal').exists())
-        connect = sqlite3.connect
-        attempts = []
-
-        def missing_sidecars(database, **kwargs):
-            attempts.append(database)
-            if database.endswith('mode=ro'):
-                raise sqlite3.OperationalError('unable to open database file')
-            return connect(database, **kwargs)
-
-        with mock.patch.object(fc.sqlite3, 'connect', side_effect=missing_sidecars):
-            self.assertEqual(fc.read_samples(self.home, 'openai-codex', NOW),
-                             [(NOW, 'hashed', 15.0, None)])
-            with fc._ro_connect(path) as conn:
-                self.assertEqual(conn.execute('PRAGMA query_only').fetchone(), (1,))
-                with self.assertRaises(sqlite3.OperationalError):
-                    conn.execute('DELETE FROM samples')
-            conn.close()
-        self.assertEqual(attempts, [f'{path.resolve().as_uri()}?mode=ro', f'{path.resolve().as_uri()}?mode=rw'] * 2)
-
-    def test_pacing_fallback_does_not_create_a_missing_database(self):
-        path = self.home / fc.PACING_DB
-        with self.assertRaises(sqlite3.OperationalError):
-            fc._ro_connect(path)
-        self.assertFalse(path.exists())
         self.assertEqual(fc.read_samples(self.home, 'openai-codex', NOW), [])
+        self.assertFalse(path.exists())
 
     def test_old_lines_are_pruned_after_eight_days(self):
         path = fc.history_path(self.home)
@@ -178,20 +162,30 @@ class RestTests(unittest.TestCase):
             self.skipTest(str(exc))
         with tempfile.TemporaryDirectory(prefix='au-forecast-api-') as d:
             body = api.ForecastBody(providers=[{'slug': 'anthropic', 'accounts': [acct('x', used=20)]}])
-            out = api.forecasts(body, Path(d), NOW)
+            cp = CPStore()
+            self.addCleanup(cp.close)
+            with cp.install(api._forecast_module()):
+                out = api.forecasts(body, Path(d), NOW)
             self.assertEqual(out['anthropic']['verdict'], 'learning')
             self.assertEqual(out['anthropic']['left'], 80.0)
             self.assertEqual(len(out['anthropic']['curve']), fc.HORIZON_H + 1)
 
 
 class PacingTransferTests(unittest.TestCase):
-    """The pacing-history read returns the plain query's values while transferring one SQLite row into Python
-    (each row a cursor returns re-takes the GIL: up to 5 ms apiece inside the busy Desktop backend)."""
+    """The CP bulk query preserves values and filtering without SQLite JSON batching.
+
+    The in-memory SQL evaluator is injected at open_store, not a production fallback.
+    """
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
+        self.cp = CPStore()
+        self.addCleanup(self.cp.close)
+        cp_patch = self.cp.install(fc)
+        cp_patch.start()
+        self.addCleanup(cp_patch.stop)
         import random
         rnd = random.Random(3)
         self.rows = []
@@ -199,74 +193,49 @@ class PacingTransferTests(unittest.TestCase):
             reset = rnd.choice([None, NOW + rnd.random() * 150 * H, int(NOW + 100 * H)])
             self.rows.append((NOW - rnd.random() * 30 * H, rnd.choice(['anthropic', 'openai-codex']),
                               f'h{i % 7}"雪', rnd.choice(['seven_day', 'five_hour']), rnd.random() * 100 / 3, reset))
-        with sqlite3.connect(self.home / fc.PACING_DB) as db:
-            db.execute('CREATE TABLE samples (ts REAL NOT NULL, provider TEXT NOT NULL, account_hash TEXT NOT NULL, '
-                       'kind TEXT NOT NULL, used REAL NOT NULL, reset_at)')
-            db.executemany('INSERT INTO samples VALUES (?,?,?,?,?,?)', self.rows)
-        db.close()
+        self.cp.samples(self.rows)
 
     def plain(self, provider, since):
-        with sqlite3.connect(self.home / fc.PACING_DB) as db:
-            rows = db.execute('SELECT ts, account_hash, used, reset_at FROM samples WHERE provider=? AND kind=? '
-                              'AND ts>=?', (provider, fc.WEEK_KIND, since)).fetchall()
-        db.close()
-        return [(float(t), a, float(u), r) for t, a, u, r in rows]
+        return [(float(t), a, float(u), r) for t, p, a, k, u, r in self.rows
+                if p == provider and k == fc.WEEK_KIND and t >= since]
 
-    def test_same_samples_one_transferred_row(self):
-        connect = sqlite3.connect
-        transferred = []
-
-        def counting(*a, **kw):
-            conn = connect(*a, **kw)
-            conn.row_factory = lambda cursor, row: transferred.append(row) or row
-            return conn
-
+    def test_same_samples_one_cp_bulk_query(self):
         since = NOW - 24 * H
         expected = self.plain('openai-codex', since)
         self.assertGreater(len(expected), 500)
-        with mock.patch.object(fc.sqlite3, 'connect', side_effect=counting):
-            got = fc.read_samples(self.home, 'openai-codex', since)
+        got = fc.read_samples(self.home, 'openai-codex', since)
         self.assertEqual(got, expected)
         self.assertEqual([tuple(map(type, r)) for r in got], [tuple(map(type, r)) for r in expected])
-        # query_only PRAGMA returns no row; the samples cross as one batched row.
-        self.assertEqual(len(transferred), 1)
+        self.assertEqual(len(self.cp.queries), 1)
+        self.assertEqual(len(self.cp.connections), 1)
+        self.assertTrue(self.cp.connections[0].closed)
 
-    def test_any_blob_reads_row_by_row(self):
-        """SQLite 3.45+ reads some BLOBs as JSONB (x'00' -> null, x'14f3' -> 0) or fails on others (invalid UTF-8):
-        a BLOB never reaches a JSON function, the whole result is read row by row."""
+    def test_any_blob_preserved_without_sqlite_json_functions(self):
+        # The CP DB-API layer may return decoded binary reset values. Preserve,
+        # never reinterpret them via SQLite JSON/JSONB functions.
         since = NOW - 24 * H
         for blob in (b'\x00', b'\x14\xf3', b'\xc3\x28', b'\xff\xfe', b'[1]'):
             with self.subTest(blob=blob):
-                with sqlite3.connect(self.home / fc.PACING_DB) as db:
-                    db.execute("DELETE FROM samples WHERE account_hash = 'blob'")
-                    db.execute("INSERT INTO samples VALUES (?, 'anthropic', 'blob', 'seven_day', 1.0, ?)",
-                               (NOW - H, blob))
-                db.close()
-                expected = self.plain('anthropic', since)
-                self.assertIn(blob, [r[3] for r in expected])
-                self.assertEqual(fc.read_samples(self.home, 'anthropic', since), expected)
-                with sqlite3.connect(self.home / fc.PACING_DB) as db:
-                    self.assertEqual(fc._batch_rows(db, 'SELECT reset_at FROM samples WHERE reset_at = ?', 1, (blob,)),
-                                     [(blob,)])
-                db.close()
+                sample = (NOW - H, 'anthropic', 'blob', 'seven_day', 1.0, blob)
+                self.cp.samples([sample])
+                self.rows.append(sample)
+                self.assertEqual(fc.read_samples(self.home, 'anthropic', since), self.plain('anthropic', since))
+        self.assertTrue(all('json' not in sql.lower() for sql, _ in self.cp.queries))
 
-    def test_undecodable_batch_falls_back(self):
-        with sqlite3.connect(self.home / fc.PACING_DB) as db:
-            with mock.patch.object(fc.json, 'loads', side_effect=json.JSONDecodeError('bad', '', 0)):
-                self.assertEqual(fc._batch_rows(db, 'SELECT 1, ?', 2, ('x',)), [(1, 'x')])
-        db.close()
+    def test_undecodable_cp_response_fails_closed(self):
+        error = json.JSONDecodeError('bad CP JSON response', '', 0)
+        with mock.patch.object(fc._storage, 'open_store', side_effect=error):
+            with self.assertRaises(json.JSONDecodeError):
+                fc.read_samples(self.home, 'anthropic', NOW - 24 * H)
+        self.assertFalse((self.home / fc.PACING_DB).exists())
 
-    def test_a_real_without_an_exact_scale_reads_row_by_row(self):
-        with sqlite3.connect(self.home / fc.PACING_DB) as db:
-            db.execute("INSERT INTO samples VALUES (?, 'anthropic', 'h', 'seven_day', 1.0, 1e300)", (NOW - H,))
-        db.close()
+    def test_a_real_without_an_exact_sqlite_scale_is_preserved(self):
+        sample = (NOW - H, 'anthropic', 'h', 'seven_day', 1.0, 1e300)
+        self.cp.samples([sample])
+        self.rows.append(sample)
         since = NOW - 24 * H
         expected = self.plain('anthropic', since)
         self.assertIn(1e300, [r[3] for r in expected])
-        with sqlite3.connect(self.home / fc.PACING_DB) as db:
-            self.assertIsNone(db.execute(fc._batch_query(
-                'SELECT ts, account_hash, used, reset_at FROM samples', 4)).fetchone()[0])
-        db.close()
         self.assertEqual(fc.read_samples(self.home, 'anthropic', since), expected)
 
 

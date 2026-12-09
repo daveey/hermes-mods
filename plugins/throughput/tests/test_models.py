@@ -1,11 +1,15 @@
-"""Per-model token series: registry ``tokens_by_model`` + local ``session_model_usage`` sampling, scalar parity
+"""Per-model token series: registry ``tokens_by_model`` + CP session usage sampling, scalar parity
 (sum of model rows + unreported == scalar, every sampled minute), and the ``by=model`` payload."""
+import json
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 
 import pytest
 
 from throughput_under_test import sampler as S
 from throughput_under_test import series as SE
+from throughput_under_test import store as ST
 from throughput_under_test.store import Store, apportion, model_name
 
 M = 1_800_000_000 // 60 * 60  # a minute boundary
@@ -228,116 +232,16 @@ def step(smp, clock, minutes):
     smp.tick()
 
 
-def test_local_models_parity_new_deleted_reset(tmp_path):
-    root, smp, clock = local_sampler(tmp_path)
-    make_db(root / "state.db", [("s1", 300, 30), ("s2", 100, 0)],
-            [("s1", "m-a", 200, 20, "p", ""), ("s1", "m-a", 100, 10, "q", "voice_chat"), ("s2", "m-b", 100, 0, "p", "")])
-    smp.tick()  # baseline
-    assert metric_rows(smp.store, "hub") .get("unreported", {}) == {}
-    # s1/m-a +50 (new row under another provider), s3 is new with m-c, s2 deleted
-    make_db(root / "state.db", [("s1", 350, 35), ("s3", 40, 0)],
-            [("s1", "m-a", 200, 20, "p", ""), ("s1", "m-a", 150, 15, "q", "voice_chat"), ("s3", "m-c", 40, 0, "p", "")])
-    c = sqlite3.connect(root / "state.db")
-    c.execute("DELETE FROM sessions WHERE id='s2'")
-    c.execute("DELETE FROM session_model_usage WHERE session_id='s2'")
-    c.commit()
-    c.close()
-    step(smp, clock, 1)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M] == 90.0 and io["m-a"][M] == 50.0 and io["m-c"][M] == 40.0 and io["unreported"][M] == 0.0
-    cache = metric_rows(smp.store, "hub", "tokens_cache")
-    assert cache[""][M] == 5.0 and cache["m-a"][M] == 5.0
-    # a rewrite to lower totals (reset) is 0 for the scalar and the model
-    make_db(root / "state.db", [("s1", 100, 10), ("s3", 40, 0)],
-            [("s1", "m-a", 100, 10, "p", ""), ("s3", "m-c", 40, 0, "p", "")])
-    c = sqlite3.connect(root / "state.db")
-    c.execute("DELETE FROM session_model_usage WHERE task='voice_chat'")
-    c.commit()
-    c.close()
-    step(smp, clock, 2)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M + 60] == 0.0 and io["unreported"][M + 60] == 0.0 and "m-a" not in {k for k, v in io.items() if v.get(M + 60)}
-    assert assert_parity(smp.store, "hub") == 2
 
 
-def test_local_models_exceeding_scalar_are_scaled(tmp_path):
-    """Aux-call ledger rows the sessions totals never counted: the scalar stays the authority."""
-    root, smp, clock = local_sampler(tmp_path)
-    make_db(root / "state.db", [("s1", 100, 0)], [("s1", "m-a", 100, 0, "p", "")])
-    smp.tick()
-    make_db(root / "state.db", [("s1", 200, 0)],
-            [("s1", "m-a", 200, 0, "p", ""), ("s1", "cheap", 100, 0, "p", "compression")])
-    step(smp, clock, 1)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M] == 100.0 and io["m-a"][M] + io["cheap"][M] == pytest.approx(100.0)
-    assert io["m-a"][M] == pytest.approx(50.0) and io["unreported"][M] == 0.0
 
 
-def test_local_schema_missing_then_appears_then_unreadable(tmp_path):
-    root, smp, clock = local_sampler(tmp_path)
-    make_db(root / "state.db", [("s1", 100, 0)], None)  # old schema: no session_model_usage
-    smp.tick()
-    make_db(root / "state.db", [("s1", 160, 0)], None)
-    step(smp, clock, 1)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M] == 60.0 and io["unreported"][M] == 60.0 and set(io) == {"", "unreported"}
-    # the table appears holding history (100 for s1): a baseline, not a 100-token spike
-    make_db(root / "state.db", [("s1", 170, 0)], [("s1", "m-a", 170, 0, "p", "")])
-    step(smp, clock, 2)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M + 60] == 10.0 and io["unreported"][M + 60] == 10.0 and "m-a" not in io
-    make_db(root / "state.db", [("s1", 200, 0)], [("s1", "m-a", 200, 0, "p", "")])
-    step(smp, clock, 3)
-    io = metric_rows(smp.store, "hub")
-    assert io["m-a"] == {M + 120: 30.0} and io["unreported"][M + 120] == 0.0
-    # a broken table (columns missing) is "model-incapable" for a minute: history is carried, not re-counted
-    c = sqlite3.connect(root / "state.db")
-    c.execute("ALTER TABLE session_model_usage RENAME TO smu_old")
-    c.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT)")
-    c.execute("UPDATE sessions SET input_tokens=210")
-    c.commit()
-    c.close()
-    step(smp, clock, 4)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M + 180] == 10.0 and io["unreported"][M + 180] == 10.0
-    c = sqlite3.connect(root / "state.db")
-    c.execute("DROP TABLE session_model_usage")
-    c.execute("ALTER TABLE smu_old RENAME TO session_model_usage")
-    c.execute("UPDATE sessions SET input_tokens=215")
-    c.execute("UPDATE session_model_usage SET input_tokens=215")
-    c.commit()
-    c.close()
-    step(smp, clock, 5)
-    io = metric_rows(smp.store, "hub")
-    assert io[""][M + 240] == 5.0 and io["unreported"][M + 240] == 5.0
-    assert io["m-a"] == {M + 120: 30.0}  # recovery re-baselines, not a stale multi-interval delta
-    assert assert_parity(smp.store, "hub") == 5
 
 
-def test_local_unreadable_and_new_profile_never_spike_models(tmp_path):
-    root, smp, clock = local_sampler(tmp_path)
-    prof = root / "profiles" / "coach" / "state.db"
-    make_db(root / "state.db", [("s1", 10, 0)], [("s1", "m-a", 10, 0, "p", "")])
-    make_db(prof, [("p1", 1_000_000, 0)], [("p1", "m-big", 1_000_000, 0, "p", "")])
-    good = prof.read_bytes()
-    smp.tick()
-    prof.write_bytes(b"not a database" * 100)
-    make_db(root / "state.db", [("s1", 20, 0)], [("s1", "m-a", 20, 0, "p", "")])
-    step(smp, clock, 1)
-    prof.write_bytes(good)
-    c = sqlite3.connect(prof)
-    c.execute("UPDATE session_model_usage SET input_tokens=1000005")
-    c.execute("UPDATE sessions SET input_tokens=1000005")
-    c.commit()
-    c.close()
-    make_db(root / "profiles" / "new" / "state.db", [("n1", 777, 0)], [("n1", "m-new", 777, 0, "p", "")])
-    step(smp, clock, 2)
-    io = metric_rows(smp.store, "hub")
-    assert io["m-a"] == {M: 10.0} and "m-big" not in io
-    assert io["unreported"][M + 60] == 5.0  # another profile was sampled during the outage: fresh model baseline
-    assert "m-new" not in io  # a profile first seen is only a baseline
-    assert io[""] == {M: 10.0, M + 60: 5.0}
-    assert assert_parity(smp.store, "hub") == 2
+
+
+
+
 
 
 def test_local_same_minute_and_first_pass_write_nothing(tmp_path):
@@ -358,6 +262,27 @@ def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
     root, smp, clock = local_sampler(tmp_path)
     root.mkdir(parents=True)
     store = assembly.open_persistence(assembly.profile_scope(home=root))
+    (root / "throughput-aurora-source.json").write_text(
+        json.dumps({"gateway": "hub", "scope": "aurora_sessions"}))
+
+    def counters(url, token, method, path):
+        assert (url, token, method, path) == ("http://fixture.invalid", "fixture", "GET", "/v1/usage/counters")
+        # The fake CP serves counters from the disposable core-written ledger.
+        # The sampler itself only sees the response, never this SQLite file.
+        with closing(sqlite3.connect(root / "state.db")) as conn:
+            rows = conn.execute(
+                "SELECT model, SUM(input_tokens + output_tokens), "
+                "SUM(cache_read_tokens + cache_write_tokens) "
+                "FROM session_model_usage WHERE task='' GROUP BY model").fetchall()
+            io, cache, started, ended = conn.execute(
+                "SELECT SUM(input_tokens + output_tokens), SUM(cache_read_tokens + cache_write_tokens), "
+                "COUNT(*), COUNT(ended_at) FROM sessions").fetchone()
+        return {"scope": "aurora_sessions", "at": datetime.fromtimestamp(clock(), timezone.utc).isoformat(),
+                "tokens_io_total": io, "tokens_cache_total": cache,
+                "sessions_started_total": started, "sessions_ended_total": ended,
+                "tokens_by_model": {model: [io, cache] for model, io, cache in rows}}
+
+    monkeypatch.setattr(ST, "_cp_request", counters)
 
     def account(model, **tokens):
         store.usage.queue_usage("s1", usage.UsageDelta(tokens=usage.TokenCounts(**tokens),
@@ -367,12 +292,14 @@ def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
     try:
         store.sessions.create(sessions.NewSession(session_id="s1", source="cli"))
         account("m-a", input_tokens=10, output_tokens=5, cache_read_tokens=3)
+        # CP reports cumulative counters, so both routes need a first-minute baseline.
+        account("m-b", input_tokens=1)
         smp.tick()
         account("m-a", input_tokens=20, output_tokens=2, cache_read_tokens=1)
         account("m-b", input_tokens=7, output_tokens=1)
+        step(smp, clock, 1)
     finally:
         store.close()
-    step(smp, clock, 1)
     io = metric_rows(smp.store, "hub")
     assert io[""][M] == 30.0 and io["m-a"][M] == 22.0 and io["m-b"][M] == 8.0 and io["unreported"][M] == 0.0
     cache = metric_rows(smp.store, "hub", "tokens_cache")
@@ -459,19 +386,8 @@ def test_by_model_7d_hourly_buckets_sum_and_cover(tmp_path):
     assert p["series"]["tokens_io"]["a"][0] is None and p["sampled"]["tokens_io"]["a"][0] == 0
 
 
-def test_end_to_end_registry_and_local_to_series(tmp_path):
-    """Local gateway (models) + a worker without a map in one store: the by=model view sums both, parity holds."""
-    root, smp, clock = local_sampler(tmp_path)
-    make_db(root / "state.db", [("s1", 100, 0)], [("s1", "m-a", 100, 0, "p", "")])
-    worker = {"at": 1, "tokens_io_total": 0, "tokens_cache_total": 0}
-    reg = {"me": "hub", "machines": {"worker-1": {"metrics": worker}}}
-    smp.registry = lambda: reg
-    smp.tick()
-    make_db(root / "state.db", [("s1", 160, 0)], [("s1", "m-a", 160, 0, "p", "")])
-    worker.update(at=2, tokens_io_total=25)
-    step(smp, clock, 1)
-    p = SE.build(smp.store, {}, ["hub", "worker-1"], "hub", "1h", now=M + 120 + 5, by="model")
-    assert p["models"] == ["m-a", "unreported"]
-    assert p["series"]["tokens_io"]["m-a"][-2] == 60.0 and p["series"]["tokens_io"]["unreported"][-2] == 25.0
-    g = SE.build(smp.store, {}, ["hub", "worker-1"], "hub", "1h", now=M + 120 + 5)
-    assert g["series"]["tokens_io"]["hub"][-2] + g["series"]["tokens_io"]["worker-1"][-2] == 85.0
+
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

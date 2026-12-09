@@ -38,7 +38,7 @@ from . import throttle
 
 ESTIMATE_FILE = "slot-estimate.json"
 FLEET_FILE = "fleet-limit.json"
-BUSY_METRIC, WAIT_METRIC = "slot:busy", "slot:wait"
+BUSY_METRIC, WAIT_METRIC = "slot_busy", "slot_wait"
 WINDOW_S = 15 * 60  # the measurement window (the throttle's share window)
 MIN_ACTIVE_S = 300.0  # under five unheld slot-minutes in the window a measurement is noise
 HALF_LIFE_S = 3600.0  # the running estimate's half-life
@@ -62,33 +62,17 @@ def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float,
     from . import store as _store_mod
     until = int(now) // 60 * 60
     since = until - WINDOW_S
-    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
-        try:
-            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(since, until, WINDOW_S)
-            t_io = (sums.get((me, "tokens_io")) or [0.0])[0] or 0.0
-            busy = (sums.get((me, BUSY_METRIC)) or [0.0])[0] or 0.0
-            wait = (sums.get((me, WAIT_METRIC)) or [0.0])[0] or 0.0
-            return (float(t_io), float(busy) * 60.0, float(wait))
-        except Exception:
+    try:
+        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(since, until, WINDOW_S)
+        if any(not sums.get((me, metric)) or sums[(me, metric)][0] is None
+               for metric in ("tokens_io", BUSY_METRIC, WAIT_METRIC)):
             return None
-    if not Path(series_db).is_file():
+        t_io = sums[(me, "tokens_io")][0]
+        busy = (sums.get((me, BUSY_METRIC)) or [0.0])[0] or 0.0
+        wait = (sums.get((me, WAIT_METRIC)) or [0.0])[0] or 0.0
+        return (float(t_io), float(busy) * 60.0, float(wait))
+    except Exception:
         return None
-    import sqlite3
-    from .sampler import ro_connect
-    try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
-        return None
-    try:
-        rows = dict(c.execute(
-            "SELECT metric, SUM(value) FROM minutes WHERE gateway=? AND metric IN ('tokens_io', ?, ?) AND minute>=? "
-            "AND minute<? AND value IS NOT NULL GROUP BY metric", (me, BUSY_METRIC, WAIT_METRIC, since, until)))
-    except sqlite3.Error:
-        return None
-    finally:
-        c.close()
-    return (float(rows.get("tokens_io") or 0.0), float(rows.get(BUSY_METRIC) or 0.0) * 60.0,
-            float(rows.get(WAIT_METRIC) or 0.0))
 
 
 def raw_estimate(tokens: float, busy_s: float, held_s: float) -> Optional[float]:

@@ -1,7 +1,7 @@
 """Namespaced Inbox sidecar over the restricted Control Plane SQL bridge.
 
-Only canonical root/profile homes are eligible. Explicit fixture homes retain
-SQLite, and a selected CP failure is never converted into a SQLite fallback.
+Only canonical root/profile homes are eligible. Missing Aurora configuration
+and transport failures fail closed; there is no local database backend.
 """
 from __future__ import annotations
 import importlib.util
@@ -10,15 +10,28 @@ import os
 import re
 from pathlib import Path
 import socket
-import sqlite3
+import importlib.util as _storage_importlib
+import sys as _storage_sys
+from pathlib import Path as _StoragePath
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
+_storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
+if _storage_name not in _storage_sys.modules:
+    _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)
+    if _storage_spec is None or _storage_spec.loader is None:
+        raise ImportError("cannot load database error types")
+    storage = _storage_importlib.module_from_spec(_storage_spec)
+    _storage_sys.modules[_storage_name] = storage
+    try:
+        _storage_spec.loader.exec_module(storage)
+    except BaseException:
+        _storage_sys.modules.pop(_storage_name, None)
+        raise
+else:
+    storage = _storage_sys.modules[_storage_name]
 import subprocess
 import sys
 
 TRUTHY = {'1', 'true', 'yes', 'on'}
-
-
-def test_sqlite_allowed():
-    return 'pytest' in sys.modules or _guard.pytest_live_aurora_blocked()
 
 
 def _load(path, name):
@@ -60,9 +73,7 @@ def config(home):
     canonical = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
     roots = {_root(canonical), (Path.home() / '.hermes').resolve()}
     if not any(home == r or (home.parent == r / 'profiles') for r in roots):
-        if test_sqlite_allowed():
-            return None
-        raise sqlite3.OperationalError('Aurora canonical home is required for the live Inbox store')
+        raise storage.OperationalError('Aurora canonical home is required for the live Inbox store')
     root = _root(home)
     sources = [os.environ, _guard.read_root_env(home)]
     if root != home:
@@ -72,11 +83,11 @@ def config(home):
         return next((s[k].strip() for s in sources for k in keys if s.get(k, '').strip()), '')
 
     if value('HERMES_AURORA_PRIMARY').lower() not in TRUTHY:
-        if test_sqlite_allowed():
-            return None
-        raise sqlite3.OperationalError('Aurora primary is required for the live Inbox store')
+        raise storage.OperationalError('Aurora primary is required for the live Inbox store')
     url = (value(*_guard.URL_KEYS) or _guard.DEFAULT_CP_URL).rstrip('/')
     token = value(*_guard.TOKEN_KEYS)
+    if not token:
+        raise storage.OperationalError('Aurora CP token is required for the live Inbox store')
     return url, token
 
 
@@ -104,9 +115,9 @@ class Connection(_base.CPPostgresConnection):
         # Belt-and-suspenders test isolation even if a fixture inherits PRIMARY
         # and production credentials. Only a disposable loopback endpoint passes.
         if _guard.pytest_live_aurora_blocked() and _guard.is_live_control_plane_url(self.base_url):
-            raise sqlite3.OperationalError('live Aurora access blocked under tests')
+            raise storage.OperationalError('live Aurora access blocked under tests')
         result = super()._post(path, dict(payload, namespace=self.namespace))
-        # The implicit partition key is not part of sqlite3.Row / SELECT *.
+        # The implicit partition key is not part of storage.Row / SELECT *.
         for item in result.get('results', [result]):
             for hidden in ('store_namespace', 'rowid'):
                 cols = item.get('columns', [])
@@ -123,10 +134,10 @@ class Connection(_base.CPPostgresConnection):
         conditional reads never enter this method.
         """
         if self.in_transaction:
-            raise sqlite3.ProgrammingError('cannot observe inside a transaction')
+            raise storage.ProgrammingError('cannot observe inside a transaction')
         try:
             result = self._post('/v1/stores/pg-schema/inbox/observe', {})
-        except sqlite3.OperationalError as exc:
+        except storage.OperationalError as exc:
             if getattr(exc, 'http_status', None) != 404:
                 raise
             return self.execute('SELECT version FROM change_version').fetchone()[0]
@@ -136,7 +147,7 @@ class Connection(_base.CPPostgresConnection):
                 raise ValueError('invalid observation version')
             return version
         except (KeyError, IndexError, TypeError, ValueError):
-            raise sqlite3.OperationalError('invalid Inbox change observation') from None
+            raise storage.OperationalError('invalid Inbox change observation') from None
 
     def begin(self, *, read_only=None):
         if self.in_transaction:
@@ -169,22 +180,9 @@ class Connection(_base.CPPostgresConnection):
 
 def read_connection(home, *, timeout=10):
     remote = open_connection(home)
-    if remote is not None:
-        remote.read_only = True
-        remote.timeout = timeout
-        return remote
-    path = Path(home) / 'inbox' / 'inbox.db'
-    conn = None
-    try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
-        conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
-        return conn
-    except sqlite3.OperationalError:
-        if conn is not None:
-            conn.close()
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout)
-        conn.execute('PRAGMA query_only=ON')
-        return conn
+    remote.read_only = True
+    remote.timeout = timeout
+    return remote
 
 
 class ProjectsConnection(_base.CPPostgresConnection):
@@ -195,18 +193,16 @@ class ProjectsConnection(_base.CPPostgresConnection):
 
     def _post(self, path, payload):
         if _guard.pytest_live_aurora_blocked() and _guard.is_live_control_plane_url(self.base_url):
-            raise sqlite3.OperationalError('live Aurora access blocked under tests')
+            raise storage.OperationalError('live Aurora access blocked under tests')
         return super()._post(path, dict(payload, profile=self.profile))
 
 
 def project_connection(home):
     cfg = config(home)
-    if cfg is None:
-        return None
     home = Path(home)
     return ProjectsConnection(*cfg, home.name if home.parent.name == 'profiles' else 'default')
 
 
 def open_connection(home):
     cfg = config(home)
-    return Connection(*cfg, namespace(home)) if cfg is not None else None
+    return Connection(*cfg, namespace(home))

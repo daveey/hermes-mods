@@ -23,16 +23,15 @@ def live(tmp_path, monkeypatch):
 
 def test_live_value_never_falls_back_on_cp_failure(live):
     path = live / 'cache/throughput/value.sqlite'
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(RuntimeError):
         ValueStore(path)
     assert not path.exists()
 
 
-def test_arbitrary_value_fixture_remains_sqlite(live):
-    path = live / 'isolated.sqlite'
-    store = ValueStore(path)
-    store.set_meta('example', 'yes')
-    assert store.get_meta('example') == 'yes'
+def test_arbitrary_value_fixture_is_refused(live):
+    with pytest.raises(RuntimeError, match='exact default/profile path'):
+        ValueStore(live / 'fixture-value.sqlite')
+    assert not (live / 'fixture-value.sqlite').exists()
 
 
 def test_series_primary_and_url_are_resolved_from_cp_env(live, monkeypatch):
@@ -64,7 +63,7 @@ def test_primary_without_token_fails_closed(live, monkeypatch):
     from throughput_under_test import sqlite_cp
     for key in ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'):
         monkeypatch.delenv(key, raising=False)
-    with pytest.raises(sqlite3.OperationalError, match='token is missing'):
+    with pytest.raises(RuntimeError, match='token is missing'):
         sqlite_cp.open_store(live / 'cache/throughput/value.sqlite', 'cache/throughput/value.sqlite',
                              'HERMES_AURORA_VALUE', 'throughput_value')
 
@@ -236,14 +235,14 @@ def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch)
         raise TimeoutError('timed out')
 
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_timeout)
-    with pytest.raises(sqlite3.OperationalError, match='timed out'):
+    with pytest.raises(RuntimeError, match='timed out'):
         conn._post('/exec', {'sql': 'SELECT 1'})
 
     def _raise_disconnect(req, timeout=None):
         raise http.client.RemoteDisconnected('Remote end closed connection without response')
 
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_disconnect)
-    with pytest.raises(sqlite3.OperationalError, match='Remote end closed connection'):
+    with pytest.raises(RuntimeError, match='Remote end closed connection'):
         conn._post('/exec', {'sql': 'SELECT 1'})
 
     conn._tx_id = 'tx_stale_123'
@@ -253,7 +252,7 @@ def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch)
         raise urllib.error.HTTPError(req.full_url, 404, 'Not Found', hdrs=None, fp=body)
 
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_tx_not_found)
-    with pytest.raises(sqlite3.OperationalError, match='transaction_not_found'):
+    with pytest.raises(RuntimeError, match='transaction_not_found'):
         conn._post('/tx/tx_stale_123/exec', {'sql': 'SELECT 1'})
     assert conn._tx_id is None
 
@@ -368,6 +367,7 @@ def test_value_store_avoids_write_tx_for_reads_and_single_shot_writes(tmp_path, 
         backing.close()
 
 
+@pytest.mark.usefixtures("sqlite_stores")
 def test_aurora_card_penalties_skip_existing_events_and_remote_scorer_gate(tmp_path, monkeypatch):
     from throughput_under_test import value_scorer as VS
 

@@ -1,5 +1,7 @@
 from copy import deepcopy
 import pytest
+
+pytestmark = pytest.mark.usefixtures("runners_cp")
 from plugins.runners.collector import Collector, iso
 from plugins.runners.service import Service
 from plugins.runners.store import Store
@@ -85,14 +87,12 @@ def test_job_filter_limits_legacy_unknown_and_no_live_io(tmp_path):
         snap=c.tick()
         base=snap['job_results'][F['Scope']['id']]['rows'][0]
         snap['job_results'][F['Scope']['id']]['rows']=[dict(base,runner_id='4'),base]
-        with store.transaction():
-            store.connection.execute("UPDATE collector_cache SET payload=? WHERE key='snapshot'",(json.dumps(snap),))
+        store.cp.put_cache('snapshot', json.dumps(snap))
         svc=Service(path,cfg,clock=lambda:1001)
         assert len(svc.inspect(F['Runner']['id'],1)['data']['observed_jobs'])==1
         assert svc.inspect(F['Runner']['id'],0)['data']['observed_jobs']==[]
         snap.pop('job_monitoring_scopes')
-        with store.transaction():
-            store.connection.execute("UPDATE collector_cache SET payload=? WHERE key='snapshot'",(json.dumps(snap),))
+        store.cp.put_cache('snapshot', json.dumps(snap))
         assert svc.inspect(F['Runner']['id'])['data']['job_monitoring']['state']=='unknown'
     assert len(a.job_calls)==1
 

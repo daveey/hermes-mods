@@ -1,5 +1,5 @@
 """Native messaging-session completion: real GatewayRunner, DiscordAdapter, SessionAuthority and
-SQLite FIFO in an isolated home. Only model scheduling is suppressed; nothing reaches a network."""
+CP-backed FIFO in an isolated home. Only model scheduling is suppressed; nothing reaches a network."""
 import asyncio
 import json
 import logging
@@ -8,12 +8,14 @@ import pytest
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 from test_closed_asks import ut
+from cp_fixture import cp_home, cp_service
 
 USER = '4242'  # fixture platform user id, not a real account
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(cp_home, monkeypatch):
+    tmp_path = cp_home
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_USER_TERMINAL_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setenv('HERMES_DISABLE_LAZY_INSTALLS', '1')
@@ -51,7 +53,8 @@ async def _harness(tmp_path, monkeypatch, body, compressed=False):
     runner.adapters = {Platform.DISCORD: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     # Every store this test writes is the isolated home's.
-    assert str(store_location(authority.persistence.scope)).startswith(str(tmp_path))
+    assert store_location(authority.persistence.scope) is None
+    assert authority.persistence.scope.profile_dir == tmp_path
     runner._wire_adapter_handlers(adapter)
     turns = []
 
@@ -74,10 +77,12 @@ async def _harness(tmp_path, monkeypatch, body, compressed=False):
     owner_sid = runner.session_store.peek_session_id(key)
     if compressed:
         from tests.gateway.test_local_resume_compression_child import _compress
-        _compress(authority.persistence, owner_sid, 'native-child', authority.persistence.sessions.get(owner_sid).source)
-        runner.session_store._record_gateway_session_peer('native-child', key, source)
-        runner.session_store.lookup_by_session_key(key).session_id = 'native-child'
-        owner_sid = 'native-child'
+        from uuid import uuid4
+        child = 'native-child-' + uuid4().hex
+        _compress(authority.persistence, owner_sid, child, authority.persistence.sessions.get(owner_sid).source)
+        runner.session_store._record_gateway_session_peer(child, key, source)
+        runner.session_store.lookup_by_session_key(key).session_id = child
+        owner_sid = child
     # From here on admitted producer rows stay queued: no model turn runs.
     monkeypatch.setattr(authority, '_schedule_admitted', lambda *args: None)
     runner._gateway_loop = asyncio.get_running_loop()
@@ -208,21 +213,21 @@ def test_unauthorized_sender_is_held_then_admitted_once_policy_allows(env, monke
     run(env, monkeypatch, body)
 
 
-def test_sqlite_session_without_gateway_route_refuses_cp_only_ingress(env, monkeypatch):
-    async def body(c):
-        from persistence.conversation.sessions import NewSession
-        c.authority.persistence.sessions.create(NewSession(session_id='inline-tui-session', source='tui'))
-        job = _job(env, 'inline-tui-session')
-        await _sweep(2)
-        assert _pending(job)['reason'] == 'producer_ingress_unavailable'
-        assert _producer_rows(c.authority, 'inline-tui-session', job) == []
-        # CP positive delivery/cold recovery is exercised with a real registered
-        # InlineCompletionConsumer in test_legacy_completion. SQLite explicitly
-        # does not support that authority; a CLI viewer cannot manufacture it.
-        assert not (job / 'completion-receipt.json').exists()
-        assert not (job / 'opened').exists()
-        assert not c.authority.persistence.messages.read_transcript('inline-tui-session')
-    run(env, monkeypatch, body)
+def test_disabled_backend_refuses_native_job_before_gateway(tmp_path, monkeypatch):
+    from hermes_cli import plugins
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_USER_TERMINAL_DIR', str(tmp_path / 'jobs'))
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.setattr(ut, 'confirm_mode', lambda: 'off')
+    monkeypatch.setattr(plugins, '_published_gateway_message_injector', (object(), None))
+    stale = tmp_path / 'state.db'
+    stale.write_bytes(b'historical locator, never read or written')
+    job = _job(tmp_path, 'native-session')
+    ut.sweep_jobs()
+    assert _pending(job)['reason'] == 'producer_ingress_unavailable'
+    assert not (job / 'completion-receipt.json').exists()
+    assert not (job / 'opened').exists()
+    assert stale.read_bytes() == b'historical locator, never read or written'
 
 
 def test_transient_refusal_retries_quietly_and_admits_once(env, monkeypatch, caplog):

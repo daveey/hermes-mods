@@ -415,10 +415,9 @@ def _inbox_for(home: Path):
                 finally:
                     mod.__dict__.pop("_hermes_loading", None)
 
-    def db_factory():
-        from hermes_state import SessionDB
-        return SessionDB(db_path=home / "state.db")
-    return mod.Inbox(home=home, db_factory=db_factory)
+    # Use Inbox's CP admission and profile-bound session adapter for both reads
+    # and writes. Passing a SessionDB factory here would bypass that admission.
+    return mod.Inbox.for_home(home)
 
 
 # =================================================================================================

@@ -31,7 +31,7 @@ def _db(root, rows=()):
     st = Store(root / "series.sqlite")
     for gateway, model, minute, value in rows:
         st.put(gateway, f"tokens_io:{model}", [(minute, value)])
-    st.set_meta("me", "hub")
+    st.set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     return root / "series.sqlite"
 
 
@@ -187,26 +187,7 @@ def test_publisher_keeps_an_active_burst_and_drops_an_expired_one(tmp_path):
     assert "burst" not in json.loads(T.level_path(tmp_path).read_text())
 
 
-def test_burst_set_on_another_gateway_is_folded_in_by_the_publisher(tmp_path):
-    import sqlite3
-    _auto(tmp_path, set_at=NOW - 100)
-    hub = tmp_path / "hub.db"
-    c = sqlite3.connect(hub)
-    c.execute("CREATE TABLE replica (gw TEXT, coll TEXT, key TEXT, version INTEGER, seq INTEGER, data TEXT, "
-              "updated_at INTEGER, PRIMARY KEY (gw, coll, key))")
-    c.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
-    block = {"mode": "auto", "percent": 0, "cap_per_s": 1000.0, "pool_caps": {"anthropic": 400.0},
-             "budget_at": NOW - 60, "set_at": NOW - 10, "burst": _burst(factor=3.0)}
-    c.execute("INSERT INTO replica VALUES ('mac', 'gateway', 'info', 1, 1, ?, ?)",
-              (json.dumps({"throttle": block}), (NOW - 5) * 1000))
-    c.commit()
-    c.close()
-    level = T.effective(tmp_path, hub, NOW)
-    assert level["source"] == "mac" and level["burst"]["factor"] == 3.0
-    assert T.budget(level, NOW)["pool_caps"] == {"anthropic": pytest.approx(1200.0)}
-    assert T.publish_budget(tmp_path, hub, _pacing_file(tmp_path), NOW) is True
-    data = json.loads(T.level_path(tmp_path).read_text())
-    assert data["burst"]["factor"] == 3.0 and data["set_at"] == pytest.approx(NOW - 10 + 0.001)
+
 
 
 def test_full_length_burst_from_a_clock_slightly_ahead_still_applies(tmp_path):
@@ -233,3 +214,7 @@ def test_burst_is_dropped_by_switching_pacing_off_and_ignored_on_an_off_level(tm
     assert out["pacing"]["state"] == "off"
     with pytest.raises(T.BurstRefused, match="manual"):
         T.set_burst(tmp_path, level, 2.0, 3600, NOW + 2)
+
+# Consumer tests inject an explicit reference CP backend; production is Aurora-only.
+import pytest as _pytest
+pytestmark = _pytest.mark.usefixtures("sqlite_stores")

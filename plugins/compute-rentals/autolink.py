@@ -1,30 +1,16 @@
-"""Evidence-based session linking -- BACKFILL TOOL ONLY (local registry only).
+"""Pure evidence matching for the retired compute rental backfill.
 
-Not called on inventory reads: tool-call text is weak evidence (sessions that
-build or debug tooling mention machines they never rented). Live attribution
-is explicit: the rent-machine skill calls compute_rentals_attach per rental.
-
-A running machine is attached to a session only when that session -- or one of
-its delegated descendant sessions -- issued a tool call whose arguments name
-the machine: its provider_id, its display label, or its exact ssh command.
-Inventory-reading compute_rentals_* calls are ignored, as are shared physical
-nodes (Slurm / internal prepaid), which never belong to a single session.
-
-The previous behaviour attached *every* running machine across all visible
-accounts to whichever session asked, so teammates' machines showed up in
-every session.
+Live ownership is explicit via compute_rentals_attach. Tool-call mentions are
+weak evidence and inventory reads do not infer or attach owners.
 """
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
-import threading
 from pathlib import Path
 
 MIN_ID_LEN = 6
 MIN_LABEL_LEN = 8
-MAX_DEPTH = 4
 # Tools whose arguments mention a machine without using it (editing files,
 # notes, searches) are not evidence of renting/operating that machine.
 NON_EVIDENCE_TOOLS = frozenset({
@@ -32,21 +18,6 @@ NON_EVIDENCE_TOOLS = frozenset({
     'memory', 'context_notes', 'todo', 'clarify', 'kanban_comment', 'kanban_complete',
     'kanban_create', 'session_search', 'web_search', 'web_extract',
 })
-
-_cache: dict = {}
-_cache_lock = threading.Lock()
-
-
-def state_db_path(home: Path, profile: str) -> Path | None:
-    home = Path(home)
-    candidates = []
-    if home.name == profile or (profile == 'default' and home.parent.name != 'profiles'):
-        candidates.append(home / 'state.db')
-    candidates.append(home / 'profiles' / profile / 'state.db')
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
 
 
 def machine_tokens(m: dict) -> list[str]:
@@ -71,17 +42,6 @@ def _token_re(token: str):
     return re.compile(r'(?<![A-Za-z0-9_\-.])' + re.escape(token) + r'(?![A-Za-z0-9_\-])')
 
 
-def session_family(db, session_id: str) -> list[str]:
-    ids, frontier = [session_id], [session_id]
-    for _ in range(MAX_DEPTH):
-        if not frontier:
-            break
-        q = 'SELECT id FROM sessions WHERE parent_session_id IN (%s)' % ','.join('?' * len(frontier))
-        frontier = [r[0] for r in db.execute(q, frontier) if r[0] not in ids]
-        ids.extend(frontier)
-    return ids
-
-
 def _call_text(tool_calls_json: str) -> str:
     try:
         calls = json.loads(tool_calls_json)
@@ -103,52 +63,9 @@ def _call_text(tool_calls_json: str) -> str:
     return '\n'.join(parts)
 
 
-def _load_sqlite_ro():
-    import importlib.util
-    import sys
-    import uuid
-    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
-    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod.ro_connect
-
-
-_sqlite_ro_connect = _load_sqlite_ro()
-
-
 def _ro_connect(path, timeout=10):
-    """Read-only open via shared ``plugins/sqlite_ro.py``."""
-    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
-
-
-def session_evidence_text(db_path: Path, session_id: str) -> str:
-    """Concatenated tool-call arguments for the session family, cached by max message id."""
-    db = _ro_connect(db_path, timeout=1)
-    try:
-        family = session_family(db, session_id)
-        marks = ','.join('?' * len(family))
-        high = db.execute('SELECT MAX(id) FROM messages WHERE session_id IN (%s)' % marks, family).fetchone()[0] or 0
-        key = (str(db_path), session_id)
-        with _cache_lock:
-            cached = _cache.get(key)
-            if cached and cached[0] == high and cached[1] == len(family) and cached[3] == NON_EVIDENCE_TOOLS:
-                return cached[2]
-        rows = db.execute(
-            "SELECT tool_calls FROM messages WHERE session_id IN (%s) AND role='assistant' "
-            "AND tool_calls IS NOT NULL AND tool_calls != ''" % marks, family)
-        text = '\n'.join(_call_text(r[0]) for r in rows)
-    finally:
-        db.close()
-    with _cache_lock:
-        _cache[key] = (high, len(family), text, NON_EVIDENCE_TOOLS)
-    return text
+    """Refuse legacy transcript opens."""
+    raise RuntimeError("Compute rental auto-link backfill is retired")
 
 
 def evidenced_machines(machines, text: str) -> list[str]:
@@ -162,19 +79,5 @@ def evidenced_machines(machines, text: str) -> list[str]:
 
 
 def auto_link(service, session_id: str, profile: str, home: Path | None = None) -> list[str]:
-    """Attach evidenced running machines to the session; best-effort, never raises."""
-    try:
-        if home is None:
-            home = service.state_dir.parent
-        path = state_db_path(home, profile)
-        if path is None:
-            return []
-        text = session_evidence_text(path, session_id)
-        with service._lock:
-            machines = [m for ms in service._machines.values() for m in ms.values()]
-        keys = evidenced_machines(machines, text)
-        for key in keys:
-            service.ownership.attach(key, service.gateway_id, profile, session_id, source='auto')
-        return keys
-    except Exception:
-        return []
+    """Refuse historical auto-link without reading evidence or writing bindings."""
+    raise RuntimeError("Compute rental auto-link backfill is retired; use compute_rentals_attach for live ownership")

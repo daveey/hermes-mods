@@ -14,12 +14,22 @@ from plugins.runners.tests.test_operations import (CANARY, HOST, REPAIR, SIBLING
 
 
 @pytest.fixture
-def broker(tmp_path):
+def socket_dir():
+    # AF_UNIX has a short path limit; pytest's descriptive per-test paths can
+    # exceed it in worker workspaces. Stay under the supplied scratch TMPDIR.
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory(prefix='rs-', dir=os.environ.get('TMPDIR')) as root:
+        yield Path(root)
+
+
+@pytest.fixture
+def broker(tmp_path, socket_dir):
     systemd = FakeSystemd()
     pol = policy(clients=[dict(uid=os.getuid())])
     eng = ops.Engine(pol, systemd=systemd, github=FakeGitHub(), processes=FakeProcesses(),
                      locks=ops.FlockLocks(tmp_path / 'locks'))
-    path = tmp_path / 'manage.sock'
+    path = socket_dir / 'manage.sock'
     srv = server.ManagementServer(str(path), eng, socket_mode=0o660)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -53,10 +63,10 @@ def test_round_trip_uses_kernel_peer_credentials(broker):
     assert systemd.started == ['gh-runner-canary@1.service']
 
 
-def test_peer_uid_from_kernel_not_payload(tmp_path):
+def test_peer_uid_from_kernel_not_payload(tmp_path, socket_dir):
     eng = ops.Engine(policy(clients=[dict(uid=os.getuid() + 1)]), systemd=FakeSystemd(), github=FakeGitHub(),
                      processes=FakeProcesses(), locks=ops.FlockLocks(tmp_path / 'locks'))
-    path = tmp_path / 'm.sock'
+    path = socket_dir / 'm.sock'
     srv = server.ManagementServer(str(path), eng)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

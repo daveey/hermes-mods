@@ -133,9 +133,9 @@ def classify(exc):
         return Unavailable('admission_timeout', 'the gateway loop did not answer in time')
     if isinstance(exc, (concurrent.futures.CancelledError, asyncio.CancelledError)):
         return Unavailable('admission_cancelled', 'the gateway loop cancelled the attempt')
-    import sqlite3
-    if isinstance(exc, sqlite3.OperationalError):
-        return Unavailable('sqlite_busy', str(exc)[:200])
+
+    if isinstance(exc, RuntimeError):
+        return Unavailable('store_unavailable', str(exc)[:200])
     return Blocked('unexpected_' + type(exc).__name__, str(exc)[:200])
 
 
@@ -183,6 +183,25 @@ def _recorded_route(db, sid):
     return None
 
 
+def _cp_scope(home):
+    """Select the same backend as core before calling any completion API."""
+    try:
+        from persistence_assembly import profile_scope, store_location
+        scope = profile_scope(home=Path(home).resolve())
+        target = scope.profile_dir
+        # Core's reader treats an explicit file (including state.db) as SQLite
+        # regardless of the configured provider.
+        if target.name != 'state.db' and not target.is_file() and store_location(scope) is None:
+            # Core has no public rollback predicate. Reuse the actual pure
+            # selector, including profile/root env-file precedence.
+            from persistence.aurora._backend import _physical_owner_disabled
+            if not _physical_owner_disabled(scope):
+                return scope
+    except ImportError as exc:
+        raise Unavailable('producer_ingress_unavailable') from exc
+    raise Blocked('producer_ingress_unavailable', 'physical-owner CP persistence is required')
+
+
 def admit_producer(payload, home):
     """Classify the exact profile read-only; gateway admission owns every write.
 
@@ -206,11 +225,12 @@ def admit_producer(payload, home):
         from persistence_assembly import open_persistence_reader
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
-    observed = _routed_api().read_routed_completion(home=Path(home),
+    scope = _cp_scope(home)
+    observed = _routed_api().read_routed_completion(home=scope.profile_dir,
         session_id=payload['session_id'], producer_id=payload['identity'], text=payload['text'])
     if observed is not None:
         return _receipt(observed)
-    with open_persistence_reader(Path(home)) as db:
+    with open_persistence_reader(scope.profile_dir) as db:
         sid = payload['session_id']
         if db.sessions.get(sid) is None:
             return {'status': 'missing', 'session_id': sid}
@@ -232,7 +252,7 @@ def admit_producer(payload, home):
     # The repository performs atomic ownership/digest admission and durable wake.
     # Do not register a viewer, adopt history, acquire an epoch or execute here.
     from persistence_assembly import open_persistence
-    with open_persistence(scope) as writer:
+    with open_persistence(scope, physical=True) as writer:
         if writer.scope != scope or Path(writer.scope.profile_dir).resolve() != Path(home).resolve():
             raise Blocked('foreign_profile')
         receipt = writer.completions.admit(session_id=sid, producer_id=payload['identity'], payload=payload)
@@ -285,8 +305,9 @@ def deliver(job, status, owner, home, clean_output):
         try:
             result = admit_producer(payload, home)
             if result is None:  # Core says routed: retain the gateway's existing authority/FIFO.
+                scope = _cp_scope(home)
                 result = _receipt(_routed_api().admit_routed_completion(
-                    home=Path(home), session_id=payload['session_id'],
+                    home=scope.profile_dir, session_id=payload['session_id'],
                     producer_id=payload['identity'], text=payload['text'], timeout=20.0))
         except Exception as exc:
             err = classify(exc)

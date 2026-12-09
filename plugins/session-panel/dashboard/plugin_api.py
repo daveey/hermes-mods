@@ -18,7 +18,6 @@ import gzip
 import hashlib
 import collections
 import copy
-import itertools
 from contextlib import contextmanager
 import importlib.util
 import inspect
@@ -27,7 +26,7 @@ import logging
 import os
 import re
 import socket
-import sqlite3
+
 import sys
 import threading
 import time
@@ -65,7 +64,6 @@ def _load_helper_vars(path):
     return vars(module)
 
 
-_board_db_files = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "kanban_inventory.py"))["board_db_files"]
 _AURORA_CP_CACHE = None
 
 
@@ -148,8 +146,6 @@ def _aurora_asks_module():
 
 PLUGIN_ID = 'session-panel'
 TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
-# Run outcomes that count as a failure in a card's "N failures" (not reclaims, rate limits or host reboots).
-FAILED_RUN_OUTCOMES = ('crashed', 'spawn_failed', 'oom_killed', 'timed_out', 'gave_up', 'failed', 'signaled')
 EVENTS_KEPT = 40   # newest events per card record (heartbeats left out): the park reader needs the newest park and what followed
 log = logging.getLogger(PLUGIN_ID)
 
@@ -286,7 +282,6 @@ class BoardChanges:
                    for row in rows for (_path, board), ids in self.sources.items())
 
 
-_PASS_IDS = itertools.count(1)
 
 
 # Bound HTTP work across membership prefetch and foreground/detail reads together.
@@ -426,20 +421,10 @@ class _AuroraPassReads:
 
 
 class CoreReaders:
-    """Feed reads against this gateway's own boards, board replicas and state.db, read-only (query_only). Each thread has its own
-    connections (the feed thread and catch-up request threads read concurrently); a connection is reopened when its
-    file was replaced (another inode) and dropped when the file is gone."""
+    """Canonical Control Plane reads with thread/pass-local hydration."""
 
     def __init__(self, state_db: Optional[Path] = None):
-        try:
-            from hermes_cli import kanban_sync_client as ksc
-        except ImportError:
-            ksc = None
-        self.ksc = ksc
         self._local = threading.local()
-        self._boards: list[tuple[str, Path]] = []
-        self._boards_at = 0.0
-        self._boards_lock = threading.Lock()
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
         self._unavailable_lock = threading.Lock()
@@ -470,18 +455,6 @@ class CoreReaders:
         return os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     @classmethod
-    def _aurora_primary(cls) -> bool:
-        try:
-            from hermes_cli import aurora_kanban as _ak
-
-            is_prim = getattr(_ak, 'is_primary', None)
-            if callable(is_prim):
-                return bool(is_prim())
-        except Exception:
-            pass
-        return cls._env_aurora_primary()
-
-    @classmethod
     def _aurora_kanban_active(cls) -> bool:
         try:
             from hermes_cli import aurora_kanban as _ak
@@ -492,126 +465,25 @@ class CoreReaders:
                 return bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
         except ImportError:
             pass
-        except Exception:
-            if cls._env_aurora_primary():
-                raise
-            return False
         return cls._env_aurora_primary() or cls._env_aurora_kanban()
 
-    @staticmethod
-    def _is_legacy_kanban_sqlite_path(path: Path) -> bool:
-        return Path(path).name == 'kanban.db'
-
-    # files
     def boards(self) -> list[tuple[str, Path]]:
-        if self._aurora_kanban_active():
-            return []
-        from hermes_cli import kanban_db
-        with self._boards_lock:
-            if not self._boards_at:
-                selected = Path(kanban_db.kanban_db_path())
-                candidates = [(kanban_db.get_current_board(), selected)]
-                if not os.environ.get('HERMES_KANBAN_DB', '').strip():
-                    candidates += [(entry['slug'], Path(entry['db_path']))
-                                   for entry in kanban_db.list_boards(include_archived=False)]
-                seen = set()
-                self._boards = []
-                for slug, path in candidates:
-                    if path.is_file() and path not in seen:
-                        seen.add(path)
-                        self._boards.append((slug, path))
-                self._boards_at = time.monotonic()
-            return list(self._boards)
-
-    def invalidate_inventory(self):
-        with self._boards_lock:
-            self._boards_at = 0.0
+        return []
 
     def board_paths(self) -> list[Path]:
-        return list(dict.fromkeys(Path(p) for _, p in self.boards()))
-
-    def files(self) -> list[Path]:
-        return [p for p in self.board_paths() if p.exists()]
+        return []
 
     def state_db(self) -> Path:
         return self._state_db
 
     def release(self) -> None:
-        """Close this thread's connections (a request thread after its catch-up; the feed thread keeps its own)."""
-        for c, _ in (getattr(self._local, 'conns', None) or {}).values():
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
-        self._local.conns = {}
+        """Read resources are owned by the pass context."""
 
     def retire(self) -> None:
-        """This readers object is replaced and never used again: close this thread's connections."""
         self.release()
 
-    def conn(self, path: Path) -> Optional[sqlite3.Connection]:
-        if self._env_aurora_primary() and Path(path).name in ('state.db', 'shared-state.db'):
-            return None
-        if self._is_legacy_kanban_sqlite_path(path):
-            if self._aurora_kanban_active():
-                return None
-        try:
-            from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
-            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
-                return None
-        except Exception:
-            pass
-        conns = getattr(self._local, 'conns', None)
-        if conns is None:
-            conns = self._local.conns = {}
-        key = str(path)
-        try:
-            ino = os.stat(path).st_ino
-        except OSError:
-            old = conns.pop(key, None)
-            if old:
-                old[0].close()
-            return None
-        hit = conns.get(key)
-        if hit and hit[1] == ino:
-            return hit[0]
-        if hit:
-            hit[0].close()
-        try:
-            # mode=rw + query_only, never a ro URI: SQLite cannot open a WAL database read-only while its -wal / -shm
-            # are absent, and Hermes writers delete them on each last-close checkpoint (tests/test_sqlite_ro_guard.py).
-            # mode=rw never creates a missing file; query_only refuses every write.
-            c = sqlite3.connect(f'file:{path}?mode=rw', uri=True, timeout=2)
-            c.execute('PRAGMA query_only=ON')
-            c.row_factory = sqlite3.Row
-        except sqlite3.Error:
-            return None
-        conns[key] = (c, ino)
-        return c
-
-    # feed readers
     def stamps(self):
-        """One fingerprint per file that moves with every committed write (mtime and size of file + -wal)."""
-
-        def stat(p):
-            out = []
-            for f in (p, Path(f'{p}-wal')):
-                try:
-                    st = os.stat(f)
-                    out.append((st.st_ino, st.st_mtime_ns, st.st_size))
-                except OSError:
-                    out.append(None)
-            return tuple(out)
-        targets = list(self.files())
-        try:
-            from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-            if not is_aurora_primary_enabled():
-                targets.append(self.state_db())
-        except Exception:
-            targets.append(self.state_db())
-        return tuple((str(p), self._board_stamp(p)) for p in targets) + self.external_stamps()
-
-
+        return self.external_stamps()
 
     def external_capture(self, held, *, include_inventory=False):
         """Retired SQLite origin/replica inventories never regain authority."""
@@ -692,53 +564,9 @@ class CoreReaders:
     def external_stamps(self):
         return tuple((str(p), self._stat(p)) for p in self.external_paths())
 
-    def _stamps_of(self, paths):
-        return tuple(self._stat(p) for p in paths)
-
     def board_changes(self, cursor):
-        """Retired semantic ledger: use conservative native committed-file invalidation.
-
-        The reducer still suppresses heartbeat-only publications. No removed
-        revision table, replica or competing authority is consulted.
-        """
-        fresh = {str(p): self._board_stamp(p) for p in self.files()}
-        return BoardChanges(full=fresh != (cursor or {})), fresh
-
-    def changed_cards(self, cursor):
-        """({card id: its chat or None} with an event since `cursor`, new cursor). The first call only sets it.
-        A file whose events went backwards (replaced) restarts its cursor."""
-        cursor = dict(cursor or {})
-        changed: dict[str, Optional[str]] = {}
-        for path in self.files():
-            c = self.conn(path)
-            if c is None:
-                continue
-            key = str(path)
-            try:
-                top = c.execute('SELECT coalesce(max(id), 0) FROM task_events').fetchone()[0]
-                if key not in cursor or top < cursor[key]:
-                    cursor[key] = top
-                    continue
-                # Heartbeats change nothing a bundle shows (the full refresh renews run evidence every FULL_EVERY_S).
-                rows = c.execute("SELECT e.id, e.task_id, e.kind, t.session_id FROM task_events e LEFT JOIN tasks t "
-                                 "ON t.id = e.task_id WHERE e.id > ? ORDER BY e.id LIMIT 20000", (cursor[key],)).fetchall()
-            except sqlite3.Error:
-                continue
-            for r in rows:
-                if r['kind'] != 'heartbeat':
-                    changed[str(r['task_id'])] = r['session_id'] or changed.get(str(r['task_id']))
-            if rows:
-                cursor[key] = rows[-1]['id']
-        return changed, cursor
-
-    def _aurora_lineage_for(self, session):
-        rows = self._aurora_session_rows([session], include_lineage=True)
-        if rows is None:
-            return None
-        row = rows.get(session)
-        if row is None:
-            return [session]
-        return list(dict.fromkeys([session, *(row.get('_lineage_ids') or [])]))[:50]
+        """There is no local board cursor under CP."""
+        return BoardChanges(), ()
 
     def lineage(self, session: str) -> list[str]:
         scope = getattr(self._local, 'batch', None)
@@ -747,40 +575,18 @@ class CoreReaders:
             if isinstance(result, Exception):
                 raise result
             return list(result)
-        remote = self._aurora_lineage_for(session)
-        if remote is not None:
-            return remote
-        from persistence_assembly import open_persistence_reader
-        out, cur = [], session
-        with open_persistence_reader(self.state_db().parent) as store:
-            while cur and cur not in out and len(out) < 50:
-                out.append(cur)
-                row = store.sessions.get(cur)
-                cur = row.parent_session_id if row else None
-        return out or [session]
+        rows = self._aurora_session_rows([session], include_lineage=True)
+        return list(dict.fromkeys([session, *((rows.get(session) or {}).get('_lineage_ids') or [])]))[:50]
 
     @contextmanager
     def batch(self, sessions):
-        """Thread/pass-local hydration only. Nothing survives this context or crosses profiles/requests.
-
-        Local membership is still core's creator/subscriber selector, read once per board and status set for the
-        whole pass (`_lineage_members`); remote inventory is cached BEFORE core's lineage-key dedup, so a card
-        linked to two chats remains in both. Errors are not memoized.
-        """
+        """Thread/pass-local canonical hydration shared across sessions."""
         previous = getattr(self._local, 'batch', None)
         if previous is not None:
             yield
             return
-        scope: dict[str, Any] = {'lineages': {}, 'local': {}, 'members': {}, 'remote': {}, 'cards': {}}
+        scope: dict[str, Any] = {'lineages': {}, 'cards': {}}
         held = getattr(self._local, 'pass_reads', None)
-        if held is not None:
-            # Inside a feed pass the board files are stamped once per chunk, here, not on every card read; a
-            # replaced file drops the pass's shared cards before this chunk reads any.
-            stamp = self._file_stamp()
-            if held['stamp'] != stamp:
-                held['cards'].clear()
-                held['stamp'] = stamp
-            scope['stamp'] = stamp
         self._local.batch = scope
         try:
             try:
@@ -792,8 +598,6 @@ class CoreReaders:
                     scope['lineages'][s] = self.lineage(s)
                 except Exception as e:
                     scope['lineages'][s] = e
-            scope['ids'] = list(dict.fromkeys(i for v in scope['lineages'].values()
-                                              if isinstance(v, list) for i in v[:50]))
             # Only supported core translators participate. Older cores and the
             # direct HTTP fallback retain their existing serial/error semantics.
             client = self._aurora_pass_client(held if held is not None else scope)
@@ -838,12 +642,11 @@ class CoreReaders:
         hydration and per-owner listings. Prefetch has three workers with a shared three-request HTTP budget;
         the foreground can consume any completed read without joining other sessions.
         Created by the pass and dropped when it ends: never a cross-pass memo.
-        The board files are stamped once per chunk (`batch`), and a replaced file clears the shared cards there.
-        Content writes during the pass are seen by the next pass, as within one chunk before. [daveey]"""
+        """
         if getattr(self._local, 'pass_reads', None) is not None:
             yield
             return
-        self._local.pass_reads = {'stamp': None, 'cards': {}, 'id': next(_PASS_IDS)}
+        self._local.pass_reads = {'cards': {}}
         try:
             yield
         finally:
@@ -854,38 +657,15 @@ class CoreReaders:
             finally:
                 self._local.pass_reads = None
 
-    def _file_stamp(self):
-        stamp = []
-        for path in self.files():
-            try:
-                st = os.stat(path)
-                stamp.append((str(path), st.st_dev, st.st_ino))
-            except FileNotFoundError:
-                stamp.append((str(path), None))
-        return stamp
-
     def _batch_scope(self):
-        scope = getattr(self._local, 'batch', None)
-        if scope is not None:
-            # A pass is one bounded snapshot, not a global cache. Content writes are seen by the next tick;
-            # unrelated state.db traffic must not discard shared board work. Outside a feed pass replacements
-            # invalidate at once; inside one, at the next chunk (`batch` stamps the files, `pass_scope`).
-            held = getattr(self._local, 'pass_reads', None)
-            stamp = held['stamp'] if held is not None else self._file_stamp()
-            if scope.get('stamp') != stamp:
-                for name in ('local', 'members', 'remote', 'cards'):
-                    scope[name].clear()
-                scope.pop('history', None)
-                scope.pop('local_failed', None)
-                scope['stamp'] = stamp
-        return scope
+        return getattr(self._local, 'batch', None)
 
     def _aurora_cp_session_tasks(self, ids, statuses):
         """Fetch session-linked cards directly from Aurora Control Plane HTTP API."""
         cp = _aurora_cp()
         cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
-            return []
+            raise RuntimeError('Aurora CP card membership is not configured')
         base_url, token = cfg
         status_set = set(statuses)
         include_terminal = bool(status_set & {'done', 'archived', 'cancelled'})
@@ -933,112 +713,21 @@ class CoreReaders:
                 out.append(row)
         return out
 
-    def local_task_rows(self, conn, board, sessions, statuses):
-        """Read current SQLite creator and local TUI membership for display."""
-        from hermes_cli.kanban_db import Task
-
-        profile_home = self.state_db().parent
-        profile = profile_home.name if profile_home.parent.name == 'profiles' else 'default'
-        rows = conn.execute(
-            """
-            WITH wanted(id) AS (SELECT value FROM json_each(?)),
-            membership(task_id, member, role) AS (
-                SELECT id, session_id, 0 FROM tasks WHERE session_id IN wanted
-                UNION ALL
-                SELECT task_id, chat_id, 1 FROM kanban_notify_subs
-                WHERE platform = 'tui' AND chat_id IN wanted
-                  AND COALESCE(NULLIF(notifier_profile, ''), ?) = ?
-            ),
-            scoped AS (SELECT task_id, member, min(role) AS role FROM membership GROUP BY task_id, member)
-            SELECT tasks.*, scoped.member, scoped.role
-            FROM scoped JOIN tasks ON tasks.id = scoped.task_id
-            WHERE tasks.status IN (SELECT value FROM json_each(?))
-            ORDER BY scoped.role, tasks.created_at, tasks.id, scoped.member
-            """,
-            (json.dumps(list(sessions)), profile, profile, json.dumps(list(statuses))),
-        )
-        result = []
-        for row in rows:
-            task = dataclasses.asdict(Task.from_row(row))
-            task.pop('last_heartbeat_at', None)
-            result.append({**task, 'board': board, 'key': f'{board}/{row["id"]}',
-                           'session': row['member'], 'via': 'subscribed' if row['role'] else 'created',
-                           'source': 'local-board'})
-        return result
-
-    def _local_session_tasks(self, ids, statuses):
-        self.require_scope('local_card_scope')
-        requested = set(ids)
-        if not requested:
-            return []
-        scope = self._batch_scope()
-        shared_ids = scope['ids'] if scope is not None and requested <= set(scope['ids']) else ids
-        result = []
-        for slug, path in self.boards():
-            conn = self.conn(path)
-            if conn is None:
-                continue
-            cache = scope['local'] if scope is not None and shared_ids is scope['ids'] else {}
-            key = (path, tuple(statuses))
-            if key not in cache:
-                cache[key] = self.local_task_rows(conn, slug, shared_ids, statuses)
-            scoped = {}
-            for row in cache[key]:
-                if row['session'] in requested:
-                    scoped.setdefault(row['id'], row)
-            result.extend(copy.deepcopy(list(scoped.values())))
-        return result
-
     def _session_tasks(self, ids, statuses):
-        primary = self._aurora_primary()
+        if not self._aurora_kanban_active():
+            raise RuntimeError('Aurora CP card membership is required')
         try:
-            from hermes_cli import aurora_kanban as _ak
-            is_prim = getattr(_ak, 'is_primary', None)
-            is_enab = getattr(_ak, 'is_enabled', None)
-            active = (
-                bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
-                if (callable(is_prim) or callable(is_enab))
-                else (primary or self._env_aurora_kanban())
-            )
-            if active:
-                panel_fn = getattr(_ak, 'session_tasks_for_panel', None)
-                if callable(panel_fn):
-                    scope = getattr(self._local, 'batch', None)
-                    client = scope.get('aurora_client') if scope is not None else None
-                    if client is not None:
-                        return panel_fn(list(ids), tuple(statuses), client=client.session_tasks_client(ids))
-                    return panel_fn(list(ids), tuple(statuses))
-                try:
-                    return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
-                except Exception:
-                    if primary:
-                        log.error('session-panel aurora_cp _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
-                        raise
-                    log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
-                    return []
+            from hermes_cli import aurora_kanban as ak
         except ImportError:
-            if primary or self._env_aurora_kanban():
-                try:
-                    return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
-                except Exception:
-                    if primary:
-                        log.error('session-panel aurora_cp _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
-                        raise
-                    log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
-                    return []
-        except Exception:
-            if primary or self._env_aurora_kanban():
-                log.error('session-panel aurora_kanban _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
-                raise
-            log.debug('session-panel aurora_kanban _session_tasks fallback to SQLite', exc_info=True)
-        return self._local_session_tasks(ids, statuses)
-
-
-
-
-
-    def _use_direct_aurora_asks(self) -> bool:
-        return True
+            return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
+        panel_fn = getattr(ak, 'session_tasks_for_panel', None)
+        if not callable(panel_fn):
+            return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
+        scope = self._batch_scope()
+        client = scope.get('aurora_client') if scope is not None else None
+        if client is not None:
+            return panel_fn(list(ids), tuple(statuses), client=client.session_tasks_client(ids))
+        return panel_fn(list(ids), tuple(statuses))
 
     def _aurora_profile_gateway(self):
         home = self.state_db().parent
@@ -1088,11 +777,7 @@ class CoreReaders:
         ids = list(dict.fromkeys(sessions))
         if not ids:
             return {}
-        remote = self._aurora_session_rows(ids)
-        rows = remote if remote is not None else self._local_session_rows(ids, include_parents=True)
-        if rows is None:
-            stamps = self._aurora_asks_stamps(ids)
-            return {sid: (None, stamps.get(sid), None) for sid in ids}
+        rows = self._aurora_session_rows(ids)
         stamps = self._aurora_asks_stamps([s for s in ids if s in rows])
         result = {}
         for sid in ids:
@@ -1100,75 +785,36 @@ class CoreReaders:
                 result[sid] = (None, (), None)
                 continue
             try:
-                outcome = self._remote_outcome(remote[sid]) if remote is not None else None
+                outcome = self._remote_outcome(rows[sid])
                 outcome_stamp = json.dumps(outcome, sort_keys=True, separators=(',', ':')) if outcome is not None else None
-                parent = rows[sid].get('parent_session_id') if remote is not None else rows[sid].parent_session_id
+                parent = rows[sid].get('parent_session_id')
                 result[sid] = (outcome_stamp, stamps.get(sid), parent or '')
             except (TypeError, ValueError):
                 result[sid] = None  # malformed per-chat capture cannot certify freshness
         return result
 
-    def _board_stamp(self, path):
-        # WAL frames can reach the file (and advance mtime/size) before COMMIT
-        # publishes them in the wal-index. A stat-only hint can then be consumed
-        # by an old read snapshot and never change again when COMMIT returns.
-        # Read only the fixed wal-index header, not its lock/read-mark region.
-        # This is an invalidation hint, never evidence of rows or authority:
-        # acquisition still owns its query-only SQLite transaction and receipt.
-        try:
-            with Path(f'{path}-shm').open('rb') as stream:
-                header = stream.read(48)
-        except OSError:
-            header = None
-        return self._stat(path), header
-
     def board_stamps(self):
-        return tuple(self._board_stamp(p) for p in self.files())
+        return ()
 
     def watch_paths(self) -> list[Path]:
-        """Every file a bundle is computed from: a write to any of them is what makes a pass due."""
+        """Retain native checkpoint notifications, without watching local databases."""
         home = self.state_db().parent
-        # Every profile's process checkpoint, as core's process inventory reads them (a write wakes the lane).
-        checkpoints = [home / 'processes.json'] + [p / 'processes.json' for p in
+        return [home / 'processes.json'] + [p / 'processes.json' for p in
             sorted((home / 'profiles').glob('*')) if p.is_dir()]
-        return self.board_paths() + [self.state_db()] + checkpoints \
-            + self.external_paths()
 
     def external_paths(self):
         return []
 
-    def publication_paths(self):
-        return set()
-
     def watch_directories(self):
-        profiles = self.state_db().parent / 'profiles'
-        if self._aurora_kanban_active():
-            roots = [self.state_db().parent, profiles]
-            if profiles.is_dir():
-                roots.extend(p for p in profiles.iterdir() if p.is_dir())
-            return roots
-        from hermes_cli import kanban_db
-        root = kanban_db.kanban_home()
-        boards = kanban_db.boards_root()
-        roots = [root, boards]
-        if boards.is_dir():
-            roots.extend(p for p in boards.iterdir() if p.is_dir())
-        roots.append(profiles)
+        home = self.state_db().parent
+        profiles = home / 'profiles'
+        roots = [home, profiles]
         if profiles.is_dir():
             roots.extend(p for p in profiles.iterdir() if p.is_dir())
         return roots
 
     def panel_files_stamp(self):
-        """Moves with every committed write to either file `panel_stamps` reads (stat only, nothing opened)."""
-        if self._use_direct_aurora_asks():
-            return None
-        try:
-            from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-            if is_aurora_primary_enabled():
-                return None
-        except Exception:
-            pass
-        return (self._stat(self.state_db()), self.decision_store_stamp())
+        return None
 
     @staticmethod
     def _stat(base):
@@ -1211,7 +857,7 @@ class CoreReaders:
 
     def reconciliation_stamp(self):
         """Source admission only: action-store writes cannot trigger their producer."""
-        return self._stamps_of(self.board_paths() + [self.state_db()] + self.external_paths())
+        return self.external_stamps()
 
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
 
@@ -1234,26 +880,6 @@ class CoreReaders:
             or aurora_env.resolve_local_cp_env_token(
                 url, home_raw=os.environ.get('HERMES_HOME', '').strip()))
 
-    def _local_session_rows(self, sessions, *, include_parents=False):
-        """Owned current scoped reader; never opens a competing authority on remote refusal."""
-        try:
-            from persistence_assembly import open_persistence_reader
-        except ModuleNotFoundError as exc:
-            if exc.name != 'persistence_assembly':
-                raise
-            if _aurora_asks_module().is_aurora_cp_configured(home=self.state_db().parent):
-                return None  # no local core; CP's owner-qualified ask route owns membership
-            raise RuntimeError('session membership unavailable') from exc
-        ids = list(dict.fromkeys(sessions))
-        rows = {}
-        with open_persistence_reader(self.state_db().parent) as store:
-            for at in range(0, len(ids), 400):
-                present = store.lineage.current_segments(ids[at:at + 400])
-                for sid in present:
-                    if store.sessions.owns_session(sid):
-                        rows[sid] = store.sessions.get(sid) if include_parents else None
-        return rows
-
     @staticmethod
     def _remote_outcome(row):
         """Null means absent producer output, malformed non-null is a source failure."""
@@ -1272,10 +898,10 @@ class CoreReaders:
         """
         try:
             from hermes_cli import aurora_sessions as _as
-        except ImportError:
-            return None
+        except ImportError as exc:
+            raise RuntimeError('Aurora CP session reader is unavailable') from exc
         if not _as.is_aurora_primary_enabled():
-            return None
+            raise RuntimeError('Aurora CP session reads are required')
         # Use exactly the identity used by core's HTTP pool, not the asks
         # adapter's different token precedence. Hash credentials, never retain
         # them as cache keys or expose them in a panel stamp.
@@ -1328,26 +954,24 @@ class CoreReaders:
 
     def _aurora_session_outcomes(self, session_ids):
         rows = self._aurora_session_rows(session_ids)
-        return None if rows is None else {sid: self._remote_outcome(row) for sid, row in rows.items()}
+        return {sid: self._remote_outcome(row) for sid, row in rows.items()}
 
     def decision_inputs(self, session, lineage):
-        remote = self._aurora_session_rows([session])
-        rows = remote if remote is not None else self._local_session_rows([session])
-        outcome = self._remote_outcome(remote.get(session)) if remote is not None else None
+        rows = self._aurora_session_rows([session])
+        outcome = self._remote_outcome(rows.get(session))
         return {'outcome_json': outcome,
-                'requests': self.user_step_requests(session, lineage) if rows is None or session in rows else []}
+                'requests': self.user_step_requests(session, lineage) if session in rows else []}
 
     def decision_inputs_many(self, lineages):
         if not lineages:
             return {}
-        remote = self._aurora_session_rows(lineages)
-        rows = remote if remote is not None else self._local_session_rows(lineages)
-        scopes = {s: ids for s, ids in lineages.items() if rows is None or s in rows}
+        rows = self._aurora_session_rows(lineages)
+        scopes = {s: ids for s, ids in lineages.items() if s in rows}
         requests = self._aurora_requests_many(scopes) if scopes else {}
         result = {}
         for session in lineages:
             try:
-                outcome = self._remote_outcome(remote.get(session)) if remote is not None else None
+                outcome = self._remote_outcome(rows.get(session))
                 value = requests.get(session, [])
                 if isinstance(value, Exception):
                     raise value
@@ -1383,16 +1007,12 @@ class CoreReaders:
 
     def _core_lineages(self, lineages):
         rows = self._aurora_session_rows(lineages, include_lineage=True)
-        if rows is not None:
-            return {s: list(dict.fromkeys([s, *((rows.get(s) or {}).get('_lineage_ids') or [])])) for s in lineages}
-        from persistence_assembly import open_persistence_reader
-        with open_persistence_reader(self.state_db().parent) as store:
-            return {s: list(store.lineage.lineage(store.lineage.tip(s))) or [s] for s in lineages}
+        return {s: list(dict.fromkeys([s, *((rows.get(s) or {}).get('_lineage_ids') or [])])) for s in lineages}
 
     def runtime_inputs(self, session, lineage):
         """Read the surviving remote producer; local refresh and process authority retired."""
         rows = self._aurora_session_rows([session])
-        return {'outcome_json': self._remote_outcome(rows.get(session)) if rows is not None else None,
+        return {'outcome_json': self._remote_outcome(rows.get(session)),
                 'processes': []}
 
     def panel_inputs(self, session, lineage):
@@ -1413,66 +1033,8 @@ class CoreReaders:
             from hermes_cli import kanban_session_activity as ksa
             statuses = tuple(ksa.LISTED_STATUSES) + ('done', 'archived')
         except ImportError:
-            ksa = None
             statuses = self._DEFAULT_LISTED_STATUSES + ('done', 'archived')
-        ids = list(ids)[:50]
-        tasks = _calm(self._session_tasks(ids, statuses))
-        if self._aurora_kanban_active():
-            return tasks
-        tasks = self._with_run_stats(tasks)
-        # The terminal origin-history reader resolves the ambient origin ledger.
-        self.require_scope('origin_history')
-        reader = getattr(ksa, 'remote_links_and_origin_rows', None)
-        if reader is None:
-            return tasks
-        try:
-            scope = getattr(self._local, 'batch', None)
-            if scope is not None and 'history' in scope:
-                history = scope['history']
-            else:
-                try:
-                    _, history = reader(stale_ok=True)
-                except TypeError:
-                    _, history = reader()
-                if scope is not None:
-                    scope['history'] = history
-        except Exception:
-            log.debug('session-panel feed: origin history unavailable', exc_info=True)
-            return tasks
-        return _load_feed().with_terminal_history(tasks, history, ids)
-
-    def _with_run_stats(self, tasks):
-        """Done rows on this gateway's own boards get `run_stats` (duration, runs, dollars); other rows unchanged."""
-        try:
-            paths = dict(self.boards())
-            feed = _load_feed()
-            by_board = {}
-            for row in tasks:
-                if row.get('status') in ('done', 'archived') and row.get('source') != 'origin-history':
-                    by_board.setdefault(str(row.get('board') or 'default'), []).append(row)
-            copies = {}
-            for board, rows in by_board.items():
-                path = paths.get(board)
-                c = self.conn(Path(path)) if path is not None and Path(path).exists() else None
-                if c is not None:
-                    # Copies: the listed rows can be core's memoized objects.
-                    # Preserve first-match behavior for duplicate IDs without
-                    # rescanning the chat's rows for every hydrated result.
-                    first = {}
-                    for original in rows:
-                        key = original.get('id')
-                        if not isinstance(key, str):
-                            first = None  # legacy noncanonical IDs keep equality-search semantics
-                            break
-                        first.setdefault(key, original)
-                    for row in feed.with_done_run_stats([dict(r) for r in rows], c):
-                        original = (first[row.get('id')] if first is not None else
-                                    next(r for r in rows if r.get('id') == row.get('id')))
-                        copies[id(original)] = row
-            tasks = [copies.get(id(row), row) for row in tasks]
-        except Exception:
-            log.debug('session-panel feed: done run stats unavailable', exc_info=True)
-        return tasks
+        return _calm(self._session_tasks(list(ids)[:50], statuses))
 
     def card(self, card_id: str, board: str):
         scope = self._batch_scope()
@@ -1538,6 +1100,23 @@ class CoreReaders:
     _MAX_CARD_EVENTS = 30
     _MAX_CARD_RUNS = 10
     _MAX_TEXT_CHARS = 500
+
+    @classmethod
+    def _cp_card_events(cls, events):
+        """Bound wire history and adapt ISO event times to the reducer's epoch contract."""
+        from datetime import datetime, timezone
+        result = copy.deepcopy(events[-cls._MAX_CARD_EVENTS:])
+        for event in result:
+            if isinstance(event, dict) and isinstance(event.get('created_at'), str):
+                if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?', event['created_at']):
+                    event['created_at'] = None
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(event['created_at'].replace('Z', '+00:00'))
+                    event['created_at'] = stamp.replace(tzinfo=timezone.utc).timestamp() if stamp.tzinfo is None else stamp.timestamp()
+                except (ValueError, OverflowError, OSError):
+                    event['created_at'] = None  # unreadable time cannot establish an overdue decision
+        return result
 
     @classmethod
     def _trim_card_detail(cls, rec):
@@ -1622,7 +1201,7 @@ class CoreReaders:
         cp = _aurora_cp()
         cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
-            return None
+            raise RuntimeError('Aurora CP card detail is not configured')
         base_url, token = cfg
         try:
             resp = cp['get_card'](base_url, token, str(card_id), timeout=5.0)
@@ -1661,7 +1240,7 @@ class CoreReaders:
             'task': task_d,
             'runs': runs,
             'comments': comments,
-            'events': events,
+            'events': self._cp_card_events(events),
             'parents': [{'id': d} for d in deps],
             'children': [],
             'attachments': [],
@@ -1671,148 +1250,46 @@ class CoreReaders:
         return self._trim_card_detail({'detail': detail, 'board': resolved_board})
 
     def _card(self, card_id: str, board: str):
-        """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
-        primary = self._aurora_primary()
+        """Slim canonical card detail, or None for a CP-confirmed miss."""
+        if not self._aurora_kanban_active():
+            raise RuntimeError('Aurora CP card detail is required')
         try:
             from hermes_cli import aurora_kanban as _ak
-            is_prim = getattr(_ak, 'is_primary', None)
-            is_enab = getattr(_ak, 'is_enabled', None)
-            active = (
-                bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
-                if (callable(is_prim) or callable(is_enab))
-                else (primary or self._env_aurora_kanban())
-            )
-            if active:
-                detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
-                if callable(detail_fn):
-                    # Preserve additive CP fields through older core translators without
-                    # another per-card read or process-global monkeypatching.
-                    scope = getattr(self._local, 'batch', None)
-                    shared = scope.get('aurora_client') if scope is not None else None
-                    client = shared or (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
-                    captured = {}
-
-                    class CaptureClient:
-                        def __getattr__(self, name):
-                            return getattr(client, name)
-
-                        def get_card(self, cid):
-                            raw = client.get_card(cid)
-                            if cid == card_id and isinstance(raw, dict):
-                                captured.update(raw.get('card') or {})
-                            return raw
-
-                    rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
-                    if isinstance(rec, dict):
-                        task = (rec.get('detail') or {}).get('task')
-                        if isinstance(task, dict) and 'unacked_directive_count' in captured:
-                            task['unacked_directive_count'] = captured['unacked_directive_count']
-                    return self._trim_card_detail(rec)
-                return self._aurora_cp_card_detail(card_id, board or 'default')
         except ImportError:
-            if primary or self._env_aurora_kanban():
-                try:
-                    return self._aurora_cp_card_detail(card_id, board or 'default')
-                except Exception:
-                    if primary:
-                        log.error('session-panel aurora_cp _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
-                        raise
-                    log.debug('session-panel aurora_cp _card failed for %s', card_id, exc_info=True)
-                    return None
-        except Exception:
-            if primary or self._env_aurora_kanban():
-                log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
-                raise
-            log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
-        paths = dict(self.boards())
-        for slug in dict.fromkeys([board or 'default', 'default']):
-            path = paths.get(slug)
-            if path is None:
-                continue
-            c = self.conn(Path(path))
-            if c is None:
-                raise RuntimeError('local board unavailable')
-            detail = self._detail(c, card_id, slug, False)
-            if detail is not None:
-                return {'detail': detail, 'board': slug}
-        return None
+            return self._aurora_cp_card_detail(card_id, board or 'default')
+        detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
+        if callable(detail_fn):
+            # Preserve additive CP fields through older core translators without
+            # another per-card read or process-global monkeypatching.
+            scope = getattr(self._local, 'batch', None)
+            shared = scope.get('aurora_client') if scope is not None else None
+            client = shared or (getattr(detail_fn, 'keywords', {}) or {}).get('client') or _ak.AuroraKanbanClient()
+            captured = {}
+            captured_detail = {}
+            normalize_events = self._cp_card_events
 
-    def _detail(self, c: sqlite3.Connection, card_id: str, board: str, replica: bool,
-                *, snapshot_at=None, parent_connection=...):
-        if replica:
-            return None
-        from hermes_cli import kanban_db
-        task = kanban_db.get_task(c, card_id)
-        if task is None:
-            return None
-        d = dataclasses.asdict(task)
-        # Heartbeats move these every minute without changing anything the chain shows: left out, so a heartbeat
-        # alone never re-pushes a bundle (the card rows in `tasks` keep their own activity fields).
-        d.pop('last_heartbeat_at', None)
-        d['wake_check'] = None
-        try:  # core's GET /tasks/<id> adds it (plugins/kanban `_ready_since`): the ready card's "waiting N min"
-            row = c.execute('SELECT ready_since FROM tasks WHERE id = ?', (card_id,)).fetchone() \
-                if 'ready_since' in _task_columns(c) else None
-            d['ready_since'] = row[0] if row else None
-        except sqlite3.Error:
-            d['ready_since'] = None
-        parents = [r[0] for r in c.execute('SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id', (card_id,))]
-        link_tasks = _parent_summaries(c, parents)
-        events = [dataclasses.asdict(e) for e in _newest_events(c, card_id)]
-        latest = kanban_db.latest_run(c, card_id)
-        runs = [dataclasses.asdict(latest)] if latest is not None else []
-        for r in runs:
-            r.pop('last_heartbeat_at', None)
-        # Count of this card's runs that ended in a failure (the panel shows "N failures" beside the run time).
-        # Unlike consecutive_failures, an unblock does not reset it. None = the run table could not be read.
-        try:
-            marks = ','.join('?' for _ in FAILED_RUN_OUTCOMES)
-            d['failed_runs'] = int(c.execute(f'SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND outcome IN ({marks})',
-                                             (card_id, *FAILED_RUN_OUTCOMES)).fetchone()[0])
-        except sqlite3.Error:
-            d['failed_runs'] = None
-        out = {'task': d, 'events': events, 'runs': runs, 'links': {'parents': parents, 'children': []},
-               'link_tasks': link_tasks, 'source': 'live', 'slim': True,
-               'queue_unavailable': {'state': 'unavailable', 'reason': 'local_execution_evidence_unavailable'}}
-        return out
+            class CaptureClient:
+                def __getattr__(self, name):
+                    return getattr(client, name)
 
+                def get_card(self, cid):
+                    raw = client.get_card(cid)
+                    if cid == card_id and isinstance(raw, dict):
+                        captured.update(raw.get('card') or {})
+                        if isinstance(raw.get('events'), list):
+                            captured_detail['events'] = normalize_events(raw['events'])
+                    return raw
 
-def _parent_summaries(c, parents):
-    """Fresh display fields, not full Task hydration; retain edge order and missing parents."""
-    from hermes_cli.kanban_db import _lossy_text
-
-    rows = {}
-    # Bound SQL parameters on old SQLite too. No cache: the caller's connection and transaction own freshness.
-    for start in range(0, len(parents), 256):
-        ids = parents[start:start + 256]
-        marks = ','.join('?' for _ in ids)
-        rows.update((row['id'], row) for row in c.execute(
-            f'SELECT id, title, status FROM tasks WHERE id IN ({marks})', ids))
-    return [{key: _lossy_text(rows[pid][key]) for key in ('id', 'title', 'status')}
-            for pid in parents if pid in rows]
-
-
-def _lineage_members(pairs, ids):
-    """`select_listed_local_tasks(conn, ids, statuses)` derived from the pass's `select_listed_local_task_set` pairs.
-
-    The selector runs its three membership queries (creator, created link, tui subscription) with the chat ids as an
-    `IN (json_each)` list, which SQLite materializes as a sorted ephemeral index: the rows for a subset of the ids are
-    the union's rows for those ids, in the union's order. `pairs` keeps each (session, card) at its first row, so the
-    first pair naming one of `ids` places the card where the lineage's own read finds it first.
-
-    `via` follows the selector's creator precedence through its query order: both creator queries (task creator,
-    created link) run before the subscription query, so every `created` pair enters `pairs` ahead of any
-    `subscribed` pair, and a card's first pair naming one of `ids` is already `created` whenever any is."""
-    wanted = set(ids)
-    members = {}
-    for (session, tid), via in pairs.items():
-        if session in wanted:
-            member = members.setdefault(tid, {'via': via})
-            if via == 'created':
-                # Unreachable while the invariant above holds; kept so a reordered selector cannot demote a creator.
-                member['via'] = 'created'
-    return members
-
+            rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
+            if isinstance(rec, dict):
+                detail = rec.get('detail') or {}
+                task = detail.get('task')
+                if isinstance(task, dict) and 'unacked_directive_count' in captured:
+                    task['unacked_directive_count'] = captured['unacked_directive_count']
+                if 'events' in captured_detail:
+                    detail['events'] = captured_detail['events']
+            return self._trim_card_detail(rec)
+        return self._aurora_cp_card_detail(card_id, board or 'default')
 
 def _diagnostic_refs(detail):
     """Only source-named immediate parents and administrative task owners, not a graph scan."""
@@ -1828,45 +1305,6 @@ def _diagnostic_refs(detail):
                 if isinstance(named, (list, tuple)):
                     refs.extend(named)
     return {ref for ref in refs if isinstance(ref, str) and ref}
-
-
-_TABLE_COLUMNS = None  # core's one-row column reader, or False once this process found it missing
-
-
-def _task_columns(c: sqlite3.Connection) -> frozenset:
-    """`tasks` column names."""
-    return frozenset(r[1] for r in c.execute('PRAGMA table_info(tasks)'))
-
-
-def _newest_events(c: sqlite3.Connection, card_id: str) -> list:
-    """Canonical newest bounded non-heartbeat tail, oldest first."""
-    from hermes_cli.kanban_db import Event
-    rows = c.execute("SELECT * FROM task_events WHERE task_id = ? AND kind != 'heartbeat' "
-                     'ORDER BY created_at DESC, id DESC LIMIT ?', (card_id, EVENTS_KEPT)).fetchall()
-    return [Event.from_row(row) for row in reversed(rows)]
-
-
-def _project_remote_listed(cards, ids, statuses):
-    """Existing per-lineage remote selection, shared with the unactivated snapshot adapter."""
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-        from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
-        from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
-    except ImportError:
-        return []
-    wanted, seen, remote = set(ids), set(), []
-    for card in cards:
-        if (card['session'] in wanted or card.get('origin_session') in wanted) and (
-                card.get('status') in statuses or (card.get('status') in PENDING_RELEASE_STATUSES
-                                                  and card.get('unfinished'))) and card['key'] not in seen:
-            seen.add(card['key'])
-            wait = ksa._remote_wait(card)
-            row = {**copy.deepcopy(card), 'session_id': card['session']}
-            if wait is not None:
-                row['wait'] = wait
-            remote.append(row)
-    annotate_remote_upstream(remote)
-    return remote
 
 
 _KEEP_CARD_METADATA_KEYS = ('wip_branch', 'wip_commit_sha', 'repo_url')
@@ -2052,8 +1490,6 @@ def write_timing(f, path: Optional[Path] = None) -> bool:
     except Exception:
         log.debug('session-panel timing write failed', exc_info=True)
         return False
-
-
 def _snapshot_path() -> Path:
     try:
         from hermes_constants import get_hermes_home
@@ -2647,37 +2083,10 @@ class FileWatch:
         self._fd, self._fds, self.ok = -1, {}, False
 
 
-def _keyed_hints():
-    if _mitigation('HERMES_FACTS_PANEL'):
-        try:
-            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-                spec = importlib.util.spec_from_file_location('_panel_keyed_hints', Path(__file__).with_name('keyed_hints.py'))
-                assert spec is not None and spec.loader is not None
-                module = importlib.util.module_from_spec(spec)
-                module._hermes_loading = True
-                prev = sys.modules.get(spec.name)
-                sys.modules[spec.name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except BaseException:
-                    if prev is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = prev
-                    raise
-                finally:
-                    module.__dict__.pop('_hermes_loading', None)
-            return module.KeyedHints()
-        except ImportError:
-            pass  # older core retains every legacy lane
-    return None
-
-
 def _watch(f, watch: FileWatch, paths) -> None:
-    """The feed's one watcher thread: a write to a source file makes a pass due on both lanes."""
+    """Admit feed work on native checkpoint notifications."""
     try:
         listed = None
-        hints = _keyed_hints()
         listed_paths = None
 
         native = getattr(watch, '_libc', None) is not None
@@ -2701,8 +2110,7 @@ def _watch(f, watch: FileWatch, paths) -> None:
                 while not f.stopped.is_set():
                     if callable(invalidate):
                         invalidate()
-                    publications = getattr(readers, 'publication_paths', lambda: ())() if hints is not None else ()
-                    current = tuple(p for p in paths() if p not in publications)
+                    current = tuple(paths())
                     if initial is None:
                         initial = current
                     try:
@@ -2731,44 +2139,22 @@ def _watch(f, watch: FileWatch, paths) -> None:
             if f.stopped.is_set():
                 break
             deadline = None if native else listed + WATCH_REFRESH_S
-            if hints is not None:
-                deadline = hints.next_reconcile if deadline is None else min(deadline, hints.next_reconcile)
-                if hints.reader.source_dirty:
-                    deadline = time.monotonic()
             if inventory_due:
                 hit = watch.source_changed = True
                 watch.changed_paths = None
             else:
                 hit = watch.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
-            recovery = hints is not None and hints.due()
-            if recovery:
-                with f.lock:
-                    f.queue_keyed(set(f.interest))
-            if (hit or (hints is not None and hints.reader.source_dirty)) and not f.stopped.is_set():
+            if hit and not f.stopped.is_set():
                 if watch.stale:
                     inventory_changed = rearm()
                     listed = time.monotonic()
                     # Directory inventory hints only rediscover sources. Our own
-                    # SQLite sidecars/temp files are not application changes.
+                    # Unrelated files are not application changes.
                     # Exact source writes, lost coverage and new/removed sources
                     # still own a trailing pass (never clear an existing wake).
                     if not getattr(watch, 'source_changed', True) and not inventory_changed:
                         continue
-                changed = getattr(watch, 'changed_paths', None)
-                hub_files = {Path(str(hints.path) + suffix) for suffix in ('', '-wal', '-shm', '-journal')} if hints else set()
-                if hints is not None and ((changed and changed <= hub_files) or (not hit and hints.reader.source_dirty)):
-                    try:
-                        with f.lock:
-                            held = {s: {'lineage': set(b['lineage']), 'refs': set(b['refs'])}
-                                    for s, b in f.bundles.items() if s in f.interest}
-                        f.queue_keyed(hints.sessions(held, LAUNCH_PROFILE))
-                        continue
-                    except Exception:
-                        hints.reader.source_dirty = False  # retry via next hint/clock, never a tight loop
-                        log.warning('panel keyed hint failed; legacy admission retained', exc_info=True)
-                with f.lock:
-                    f._legacy_wake = True
-                    f._wake.set()
+                f._wake.set()
                 f._decide.set()
                 board = getattr(f, '_board', None)
                 if board is not None:
