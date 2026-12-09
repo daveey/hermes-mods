@@ -839,7 +839,7 @@ class ValueScorer:
                     and f"clawback:{item_id}" not in known_clawbacks):
                 # Reverts often arrive AFTER the original ship was scored. Reconcile
                 # fresh objective evidence without another judge call or credit event.
-                evidence = objective_regression(cards_out[-1], created_at)
+                evidence = objective_regression(cards_out[-1], now)
                 if evidence:
                     penalties_recorded += int(self._record_regression_clawback(
                         cards_out[-1], float(ex.get("settled_value") or 0), evidence,
@@ -1884,7 +1884,7 @@ class ValueScorer:
                 raise ValueError(f"unparseable settlement JSON: {raw[:120]!r}")
             score = clamp_score(parsed["score"])
             delivery = objective_delivery(item, clamp_delivery(parsed.get("delivery_factor", 1.0)))
-            regression_evidence = objective_regression(item, float(item["created_at"]))
+            regression_evidence = objective_regression(item, now)
             is_reg = regression_evidence is not None
             advisory_reg = parsed.get("is_self_regression") is True
             caused_by = parsed.get("caused_by")
@@ -1928,11 +1928,11 @@ class ValueScorer:
                 now=now,
             )
 
-            # Self-inflicted regression: book a negative clawback at discovery time (created_at),
+            # Objective regression: book a negative clawback when evidence is observed,
             # so introducing + fixing one's own bug dips red on discovery and nets ~0 overall.
             if regression_evidence:
                 self._record_regression_clawback(
-                    item, score, regression_evidence, float(item["created_at"]), rationale,
+                    item, score, regression_evidence, now, rationale,
                 )
 
             credit = round(score * delivery, 2)

@@ -22,7 +22,7 @@ transition plus append-only credit adjustment, without rerunning impact scoring.
 
 Automatic clawbacks require `reverted: true`, a `fixup_of_pr` reference with
 `merged_at` (inside that object or `fixup_of_pr_merged_at`) less than 48 hours
-before discovery, or `main_red_incident` / `incident: {kind: main-red, id: ...}`
+before the evidence-observing scan (not card creation), or `main_red_incident` / `incident: {kind: main-red, id: ...}`
 linkage. Missing/future timestamps are not recent evidence. LLM self-regression
 claims without these facts are advisory rationale tags, not penalty authority.
 

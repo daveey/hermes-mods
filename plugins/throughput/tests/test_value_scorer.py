@@ -184,6 +184,17 @@ def test_delivery_reconciliation_is_atomic_retention_safe_and_preserves_human(tm
     assert stores[0].get_item('card:t_once')['delivery_factor'] == 1
 
 
+def test_fixup_recency_uses_evidence_discovery_not_card_creation(tmp_path):
+    store = V.ValueStore(tmp_path/'value.sqlite')
+    scorer = S.ValueScorer(tmp_path, store,
+        llm=lambda *_: (json.dumps({'score': 5, 'delivery_factor': 1}), 'fake'))
+    item = dict(item_id='card:t_fixup', kind='card', title='Fix feature', status='done',
+                gateway='hub', created_at=NOW-100, completed_at=NOW,
+                merged_sha='fix-sha', fixup_of_pr={'number': 42, 'merged_at': NOW-20})
+    assert scorer._score_settle(item, [], NOW)
+    assert store.item_net_delta('card:t_fixup') == 0
+
+
 def test_aurora_card_evidence_reaches_settlement(tmp_path):
     def fetch(path, params=None):
         if path == '/v1/cards/efficiency-ledger':
