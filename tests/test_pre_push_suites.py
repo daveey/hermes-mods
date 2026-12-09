@@ -9,6 +9,7 @@ import unittest
 import json
 import time
 import runpy
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -500,6 +501,35 @@ class DesktopJsPushGate(GateFixture):
 class GateEdges(unittest.TestCase):
     def setUp(self):
         self.gate = runpy.run_path(str(ROOT / 'scripts/pre-push-suites'))
+
+    def test_desktop_package_candidates_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            desktop = home / '.hermes/hermes-agent/apps/desktop/package.json'
+            desktop.parent.mkdir(parents=True)
+            desktop.write_text('{}')
+            for xdg in ('', str(home / 'xdg-cache')):
+                with self.subTest(xdg=xdg), patch.dict(os.environ, {
+                    'HOME': str(home), 'XDG_CACHE_HOME': xdg,
+                    'HERMES_DESKTOP_PACKAGE': '', 'HERMES_DESKTOP_DIR': '',
+                }):
+                    cache = Path(xdg or home / '.cache') / 'hermes-mods-desktop-test-deps/package.json'
+                    cache.parent.mkdir(parents=True)
+                    cache.write_text('{}')
+                    resolve = self.gate['desktop_package_path']
+                    self.assertIsNone(resolve())
+                    (cache.parent / 'node_modules').mkdir()
+                    self.assertEqual(resolve(), cache)
+                    (desktop.parent / 'node_modules').mkdir()
+                    self.assertEqual(resolve(), cache)
+                    (cache.parent / 'node_modules').rmdir()
+                    self.assertEqual(resolve(), desktop)
+                    (desktop.parent / 'node_modules').rmdir()
+                    self.assertIsNone(resolve())
+                    with patch.dict(os.environ, {'HERMES_DESKTOP_DIR': str(desktop.parent)}):
+                        self.assertEqual(resolve(), desktop)
+                        with patch.dict(os.environ, {'HERMES_DESKTOP_PACKAGE': str(cache)}):
+                            self.assertEqual(resolve(), cache)
 
     def test_receipt_requires_success_and_recent_nonfuture_timestamp(self):
         with tempfile.TemporaryDirectory() as tmp:
