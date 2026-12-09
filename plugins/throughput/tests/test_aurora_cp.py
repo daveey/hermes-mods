@@ -137,6 +137,9 @@ def test_http_get_and_resource_helpers():
         cards = mod["list_cards"](base, tok, status="done", include_terminal=True, limit=25)
         assert cards == [{"id": "t_1", "title": "Ship helper"}]
 
+        open_cards = mod["list_cards"](base, tok, include_terminal=False, limit=10)
+        assert open_cards == [{"id": "t_1", "title": "Ship helper"}]
+
         detail = mod["get_card"](base, tok, "t_1")
         assert detail["runs"] == [{"id": "r_1"}]
 
@@ -149,9 +152,10 @@ def test_http_get_and_resource_helpers():
         server.shutdown()
         server.server_close()
 
-    assert len(seen) == 4
+    assert len(seen) == 5
     assert all(auth == "Bearer test-secret-token" for _, _, auth in seen)
-    assert seen[0][1] == {"limit": ["25"], "status": ["done"], "include_terminal": ["true"]}
+    assert seen[0][1] == {"limit": ["25"], "status": ["done"], "include_terminal": ["true"], "order": ["updated_desc"]}
+    assert seen[1][1] == {"limit": ["10"], "include_terminal": ["false"]}
 
 
 def test_value_scorer_aurora_primary_enables_aurora_config(tmp_path, monkeypatch):
@@ -221,3 +225,47 @@ def test_request_json_etag_304_roundtrip():
     r2 = mod["get"]("http://127.0.0.1:19999", "tok-etag", "/v1/workers")
     assert r2 == {"workers": [{"worker_id": "w1"}]}
     assert seen_headers == [None, '"etag-w1"']
+
+
+def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses_summary_view(tmp_path, monkeypatch):
+    import sqlite3
+    from throughput_under_test import sampler, value_scorer, value_series, value_store
+
+    monkeypatch.delenv("HERMES_AURORA_VALUE", raising=False)
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+
+    # Seed a local state.db and guard state_dbs() so any legacy SQLite scan fails immediately on Aurora-primary.
+    (tmp_path / "state.db").touch()
+    monkeypatch.setattr(
+        value_scorer,
+        "state_dbs",
+        lambda _root: (_ for _ in ()).throw(AssertionError("state_dbs must not run on Aurora-primary host")),
+    )
+    monkeypatch.setattr(
+        sampler,
+        "ro_connect",
+        lambda _db: (_ for _ in ()).throw(AssertionError("ro_connect must not run on Aurora-primary host")),
+    )
+
+    seen_params: list[dict] = []
+
+    def fake_get(_url, _tok, path, params=None, timeout=5.0):
+        params = dict(params or {})
+        if path == "/v1/cards":
+            seen_params.append(params)
+            return {"cards": [], "has_more": False}
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        return {}
+
+    monkeypatch.setattr(value_scorer, "aurora_get", fake_get)
+    vs = value_store.ValueStore(tmp_path / "isolated_value.sqlite")
+    scorer = value_scorer.ValueScorer(tmp_path, store=vs, local_gateway=lambda: "hub")
+    scorer.tick(lookback_s=3600, max_llm=0)
+    assert scorer.score_session_now("s_missing") is False
+
+    value_series.item_detail(vs, "s_focus", root=tmp_path)
+    assert seen_params[-1].get("order") == "updated_desc"
+    assert seen_params[-1].get("view") == "summary"

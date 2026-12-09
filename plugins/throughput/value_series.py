@@ -322,6 +322,7 @@ def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir
                         "owning_session_id": session_id,
                         "include_terminal": "true",
                         "order": "updated_desc",
+                        "view": "summary",
                         "limit": 200,
                     },
                     timeout=3.0,

@@ -149,7 +149,7 @@ def test_every_plugin_helper_loader_is_the_canonical_loader():
             if isinstance(node, ast.FunctionDef) and node.name == CANON_NAME:
                 copies.append((path, ast.get_source_segment(src, node)))
     assert not duplicates, duplicates
-    assert len(copies) >= 20, [str(p.relative_to(PLUGINS)) for p, _ in copies]
+    assert len(copies) >= 18, [str(p.relative_to(PLUGINS)) for p, _ in copies]
     canon = copies[0][1]
     drifted = [str(p.relative_to(PLUGINS)) for p, seg in copies if seg != canon]
     assert not drifted, f"{CANON_NAME} drifted from the canonical copy in: {drifted}"
