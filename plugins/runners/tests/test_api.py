@@ -1152,3 +1152,44 @@ def test_synced_boards_reads_core_board_paths_under_kanban_home(api, monkeypatch
         assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
     finally:
         hc.reset_hermes_home_override(token)
+
+
+def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(api, monkeypatch):
+    module, _, _ = api
+    now_ms = 1_700_000_000_000
+    workers = [
+        {
+            'worker_id': 'worker-a1', 'status': 'online', 'max_slots': 24,
+            'last_seen_at': '2023-11-14T22:13:15+00:00',
+            'capabilities': ['linux', 'pool:worker', 'profile:default'],
+        },
+        {
+            'worker_id': 'mini', 'status': 'online', 'max_slots': 2,
+            'last_seen_at': '2023-11-14T22:13:15+00:00',
+            'capabilities': ['macos', 'machine:mini', 'profile:default'],
+        },
+    ]
+    ready = [
+        {'id': 't_1', 'lane': 'hermes', 'title': 'portable', 'required_capabilities': []},
+        {'id': 't_2', 'lane': 'hermes', 'title': 'pool only', 'required_capabilities': ['pool:worker']},
+        {'id': 't_3', 'lane': 'babybear', 'title': 'mini only', 'required_capabilities': ['machine:mini']},
+        {'id': 't_4', 'lane': 'babybear', 'title': 'retired alpha', 'assignee': 'alpha'},
+        {'id': 't_5', 'lane': 'hermes', 'title': 'implicit machine pin', 'required_capabilities': ['machine:worker-a1']},
+        {'id': 't_6', 'lane': 'hermes', 'title': 'prefixed assignee', 'assignee': 'profile:default', 'runs_on': '["capability:linux"]'},
+    ]
+    fake_cp = {
+        'DEFAULT_ENABLE_KEYS': (),
+        'config': lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok'),
+        'get': lambda _u, _t, path, **_kw: {'workers': workers} if path == '/v1/workers' else {},
+        'list_cards': lambda _u, _t, status=None, **_kw: ready if status == 'ready' else [],
+        'parse_ts': lambda _v: now_ms / 1000.0 - 5.0,
+        'normalize_gateway': lambda h: h,
+    }
+    monkeypatch.setattr(module, '_aurora_cp', lambda: fake_cp)
+    monkeypatch.setattr(module, '_local_cap', lambda: None)
+    section = module._aurora_cp_gateway_section(module._fleet(), now_ms)
+    by_name = {m['name']: m for m in section['machines']}
+    assert (by_name['worker-a1']['waiting'], by_name['worker-a1']['ineligible']) == (4, 2)
+    assert (by_name['mini']['waiting'], by_name['mini']['ineligible']) == (2, 4)
+    assert by_name['mini']['ineligible_pool_worker'] == 1
+
