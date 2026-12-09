@@ -392,10 +392,14 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         drain_at_s = parse_ts(w.get('drain_requested_at'))
         meta = w.get('metadata') if isinstance(w.get('metadata'), dict) else {}
         raw_metrics = meta.get('metrics') if isinstance(meta.get('metrics'), dict) else None
-        if raw_metrics is not None and isinstance(raw_metrics.get('at'), str):
-            metrics_s = parse_ts(raw_metrics['at'])
-            raw_metrics = {**raw_metrics, 'at': metrics_s * 1000.0} if metrics_s is not None else None
-        machines[wid] = {
+        if raw_metrics is not None:
+            raw_at = raw_metrics.get('at')
+            if isinstance(raw_at, str):
+                metrics_s = parse_ts(raw_at)
+                raw_metrics = {**raw_metrics, 'at': metrics_s * 1000.0} if metrics_s is not None else None
+            elif isinstance(raw_at, (int, float)) and 0 < raw_at < 1e11:
+                raw_metrics = {**raw_metrics, 'at': raw_at * 1000.0}
+        entry = {
             'max_card_runs': w.get('max_slots'),
             'last_seen': seen_s * 1000.0 if seen_s is not None else None,
             'host_type': w.get('host_type'),
@@ -407,6 +411,11 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'metrics': raw_metrics,
             'state': 'active',
         }
+        for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
+            v = w.get(k) if w.get(k) is not None else meta.get(k)
+            if v is not None:
+                entry[k] = v
+        machines[wid] = entry
     host = socket.gethostname().split('.')[0]
     me = cp['normalize_gateway'](host)
     leases = []

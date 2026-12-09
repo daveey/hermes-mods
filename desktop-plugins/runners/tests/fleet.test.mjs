@@ -474,7 +474,7 @@ test('draining: hover names the hold_owner card/session, falling back to hold_by
 
 test('gateway rows: one grid line each in a shared column grid, no Investigate control', async () => {
   const body = fleet()
-  body.gateways.machines = body.gateways.machines.map((m) => ({ ...m, waiting: 1, ineligible: 2, load: { cpu_load1: 1, cpus: 8, mem_used_pct: 10, disk_free_gb: 5, disk_total_gb: 50, at: NOW, stale: false } }))
+  body.gateways.machines = body.gateways.machines.map((m) => ({ ...m, waiting: 1, ineligible: 2, load: { cpu_load1: 1, cpus: 8, mem_used_pct: 10, disk_free_gb: 50, disk_total_gb: 100, at: NOW, stale: false } }))
   const ui = await render(P.merge([{ route, body, at: NOW }], NOW))
   const rows = [...ui.container.querySelectorAll('.hermes-fleet-gw > .hermes-fleet-row')]
   assert.deepEqual(rows.map((r) => r.dataset.machine), ['hub', 'worker-1', 'mini'])

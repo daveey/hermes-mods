@@ -1,0 +1,163 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { React, loadPlugin, mount, route } from './sdk-mock.mjs'
+
+const P = await loadPlugin()
+const NOW = 1_700_000_000_000
+
+const baseMachine = (name, extra = {}) => ({
+  name,
+  me: name === 'hub',
+  state: 'active',
+  reason: null,
+  labels: name === 'hub' ? ['machine:hub'] : ['pool:worker'],
+  pinned_only: false,
+  slots: 4,
+  slots_source: 'registry',
+  waiting: 0,
+  ineligible: 0,
+  running: [],
+  load: { cpu_load1: 2, cpus: 8, mem_used_pct: 40, disk_free_gb: 80, disk_total_gb: 200, at: NOW - 15_000, stale: false },
+  ...extra
+})
+
+const viewOf = (...machines) => P.merge([{
+  route,
+  at: NOW,
+  body: {
+    gateways: { state: 'ready', waiting: 0, machines },
+    ci: { state: 'not_configured', machines: [] }
+  }
+}], NOW)
+
+test('workerTroubles: stale metrics (>30m warn, >1h bad, <=30m healthy, asleep ignored)', () => {
+  const ok = baseMachine('w-ok', { load: { cpu_load1: 1, cpus: 8, disk_free_gb: 80, at: NOW - 10 * 60_000, stale: true } })
+  assert.deepEqual(P.workerTroubles(ok, NOW), [])
+
+  const warn = baseMachine('w-warn', { load: { cpu_load1: 1, cpus: 8, disk_free_gb: 10, at: NOW - 45 * 60_000, stale: true } })
+  const wt = P.workerTroubles(warn, NOW)
+  assert.equal(wt.length, 1, 'stale metrics suppresses stale low-disk alert')
+  assert.equal(wt[0].kind, 'stale_metrics')
+  assert.equal(wt[0].severity, 'warn')
+  assert.equal(wt[0].badge, 'STALE 45m')
+
+  const bad = baseMachine('w-bad', { load: { cpu_load1: 1, cpus: 8, disk_free_gb: 80, at: NOW - 3 * 3600_000, stale: true } })
+  const bt = P.workerTroubles(bad, NOW)
+  assert.equal(bt.length, 1)
+  assert.equal(bt[0].kind, 'stale_metrics')
+  assert.equal(bt[0].severity, 'bad')
+  assert.equal(bt[0].badge, 'STALE 3h')
+
+  const viaAge = baseMachine('w-age', { load: null, metrics_age_s: 7200 })
+  assert.equal(P.workerTroubleSummary(viaAge, NOW)?.badge, 'STALE 2h')
+
+  const asleep = baseMachine('mini', { state: 'asleep', load: { cpu_load1: 1, cpus: 8, at: NOW - 5 * 3600_000, stale: true } })
+  assert.deepEqual(P.workerTroubles(asleep, NOW), [])
+})
+
+test('workerTroubles: claim-blocked health guard, low disk, and claim errors/holds', () => {
+  const blocked = baseMachine('w-blk', { metadata: { health_guard: { blocked: true, reason: 'disk_free_gb < 15' } } })
+  const bs = P.workerTroubleSummary(blocked, NOW)
+  assert.equal(bs.severity, 'bad')
+  assert.equal(bs.badge, 'CLAIM BLOCKED')
+  assert.match(bs.tooltip, /disk_free_gb < 15/)
+
+  const okGuard = baseMachine('w-ok-hg', { health_guard: { ok: true, blocked: false } })
+  assert.equal(P.workerTroubleSummary(okGuard, NOW), null)
+
+  const lowRed = baseMachine('w-d13', { load: { cpu_load1: 1, cpus: 8, disk_free_gb: 13.2, disk_total_gb: 100, at: NOW - 5000, stale: false } })
+  const lsRed = P.workerTroubleSummary(lowRed, NOW)
+  assert.equal(lsRed.severity, 'bad')
+  assert.equal(lsRed.badge, 'DISK 13G')
+  assert.match(lsRed.tooltip, /13\.2 GB free/)
+
+  const lowAmb = baseMachine('w-d24', { load: { cpu_load1: 1, cpus: 8, disk_free_gb: 24, disk_total_gb: 100, at: NOW - 5000, stale: false } })
+  const lsAmb = P.workerTroubleSummary(lowAmb, NOW)
+  assert.equal(lsAmb.severity, 'warn')
+  assert.equal(lsAmb.badge, 'DISK 24G')
+
+  const hold = baseMachine('w-hold', { metadata: { claim_hold_reason: 'ambiguous lease ack' } })
+  const hs = P.workerTroubleSummary(hold, NOW)
+  assert.equal(hs.severity, 'bad')
+  assert.equal(hs.badge, 'CLAIM HOLD')
+  assert.match(hs.tooltip, /ambiguous lease ack/)
+
+  const errs = baseMachine('w-err', { claim_errors: { count: 4, last_error: '503 upstream' } })
+  const es = P.workerTroubleSummary(errs, NOW)
+  assert.equal(es.severity, 'bad')
+  assert.equal(es.badge, 'CLAIM ERR ×4')
+  assert.match(es.tooltip, /503 upstream/)
+})
+
+test('GatewayRow surfaces trouble inline in red/amber and hides severely stale metrics', async () => {
+  const staleW = baseMachine('worker-stale', {
+    load: { cpu_load1: 2, cpus: 8, mem_used_pct: 40, disk_free_gb: 90, disk_total_gb: 200, at: NOW - 3 * 3600_000, stale: true }
+  })
+  const blockedW = baseMachine('worker-blocked', {
+    claim_blocked_reason: 'health guard: disk critically low',
+    load: { cpu_load1: 2, cpus: 8, mem_used_pct: 40, disk_free_gb: 13, disk_total_gb: 200, at: NOW - 10_000, stale: false }
+  })
+  const warnDiskW = baseMachine('worker-disk24', {
+    load: { cpu_load1: 2, cpus: 8, mem_used_pct: 40, disk_free_gb: 24, disk_total_gb: 200, at: NOW - 10_000, stale: false }
+  })
+  const healthyW = baseMachine('hub')
+
+  const ui = await mount(React.createElement(P.Panel, { view: viewOf(healthyW, staleW, blockedW, warnDiskW), now: NOW }))
+  try {
+    const staleRow = ui.container.querySelector('[data-machine="worker-stale"]')
+    assert.ok(staleRow.classList.contains('is-trouble-bad'))
+    assert.equal(staleRow.querySelector('.hermes-fleet-trouble-badge')?.textContent, 'STALE 3h')
+    assert.ok(staleRow.querySelector('.hermes-fleet-trouble-dot.is-bad'))
+    // Stale (>30m) metrics must NOT render stale CPU/RAM/Disk as live healthy values.
+    const staleMeters = [...staleRow.querySelectorAll(':scope > .hermes-fleet-meter')]
+    assert.deepEqual(staleMeters.map((el) => el.textContent), ['–', '–', '–'])
+    assert.ok(staleMeters.every((el) => el.classList.contains('is-trouble')))
+    assert.equal(staleRow.children.length, ui.container.querySelectorAll('.hermes-fleet-cols > span').length)
+
+    const blockedRow = ui.container.querySelector('[data-machine="worker-blocked"]')
+    assert.ok(blockedRow.classList.contains('is-trouble-bad'))
+    const badge = blockedRow.querySelector('.hermes-fleet-trouble-badge')
+    assert.equal(badge?.textContent, 'CLAIM BLOCKED')
+    assert.match(badge?.title || '', /health guard: disk critically low/)
+    assert.match(blockedRow.querySelector(':scope > .hermes-fleet-info')?.dataset.tip || '', /health guard: disk critically low/)
+    assert.ok(blockedRow.querySelector('[data-meter="disk"].is-disk-bad'))
+
+    const warnRow = ui.container.querySelector('[data-machine="worker-disk24"]')
+    assert.ok(warnRow.classList.contains('is-trouble-warn'))
+    assert.equal(warnRow.querySelector('.hermes-fleet-trouble-badge')?.textContent, 'DISK 24G')
+    assert.ok(warnRow.querySelector('[data-meter="disk"].is-disk-warn'))
+
+    const healthyRow = ui.container.querySelector('[data-machine="hub"]')
+    assert.ok(!healthyRow.classList.contains('is-trouble'))
+    assert.equal(healthyRow.querySelector('.hermes-fleet-trouble-badge'), null)
+  } finally {
+    await ui.close()
+  }
+})
+
+test('status bar pills and summarize surface troubled workers in red/amber with tooltip', async () => {
+  const blockedW = baseMachine('worker-a1', { claim_blocked_reason: 'health_guard tripped' })
+  const view = viewOf(baseMachine('hub'), blockedW)
+
+  const sum = P.summarize(view, null, NOW)
+  assert.equal(sum.tone, 'bad')
+  assert.equal(sum.troubled, 1)
+
+  const groups = P.pipGroups(view, null, NOW)
+  const wGroup = groups.find((g) => g.name === 'worker-a1')
+  assert.equal(wGroup.trouble, 'bad')
+  assert.match(wGroup.title, /CLAIM BLOCKED/)
+  assert.match(wGroup.title, /health_guard tripped/)
+
+  const ui = await mount(React.createElement(P.PipChip, { groups }))
+  try {
+    const pill = ui.container.querySelector('[data-pip-machine="worker-a1"]')
+    assert.ok(pill.classList.contains('is-trouble-bad'))
+    assert.equal(pill.dataset.pipTrouble, 'bad')
+    assert.match(pill.title, /health_guard tripped/)
+    const hubPill = ui.container.querySelector('[data-pip-machine="hub"]')
+    assert.ok(!hubPill.classList.contains('is-trouble-bad'))
+  } finally {
+    await ui.close()
+  }
+})
