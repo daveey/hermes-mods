@@ -1,4 +1,4 @@
-"""Backend-neutral database errors and mapping-row marker; no local database driver."""
+"""Plugin-only database errors; never shadow core's storage_errors module."""
 class Error(RuntimeError):
     pass
 

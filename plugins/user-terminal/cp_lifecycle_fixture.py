@@ -110,7 +110,10 @@ class Board:
         module = ModuleType('persistence_assembly')
         module.profile_scope = lambda *, home: SimpleNamespace(profile_dir=home, name='default')
         module.store_location = lambda scope: None
-        module.open_persistence_reader = module.open_persistence = lambda _: nullcontext(SimpleNamespace(completions=self))
+        sessions = SimpleNamespace(get=lambda sid: SimpleNamespace(source='cli'),
+                                   get_title=lambda sid: 'fixture conversation')
+        module.open_persistence_reader = module.open_persistence = lambda _: nullcontext(
+            SimpleNamespace(completions=self, sessions=sessions))
         monkeypatch.setitem(sys.modules, module.__name__, module)
         session = ModuleType('hermes_cli.plugin_session')
         session.in_delegated_child = lambda **_: False

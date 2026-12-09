@@ -1217,12 +1217,8 @@ def test_waiting_policy_uses_kanban_home_and_restores_context(api, monkeypatch, 
 
 def test_local_cap_parses_config_once_until_it_changes(api, monkeypatch, tmp_path):
     module, _, _ = api
-    kdb = types.ModuleType('hermes_cli.kanban_db')
-    kdb.kanban_home = lambda: tmp_path
-    dispatch = types.ModuleType('hermes_cli.kanban_db_dispatch')
-    dispatch.resolve_max_in_progress = lambda configured: configured if configured is not None else 8
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db', kdb)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db_dispatch', dispatch)
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_default_local_cap', lambda: 8)
     import yaml
     parsed = []
     real = yaml.safe_load
@@ -1238,12 +1234,8 @@ def test_local_cap_parses_config_once_until_it_changes(api, monkeypatch, tmp_pat
 
 def test_local_cap_reads_the_kanban_home_config_for_every_profile(api, monkeypatch, tmp_path):
     module, _, _ = api
-    kdb = types.ModuleType('hermes_cli.kanban_db')
-    kdb.kanban_home = lambda: tmp_path
-    dispatch = types.ModuleType('hermes_cli.kanban_db_dispatch')
-    dispatch.resolve_max_in_progress = lambda configured: configured if configured is not None else 8
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db', kdb)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db_dispatch', dispatch)
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_default_local_cap', lambda: 8)
     (tmp_path / 'config.yaml').write_text('kanban:\n  max_in_progress: 16\n')
     # A profile's own config (no kanban section) must not matter.
     (tmp_path / 'profiles' / 'other').mkdir(parents=True)

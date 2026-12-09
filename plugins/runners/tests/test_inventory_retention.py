@@ -4,6 +4,7 @@ import pytest
 pytestmark = pytest.mark.usefixtures("runners_cp")
 
 import shutil
+from plugins.runners.tests.cp_reference import reference_path
 from plugins.runners import service as S
 from test_inventory_memo import env, svc, comparable
 
@@ -15,7 +16,7 @@ def test_path_cache_evicts_read_and_result_together(env, monkeypatch, tmp_path):
     paths = [path]
     for i in range(4):
         clone = tmp_path / f'copy-{i}.sqlite'
-        shutil.copy(path, clone)
+        shutil.copy(reference_path(path), reference_path(clone))
         paths.append(clone)
     expected = svc(cfg, path, 1001).inventory()
     for clone in paths[1:]:
@@ -35,7 +36,7 @@ def test_inflight_build_cannot_resurrect_evicted_path(env, monkeypatch, tmp_path
     others = []
     for i in range(4):
         clone = tmp_path / f'concurrent-{i}.sqlite'
-        shutil.copy(path, clone)
+        shutil.copy(reference_path(path), reference_path(clone))
         others.append(clone)
     original = S.Service._inventory
     def interleaved(service, *args, **kwargs):

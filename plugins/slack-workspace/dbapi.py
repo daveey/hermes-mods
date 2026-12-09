@@ -7,7 +7,7 @@ import re
 import importlib.util as _storage_importlib
 import sys as _storage_sys
 from pathlib import Path as _StoragePath
-_storage_path = _StoragePath(__file__).with_name("storage_errors.py")
+_storage_path = _StoragePath(__file__).with_name("mods_db_errors.py")
 _storage_name = "_hermes_storage_errors_" + str(_storage_path.resolve())
 if _storage_name not in _storage_sys.modules:
     _storage_spec = _storage_importlib.spec_from_file_location(_storage_name, _storage_path)

@@ -116,5 +116,56 @@ with tempfile.TemporaryDirectory() as home:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_terminal_file_targets_refuse_before_core_reader_opens(self):
+        script = r'''
+import builtins
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+root = Path(sys.argv[1])
+real_import = builtins.__import__
+def veto(name, *args, **kwargs):
+    if name.split('.')[0] in {'sqlite3', '_sqlite3', 'aiosqlite', 'apsw'}:
+        raise AssertionError('engine import: ' + name)
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = veto
+spec = importlib.util.spec_from_file_location('terminal_file_probe', root / 'plugins/user-terminal/__init__.py')
+ut = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ut)
+assembly = ModuleType('persistence_assembly')
+assembly.profile_scope = lambda **kw: SimpleNamespace(profile_dir=kw['home'])
+assembly.store_location = lambda scope: None  # Aurora configured, but file target still selects SQLite in core
+opens = []
+def forbidden(*args, **kwargs):
+    opens.append(args)
+    raise AssertionError('core reader opened')
+assembly.open_persistence_reader = forbidden
+sys.modules[assembly.__name__] = assembly
+with tempfile.TemporaryDirectory() as home:
+    existing = Path(home) / 'sessions.bin'
+    existing.write_bytes(b'unchanged')
+    for target in (existing, Path(home) / 'state.db'):
+        ut._home = lambda: target
+        ut._session_env = lambda _: ''
+        try:
+            ut._cp_persistence_reader(target)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('file target admitted')
+        assert 'canonical_source_unavailable' in ut.caller_surfaces('s1')
+        assert ut._sender('s1')['title'] == ''
+        assert not opens
+    assert existing.read_bytes() == b'unchanged'
+    assert not (Path(home) / 'state.db').exists()
+'''
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

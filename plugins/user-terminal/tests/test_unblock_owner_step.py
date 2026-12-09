@@ -211,13 +211,14 @@ def test_later_local_terminal_job_suppresses_advice(cp_hook):
     assert run() is None and len(calls) == 1
 
 
-@pytest.mark.parametrize("mode", ["disabled", "kanban-opt-out", "missing-token", "outage"])
+@pytest.mark.parametrize("mode", ["missing-url", "kanban-opt-out", "missing-token", "outage"])
 def test_registered_hook_refuses_or_handles_cp_outage_without_opening_local_board(
     cp_hook, monkeypatch, caplog, mode,
 ):
     run, _, calls, jobs = cp_hook
-    if mode == "disabled":
-        monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    if mode == "missing-url":
+        monkeypatch.delenv("HERMES_AURORA_CP_URL")
+        monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
     elif mode == "kanban-opt-out":
         monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
     elif mode == "missing-token":
@@ -231,6 +232,25 @@ def test_registered_hook_refuses_or_handles_cp_outage_without_opening_local_boar
     assert not jobs.exists()
     assert len(calls) == (1 if mode == "outage" else 0)
     assert ("fixture CP outage" if mode == "outage" else "local board readers are retired") in caplog.text
+
+
+@pytest.mark.parametrize('proof', ['none', 'job', 'comment'])
+def test_url_token_only_canonical_unblock_advice_and_suppression(cp_hook, monkeypatch, proof):
+    run, history, calls, jobs = cp_hook
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY')
+    monkeypatch.delenv('HERMES_AURORA_KANBAN', raising=False)
+    if proof == 'job':
+        jobs.mkdir()
+        job(jobs)
+    elif proof == 'comment':
+        history['comments'].append({'body': 'Ran job 20261112-140501-a1b2c3',
+                                    'created_at': BLOCK_AT + 40})
+    result = run()
+    assert len(calls) == 1
+    if proof == 'none':
+        assert json.loads(result)['owner_step']['interaction'] == 'user_terminal'
+    else:
+        assert result is None
 
 
 def test_plugin_registers_the_hook_on_both_paths(monkeypatch):

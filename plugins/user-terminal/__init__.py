@@ -3127,9 +3127,11 @@ def _cp_persistence_reader(home):
     """Admit the canonical backend before any core persistence object opens."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
-    if store_location(scope) is not None:
+    target = scope.profile_dir
+    # Core selects SQLite for explicit file targets regardless of provider.
+    if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise RuntimeError('Aurora persistence is required; local session readers retired')
-    return open_persistence_reader(scope.profile_dir)
+    return open_persistence_reader(target)
 
 
 def caller_surfaces(session_id: str | None) -> list[str]:

@@ -77,11 +77,24 @@ def _card_history(task: str) -> tuple[dict, Callable[[Any], float | None]]:
         home = os.environ.get("HERMES_HOME") or Path.home() / ".hermes"
     else:
         home = get_hermes_home()
-    config = cp["config"](home, enable_keys=("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN"),
-                          opt_out_env="HERMES_AURORA_KANBAN")
-    if config is None:
+    # A successful canonical unblock may use URL/token-only configuration.
+    env = cp["read_root_env"](home)
+    env.update(os.environ)
+    if str(env.get("HERMES_AURORA_KANBAN") or "").strip().lower() in cp["FALSY"]:
         raise RuntimeError("Aurora CP Kanban is required; local board readers are retired")
-    detail = cp["get_card"](*config, quote(task, safe=""), timeout=2.0)
+    try:
+        from hermes_cli.control_plane import configured_url, configured_token
+    except ImportError:
+        # Portable plugin-only installs retain the same no-local contract.
+        env["HERMES_AURORA_PRIMARY"] = "1"
+        config = cp["config"](home, env=env, default_url="")
+        url, token = config or ("", "")
+    else:
+        url = configured_url(read_file=True)
+        token = configured_token(read_file=True)
+    if not url or not token:
+        raise RuntimeError("Aurora CP Kanban is required; local board readers are retired")
+    detail = cp["get_card"](url, token, quote(task, safe=""), timeout=2.0)
     return detail, cp["parse_ts"]
 
 

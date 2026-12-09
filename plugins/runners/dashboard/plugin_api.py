@@ -642,9 +642,31 @@ def _local_cap():
     active profile's config gave the memory-derived default (8 on the hub) to every non-default
     profile route, and the panel showed whichever profile answered last.
     """
-    from hermes_cli.kanban_db import kanban_home
-    from hermes_cli.kanban_db_dispatch import resolve_max_in_progress
-    return resolve_max_in_progress(_configured_cap(kanban_home() / 'config.yaml'))
+    override = os.environ.get('HERMES_KANBAN_HOME', '').strip()
+    if override:
+        home = Path(override).expanduser()
+    else:
+        from hermes_constants import get_default_hermes_root
+        home = get_default_hermes_root()
+    configured = _configured_cap(home / 'config.yaml')
+    return configured if configured is not None else _default_local_cap()
+
+
+def _default_local_cap():
+    """Core's memory-derived policy without importing its retired board engine.
+
+    512 MiB/worker, floor 2, ceiling 8; unknown memory leaves the cap unset.
+    Explicit machine configuration always wins.
+    """
+    try:
+        from gateway.lifecycle_ledger import sample_memory
+        sample = sample_memory() or {}
+    except Exception:
+        return None
+    total = sample.get('mem_total_kib')
+    if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+        return None
+    return max(2, min((total // 1024) // 512, 8))
 
 
 def _ci_section():
