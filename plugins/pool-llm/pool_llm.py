@@ -535,7 +535,9 @@ def anthropic_messages(
         if route is not None:
             route.update(provider="anthropic", model=body.get("model"), account=entry_label(entry))
         resp = anthropic_client(entry).messages.create(**wire_body)
-        return restore_tool_names(resp.model_dump(exclude_none=True), names)
+        dumped = resp.model_dump(exclude_none=True)
+        telemetry.record_response("anthropic", dumped)
+        return restore_tool_names(dumped, names)
 
     # Scope selection to the requested model: an unscoped select treats ANY model's cooldown as blocking.
     return with_rotation(
@@ -578,6 +580,7 @@ def _responses_call(
         with stream_fn(**call_body) as stream:
             final = stream.get_final_response()
         dumped = final.model_dump(exclude_none=True)
+        telemetry.record_response(provider, dumped)
         # Some safety blocks return a completed/incomplete envelope with incomplete_details.reason == "content_filter".
         inc = dumped.get("incomplete_details")
         if dumped.get("status") == "incomplete" and isinstance(inc, dict) and inc.get("reason") == "content_filter":
@@ -704,7 +707,9 @@ def gemini_chat(
             if route is not None:
                 route.update(provider="gemini", model=model, account=entry_label(entry))
             resp = gemini_client(entry).chat.completions.create(**call_kwargs)
-            return _ns_to_dict(resp)
+            dumped = _ns_to_dict(resp)
+            telemetry.record_response("gemini", dumped)
+            return dumped
 
         out = with_rotation(
             call,
@@ -2271,6 +2276,7 @@ def embeddings(body: dict, *, get_key: Optional[Callable[[], str]] = None, post:
         raise UpstreamError(502, "non-JSON embeddings response: " + text.replace(key, "***")[:300])
     if not isinstance(out, dict) or not out.get("data"):
         raise UpstreamError(502, "embeddings response has no data: " + text.replace(key, "***")[:500])
+    telemetry.record_response("openrouter", out)
     out["model"] = asked
     out.setdefault("object", "list")
     out.setdefault("usage", {"prompt_tokens": 0, "total_tokens": 0})
@@ -2382,7 +2388,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                 return False
             if self.command == "GET" and self.path.split("?")[0] == "/metrics":
                 # Only unauthenticated route. The loopback/Host/Origin checks above still apply;
-                # the payload holds provider/status aggregates only (no accounts, models or prompts).
+                # The payload holds bounded aggregate labels only (no accounts or prompts).
                 return True
             presented = list(self.headers.get_all("x-api-key", []))
             for value in self.headers.get_all("Authorization", []):
@@ -2454,6 +2460,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                 def open_stream(entry):
                     cli = anthropic_client(entry)
                     stream = None
+                    meter = telemetry.StreamUsage("anthropic")
                     try:
                         stream = cli.messages.create(**wire_body)
                         events = iter(stream)
@@ -2461,9 +2468,11 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                             first = next(events)
                         except StopIteration as exc:
                             raise UpstreamError(502, "upstream stream ended before its first event") from exc
+                        meter.feed(first.model_dump(mode="json", exclude_unset=True))
                         route.update(provider="anthropic", model=body.get("model"), account=entry_label(entry))
-                        return cli, stream, events, first
+                        return cli, stream, events, first, meter
                     except Exception:
+                        meter.finish()
                         if stream is not None:
                             try:
                                 stream.close()
@@ -2475,7 +2484,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                             pass
                         raise
 
-                cli, stream, events, first = with_rotation(open_stream, pool, model=body.get("model"), provider="anthropic")
+                cli, stream, events, first, meter = with_rotation(open_stream, pool, model=body.get("model"), provider="anthropic")
 
                 def send_event(payload):
                     if payload.get("type") == "content_block_start":
@@ -2494,7 +2503,9 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                     try:
                         send_event(first.model_dump(mode="json", exclude_unset=True))
                         for event in events:
-                            send_event(event.model_dump(mode="json", exclude_unset=True))
+                            payload = event.model_dump(mode="json", exclude_unset=True)
+                            meter.feed(payload)
+                            send_event(payload)
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     except Exception as exc:
@@ -2503,6 +2514,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                         except OSError:
                             pass
                 finally:
+                    meter.finish()
                     try:
                         stream.close()
                     except Exception:
@@ -2572,11 +2584,17 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
             path = self.path.split("?")[0].rstrip("/")
             if path in ("", "/health"):
                 return self._send(200, {"ok": True})
+            if path == "/v1/usage/minutes":
+                return self._send(200, telemetry.REGISTRY.export_minutes())
             if path in ("/status", "/v1/router/status"):
                 return self._send(200, _router_status())
             self._send(404, {"error": {"type": "not_found", "message": self.path}})
 
         def do_POST(self):
+            with telemetry.caller_attribution(self.headers):
+                return self._post_attributed()
+
+        def _post_attributed(self):
             route: dict = {}
             self._route = route
             try:

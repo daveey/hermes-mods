@@ -18,9 +18,116 @@ Not counted: ``GET /metrics`` itself, and failures after a streaming response ha
 """
 from __future__ import annotations
 
+import contextvars
+import os
+import re
 import threading
 import time
+from contextlib import contextmanager
 from typing import Optional
+
+TOKENS = "hermes_llm_pool_tokens_total"
+SOURCE_LABELS = frozenset({"interactive", "product", "background", "cron", "triage", "summary", "self_work", "worker", "unknown", "other"})
+HOST_LABELS = frozenset({"hub", "worker", "desktop", "unknown", "other"})
+LANE_LABELS = frozenset({"hermes", "product", "research", "ops", "unknown", "other"})
+# Exact provider model IDs only: aliases are never substituted for a missing upstream model.
+# Operators may add at most 128 explicit IDs at process startup; arbitrary wire values collapse to other.
+_DEFAULT_MODELS = frozenset({
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
+    "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.4", "gpt-5.3-codex",
+    "gpt-5.2", "gpt-5.1-codex-mini", "grok-4.7", "grok-4.6",
+    "gemini-4-carbon", "gemini-3.1-pro-preview", "gemini-3.8-flash",
+    "text-embedding-3-small", "text-embedding-3-large",
+    "openai/text-embedding-3-small", "openai/text-embedding-3-large",
+})
+
+def _configured_models():
+    extra = os.environ.get("HERMES_POOL_TOKEN_MODELS", "").split(",")
+    extra = {x.strip() for x in extra if x.strip()}
+    if len(extra) > 128 or any(not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", x) for x in extra):
+        raise ValueError("HERMES_POOL_TOKEN_MODELS needs at most 128 explicit model IDs")
+    return _DEFAULT_MODELS | extra | {"unknown", "other"}
+
+MODEL_LABELS = frozenset(_configured_models())
+_ATTRIBUTION = contextvars.ContextVar("pool_token_attribution", default=("unknown", "unknown", "unknown"))
+
+def _bounded(value, allowed):
+    if value is None or value == "":
+        return "unknown"
+    return value if isinstance(value, str) and value in allowed else "other"
+
+@contextmanager
+def caller_attribution(headers=None):
+    # No inference from raw card/session IDs; headers are advisory, not authorization.
+    h = {str(k).lower(): v for k, v in (headers.items() if headers else [])}
+    token = _ATTRIBUTION.set((
+        _bounded(h.get("x-hermes-host"), HOST_LABELS),
+        _bounded(h.get("x-hermes-source-class"), SOURCE_LABELS),
+        _bounded(h.get("x-hermes-lane"), LANE_LABELS),
+    ))
+    try:
+        yield
+    finally:
+        _ATTRIBUTION.reset(token)
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def token_usage(response):
+    """Raw provider usage, before any caller-protocol translation. Never estimate tokens."""
+    if not isinstance(response, dict):
+        return None
+    u = response.get("usage")
+    if isinstance(u, dict):
+        def detail(key):
+            d = u.get(key)
+            return _count(d.get("cached_tokens")) if isinstance(d, dict) else 0
+        inp = _count(u.get("input_tokens", u.get("prompt_tokens")))
+        out = _count(u.get("output_tokens", u.get("completion_tokens")))
+        cache = (_count(u.get("cache_read_input_tokens")) + _count(u.get("cache_creation_input_tokens"))
+                 + (detail("input_tokens_details") if "input_tokens_details" in u else detail("prompt_tokens_details")))
+        return inp + out, cache
+    u = response.get("usageMetadata") or response.get("usage_metadata")
+    if isinstance(u, dict):
+        return (_count(u.get("promptTokenCount", u.get("prompt_token_count")))
+                + _count(u.get("candidatesTokenCount", u.get("candidates_token_count")))
+                + _count(u.get("thoughtsTokenCount", u.get("thoughts_token_count"))),
+                _count(u.get("cachedContentTokenCount", u.get("cached_content_token_count"))))
+    return None
+
+
+def record_response(provider, response):
+    usage = token_usage(response)
+    if usage is not None:
+        model = response.get("model") or response.get("modelVersion") or response.get("model_version")
+        REGISTRY.observe_tokens(provider, model, *usage)
+
+
+class StreamUsage:
+    """One upstream Anthropic SSE attempt: merge cumulative snapshots, never sum deltas.
+
+    Finalize even on interruption, counting only usage actually received, and only once.
+    """
+    def __init__(self, provider):
+        self.provider = provider
+        self.response = {}
+        self.done = False
+
+    def feed(self, event):
+        if event.get("type") == "message_start":
+            message = event.get("message") or {}
+            self.response.update({k: v for k, v in message.items() if k != "usage"})
+            self.response.setdefault("usage", {}).update(message.get("usage") or {})
+        elif event.get("type") == "message_delta" and isinstance(event.get("usage"), dict):
+            self.response.setdefault("usage", {}).update(event["usage"])
+
+    def finish(self):
+        if not self.done:
+            self.done = True
+            record_response(self.provider, self.response)
 
 PROVIDER_LABELS = frozenset({"anthropic", "openai-codex", "xai-oauth", "gemini", "openrouter", "none"})
 OTHER = "other"
@@ -58,6 +165,8 @@ class Registry:
         self._lock = threading.Lock()
         self._upstream: dict[tuple[str, str], int] = {}
         self._http: dict[tuple[str, str], int] = {}
+        self._tokens = {}
+        self._minutes = {}
         # provider -> [per-bucket (non-cumulative) counts + overflow, sum, count]
         self._hist: dict[str, list] = {}
 
@@ -66,6 +175,8 @@ class Registry:
             self._upstream.clear()
             self._http.clear()
             self._hist.clear()
+            self._tokens.clear()
+            self._minutes.clear()
 
     def observe_upstream(self, provider: Optional[str], status: object, seconds: float) -> None:
         prov, stat = provider_label(provider), status_label(status)
@@ -89,6 +200,39 @@ class Registry:
         with self._lock:
             self._http[key] = self._http.get(key, 0) + 1
 
+    def observe_tokens(self, provider, model, io, cache):
+        host, source, lane = _ATTRIBUTION.get()
+        p, m = provider_label(provider), _bounded(model, MODEL_LABELS)
+        minute = int(time.time() // 60) * 60
+        with self._lock:
+            for kind, amount in (("io", _count(io)), ("cache", _count(cache))):
+                key = (p, m, kind, source)
+                self._tokens[key] = self._tokens.get(key, 0) + amount
+                detail = (p, m, kind, source, host, lane)
+                bucket = self._minutes.setdefault(minute, {})
+                bucket[detail] = bucket.get(detail, 0) + amount
+            self._prune_minutes(minute)
+
+    def _prune_minutes(self, minute):
+        # Retain current + previous minute, including when traffic stops. No timer or IO on the hot path.
+        for old in list(self._minutes):
+            if old < minute - 60:
+                del self._minutes[old]
+
+    def export_minutes(self):
+        """Non-destructive bounded snapshot for Slice 2; completion-time UTC buckets.
+
+        Consumers deduplicate/upsert by process_started_at, minute and labels; not additive on each poll.
+        Process restart resets counters; this is not a durable billing ledger.
+        """
+        with self._lock:
+            self._prune_minutes(int(time.time() // 60) * 60)
+            rows = [dict(minute=minute, provider=p, model=m, kind=k, source_class=s,
+                         host=h, lane=l, tokens=n)
+                    for minute, bucket in sorted(self._minutes.items())
+                    for (p, m, k, s, h, l), n in sorted(bucket.items())]
+        return {"version": 1, "process_started_at": PROCESS_STARTED_AT, "rows": rows}
+
     def render(self) -> str:
         with self._lock:
             # Publish a real zero baseline before the first 429 so rate() can show zero
@@ -97,6 +241,7 @@ class Registry:
             upstream_values.update(self._upstream)
             upstream = sorted(upstream_values.items())
             http = sorted(self._http.items())
+            tokens = sorted(self._tokens.items())
             hist = sorted((p, (list(h[0]), h[1], h[2])) for p, h in self._hist.items())
         out = [
             f"# HELP {REQUESTS} Upstream provider attempts by provider and HTTP status (429s included).",
@@ -120,9 +265,14 @@ class Registry:
             f"# TYPE {HTTP} counter",
         ]
         out += [f'{HTTP}{{provider="{p}",status="{s}"}} {n}' for (p, s), n in http]
+        out += [f"# HELP {TOKENS} Provider-reported input plus output (io) and cached read/write (cache) tokens.",
+                f"# TYPE {TOKENS} counter"]
+        out += [f'{TOKENS}{{provider="{p}",model="{m}",kind="{k}",source_class="{s}"}} {n}'
+                for (p, m, k, s), n in tokens]
         return "\n".join(out) + "\n"
 
 
+PROCESS_STARTED_AT = time.time_ns()
 REGISTRY = Registry()
 
 
@@ -135,6 +285,8 @@ def timed_attempt(provider: Optional[str], call, *args, **kwargs):
         status = 200
         return result
     except BaseException as exc:
+        # SDK HTTP failures can also carry a provider usage envelope. No estimates or synthetic usage.
+        record_response(provider, getattr(exc, "body", None))
         status = _exception_status(exc)
         raise
     finally:
