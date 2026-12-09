@@ -3882,8 +3882,16 @@ def _sync_ideas_readme_status(repo_dir: Path, *, slug: str, title: str, status: 
     readme_path.write_text(txt + row, encoding="utf-8")
 
 
+_SPEC_DECISION_LOCK = threading.Lock()
+
+
 def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Approve, defer (backlog), or reject a proposed spec (`docs/specs/proposed/`) or pending idea (`docs/ideas/`)."""
+    with _SPEC_DECISION_LOCK:
+        return _decide_proposed_spec_locked(hermes_home, payload)
+
+
+def _decide_proposed_spec_locked(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
     repo_dir, lane = _resolve_repo_dir(hermes_home, payload)
     if repo_dir.name == "hermes-mods":
         raise ValueError("Refusing to mutate live ~/code/hermes-mods checkout")

@@ -2770,6 +2770,59 @@ export function createStore(ctx) {
     }
   }
 
+  const inFlightSpecKeys = new Set()
+  const inFlightSpecByLane = new Map()
+  const specRefreshTimers = new Map()
+  const specRefreshPendingLanes = new Set()
+  let storeDisposed = false
+
+  const scheduleSpecDecisionRefresh = (laneKey) => {
+    if (storeDisposed) return
+    const lk = str(laneKey).trim()
+    if (!lk) {
+      void fetchLoops({ silent: true })
+      return
+    }
+    if (!specRefreshPendingLanes.has(lk)) return
+    const pendingInLane = inFlightSpecByLane.get(lk)
+    if (pendingInLane && pendingInLane.size > 0) return
+    const existingTimer = specRefreshTimers.get(lk)
+    if (existingTimer) clearTimeout(existingTimer)
+    const timer = setTimeout(() => {
+      specRefreshTimers.delete(lk)
+      if (storeDisposed) return
+      specRefreshPendingLanes.delete(lk)
+      void (async () => {
+        const refreshed = await fetchLoopView(lk, { campaign: $selectedLoopCampaign.get(), silent: true })
+        if (storeDisposed) return
+        if (refreshed) {
+          const stillPendingRefs = new Set()
+          const pendingList = Array.isArray(refreshed?.pending_idea_approvals)
+            ? refreshed.pending_idea_approvals
+            : []
+          for (const sp of pendingList) {
+            const ref = str(sp?.file || sp?.path || sp?.spec_file || sp?.basename || sp?.id || '').trim().replace(/^\/+/, '')
+            if (!ref) continue
+            stillPendingRefs.add(`${lk}:${ref}`)
+            stillPendingRefs.add(`${lk}:${ref.split('/').pop()}`)
+          }
+          const cur = { ...($decidedSpecFiles.get() || {}) }
+          let changed = false
+          const prefix = `${lk}:`
+          for (const key of Object.keys(cur)) {
+            if (!key.startsWith(prefix)) continue
+            if (inFlightSpecKeys.has(key) || stillPendingRefs.has(key)) continue
+            delete cur[key]
+            changed = true
+          }
+          if (changed) $decidedSpecFiles.set(cur)
+        }
+        void fetchLoops({ silent: true })
+      })()
+    }, 250)
+    specRefreshTimers.set(lk, timer)
+  }
+
   const submitSpecDecision = async ({ lane = '', repo_path = '', spec_file = '', decision = 'approve', reason = '' } = {}) => {
     const rawRef = str(spec_file).trim().replace(/^\/+/, '')
     const sf = rawRef.split('/').pop()
@@ -2777,7 +2830,22 @@ export function createStore(ctx) {
     const laneKey = str(lane).trim()
     const optKey = `${laneKey}:${rawRef}`
     const optBaseKey = `${laneKey}:${sf}`
-    $loopActionBusy.set(`spec:${rawRef}`)
+    if (inFlightSpecKeys.has(optKey) || inFlightSpecKeys.has(optBaseKey)) return null
+    inFlightSpecKeys.add(optKey)
+    inFlightSpecKeys.add(optBaseKey)
+    if (laneKey) {
+      let laneSet = inFlightSpecByLane.get(laneKey)
+      if (!laneSet) {
+        laneSet = new Set()
+        inFlightSpecByLane.set(laneKey, laneSet)
+      }
+      laneSet.add(optKey)
+      const existingTimer = specRefreshTimers.get(laneKey)
+      if (existingTimer) {
+        clearTimeout(existingTimer)
+        specRefreshTimers.delete(laneKey)
+      }
+    }
     $decidedSpecFiles.set({ ...($decidedSpecFiles.get() || {}), [optKey]: decision, [optBaseKey]: decision })
     try {
       const body = { spec_file: rawRef, decision }
@@ -2789,21 +2857,7 @@ export function createStore(ctx) {
         timeoutMs: 15_000,
         body
       }))
-      if (laneKey) {
-        const refreshed = await fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true })
-        const stillPending = Array.isArray(refreshed?.pending_idea_approvals)
-          && refreshed.pending_idea_approvals.some(sp => {
-            const ref = str(sp?.file || sp?.path || sp?.spec_file || sp?.basename || sp?.id || '').trim().replace(/^\/+/, '')
-            return ref === rawRef || ref.split('/').pop() === sf
-          })
-        if (refreshed && !stillPending) {
-          const cur = { ...($decidedSpecFiles.get() || {}) }
-          delete cur[optKey]
-          delete cur[optBaseKey]
-          $decidedSpecFiles.set(cur)
-        }
-      }
-      void fetchLoops({ silent: true })
+      if (laneKey) specRefreshPendingLanes.add(laneKey)
       const verb = decision === 'approve' ? 'Approved' : (decision === 'defer' || decision === 'backlog' ? 'Moved to backlog' : 'Rejected')
       host.notify?.(`${verb}: ${sf.replace(/\.md$/i, '')}`)
       return res
@@ -2815,7 +2869,16 @@ export function createStore(ctx) {
       host.notifyError?.(e, `Could not ${decision} idea/spec`)
       return null
     } finally {
-      $loopActionBusy.set('')
+      inFlightSpecKeys.delete(optKey)
+      inFlightSpecKeys.delete(optBaseKey)
+      if (laneKey) {
+        const laneSet = inFlightSpecByLane.get(laneKey)
+        if (laneSet) {
+          laneSet.delete(optKey)
+          if (laneSet.size === 0) inFlightSpecByLane.delete(laneKey)
+        }
+      }
+      scheduleSpecDecisionRefresh(laneKey)
     }
   }
 
@@ -5438,6 +5501,7 @@ export function createStore(ctx) {
   }
 
   const dispose = () => {
+    storeDisposed = true
     if (flushTimer) {
       clearTimeout(flushTimer)
       flushTimer = null
@@ -5451,6 +5515,11 @@ export function createStore(ctx) {
     discussTurnControl.clear()
     consumedActionNonces.clear()
     sessionToDiscussScope.clear()
+    for (const timer of specRefreshTimers.values()) clearTimeout(timer)
+    specRefreshTimers.clear()
+    specRefreshPendingLanes.clear()
+    inFlightSpecKeys.clear()
+    inFlightSpecByLane.clear()
     for (const { timer, release } of [...retainHolders.values()]) {
       clearTimeout(timer)
       try { release() } catch {}
@@ -11626,6 +11695,7 @@ export function LoopsPage({ store }) {
   const loopViewLoading = useValue(store.$loopViewLoading)
   const loopViewError = useValue(store.$loopViewError)
   const actionBusy = useValue(store.$loopActionBusy)
+  const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const setupRepoPath = useValue(store.$setupRepoPath)
   const setupPreview = useValue(store.$setupPreview)
   const setupPreviewLoading = useValue(store.$setupPreviewLoading)
@@ -12865,15 +12935,20 @@ export function LoopsPage({ store }) {
                     !specs.length
                       ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No specs in pipeline.' })
                       : specs.map((sp, idx) => {
-                          const sf = str(sp.basename || str(sp.file || sp.path || sp.id).split('/').pop())
+                          const rawRef = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '').trim().replace(/^\/+/, '')
+                          const sf = str(sp.basename || rawRef.split('/').pop())
                           const stage = str(sp.stage || sp.status || 'proposed')
+                          const optDec = decidedSpecs[`${selectedLane}:${rawRef}`] || decidedSpecs[`${selectedLane}:${sf}`]
+                          const effectiveStage = optDec
+                            ? (optDec === 'approve' ? 'active' : (optDec === 'defer' || optDec === 'backlog' ? 'backlog' : 'rejected'))
+                            : stage
                           return jsxs('div', {
                             'data-slot': 'spec-row',
                             style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 7, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
                             children: [
-                              jsx('span', { style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.65rem', textTransform: 'uppercase' }, children: stage }),
+                              jsx('span', { style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.65rem', textTransform: 'uppercase' }, children: effectiveStage }),
                               jsx('span', { style: { fontWeight: 600, flex: 1 }, children: str(sp.title || sf) }),
-                              stage.toLowerCase() === 'proposed'
+                              effectiveStage.toLowerCase() === 'proposed'
                                 ? jsxs('div', {
                                     style: { display: 'inline-flex', gap: 6 },
                                     children: [
@@ -16480,7 +16555,6 @@ export function LaneDeckRightPane({ store }) {
                                   type: 'button',
                                   className: BTN,
                                   'data-action': 'approve-spec-idea',
-                                  disabled: Boolean(actionBusy),
                                   onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }),
                                   style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' },
                                   children: 'Approve Build'
@@ -16488,7 +16562,6 @@ export function LaneDeckRightPane({ store }) {
                                 jsx('button', {
                                   type: 'button',
                                   className: BTN,
-                                  disabled: Boolean(actionBusy),
                                   onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }),
                                   style: { height: 21, padding: '0 7px', fontSize: '0.65rem' },
                                   children: 'Backlog'
@@ -16496,7 +16569,6 @@ export function LaneDeckRightPane({ store }) {
                                 jsx('button', {
                                   type: 'button',
                                   className: BTN,
-                                  disabled: Boolean(actionBusy),
                                   onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }),
                                   style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' },
                                   children: 'Reject'
