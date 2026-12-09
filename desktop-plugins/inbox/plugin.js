@@ -2308,6 +2308,7 @@ export function createStore(ctx) {
   let loopsInflight = null
   let loopsInflightWin = ''
   let loopsInflightLoud = false
+  let lastAskDriftRefreshAt = 0
   const fetchLoops = async ({ silent = false, window = null, force = false } = {}) => {
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
@@ -2382,6 +2383,24 @@ export function createStore(ctx) {
           fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
         })
         void hydrateThreeColumnAfterLoops()
+        if (chosen.cp_available && Array.isArray(chosen.loops) && chosen.loops.some(lp => lp && typeof lp.needs_you === 'number')) {
+          const gwAsks = ($asks.get() || []).filter(a => a && a.gateway === chosenGw)
+          const liveByLane = new Map()
+          for (const a of gwAsks) {
+            const ln = str(a.lane || a.context?.lane || a.card?.lane || '').trim().toLowerCase()
+            if (ln) liveByLane.set(ln, (liveByLane.get(ln) || 0) + 1)
+          }
+          const drifted = chosen.loops.some(lp => {
+            const ln = str(lp?.lane || '').trim().toLowerCase()
+            if (!ln || typeof lp.needs_you !== 'number') return false
+            return lp.needs_you !== (liveByLane.get(ln) || 0)
+          })
+          const nowMs = Date.now()
+          if (drifted && (nowMs - lastAskDriftRefreshAt) > 10_000) {
+            lastAskDriftRefreshAt = nowMs
+            void refreshGateway(chosenGw)
+          }
+        }
       } else if (primaryErr || lastErr) {
         const prev = $loopsData.get()
         const hasPrev = (Array.isArray(prev?.loops) && prev.loops.length > 0) || (Array.isArray(prev?.project_role_mixes) && prev.project_role_mixes.length > 0)

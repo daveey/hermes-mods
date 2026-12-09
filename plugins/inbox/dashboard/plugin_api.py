@@ -59,6 +59,9 @@ _AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_a
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
 WATCH_TICK_S = float(os.environ.get("HERMES_INBOX_WATCH_TICK_S", "2"))
+ASKS_WATCH_INTERVAL_S = float(os.environ.get("HERMES_INBOX_ASKS_WATCH_INTERVAL_S", "10"))
+_ASKS_SIG_LOCK = threading.Lock()
+_ASKS_SIG_CACHE: dict[str, tuple[float, tuple]] = {}
 log = logging.getLogger("inbox.push")
 _HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
 _HELPER_LOCK = threading.Lock()
@@ -271,6 +274,50 @@ def _sidecar_paths() -> list:
     return paths
 
 
+def _asks_payload_fingerprint(asks: Any) -> tuple:
+    if not isinstance(asks, list):
+        return ()
+    out = []
+    for a in asks:
+        if not isinstance(a, dict):
+            continue
+        out.append((
+            str(a.get("id") or a.get("ask_id") or ""),
+            str(a.get("card_id") or ""),
+            str(a.get("state") or a.get("status") or ""),
+            str(a.get("updated_at") or ""),
+        ))
+    out.sort()
+    return tuple(out)
+
+
+def _asks_signature(home: Path, *, cached: bool = False) -> Optional[tuple]:
+    """Fingerprint of open Aurora CP asks, throttled on background ticks to avoid CP chatter."""
+    if not _aurora_allowed_in_items():
+        return None
+    home_key = str(Path(home).expanduser().resolve())
+    now = time.monotonic()
+    prev_sig: Optional[tuple] = None
+    with _ASKS_SIG_LOCK:
+        hit = _ASKS_SIG_CACHE.get(home_key)
+        if hit is not None:
+            prev_ts, prev_sig = hit
+            if cached and (now - prev_ts) < ASKS_WATCH_INTERVAL_S:
+                return prev_sig
+    try:
+        aa = _aurora_asks()
+        if not aa.is_configured(home=home):
+            return None
+        raw_asks = aa.list_open_asks(profile="default", home=home)
+        sig = _asks_payload_fingerprint(raw_asks)
+    except Exception:
+        log.debug("inbox watch: aurora asks signature failed", exc_info=True)
+        return prev_sig
+    with _ASKS_SIG_LOCK:
+        _ASKS_SIG_CACHE[home_key] = (time.monotonic(), sig)
+    return sig
+
+
 def _signature(paths, *, cached=False) -> tuple:
     """(path, mtime_ns, size) of each sidecar and its -wal / -journal; None for a missing file."""
     out = []
@@ -298,6 +345,10 @@ def _signature(paths, *, cached=False) -> tuple:
                 out.append((str(f), st.st_mtime_ns, st.st_size))
             except OSError:
                 out.append((str(f), None))
+    if paths:
+        asks_sig = _asks_signature(Path(paths[0]).parent.parent, cached=cached)
+        if asks_sig is not None:
+            out.append(("aurora_asks", asks_sig))
     return tuple(out)
 
 
@@ -474,18 +525,39 @@ def _gather_items_payload() -> Dict[str, Any]:
     }
 
 
-def _refresh_items_cache(key: tuple[str, str]) -> Dict[str, Any]:
+def _items_payload_fingerprint(payload: Optional[Dict[str, Any]]) -> tuple:
+    if not isinstance(payload, dict):
+        return ((), ())
+    items = tuple(sorted(
+        (str(i.get("session_id") or i.get("id") or ""), str(i.get("updated_at") or i.get("state") or ""))
+        for i in (payload.get("items") or []) if isinstance(i, dict)
+    ))
+    asks = _asks_payload_fingerprint(payload.get("asks"))
+    return (items, asks)
+
+
+def _refresh_items_cache(key: tuple[str, str], *, prev_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
     payload = _gather_items_payload()
+    stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
             _ITEMS_CACHE[key] = (time.monotonic(), payload)
             _evict_oldest_locked(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
+            stored = True
+    if payload.get("asks_ok"):
+        with _ASKS_SIG_LOCK:
+            _ASKS_SIG_CACHE[key[0]] = (time.monotonic(), _asks_payload_fingerprint(payload.get("asks")))
+    if stored and prev_payload is not None and _items_payload_fingerprint(payload) != _items_payload_fingerprint(prev_payload):
+        try:
+            _emit({"feed": FEED_ID, "seq": 0, "reason": "swr_changed"})
+        except Exception:
+            log.debug("inbox: swr change push failed", exc_info=True)
     return payload
 
 
-def _schedule_items_refresh(key: tuple[str, str]) -> None:
+def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict[str, Any]] = None) -> None:
     with _ITEMS_CACHE_LOCK:
         if key in _ITEMS_REFRESHING:
             return
@@ -494,7 +566,7 @@ def _schedule_items_refresh(key: tuple[str, str]) -> None:
 
     def _worker() -> None:
         try:
-            ctx.run(_refresh_items_cache, key)
+            ctx.run(_refresh_items_cache, key, prev_payload=prev_payload)
         except Exception:
             log.debug("inbox: background items refresh failed", exc_info=True)
         finally:
@@ -519,7 +591,7 @@ def _get_items_cached() -> Dict[str, Any]:
             if age < _ITEMS_STALE_TTL_S:
                 stale_hit = hit[1]
     if stale_hit is not None:
-        _schedule_items_refresh(key)
+        _schedule_items_refresh(key, prev_payload=stale_hit)
         return stale_hit
     return _refresh_items_cache(key)
 
