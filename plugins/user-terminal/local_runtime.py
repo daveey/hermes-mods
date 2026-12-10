@@ -224,7 +224,7 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
                 elif (not (job / 'final.lock').exists() and not (job / 'supervision.json').exists()):
                     from types import SimpleNamespace
                     try:
-                        flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
+                        flow.setup(SimpleNamespace(**_ut._ns), job, env=dict(os.environ))
                     except flow.StructuralRequestPending:
                         return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
                             'error': 'Structural request outcome requires exact public recovery; retry this job_id only.'})
@@ -265,7 +265,7 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
             from types import SimpleNamespace
             flow = _ut._cp_flow_module()
             try:
-                flow.setup(SimpleNamespace(**globals()), job, env=dict(os.environ))
+                flow.setup(SimpleNamespace(**_ut._ns), job, env=dict(os.environ))
             except flow.StructuralRequestPending:
                 return json.dumps({'ok': False, 'job_id': job.name, 'status': 'structural_setup_pending',
                     'error': 'Structural request outcome requires exact public recovery. Resume this job_id; do not create another job.'})
