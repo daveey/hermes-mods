@@ -17265,7 +17265,7 @@ export function LaneDeckRightPane({ store }) {
                                       'data-card-id': cid,
                                       'data-bucket': cls.bucket,
                                       title: cardTip,
-                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId }),
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: workingSessionId }),
                                       onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
                                       onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
                                       style: { display: 'flex', alignItems: 'center', gap: 5, padding: '2px 4px', borderRadius: 4, border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left', minWidth: 0, width: '100%', fontSize: '0.62rem', lineHeight: 1.3, fontVariantNumeric: 'tabular-nums', opacity: cls.bucket === 'done' ? 0.65 : 1 },
