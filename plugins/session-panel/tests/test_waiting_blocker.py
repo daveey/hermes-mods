@@ -23,6 +23,16 @@ def hydrated(api, monkeypatch, tmp_path):
     rows = {}
 
     class CP:
+        def __init__(self):
+            import uuid
+            self.scope_key = uuid.uuid4().hex
+
+        def _cache_scope(self):
+            return self.scope_key
+
+        def get_cards_summary(self, ids):
+            return copy.deepcopy({cid: rows[cid]['card'] for cid in ids if cid in rows})
+
         def get_card(self, card_id):
             if card_id not in rows:
                 raise aurora_kanban.AuroraKanbanError(404, 'Fixture card absent')

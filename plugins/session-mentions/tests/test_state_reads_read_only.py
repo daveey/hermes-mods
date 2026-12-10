@@ -112,6 +112,9 @@ def test_sender_info_aurora_physical_owner_without_local_fallback(
     pytest.importorskip("persistence_assembly")
     pytest.importorskip("persistence.aurora.coordination_cp.session_hydration")
     from persistence.aurora.coordination_cp.session_records import RECORD_COLUMNS
+    from persistence.aurora import AuroraBackend
+    # Aurora-primary and physical-reader cutover are independent policies.
+    monkeypatch.setattr(AuroraBackend, "physical_owner_enabled", lambda self, scope: True)
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

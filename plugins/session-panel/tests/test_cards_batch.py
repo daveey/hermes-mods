@@ -118,6 +118,8 @@ def _load_api():
 class CountingCP:
     """Injected raw transport; production selectors/translators remain real."""
     def __init__(self, sessions=6):
+        import uuid
+        self.scope_key = uuid.uuid4().hex
         self.cards = {}
         for sid in [*(f'S{i}' for i in range(sessions)), 'shared']:
             for suffix, status in [('a', 'blocked'), ('b', 'ready'), ('done', 'done')]:
@@ -158,6 +160,13 @@ class CountingCP:
                 rows = [c for c in rows if c['status'] not in ('done', 'archived', 'cancelled')]
             return rows[:kwargs.get('limit', 500)]
         return self._read(('list', tuple(sorted(kwargs.items()))), fetch)
+
+    def _cache_scope(self):
+        return self.scope_key
+
+    def get_cards_summary(self, ids):
+        return self._read(('summary', tuple(sorted(ids))),
+                          lambda: {cid: self.cards[cid]['card'] for cid in ids if cid in self.cards})
 
     def get_card(self, cid):
         return self._read(('card', cid), lambda: self.cards[cid])
