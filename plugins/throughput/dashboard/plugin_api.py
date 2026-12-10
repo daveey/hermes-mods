@@ -222,7 +222,7 @@ def _control_plane(sampler, root):
 
 
 BYS = ("gateway", "model")
-
+_spend_payload, spend = importlib.import_module(pkg().__name__ + '.spend_api').register(router, globals())
 
 def _concurrency_guidance(
     *,

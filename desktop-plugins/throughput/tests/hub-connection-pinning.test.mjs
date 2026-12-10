@@ -85,6 +85,7 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
         if (path === '/v1/watch') {
           return { feed: 'hub:1', series_keys: ['6h|gateway'], series: { '6h|gateway': seriesPayload() } }
         }
+        if (path === '/v1/spend') return { source: 'cp_run_usage', total: {}, lanes: [] }
         if (path.startsWith('/v1/series')) return seriesPayload()
         throw new Error(`unexpected ${path}`)
       }
