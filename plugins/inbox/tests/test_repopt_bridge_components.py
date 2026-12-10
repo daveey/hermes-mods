@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import sys
 from types import FunctionType
 from unittest import mock
 
@@ -39,6 +40,25 @@ def test_component_functions_keep_facade_globals_and_metadata():
         assert bridge._aurora_cp() is fake
     with mock.patch.object(bridge, "_cp_config", return_value="patched"):
         assert bridge._controls_bridge()._cp_config(None) == "patched"
+
+
+def test_components_registered_only_during_execution(tmp_path):
+    for path in [HERE / "repopt_bridge.py", *HERE.glob("repopt_bridge_*.py")]:
+        shutil.copy2(path, tmp_path / path.name)
+    component = tmp_path / "repopt_bridge_proposals.py"
+    original = component.read_text()
+    component.write_text(original + '\nimport sys\nassert __name__ in sys.modules\n')
+    before = {name for name in sys.modules if name.startswith("bridge_boundary_probe_")}
+    load(tmp_path / "repopt_bridge.py")
+    assert {name for name in sys.modules if name.startswith("bridge_boundary_probe_")} == before
+    component.write_text(original + '\nraise RuntimeError("component failure")\n')
+    try:
+        load(tmp_path / "repopt_bridge.py")
+    except RuntimeError as exc:
+        assert str(exc) == "component failure"
+    else:
+        raise AssertionError("component exception was swallowed")
+    assert {name for name in sys.modules if name.startswith("bridge_boundary_probe_")} == before
 
 
 def test_loads_have_independent_reassignable_state():

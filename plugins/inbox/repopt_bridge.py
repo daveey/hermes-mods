@@ -9,6 +9,8 @@ from __future__ import annotations
 
 def _install_components(namespace):
     import importlib.util
+    import sys
+    import uuid
     from pathlib import Path
     from types import FunctionType
 
@@ -19,11 +21,18 @@ def _install_components(namespace):
         "portfolio", "views", "controls", "specs", "proposals",
     ):
         path = Path(__file__).with_name(f"repopt_bridge_{component}.py")
-        spec = importlib.util.spec_from_file_location(f"{__name__}_{component}", path)
+        spec = importlib.util.spec_from_file_location(
+            f"{__name__}_{component}_{uuid.uuid4().hex}", path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load bridge component {path}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        # Register during execution for import-time introspection, without
+        # retaining duplicate component caches or clobbering concurrent loads.
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.modules.pop(spec.name, None)
         for name, value in vars(module).items():
             if name.startswith("__"):
                 continue
