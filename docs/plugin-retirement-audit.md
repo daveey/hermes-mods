@@ -33,6 +33,87 @@ The core sidebar references above were checked at `530ef0c` under `apps/desktop/
 Read-only host inspection found both hide plugins and compute-rentals linked on both Desktop hosts.
 Link presence establishes installation, not an enabled-state or successful-boot claim.
 
+## Full guard/shim follow-up audit
+
+Re-inventoried at `f582a07fc6f872b51e84ded9aa80d6c48ab525b0`: 21 backend
+manifests and 18 Desktop entry points. Count discoverable manifests/entry points,
+not helper modules, installed third-party plugins, or empty directories. The earlier
+28-backend request is historical; it is not a target requiring seven arbitrary deletions.
+
+The six named guard candidates (`backend-restart-guard`, `branch-pin-guard`,
+`evidence-clobber-guard`, `kanban-db-hint`, `kanban-pr-wake-guard`,
+`kanban-wait-chain-guard`) were all deleted by
+[`2a9681e31`, PR #746](https://github.com/daveey/hermes-mods/pull/746).
+Later source retirements include `repo-loop` (#818, `1d085b237`),
+`kanban-honest-done` and `session-repair` (#860, `78bbe8979`),
+`core-update`, `push-guard` and `ship-only-guard` (#920, `ba97f6b7c`),
+and `session-rotate` (#994, `b9660d1c4`). Do not resurrect their source to
+perform the same deletion again.
+
+### Remaining backend inventory
+
+Every row is retained: each supplies an implementation responsibility not replaced
+merely by enforcing card transitions in Aurora or branch rules in GitHub. Source
+references are relative to this repository. A manifest describes responsibility;
+it does not prove a particular host has enabled or successfully loaded the plugin.
+
+| Plugin | Responsibility / reason not to delete | Source |
+|---|---|---|
+| account-usage | Per-credential attribution and usage/forecast data for the UI | `plugins/account-usage/plugin.yaml:3` |
+| browser-focus | Native browser focus and Live Chrome assistance | `plugins/browser-focus/plugin.yaml:3` |
+| chrome-recycle-guard | Host-local orphan browser/daemon cleanup; timer helper, not a CP transition guard | `plugins/chrome-recycle-guard/plugin.yaml:3` |
+| compute-rentals | Read-only cloud inventory and session ownership registry; shared consumers above | `plugins/compute-rentals/plugin.yaml:3` |
+| cpu-budget | Host CPU measurement library/one-shot CLI, not a card-state shim | `plugins/cpu-budget/plugin.yaml:3` |
+| hub-status | Gateway state and transition history feed | `plugins/hub-status/plugin.yaml:3` |
+| inbox | Inbox proposals, typed actions and associated application APIs | `plugins/inbox/plugin.yaml:3` |
+| live-checkout-guard | Protects local deployment files and live checkout mutations before commit; git/CI cannot protect uncommitted runtime bytes | `plugins/live-checkout-guard/plugin.yaml:3` |
+| llm-split | Quota/traffic visualization and routing-weight controls | `plugins/llm-split/plugin.yaml:3` |
+| mac-ops | Explicitly enabled, owner-scoped native machine tools | `plugins/mac-ops/plugin.yaml:3` |
+| merge-queues | Queue observation, bottleneck analysis and UI data | `plugins/merge-queues/plugin.yaml:3` |
+| oauth-keepalive | Refreshes idle subscription credentials; CP card invariants do not refresh tokens | `plugins/oauth-keepalive/plugin.yaml:3` |
+| pool-llm | Subscription routing, account selection and bounded inference service | `plugins/pool-llm/plugin.yaml:3` |
+| remote-screen | Native remote screen capture/input tools | `plugins/remote-screen/plugin.yaml:3` |
+| runners | Observed worker/runner inventory and authenticated cached API | `plugins/runners/plugin.yaml:3` |
+| session-mentions | Cross-gateway session/task tooling and courier protocol | `plugins/session-mentions/plugin.yaml:3` |
+| session-panel | Produces/pushes the panel model; CP storage alone is not this application feed | `plugins/session-panel/plugin.yaml:3` |
+| slack-workspace | Slack engagement, context and action tooling | `plugins/slack-workspace/plugin.yaml:3` |
+| tailnet | Broker-mediated remote execution/copy tools | `plugins/tailnet/plugin.yaml:3` |
+| throughput | Metrics presentation and runtime throughput controls | `plugins/throughput/plugin.yaml:3` |
+| user-terminal | Native terminal jobs and remote courier delivery | `plugins/user-terminal/plugin.yaml:3` |
+
+### Remaining Desktop inventory
+
+Every row is retained. Consuming a core API or SDK contribution area does not
+make the consumer redundant: deleting it also deletes the user-facing behavior.
+The two hide plugins' nontrivial core interactions are documented above.
+
+| Plugin | Responsibility | Registration source |
+|---|---|---|
+| account-usage | Subscription usage chips, forecasts and account controls | `desktop-plugins/account-usage/plugin.js:1633` |
+| browser-focus | Browser visibility toggle and interactive Chrome pane | `desktop-plugins/browser-focus/plugin.js:861` |
+| compute-rentals | Inventory/ownership UI and archive protection | `desktop-plugins/compute-rentals/plugin.js:1355` |
+| hide-date-dividers | Expands collapsed date groups before hiding their dividers | `desktop-plugins/hide-date-dividers/plugin.js:69` |
+| hide-sidebar-nav | Contributes global navigation hiding preferences | `desktop-plugins/hide-sidebar-nav/plugin.js:32` |
+| hub-status | Gateway uptime, restart and outage history chip | `desktop-plugins/hub-status/plugin.js:645` |
+| inbox | Attention Inbox and lane/repository loop UI | `desktop-plugins/inbox/plugin.js:17784` |
+| llm-split | Quota/traffic split chip and routing controls | `desktop-plugins/llm-split/plugin.js:375` |
+| merge-queues | Queue chip and bottleneck panel | `desktop-plugins/merge-queues/plugin.js:927` |
+| runners | Fleet slot chip and machine/runner panel | `desktop-plugins/runners/plugin.js:1991` |
+| screen-share | Click-only transcript directive opening native Screen Sharing | `desktop-plugins/screen-share/plugin.js:51` |
+| screenshot-mention | Composer screenshot attachment shorthand | `desktop-plugins/screenshot-mention/plugin.js:205` |
+| session-mentions | Cross-gateway mention UI and request courier | `desktop-plugins/session-mentions/plugin.js:2032` |
+| session-panel | Renders the backend-owned panel model | `desktop-plugins/session-panel/plugin.js:2672` |
+| session-transfer | Export/import workflow UI across registered gateways | `desktop-plugins/session-transfer/plugin.js:411` |
+| task-mentions | Live card references and inspection popups in transcripts | `desktop-plugins/task-mentions/plugin.js:692` |
+| throughput | Throughput and budget metrics/control UI | `desktop-plugins/throughput/plugin.js:3448` |
+| vetter | Vetter health, history and spot-check feedback UI | `desktop-plugins/vetter/plugin.js:1234` |
+
+No additional whole-plugin deletion is supported by this inventory. Keep the
+synchronized enabled policies free of retired names, but preserve explicit disabled
+lists: a disabled historical name is not an enabled plugin. Verify installed source,
+activation receipts and the running Desktop separately; neither this audit nor a
+passing fixture suite is proof of live Desktop loading.
+
 ## Cleanup and verification
 
 - `install.sh` explicitly disables retired backend names and removes their symlinks even if an old
