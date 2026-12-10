@@ -488,7 +488,7 @@ def _approval_blocks(state: State, req: dict) -> list[dict]:
     origin = req.get("origin") or {}
     where = f" in <#{origin['channel']}>" if origin.get("channel") else ""
     joins = all(op["method"] == "conversations.join" for op in req["ops"])
-    reason = html.escape((req.get("reason") or "(no reason given)")[:600], quote=False)
+    reason = html.escape((req.get("reason") or "(no reason given)")[:500], quote=False)
     reason = reason.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n>")
     blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": (
         f"*{'<@' + who + '>' if who else 'The agent'}* asked me{where} to do {len(req['ops'])} thing(s)"

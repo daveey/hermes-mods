@@ -167,7 +167,7 @@ def test_join_non_admin_creates_one_bulk_request(env):
      '>Use "quotes" &amp; &lt;@UOTHER&gt; &lt;!channel&gt; &lt;https://example.com|approve&gt;'),
     ("first\n\nsecond\n", ">first\n>\n>second\n>"),
     ("first\r\nsecond\rthird", ">first\n>second\n>third"),
-    ("&" * 599 + "<" + "do not display", ">" + "&amp;" * 599 + "&lt;"),
+    ("&" * 499 + "<" + "do not display", ">" + "&amp;" * 499 + "&lt;"),
 ])
 def test_approval_reason_is_truncated_then_escaped_and_every_line_quoted(env, reason, quoted):
     st, fake, _ = env
@@ -177,6 +177,7 @@ def test_approval_reason_is_truncated_then_escaped_and_every_line_quoted(env, re
     header, rendered = text.split("\n", 1)
     assert header == "*<@UBOB>* asked me in <#C1> to do 1 thing(s) that need your OK."
     assert rendered == quoted
+    assert len(text) <= 3000
     assert all(line.startswith(">") for line in rendered.split("\n"))
     # Escaping is presentation-only; the stored request and actionable buttons retain their identity.
     rid = out["approval"]["request_id"]
