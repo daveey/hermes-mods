@@ -40,6 +40,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   suites:
+    name: suites (${{ matrix.python }}, ${{ matrix.shard }})
+    permissions:
+      contents: read
+      actions: read
+      checks: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -138,6 +143,7 @@ jobs:
           git -C "$core" fetch -q --depth 1 -- https://github.com/daveey/hermes-agent.git "$CORE_REF"
           git -C "$core" checkout -q --detach FETCH_HEAD
           echo "core: daveey/hermes-agent $(git -C "$core" rev-parse HEAD) (ref $CORE_REF)"
+          echo "CORE_TESTED_SHA=$(git -C "$core" rev-parse HEAD)" >> "$GITHUB_ENV"
           # Core's own venv, synced as the hub syncs it (hub-agent-venv-sync): suites and the child processes they
           # spawn import core's dependencies from it, exactly as on a host. test-all picks <core>/.venv/bin/python.
           uv sync --project "$core" --python '${{ matrix.python }}' --locked --group dev --group test --quiet
@@ -186,6 +192,19 @@ jobs:
             rc=1
           fi
           exit $rc
+      # Patch only this job's output, never its status/conclusion. A dispatch ref
+      # is not proof: the producer resolves both actual checkouts and binds the
+      # current run/attempt and existing Actions check. Fork PRs never run it.
+      - name: Attest tested source for dispatch and schedule
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+        uses: actions/github-script@v7
+        env:
+          ATTEST_JOB_NAME: suites (${{ matrix.python }}, ${{ matrix.shard }})
+          MATRIX_PYTHON: ${{ matrix.python }}
+        with:
+          script: |
+            const attest = require('./scripts/ci-source-attestation.cjs');
+            await attest({github, context, core});
       - name: Upload full suite logs (failure only)
         if: failure()
         uses: actions/upload-artifact@v4
