@@ -209,6 +209,139 @@ def test_aurora_tick_shares_raw_reads_across_chunks_and_matches_real_reducer(mon
     assert r._local.pass_reads is None
 
 
+def test_thirty_watched_sessions_tick_under_one_second(monkeypatch, tmp_path):
+    cp = CountingCP(30)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    # 31 terminal membership reads + 65 details + shared open list. Serial
+    # transport alone costs >4 seconds; all 30 models must actually complete.
+    cp.delay = 0.04
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    sessions = [f'S{i}' for i in range(30)]
+    f.watch(sessions)
+    began = time.monotonic()
+    assert f.tick() == 30
+    elapsed = time.monotonic() - began
+    assert elapsed < 1.0, elapsed
+    assert set(f.bundles) == set(sessions)
+    assert not f.failures
+    assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+    assert all(f.bundles[s]['bundle']['cards'][f'{s}-a'] for s in sessions)
+    print(f'30-session tick: {elapsed:.3f}s; peak HTTP concurrency: {cp.peak}')
+
+
+def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
+    """CI without core still exercises Feed + CoreReaders batching + raw I/O."""
+    cp = CountingCP(30)
+    cp.delay = 0.04
+    api = _load_api()
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    io = api._AuroraReadPool()
+
+    def client(held):
+        if 'aurora_client' not in held:
+            held['aurora_client'] = api._AuroraPassReads(cp, io_pool=io, deadline=held.get('deadline'))
+        return held['aurora_client']
+
+    def tasks(ids, statuses):
+        raw = r._batch_scope()['aurora_client']
+        if 'done' in statuses:
+            rows = raw.list_cards(owning_session_id=ids[0], include_terminal=True, limit=200)
+        else:
+            rows = raw.list_cards(include_terminal=False, limit=500)
+        return [dict(c, board='default', session_id=ids[0]) for c in rows
+                if c.get('owning_session_id') in ids and c['status'] in statuses]
+
+    monkeypatch.setattr(r, '_aurora_pass_client', client)
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda *a, **kw: {})
+    monkeypatch.setattr(r, 'lineage', lambda s: [s])
+    monkeypatch.setattr(r, '_session_tasks', tasks)
+    monkeypatch.setattr(r, '_card', lambda cid, board: {
+        'board': board, 'detail': {'task': r._batch_scope()['aurora_client'].get_card(cid)['card']}})
+    monkeypatch.setattr(r, 'panel_inputs', lambda *a: {'requests': [], 'processes': [], 'outcome_json': None})
+    monkeypatch.setattr(r, 'panel_stamps', lambda ids: {s: (None, (), '') for s in ids})
+    monkeypatch.setattr(r, 'stamps', lambda: 1)
+    monkeypatch.setattr(r, 'board_stamps', lambda: 1)
+    monkeypatch.setattr(r, '_aurora_kanban_active', lambda: True)
+    f = api._load_feed().Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(30)])
+    try:
+        began = time.monotonic()
+        assert f.tick() == 30
+        elapsed = time.monotonic() - began
+        assert elapsed < 1.0, elapsed
+        assert not f.failures
+        assert len(f.bundles) == 30
+        assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+    finally:
+        io.pool.shutdown(wait=True)
+
+
+def test_hung_raw_reads_share_deadline_and_capacity_across_passes():
+    api = _load_api()
+    io = api._AuroraReadPool()
+    release = threading.Event()
+    entered = collections.Counter()
+    lock = threading.Lock()
+
+    class Blocked:
+        def list_cards(self, **kwargs):
+            with lock:
+                entered['calls'] += 1
+            assert release.wait(5)
+            return []
+
+    try:
+        for _ in range(3):
+            shared = api._AuroraPassReads(Blocked(), io_pool=io,
+                                         deadline=time.monotonic() + 0.08)
+            began = time.monotonic()
+            shared.prefetch([[f'S{i}'] for i in range(30)], (), 64)
+            with pytest.raises(TimeoutError):
+                shared.list_cards(include_terminal=False, limit=500)
+            shared.close()
+            assert time.monotonic() - began < 0.25
+        # Only the singleflight open-list request from each pass was admitted;
+        # none of the 90 queued warmers may start transport after its deadline.
+        assert entered['calls'] <= api._AURORA_READ_WORKERS
+    finally:
+        release.set()
+        io.pool.shutdown(wait=True, cancel_futures=True)
+
+
+def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_path):
+    cp = CountingCP(30)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.08)
+    release = threading.Event()
+    original = cp.list_cards
+
+    def blocked(**kwargs):
+        assert release.wait(5)
+        return original(**kwargs)
+
+    cp.list_cards = blocked
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(30)])
+    try:
+        began = time.monotonic()
+        f.tick()
+        assert time.monotonic() - began < 1.0
+        assert len(f.failures) == 30
+        assert not f.bundles
+        assert f._hydrate_retry_at is not None
+    finally:
+        release.set()
+    r._aurora_io.pool.shutdown(wait=True)
+    r._aurora_io = None
+    cp.list_cards = original
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.75)
+    f.tick()  # no source stamp change is needed to recover failed hydration
+    assert not f.failures
+    assert len(f.bundles) == 30
+
+
 def test_aurora_next_tick_sees_card_parent_run_and_membership_mutations(monkeypatch, tmp_path):
     cp = CountingCP(1)
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
