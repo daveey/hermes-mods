@@ -83,7 +83,7 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
         timeout=timeout,
     )
 
-def gateway_usage(series_db: Path, now: float, window_s: int) -> dict[str, Optional[float]]:
+def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[str, Optional[float]]]:
     """CP worker busy-seconds used only as cap-allocation weights, never tokens.
 
     Keep known series reporters and workers with missing occupancy as unknown
@@ -107,12 +107,14 @@ def gateway_usage(series_db: Path, now: float, window_s: int) -> dict[str, Optio
         workers = body.get("workers") if isinstance(body, dict) else None
         if not isinstance(workers, list):
             return usage
+        seen = set()
         for worker in workers:
             if not isinstance(worker, dict):
-                continue
+                return None
             name = worker.get("worker_id")
-            if not isinstance(name, str) or not name.strip():
-                continue
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                return None
+            seen.add(name)
             raw = worker.get("busy_s_window")
             value = (float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float))
                      and math.isfinite(raw) else None)

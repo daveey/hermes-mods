@@ -8,6 +8,25 @@ import pytest
 from throughput_under_test import store, throttle
 
 
+@pytest.mark.parametrize('workers', [[{'worker_id': 'a', 'busy_s_window': 900}, {}],
+                                    [None], [{'worker_id': ' '}],
+                                    [{'worker_id': 'a'}, {'worker_id': 'a'}]])
+def test_incomplete_membership_cannot_allocate_a_whole_cap(tmp_path, monkeypatch, workers):
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    monkeypatch.setattr(store.Store, 'bucketed_sampled', lambda *a: ({}, {}))
+    monkeypatch.setattr(store, '_cp_request', lambda *a, **k: {'workers': workers})
+    usage = throttle.usage_by_gateway(tmp_path / 'series.sqlite', 6180)
+    assert usage is None
+    assert throttle.local_share(usage, 'a') == 0.0
+    assert throttle.local_share(usage, 'b') == 0.0
+    monkeypatch.setattr(throttle, 'effective', lambda *a: {
+        'mode': throttle.MANUAL, 'percent': 50, 'cap_per_s': 100,
+        'set_at': 6000, 'budget_at': 6000, 'pool_caps': {'gemini': 100}})
+    gate = throttle.Gate(tmp_path, tmp_path / 'series.sqlite')
+    assert gate.plan(6180) == ('hold',)
+    assert gate.plan(6180, 'gemini') == ('hold',)
+
+
 def test_pool_query_and_resolved_provider(tmp_path, monkeypatch):
     monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
     monkeypatch.setattr(store, '_aurora_guard', lambda: {'pytest_live_aurora_blocked': lambda: False})

@@ -109,23 +109,28 @@ def pool_token_series(store: Store, since: int, until: int, bucket_s: int, r_sin
                 arr[b] = (arr[b] or 0.0) + sum(per_model.get(x, {}).get(minute, 0.0) for x in names)
         return arr
 
+    def coverage(per_model, names):
+        return {m for name in names for m in per_model.get(name, {})}
+
+    def counts(covered):
+        return bucket_counts({m: 1 for m in covered}, since, until, bucket_s, True)
+
     for kind in MODEL_KINDS:
         per_model = mins[kind]
-        covered = {m for per in per_model.values() for m in per}
-        cover = [0] * ((until - since) // bucket_s)
-        for minute in covered:
-            if since <= minute < until:
-                cover[(minute - since) // bucket_s] += 1
         series[kind], sampled[kind], recent[kind] = {}, {}, {}
         for model in models:
             names = ["other", *rest] if model == "other" else [model]
+            # Another model's observation is not evidence of a zero here.
+            covered = coverage(per_model, names)
             series[kind][model] = bucket(per_model, covered, names, since, until, bucket_s)
-            sampled[kind][model] = list(cover)
+            sampled[kind][model] = counts(covered)
             recent[kind][model] = bucket(per_model, covered, names, r_since, until, 60)
-    # The cache toggle needs the UNION of io/cache sampled minutes, not max(counts) in a large bucket.
-    combined = {m for kind in MODEL_KINDS for per in mins[kind].values() for m in per}
-    combined_cover = bucket_counts({m: 1 for m in combined}, since, until, bucket_s, True)
-    sampled['tokens'] = {model: list(combined_cover) for model in models}
+    # The cache toggle needs each group's UNION of io/cache sampled minutes.
+    sampled['tokens'] = {}
+    for model in models:
+        names = ["other", *rest] if model == "other" else [model]
+        combined = set().union(*(coverage(mins[kind], names) for kind in MODEL_KINDS))
+        sampled['tokens'][model] = counts(combined)
     return models, series, sampled, recent
 
 

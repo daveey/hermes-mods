@@ -748,19 +748,22 @@ def local_name(series_db: Path) -> Optional[str]:
         return None
 
 
-def usage_by_gateway(series_db: Path, now: float) -> dict[str, Optional[float]]:
+def usage_by_gateway(series_db: Path, now: float) -> Optional[dict[str, Optional[float]]]:
     """CP occupancy weights; unknown observations never become zero."""
     from .store import gateway_usage
     return gateway_usage(series_db, now, SHARE_WINDOW_S)
 
 
-def local_share(usage: dict[str, Optional[float]], me: Optional[str]) -> float:
+def local_share(usage: Optional[dict[str, Optional[float]]], me: Optional[str]) -> float:
     """This gateway's occupancy-weighted share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
     (and this one), the rest in proportion to use (an even half left the fleet at half its cap on 2026-11-17: idle
     gateways held shares they did not use). Every gateway computes the same shares from the same series, so they sum to 1; a
     gateway that used nothing keeps its even part, so it can start. If any known
     gateway's occupancy is unknown, split evenly across the known fleet instead
     of silently dropping that gateway or treating its missing observation as zero."""
+    # Invalid membership must not look like an empty fleet granting a whole cap.
+    if usage is None:
+        return 0.0
     names = set(usage) | ({me} if me else set())
     if not names:
         return 1.0
@@ -968,10 +971,14 @@ class Gate:
                     if pool <= 0:
                         return ("hold",)  # that pool is at reserve
                     share, tokens = self._share_and_tokens(now)
+                    if share <= 0:
+                        return ("hold",)
                     return ("pace", min(MAX_INTERVAL_S, tokens / (share * pool)), level["set_at"], provider)
                 if limit is None:
                     return ("pass",)  # a person removed their cap and no budget host folds it: no throttle
                 share, tokens = self._share_and_tokens(now)
+                if share <= 0:
+                    return ("hold",)
                 return ("pace", min(MAX_INTERVAL_S, tokens / (share * limit)), level["set_at"])
             if percent <= 0:
                 return ("pass",)

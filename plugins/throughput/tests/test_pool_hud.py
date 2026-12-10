@@ -88,9 +88,24 @@ def test_model_top_other_wire_unknown_and_union_coverage():
     assert p['models'] == ['unknown', 'm9', 'm8', 'm7', 'm6', 'm5', 'm4', 'm3', 'other']
     assert p['series']['tokens_io']['other'][-1] == 56
     assert p['series']['tokens_cache']['unknown'][-1] == 100
-    assert p['series']['tokens_io']['unknown'][-1] == 0
-    assert all(p['sampled']['tokens_io'][m][-1] == 1 for m in p['models'])
-    assert sum(p['series']['tokens_io'][m][-1] for m in p['models']) == 110
+    assert p['series']['tokens_io']['unknown'][-1] is None
+    assert p['sampled']['tokens_io']['unknown'][-1] == 0
+    assert all(p['sampled']['tokens_io'][m][-1] == 1 for m in p['models'] if m != 'unknown')
+    assert sum(p['series']['tokens_io'][m][-1] or 0 for m in p['models']) == 110
+
+
+def test_disjoint_model_samples_do_not_invent_zero_coverage():
+    rows = {('provider-a', 'a', 'io'): {END - 120: 120},
+            ('provider-b', 'b', 'io'): {END - 60: 600}}
+    p = build(ActivityStore(rows), by='model')
+    assert p['series']['tokens_io']['a'][-2:] == [120, None]
+    assert p['series']['tokens_io']['b'][-2:] == [None, 600]
+    assert p['sampled']['tokens_io']['a'][-2:] == [1, 0]
+    assert p['sampled']['tokens']['b'][-2:] == [0, 1]
+    assert p['recent']['tokens_io']['a'][-2:] == [120, None]
+    fleet = build(ActivityStore(rows))
+    assert fleet['series']['tokens_io']['pool'][-2:] == [120, 600]
+    assert fleet['sampled']['tokens_io']['pool'][-2:] == [1, 1]
 
 
 def test_hourly_pool_coverage_is_union_not_provider_minutes():
