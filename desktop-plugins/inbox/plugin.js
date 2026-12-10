@@ -15677,15 +15677,15 @@ export function LaneDeckRightPane({ store }) {
             : { label: 'IDLE', color: C.muted }
 
   // Waiting on You items (strictly blocking cards preventing work; pending idea approvals live in their own section)
-  const laneAttentionAsks = attention.filter(e => {
-    if (!e || e.resolvedByAgent || e.kind === 'idea_approval' || e.raw?.kind === 'idea_approval') return false
-    if (waitingScope === 'all') return true
-    const m = store.matchLoopForEntry?.(e)
-    const raw = e.raw || {}
-    const ln = str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase()
-    return ln === laneKey.toLowerCase()
-  })
-  const allLanesAskCount = attention.filter(e => e && !e.resolvedByAgent && e.kind !== 'idea_approval' && e.raw?.kind !== 'idea_approval').length
+  const allBlockingAsks = attention.filter(e => e && !e.resolvedByAgent && e.kind !== 'idea_approval' && e.raw?.kind !== 'idea_approval')
+  const allLanesAskCount = allBlockingAsks.length
+  const laneAttentionAsks = waitingScope === 'all'
+    ? allBlockingAsks
+    : allBlockingAsks.filter(e => {
+        const m = store.matchLoopForEntry?.(e)
+        const raw = e.raw || {}
+        return str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase() === laneKey.toLowerCase()
+      })
   const viewWaitingFallback = (waitingScope === 'lane' && laneAttentionAsks.length === 0 && Array.isArray(view?.waiting_on_you))
     ? view.waiting_on_you.filter(w => w && w.ask && w.kind !== 'idea_approval')
     : []
@@ -15946,7 +15946,7 @@ export function LaneDeckRightPane({ store }) {
                     style: { height: 21, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
                     children: '← All'
                   }),
-                  jsx('strong', { 'data-slot': 'lane-deck-title', style: { fontSize: '0.86rem', truncate: 'true' }, children: row.title }),
+                  jsx('strong', { 'data-slot': 'lane-deck-title', style: { fontSize: '0.86rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: row.title }),
                   jsx('span', {
                     'data-slot': 'lane-deck-status-badge',
                     style: {
@@ -17055,12 +17055,10 @@ export function LaneDeckRightPane({ store }) {
                 borderColor: 'color-mix(in srgb, #a855f7 35%, var(--border))',
                 open: deckSections.ideas,
                 onToggle: toggleSection('ideas'),
-                children: jsxs('div', {
+                children: jsx('div', {
                   'data-slot': 'lane-deck-ideas',
                   style: { display: 'flex', flexDirection: 'column', gap: 7 },
-                  children: [
-                    jsx('div', { 'data-slot': 'lane-waiting-ideas-header', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, padding: '0 2px', fontSize: '0.61rem', color: C.muted }, children: 'Click idea to read details' }),
-                    ...rawPendingIdeas.slice(0, 12).map((sp, idx) => {
+                  children: rawPendingIdeas.slice(0, 12).map((sp, idx) => {
                       const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
                       const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
                       const ideaKey = `${laneKey}:${specFile || idx}`
@@ -17139,7 +17137,6 @@ export function LaneDeckRightPane({ store }) {
                         ]
                       }, specFile || `idea-${idx}`)
                     })
-                  ]
                 })
               })
             : null,
@@ -17624,62 +17621,39 @@ export function LaneDeckRightPane({ store }) {
 
                   // 7. Working On Soon (active tasks live in top-level "In Flight Right Now" section)
                   jsxs('div', {
-                    'data-slot': 'lane-deck-work-queues',
-                    style: { display: 'flex', flexDirection: 'column', gap: 8 },
+                    'data-slot': 'lane-deck-working-soon',
+                    style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
                     children: [
-                      // Working On Soon
                       jsxs('div', {
-                        'data-slot': 'lane-deck-working-soon',
-                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
+                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
                         children: [
-                          jsxs('div', {
-                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-                            children: [
-                              jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Soon (${workingSoonCards.length})` }),
-                              jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: 'Ready + Unblocking' })
-                            ]
-                          }),
-                          workingSoonCards.length > 0
-                            ? workingSoonCards.slice(0, 6).map((w, idx) => {
-                                const cid = str(w.card_id || w.id || idx)
-                                const st = str(w.state || 'READY').toUpperCase()
-                                const isUnblocking = st.includes('UNBLOCK')
-                                const badgeCol = isUnblocking ? '#06b6d4' : '#22c55e'
-                                return jsxs('div', {
-                                  'data-slot': 'lane-working-soon-row',
-                                  'data-card-id': cid,
-                                  style: {
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    gap: 6,
-                                    padding: '5px 8px',
-                                    borderRadius: 6,
-                                    border: `1px solid ${C.border}`
-                                  },
-                                  children: [
-                                    jsx('span', {
-                                      style: { fontSize: '0.71rem', minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-                                      children: str(w.title || cid)
-                                    }),
-                                    jsxs('div', {
-                                      style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
-                                      children: [
-                                        Number(w.downstream_fanout) > 0
-                                          ? jsx('span', { style: { fontSize: '0.6rem', color: '#f59e0b', fontWeight: 700 }, children: `+${w.downstream_fanout}` })
-                                          : null,
-                                        jsx('span', {
-                                          style: { padding: '0 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${badgeCol} 45%, transparent)`, color: badgeCol, fontSize: '0.57rem', fontWeight: 700 },
-                                          children: isUnblocking ? 'UNBLOCKING' : 'READY'
-                                        })
-                                      ]
-                                    })
-                                  ]
-                                }, cid)
-                              })
-                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: row.ready === 0 && (row.scheduled || 0) === 0 ? 'No tasks currently scheduled.' : `${row.ready} ready cards queued.` })
+                          jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Soon (${workingSoonCards.length})` }),
+                          jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: 'Ready + Unblocking' })
                         ]
-                      })
+                      }),
+                      workingSoonCards.length > 0
+                        ? workingSoonCards.slice(0, 6).map((w, idx) => {
+                            const cid = str(w.card_id || w.id || idx)
+                            const st = str(w.state || 'READY').toUpperCase()
+                            const isUnblocking = st.includes('UNBLOCK')
+                            const badgeCol = isUnblocking ? '#06b6d4' : '#22c55e'
+                            return jsxs('div', {
+                              'data-slot': 'lane-working-soon-row',
+                              'data-card-id': cid,
+                              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, padding: '5px 8px', borderRadius: 6, border: `1px solid ${C.border}` },
+                              children: [
+                                jsx('span', { style: { fontSize: '0.71rem', minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(w.title || cid) }),
+                                jsxs('div', {
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+                                  children: [
+                                    Number(w.downstream_fanout) > 0 ? jsx('span', { style: { fontSize: '0.6rem', color: '#f59e0b', fontWeight: 700 }, children: `+${w.downstream_fanout}` }) : null,
+                                    jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${badgeCol} 45%, transparent)`, color: badgeCol, fontSize: '0.57rem', fontWeight: 700 }, children: isUnblocking ? 'UNBLOCKING' : 'READY' })
+                                  ]
+                                })
+                              ]
+                            }, cid)
+                          })
+                        : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: row.ready === 0 && (row.scheduled || 0) === 0 ? 'No tasks currently scheduled.' : `${row.ready} ready cards queued.` })
                     ]
                   })
                 ]

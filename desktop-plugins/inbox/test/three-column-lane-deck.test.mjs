@@ -790,8 +790,9 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     store.selectSidebarLane('babybear')
     await sleep(10)
 
-    // Waiting on You: single Ideas to Approve header (no per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
-    assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 1, 'renders single compact Ideas to Approve section header')
+    // Ideas to Approve: standalone collapsible section (no redundant subheader or per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
+    assert.equal(slot(deckWithLogs, 'lane-deck-ideas').length, 1, 'renders Ideas to Approve as its own section')
+    assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 0, 'removes redundant inner hint header now that Ideas to Approve has its own section header')
     assert.doesNotMatch(text(deckWithLogs), /IDEA APPROVAL/, 'removes wasteful per-card IDEA APPROVAL badge')
     assert.equal(slot(deckWithLogs, 'lane-idea-details').length, 0, 'idea details start collapsed')
     const toggleIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'toggle-idea-details')[0]
