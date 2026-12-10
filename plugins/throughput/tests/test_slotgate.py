@@ -12,12 +12,15 @@ from throughput_under_test.store import Store
 NOW = 1_800_000_030
 END = NOW // 60 * 60
 CARD = dict(task_id="t_1", lane="ready", assignee="default", board=None)
+_CP_WORKERS = {}
 
 
 @pytest.fixture(autouse=True)
-def _no_live_worker_usage(monkeypatch):
+def _no_live_worker_usage(monkeypatch, sqlite_stores):
     from throughput_under_test import store
-    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": []})
+    _CP_WORKERS.clear()
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": list(_CP_WORKERS.values())
+                        or [{"worker_id": "hub", "busy_s_window": 0.0}]})
 
 
 def _store(root, me="w1"):
@@ -28,12 +31,14 @@ def _store(root, me="w1"):
 
 
 def _tokens(pool_minutes, st, me, rows):
+    _CP_WORKERS.setdefault(me, {"worker_id": me, "busy_s_window": 0.0})
     pools = pool_minutes.setdefault(st.path.resolve(), {})
     pools.setdefault(("anthropic", "fixture-" + me, "io"), {}).update(rows)
     st.put(me, "tokens_io", rows)
 
 
 def _fill(pool_minutes, st, me, *, tokens_per_min, busy, held_per_min, minutes=15, end=END):
+    _CP_WORKERS[me] = {"worker_id": me, "busy_s_window": busy * minutes * 60}
     for k in range(1, minutes + 1):
         m = end - 60 * k
         _tokens(pool_minutes, st, me, [(m, tokens_per_min)])
@@ -64,7 +69,7 @@ def test_held_time_is_left_out_of_the_tokens_per_slot_estimate(pool_minutes, tmp
     assert S.raw_estimate(tokens, busy_s, held_s) == pytest.approx(500.0)
 
 
-@pytest.mark.parametrize("missing", ["busy", "wait", "busy_all"])
+@pytest.mark.parametrize("missing", ["wait"])
 def test_fleet_estimate_rejects_partial_gateway_coverage(pool_minutes, tmp_path, missing):
     st = _store(tmp_path)
     _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
@@ -82,6 +87,33 @@ def test_fleet_estimate_includes_explicit_zero_busy(pool_minutes, tmp_path):
     _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
     _fill(pool_minutes, st, "w2", tokens_per_min=0, busy=0, held_per_min=0)
     assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 9_000.0, 0.0)
+
+
+def test_fleet_estimate_ignores_retired_busy_samples(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    st.put("w1", S.BUSY_METRIC, [(END - 60 * k, None) for k in range(1, 16)])
+    _CP_WORKERS["w1"]["busy_s_window"] = 4500
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 4500.0, 0.0)
+
+
+def test_fleet_estimate_rejects_sparse_pool_window(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0, minutes=14)
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("busy", [None, -1, True, float("nan"), float("inf")])
+def test_fleet_estimate_rejects_unknown_cp_occupancy(pool_minutes, tmp_path, busy):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _CP_WORKERS["w1"]["busy_s_window"] = busy
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("per_slot", [None, 100.0])
+def test_invalid_membership_never_opens_minimum_slots(per_slot):
+    assert S.allowance(1000.0, 0.0, per_slot) == 0
 
 
 @pytest.mark.parametrize("live_busy", [0.0, 900.0, None])
@@ -150,15 +182,16 @@ def test_fleet_estimate_unions_cp_membership_with_sampled_reporters(pool_minutes
 
     def membership(url, token, method, path, **kwargs):
         calls.append((url, token, method, path, kwargs))
-        # Current busy seconds deliberately disagree with historical occupancy.
-        return {"workers": [{"worker_id": "w2", "busy_s_window": 0},
-                            {"worker_id": "w3", "busy_s_window": 900}]}
+        # CP occupancy deliberately disagrees with the retired busy samples.
+        return {"workers": [{"worker_id": "w1", "busy_s_window": 9000},
+                            {"worker_id": "w2", "busy_s_window": 2700},
+                            {"worker_id": "w3", "busy_s_window": 0}]}
 
     monkeypatch.setattr(store, "_cp_request", membership)
-    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 10_800.0, 6_300.0)
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 11_700.0, 6_300.0)
     assert calls == [("http://fixture.invalid", "fixture", "GET", "/v1/workers/usage",
                       {"params": {"window_s": S.WINDOW_S}})]
-    assert S.update(tmp_path, st.path, "w1", NOW)["per_s"] == pytest.approx(400.0)
+    assert S.update(tmp_path, st.path, "w1", NOW)["per_s"] == pytest.approx(1_800_000 / 5400)
 
 
 def test_no_measurement_under_five_unheld_slot_minutes(tmp_path):

@@ -8,8 +8,9 @@ and 40 of them sat in "token throttle: waiting" for up to 70 minutes. This modul
   (core's ``machine_metrics.active_card_runs``) is stored as ``slot:busy`` for the minute, and the seconds its
   cards' model calls were held by the throttle (``Pacer.note_wait``, per card and minute, at most 60) as
   ``slot:wait``. Metric names with a colon stay out of the throughput charts.
-* **Tokens per slot** (``raw_estimate``): fleet pool in+out tokens over the last ``WINDOW_S`` divided by its
-  busy slot-seconds minus held ones. Held time is left out on purpose: a throttled slot burns few tokens, and
+* **Tokens per slot** (``raw_estimate``): fleet pool in+out tokens over the last ``WINDOW_S`` divided by
+  workers/usage busy seconds minus sampled held seconds, only with complete pool/wait coverage.
+  Held time is left out on purpose: a throttled slot burns few tokens, and
   counting it would make slots look cheap, which would let the gate open as many slots as are already running,
   so the count could never come down. Under ``MIN_ACTIVE_S`` of unheld slot time there is no new measurement.
 * **Running estimate** (``update``): an exponential average of those measurements with a ``HALF_LIFE_S``
@@ -94,20 +95,30 @@ def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float,
             gateways.add(name)
         if not gateways:
             return None
-        # CP supplies membership only: live busy_s_window is not historical
-        # occupancy. Every member still needs both sampled metrics per minute.
-        busy = wait = tokens = 0.0
+        # Occupancy belongs exclusively to workers/usage, never retired
+        # slot_busy samples. Its window aggregate cannot be apportioned over
+        # sparse token observations: require the complete pool window.
+        if minutes != set(range(since, until, 60)):
+            return None
+        occupancy = {}
+        for worker in workers:
+            name, raw = worker["worker_id"], worker.get("busy_s_window")
+            value = throttle._number(raw) if not isinstance(raw, bool) else None
+            if name in occupancy or value is None or value < 0:
+                return None
+            occupancy[name] = value
+        if not gateways <= occupancy.keys():
+            return None
+        busy, wait, tokens = sum(occupancy.values()), 0.0, 0.0
         for minute in sorted(minutes):
             i = (minute - since) // 60
             for g in gateways:
-                for metric in (BUSY_METRIC, WAIT_METRIC):
-                    arr, sampled = sums.get((g, metric), []), cover.get((g, metric), [])
-                    if (i < 0 or i >= len(arr) or i >= len(sampled) or not sampled[i]
-                            or throttle._number(arr[i]) is None or arr[i] < 0):
-                        return None
+                arr, sampled = sums.get((g, WAIT_METRIC), []), cover.get((g, WAIT_METRIC), [])
+                if (i >= len(arr) or i >= len(sampled) or not sampled[i]
+                        or throttle._number(arr[i]) is None or arr[i] < 0):
+                    return None
+                wait += arr[i]
             tokens += sum(rows.get(minute, 0.0) for (_, _, kind), rows in pool.items() if kind == "io")
-            busy += sum(sums[(g, BUSY_METRIC)][i] for g in gateways) * 60.0
-            wait += sum(sums[(g, WAIT_METRIC)][i] for g in gateways)
         return (float(tokens), float(busy), float(wait))
     except Exception:
         return None
@@ -175,11 +186,11 @@ def sample(root: Path, store, me: str, now: float, pacer: Optional["throttle.Pac
 
 
 def allowance(cap_per_s: Optional[float], share: float, per_slot: Optional[float]) -> Optional[int]:
-    """Card slots this gateway may run: None = no limit (no cap); 0 at a cap of 0; ``UNMEASURED_SLOTS`` without an
+    """Card slots this gateway may run: None = no limit (no cap); 0 at a cap/share of 0; ``UNMEASURED_SLOTS`` without an
     estimate; else ``floor(share x cap / per_slot)``, at least 1."""
     if cap_per_s is None:
         return None
-    if cap_per_s <= 0:
+    if cap_per_s <= 0 or not math.isfinite(share) or share <= 0:
         return 0
     if per_slot is None or per_slot <= 0:
         return UNMEASURED_SLOTS
