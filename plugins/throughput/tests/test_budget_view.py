@@ -106,18 +106,22 @@ def test_chart_v2_drops_account_readings_and_unknown_events():
                                 "events": [], "curve": {}}
 
 
-def test_history_hourly_rates_and_cumulative_per_provider(tmp_path):
+def test_history_hourly_rates_and_cumulative_per_provider(tmp_path, pool_minutes):
     st = Store(tmp_path / "series.sqlite")
-    put = lambda gw, model, minute, value: st.put(gw, f"tokens_io:{model}", [(minute, value)])  # noqa: E731
-    put("hub", "claude-opus-5-5", SINCE + 60, 1800.0)  # bucket 0
-    put("hub", "unreported", SINCE + 60, 5.0)
-    put("hub", "claude-opus-5-5", UNTIL - 60, 3600.0)  # last bucket
-    put("hub", "unreported", UNTIL - 60, 100.0)
-    put("worker-1", "gpt-6-astra", UNTIL - 120, 7200.0)
-    put("worker-1", "unreported", UNTIL - 120, 0.0)
-    put("hub", "claude-opus-5-5", SINCE - 60, 99_999.0)  # before the window
-    put("hub", "claude-opus-5-5", UNTIL, 99_999.0)  # the current minute
-    st.put("hub", "tokens_io", [(UNTIL - 60, 3700.0)])  # the scalar row is not a model row
+    pool_minutes[st.path.resolve()] = {
+        ("anthropic", "opaque-model-a", "io"): {
+            SINCE + 60: 1800.0,  # bucket 0
+            UNTIL - 60: 3600.0,  # last bucket
+            SINCE - 60: 99_999.0,  # before the window
+            UNTIL: 99_999.0,  # the current minute
+        },
+        ("openai-codex", "claude-via-codex", "io"): {UNTIL - 120: 7200.0},
+        ("anthropic", "opaque-model-a", "cache"): {SINCE + 60: 9e9},
+    }
+    # Legacy scalar/model/unreported rows must not supplement canonical pool counts.
+    st.put("hub", "tokens_io", [(UNTIL - 60, 3700.0)])
+    st.put("hub", "tokens_io:claude-opus-5-5", [(UNTIL - 60, 9e9)])
+    st.put("hub", "tokens_io:unreported", [(UNTIL - 60, 100.0)])
     out = B.history(tmp_path / "series.sqlite", NOW)
     assert out["bucket_s"] == 3600 and out["since"] == SINCE and out["until"] == UNTIL
     assert len(out["t"]) == 168 and out["t"][0] == SINCE and out["t"][-1] == UNTIL - 3600

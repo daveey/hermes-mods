@@ -34,6 +34,29 @@ def _no_real_hub_link(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def pool_minutes(monkeypatch):
+    """Explicit canonical pool telemetry, isolated by Store path and query window.
+
+    Do not derive this from legacy token rows: those may coexist during migration,
+    but must never become a fallback for missing pool telemetry.
+    """
+    from throughput_under_test.store import Store
+
+    by_path = {}
+
+    def read(self, since, until):
+        return {
+            key: {minute: value for minute, value in minutes.items()
+                  if since <= minute < until}
+            for key, minutes in by_path.get(self.path.resolve(), {}).items()
+            if any(since <= minute < until for minute in minutes)
+        }
+
+    monkeypatch.setattr(Store, "pool_minutes", read)
+    return by_path
+
+
+@pytest.fixture
 def local_api_stores(monkeypatch, sqlite_stores):
     """UI/business tests use explicit nonlive paths, never a live backend opt-out.
 

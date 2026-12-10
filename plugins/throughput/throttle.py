@@ -749,7 +749,11 @@ def local_name(series_db: Path) -> Optional[str]:
 
 
 def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
-    """In+out tokens each gateway used in the last ``SHARE_WINDOW_S`` (gateways with a sampled minute only)."""
+    """Occupancy weights for cap allocation over ``SHARE_WINDOW_S``.
+
+    Pool tokens are fleet-wide, not caller-attributed. Use busy slot-minutes for
+    allocation only; never present these weights as measured token usage.
+    """
     from . import store as _store_mod
     until = int(now) // 60 * 60
     try:
@@ -757,14 +761,14 @@ def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
         return {
             str(gw): float(arr[0] or 0.0)
             for (gw, metric), arr in sums.items()
-            if metric == "tokens_io" and arr and arr[0] is not None
+            if metric == "slot_busy" and arr and arr[0] is not None
         }
     except Exception:
         return {}
 
 
 def local_share(usage: dict[str, float], me: Optional[str]) -> float:
-    """This gateway's share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
+    """This gateway's occupancy-weighted share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
     (and this one), the rest in proportion to use (an even half left the fleet at half its cap on 2026-11-17: idle
     gateways held shares they did not use). Every gateway computes the same shares from the same series, so they sum to 1; a
     gateway that used nothing keeps its even half, so it can start."""
@@ -940,7 +944,10 @@ class Gate:
         me = local_name(self.series_db)
         usage = usage_by_gateway(self.series_db, now)
         share = local_share(usage, me)
-        tokens = call_tokens(usage.get(me, 0.0) if me else 0.0, self._pacer.passes(now))
+        # Fleet pool counters cannot measure tokens per local pacer pass. Keep
+        # the established conservative default instead of mixing occupancy units
+        # or another gateway's tokens into this process's call estimate.
+        tokens = float(DEFAULT_CALL_TOKENS)
         with self._lock:
             self._rate = (now, share, tokens)
         return share, tokens
