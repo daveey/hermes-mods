@@ -408,7 +408,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'hold_owner': w.get('drain_owner'),
             'hold_at': drain_at_s * 1000.0 if drain_at_s is not None else None,
             'metrics': raw_metrics,
-            'state': 'active',
+            # CP presence is authoritative. The fleet builder omits inactive
+            # workers without leases, but retains lost workers holding cards.
+            'state': 'inactive' if w.get('status') == 'offline' else 'active',
         }
         for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
             v = w.get(k) if w.get(k) is not None else meta.get(k)
