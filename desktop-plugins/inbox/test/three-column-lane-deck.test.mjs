@@ -67,6 +67,37 @@ for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgem
   }
 })
 
+for (const share of [undefined, 25]) test(`ack convergence respects projected fields and fences same-cap stale metadata (share=${share})`, async () => {
+  const ack = { lane: 'sample', max_concurrent_runs: 12, max_concurrent_runs_set_by: 'human:operator',
+    max_concurrent_runs_reason: 'new-reason', max_concurrent_runs_expires_at: 'new-TTL', paused: false,
+    ...(share === undefined ? {} : { target_share_pct: share }) }
+  const reads = []
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: ack }) : new Promise(resolve => reads.push({ path, resolve })) })
+  try {
+    await store.setLaneThrottle('sample', { maxConcurrentRuns: 12 })
+    const settle = async row => {
+      const detail = reads.findIndex(r => r.path.startsWith('/loops/view'))
+      reads.splice(detail, 1)[0].resolve({ lane: 'sample', lane_summary: row })
+      await sleep(0)
+    }
+    const { target_share_pct, ...projected } = ack
+    await settle({ ...projected, max_concurrent_runs_reason: 'old-reason', max_concurrent_runs_expires_at: 'old-TTL' })
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_reason, 'new-reason')
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_expires_at, 'new-TTL')
+    const matching = store.fetchLoopView('sample', { silent: true })
+    await settle(projected)
+    await matching
+    const fresh = store.fetchLoopView('sample', { silent: true })
+    await settle({ ...projected, max_concurrent_runs: 20, max_concurrent_runs_set_by: 'another-operator' })
+    await fresh
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 20, 'summary omits share, but must still converge and accept later authoritative caps')
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
 test('throttle slider debounces change events for mouse, keyboard and touch and cancels on dispose', async () => {
   const puts = []
   const store = m.createStore({ rest: async (path, opts = {}) => {

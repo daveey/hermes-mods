@@ -2486,8 +2486,13 @@ export function createStore(ctx) {
     const ack = laneControlAcks.get(lane)
     if (!ack) return row
     row = row || {}
-    const matches = ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'paused', 'target_share_pct']
-      .filter(key => key in ack.patch).every(key => row[key] === ack.patch[key])
+    // Detail summaries project cap metadata + paused, but not portfolio share.
+    // Other surfaces have narrower shapes: compare their projected keys, including
+    // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
+    const keys = Object.keys(ack.patch).filter(key => surface === 'viewPending'
+      ? key.startsWith('max_concurrent_runs') || key === 'paused'
+      : key in row)
+    const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
     return snapshot.get(lane) !== ack || ack[surface] ? { ...row, ...ack.patch } : row
   }
