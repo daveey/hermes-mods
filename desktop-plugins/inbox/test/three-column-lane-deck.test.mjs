@@ -21,6 +21,132 @@ const sp = await import('../../session-panel/plugin.js')
 const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r }); return { promise, resolve } }
+
+function throttleFixture() {
+  const gets = [], puts = []
+  const store = m.createStore({ rest: (path, opts = {}) => {
+    const d = deferred()
+    ;(opts.method === 'PUT' ? puts : gets).push({ path, opts, ...d })
+    return d.promise
+  } })
+  const lane = { lane: 'example', max_concurrent_runs: 4, max_concurrent_runs_set_by: 'old', max_concurrent_runs_set_at: 100 }
+  store.$loopsData.set({ loops: [lane], project_role_mixes: [lane], lanes_without_loop: [lane] })
+  store.$loopViewByLane.set({ example: { lane: 'example', header: { concurrency: { max: 4 } }, lane_summary: lane } })
+  store.$selectedLoopLane.set('example')
+  store.$throttleDrawerOpen.set(true)
+  return { store, gets, puts, lane }
+}
+const ackLane = cap => ({ lane: 'example', max_concurrent_runs: cap, paused: false, max_concurrent_runs_set_by: 'example.com', max_concurrent_runs_set_at: 200 + cap, max_concurrent_runs_reason: 'no-throttle pin-red: desktop pinned', max_concurrent_runs_expires_at: null })
+
+test('throttle acknowledgement releases busy and patches canonical projections while GETs hang', async () => {
+  for (const action of ['setLaneThrottle', 'updateLoopGovernor']) {
+    const { store, puts, gets } = throttleFixture()
+    const p = action === 'setLaneThrottle' ? store[action]('example', { maxConcurrentRuns: 9 }) : store[action]('example', { max_concurrent_runs: 9 })
+    puts[0].resolve({ ok: true, lane: ackLane(9) })
+    assert.notEqual(await Promise.race([p.then(() => 'done'), sleep(80).then(() => 'blocked')]), 'blocked', action)
+    assert.equal(store.$loopActionBusy.get(), '')
+    assert.equal(store.$localThrottleOverrides.get().example, undefined)
+    for (const key of ['loops', 'project_role_mixes', 'lanes_without_loop']) assert.equal(store.$loopsData.get()[key][0].max_concurrent_runs, 9)
+    const view = store.$loopViewByLane.get().example
+    assert.equal(view.header.concurrency.max, 9)
+    assert.equal(view.header.concurrency.set_by, 'example.com')
+    assert.equal(view.throttle_attribution.set_by, 'example.com')
+    assert.match(text(render(m.LaneDeckRightPane({ store }))), /example.com/)
+    assert.ok(gets.every(g => !g.path.includes('refresh=1')))
+  }
+})
+
+test('throttle fences pre-write reads, post-write cached reads and older write acknowledgements', async () => {
+  const { store, puts, gets, lane } = throttleFixture()
+  const oldRead = store.fetchLoops()
+  const oldView = store.fetchLoopView('example')
+  const first = store.setLaneThrottle('example', { maxConcurrentRuns: 7 })
+  const second = store.setLaneThrottle('example', { maxConcurrentRuns: 9 })
+  puts[1].resolve({ lane: ackLane(9) })
+  await sleep(0)
+  puts[0].resolve({ lane: ackLane(7) })
+  await sleep(0)
+  for (const g of gets.splice(0)) g.resolve(g.path.startsWith('/loops/view') ? { lane: 'example', header: { concurrency: { max: 4 } }, lane_summary: lane } : { available: true, loops: [lane] })
+  await Promise.all([oldRead, oldView, first, second])
+  assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 9)
+  const cached = store.fetchLoops()
+  gets.shift().resolve({ available: true, loops: [lane] })
+  await cached
+  assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 9)
+  const fresh = store.fetchLoops()
+  gets.shift().resolve({ available: true, loops: [{ ...ackLane(12), max_concurrent_runs_set_at: 500 }] })
+  await fresh
+  assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 12, 'newer external writes are not hidden')
+  const cachedView = store.fetchLoopView('example')
+  gets.shift().resolve({ lane: 'example', header: { concurrency: { max: 4 } }, lane_summary: lane })
+  await cachedView
+  assert.equal(store.$loopViewByLane.get().example.header.concurrency.max, 12, 'a newer external watermark also protects the view')
+  const now = Date.now
+  try {
+    Date.now = () => now() + 36_000
+    const external = store.fetchLoops()
+    gets.shift().resolve({ available: true, loops: [{ lane: 'example', max_concurrent_runs: null }] })
+    await external
+    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, null, 'unversioned external updates are accepted after bounded cache protection')
+  } finally { Date.now = now }
+})
+
+test('canonical Aurora watermark reconciles all summaries and resume clears derived paused status', async () => {
+  const { store, puts, gets, lane } = throttleFixture()
+  store.$loopsData.set({ loops: [{ ...lane, paused: true, status: 'paused' }] })
+  const write = store.setLaneThrottle('example', { maxConcurrentRuns: 9, paused: false })
+  puts[0].resolve({ lane: ackLane(9) })
+  await write
+  assert.equal(store.$loopsData.get().loops[0].status, 'running')
+  for (const g of gets.splice(0)) g.resolve(g.path.startsWith('/loops/view') ? {} : { available: true, loops: [lane] })
+  await sleep(0)
+  const fresh = store.fetchLoops()
+  const summary = { lane: 'example', max_concurrent_runs: 12, paused: false, status: 'running' }
+  gets.shift().resolve({ available: true, loops: [summary], project_role_mixes: [summary], aurora_lanes: { example: { ...ackLane(12), max_concurrent_runs_set_at: 500 } } })
+  await fresh
+  for (const key of ['loops', 'project_role_mixes']) assert.equal(store.$loopsData.get()[key][0].max_concurrent_runs, 12)
+})
+
+test('older governor acknowledgement does not clear a newer throttle busy state', async () => {
+  const { store, puts } = throttleFixture()
+  const older = store.updateLoopGovernor('example', { max_concurrent_runs: 7 })
+  const newer = store.setLaneThrottle('example', { maxConcurrentRuns: 9 })
+  puts[0].resolve({ lane: ackLane(7) })
+  await older
+  assert.equal(store.$loopActionBusy.get(), 'throttle:example')
+  assert.equal(store.$localThrottleOverrides.get().example.cap, 9)
+  puts[1].resolve({ lane: ackLane(9) })
+  await newer
+  assert.equal(store.$loopActionBusy.get(), '')
+  assert.equal(store.$localThrottleOverrides.get().example, undefined)
+})
+
+test('throttle slider debounces changes and flushes keyboard/pointer without duplicate writes', async () => {
+  const { store } = throttleFixture()
+  const calls = []
+  store.setLaneThrottle = (...args) => calls.push(args)
+  const slider = slot(render(m.LaneDeckRightPane({ store })), 'lane-throttle-cap-slider')[0].props
+  slider.onChange({ target: { value: '7' } })
+  slider.onChange({ target: { value: '11' } })
+  assert.equal(calls.length, 0)
+  slider.onKeyUp?.({ key: 'ArrowRight' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][1].maxConcurrentRuns, 11)
+  slider.onPointerUp?.({})
+  await sleep(350)
+  assert.equal(calls.length, 1)
+  slider.onChange({ target: { value: '13' } })
+  await sleep(350)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1][1].maxConcurrentRuns, 13)
+  slider.onChange({ target: { value: '15' } })
+  slider.onPointerUp({ pointerType: 'touch' })
+  slider.onKeyUp({ key: 'ArrowRight' })
+  await sleep(350)
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2][1].maxConcurrentRuns, 15)
+})
 
 function render(node) {
   if (node == null || typeof node !== 'object') return node
