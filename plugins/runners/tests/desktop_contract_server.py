@@ -117,7 +117,7 @@ class HTTPFixture(BaseHTTPRequestHandler):
 
     do_GET = do_POST = handle_request
 
-    def log_message(self, *args):
+    def log_message(self, format, *args):
         pass
 
 
