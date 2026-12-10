@@ -9,11 +9,18 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    BRIDGE_PATH,
-    API_PATH,
-    _load_module,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        BRIDGE_PATH,
+        API_PATH,
+        _load_module,
+    )
+else:
+    from repopt_test_helpers import (
+        BRIDGE_PATH,
+        API_PATH,
+        _load_module,
+    )
 
 
 class FastApiLoopRoutesTests(unittest.TestCase):
@@ -277,3 +284,7 @@ class FastApiLoopRoutesTests(unittest.TestCase):
             self.assertIsNone(rb._compute_factory_share([]))
         finally:
             sys.modules.pop("_test_repopt_bridge_factory_share", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

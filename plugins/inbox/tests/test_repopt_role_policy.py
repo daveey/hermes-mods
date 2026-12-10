@@ -6,9 +6,14 @@ from typing import Any
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    RepoptBridgeFixture,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        RepoptBridgeFixture,
+    )
+else:
+    from repopt_test_helpers import (
+        RepoptBridgeFixture,
+    )
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
@@ -390,3 +395,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
             self.bridge.invalidate_cache()
             res2 = self.bridge.list_loops_and_repos(self.hermes_home)
         self.assertIsNone(res2["role_policy_presets"])
+
+
+if __name__ == "__main__":
+    unittest.main()

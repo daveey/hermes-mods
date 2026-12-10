@@ -8,11 +8,18 @@ from typing import Any
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    _make_git_dir,
-    _build_fake_repoptimizer,
-    RepoptBridgeFixture,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        _make_git_dir,
+        _build_fake_repoptimizer,
+        RepoptBridgeFixture,
+    )
+else:
+    from repopt_test_helpers import (
+        _make_git_dir,
+        _build_fake_repoptimizer,
+        RepoptBridgeFixture,
+    )
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
@@ -544,3 +551,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         self.assertNotIn("sections", view["pending_idea_approvals"][1])
         self.assertNotIn("sections", view["pending_idea_approvals"][2])
         self.assertNotIn("sections", view["pending_idea_approvals"][3])
+
+
+if __name__ == "__main__":
+    unittest.main()

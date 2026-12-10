@@ -9,12 +9,20 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    _make_git_dir,
-    _write_minimal_repopt,
-    _build_fake_repoptimizer,
-    LoopHeartbeatsFixture,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        _make_git_dir,
+        _write_minimal_repopt,
+        _build_fake_repoptimizer,
+        LoopHeartbeatsFixture,
+    )
+else:
+    from repopt_test_helpers import (
+        _make_git_dir,
+        _write_minimal_repopt,
+        _build_fake_repoptimizer,
+        LoopHeartbeatsFixture,
+    )
 
 
 class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
@@ -304,3 +312,7 @@ def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path
     assert alerts[0]["title"] == "repo-manager-craftmax delivery warning"
     assert "GatewayUnavailableError" not in alerts[0]["detail"]
     assert "ran, but" in alerts[0]["detail"]
+
+
+if __name__ == "__main__":
+    unittest.main()

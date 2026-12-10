@@ -9,10 +9,16 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    BRIDGE_PATH,
-    _load_module,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        BRIDGE_PATH,
+        _load_module,
+    )
+else:
+    from repopt_test_helpers import (
+        BRIDGE_PATH,
+        _load_module,
+    )
 
 
 class RepoptimizerDiscoveryTests(unittest.TestCase):
@@ -266,3 +272,7 @@ class RepoptimizerDiscoveryTests(unittest.TestCase):
                 sys.modules.update(saved_mods)
                 self.bridge._REPOPT_STAMP = None
                 self.bridge.invalidate_cache()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,9 +7,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    RepoptBridgeFixture,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        RepoptBridgeFixture,
+    )
+else:
+    from repopt_test_helpers import (
+        RepoptBridgeFixture,
+    )
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
@@ -443,3 +448,7 @@ def test_get_loop_view_serves_stale_while_revalidating_in_background(tmp_path) -
         second = bridge.get_loop_view(home, "hermes")
         assert second == fresh_payload
     bridge.invalidate_cache()
+
+
+if __name__ == "__main__":
+    unittest.main()

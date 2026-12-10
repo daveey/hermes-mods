@@ -13,12 +13,20 @@ from typing import Any
 import unittest
 from unittest import mock
 
-from repopt_test_helpers import (
-    _make_git_dir,
-    _write_minimal_repopt,
-    _build_fake_repoptimizer,
-    LoopHeartbeatsFixture,
-)
+if __package__:
+    from .repopt_test_helpers import (
+        _make_git_dir,
+        _write_minimal_repopt,
+        _build_fake_repoptimizer,
+        LoopHeartbeatsFixture,
+    )
+else:
+    from repopt_test_helpers import (
+        _make_git_dir,
+        _write_minimal_repopt,
+        _build_fake_repoptimizer,
+        LoopHeartbeatsFixture,
+    )
 
 
 class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
@@ -882,3 +890,7 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
         self.assertGreaterEqual(self.bridge._TTL_S, 30.0)
         self.assertLessEqual(self.bridge._PORTFOLIO_ENRICH_MAX_WORKERS, 4)
         self.assertGreaterEqual(self.bridge._CP_VIEW_GET_TIMEOUT_S, 15.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
