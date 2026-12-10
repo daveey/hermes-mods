@@ -44,6 +44,22 @@ continues covering behavior through the facade.
 
 ## Three-Column lane controls
 
+Lane chat identity comes only from CP `GET /v1/lanes` → `lane.session_id`.
+The `/loops` projections preserve this binding for configured and CP-only lanes.
+`POST /lanes/{lane}/ensure-session` is a read-only compatibility resolver: it
+returns `{ok, created: false, session_id}` or an error for a missing/unbound lane.
+It never scans session titles/cwds, creates or unarchives sessions, moves cards,
+or archives historical `project_inbox_*` sessions. CP owns lane-session creation.
+Desktop lane clicks and Discuss in Lane Chat resolve this binding afresh; Discuss
+only opens the addressed chat and prepares a draft, never dispatches a turn.
+Recent-session metadata may decorate the bound chat but cannot select its ID.
+The separate social first-turn workspace association (`chat_routing.py`) is not
+lane chat discovery and remains unchanged.
+
+Binding regressions: `tests/test_lane_controls.py`, `tests/test_repopt_bridge.py`,
+`desktop-plugins/inbox/test/discuss-lane-chat.test.mjs` and
+`desktop-plugins/inbox/test/three-column-lane-deck.test.mjs`.
+
 All paths below are relative to `/api/plugins/inbox`; the existing dashboard
 authentication and optional `profile` routing apply. Work runs off the event loop.
 

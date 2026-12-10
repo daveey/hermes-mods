@@ -69,6 +69,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
                     {
                         "name": "alpha",
                         "title": "Alpha Loop",
+                        "session_id": "bound-alpha",
                         "paused": False,
                         "max_concurrent_runs": 4,
                         "running": 2,
@@ -82,6 +83,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
                     {
                         "name": "babybear",
                         "title": "BabyBear",
+                        "session_id": "bound-babybear",
                         "paused": True,
                         "max_concurrent_runs": 2,
                         "running": 0,
@@ -104,6 +106,10 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
 
         loops_by_lane = {lp["lane"]: lp for lp in res["loops"]}
         self.assertEqual(set(loops_by_lane.keys()), {"alpha", "beta"})
+        self.assertEqual(loops_by_lane["alpha"]["session_id"], "bound-alpha")
+        self.assertIsNone(loops_by_lane["beta"]["session_id"])
+        self.assertEqual(res["lanes_without_loop"][0]["session_id"], "bound-babybear")
+        self.assertEqual(res["aurora_lanes"]["alpha"]["session_id"], "bound-alpha")
         self.assertEqual(loops_by_lane["alpha"]["status"], "active")
         self.assertEqual(loops_by_lane["alpha"]["running"], 2)
         self.assertEqual(loops_by_lane["alpha"]["max_concurrent_runs"], 4)
@@ -131,6 +137,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
                     {
                         "name": "alpha",
                         "title": "Alpha Loop",
+                        "session_id": "bound-alpha",
                         "paused": False,
                         "max_concurrent_runs": 1,
                         "concurrency_capped": True,
@@ -255,8 +262,8 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
             if path == "/v1/lanes":
                 return {
                     "lanes": [
-                        {"name": "alpha", "title": "Alpha Loop", "paused": False, "running": 1, "total": 5},
-                        {"name": "hermes", "title": "Hermes Core", "paused": False, "running": 2, "total": 20},
+                        {"name": "alpha", "title": "Alpha Loop", "session_id": "bound-alpha", "paused": False, "running": 1, "total": 5},
+                        {"name": "hermes", "title": "Hermes Core", "session_id": "bound-hermes", "paused": False, "running": 2, "total": 20},
                         {"name": "askeve", "title": "AskEve", "paused": True, "running": 0, "total": 4},
                     ]
                 }
@@ -308,6 +315,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         # Sorted descending by active_minutes: hermes (100m) then alpha (40m); empty askeve omitted
         pmixes = res["project_role_mixes"]
         self.assertEqual([p["lane"] for p in pmixes], ["hermes", "alpha"])
+        self.assertEqual([p["session_id"] for p in pmixes], ["bound-hermes", "bound-alpha"])
         self.assertEqual(pmixes[0]["title"], "Hermes Core")
         self.assertFalse(pmixes[0]["has_loop"])
         self.assertEqual(pmixes[0]["status"], "active")
