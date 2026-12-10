@@ -24,6 +24,23 @@ test('canonical capacity is not recomputed from card details or throttle estimat
   assert.equal(group.pips.filter(p => p === 'thr').length, 3)
 })
 
+test('offline canonical occupancy stays lost when card details are unavailable', async () => {
+  const now = Date.now()
+  const machine = { name: 'worker-lost', state: 'lost', slots: 2, running: [],
+    slots_source: 'fleet-capacity/v1', busy_slots: 2, schedulable_slots: 0,
+    free_schedulable_slots: 0 }
+  const view = { at: now, gateways: { at: now, state: 'ready', capacity_schema: 'fleet-capacity/v1',
+    machines: [machine], total_busy_slots: 2, online_worker_slots: 0 },
+    ci: { state: 'not_configured', machines: [] } }
+  const ui = await mount(React.createElement(P.Panel, { view, now }))
+  try {
+    const row = ui.container.querySelector('[data-machine="worker-lost"]')
+    assert.ok(row)
+    assert.equal(row.querySelectorAll('.hermes-fleet-slot.is-lost').length, 2)
+    assert.equal(row.querySelectorAll('.hermes-fleet-slot.is-busy').length, 0)
+  } finally { await ui.close() }
+})
+
 test('CI follows only the explicitly declared owner profile on the primary hub', async () => {
   const calls = []
   const transport = P.createTransport({ rest: async (path, options) => {

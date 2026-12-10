@@ -806,7 +806,7 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
         onClick: () => openCard(r)
       })),
       ...Array.from({ length: Math.max(0, busy - runs.length) }, (_, i) => h(Slot, {
-        key: `busy-${i}`, state: 'busy', title: 'Busy slot (card details unavailable)'
+        key: `busy-${i}`, state: m.state === 'lost' ? 'lost' : 'busy', title: 'Busy slot (card details unavailable)'
       })),
       ...Array.from({ length: free }, (_, i) => {
         const x = over(m.running.length + i)
