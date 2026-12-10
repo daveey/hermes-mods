@@ -314,6 +314,8 @@ class _AuroraReadPool:
             try:
                 # No Feed/cache mutations here: a late response belongs only to
                 # its abandoned Future, never to a later pass.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Aurora panel pass deadline exceeded')
                 with self.poller_reads():
                     return fetch()
             finally:

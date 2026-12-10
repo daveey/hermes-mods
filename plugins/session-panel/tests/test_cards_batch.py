@@ -313,6 +313,27 @@ def test_optional_poller_import_is_resolved_once_per_io_pool(monkeypatch):
         io.pool.shutdown(wait=True)
 
 
+def test_io_pool_rechecks_deadline_before_starting_transport(monkeypatch):
+    api = _load_api()
+    io = api._AuroraReadPool()
+    queued = []
+    calls = []
+    now = [10.0]
+    monkeypatch.setattr(api.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(io.pool, 'submit', lambda run: queued.append(run))
+    try:
+        io.submit(lambda: calls.append('transport'), 11.0)
+        now[0] = 12.0
+        with pytest.raises(TimeoutError):
+            queued.pop()()
+        assert calls == []
+        # An expired job must release its reader-lifetime capacity too.
+        assert io.slots.acquire(blocking=False)
+        io.slots.release()
+    finally:
+        io.pool.shutdown(wait=True)
+
+
 def test_hung_raw_reads_share_deadline_and_capacity_across_passes():
     api = _load_api()
     io = api._AuroraReadPool()
