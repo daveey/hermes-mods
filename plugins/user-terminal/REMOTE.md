@@ -7,7 +7,7 @@ schema. Calling it opens the usual window on the owner's Mac, runs the command t
 `user_terminal.confirm` is `remote` or `all`), and
 returns status / exit code / output to the remote agent, with the same `pending` + `job_id` resume semantics.
 
-Invariants (each has a test in `tests_user_terminal.py` or `../session-mentions/tests/user-terminal.test.mjs`):
+Invariants (each has a test in `tests/test_remote_*.py` or `../session-mentions/tests/user-terminal.test.mjs`):
 
 1. With `user_terminal.confirm: remote|all`, nothing runs without the owner typing `y` in the Mac window
    (default `off`: it runs at once, by the owner's choice). The relayed path only ever calls
@@ -127,7 +127,7 @@ remote agent polls results/<id>.json; one start request, then status requests of
 ## Tests
 
 ```
-cd plugins/user-terminal && uv run --with pytest --with fastapi --with httpx python -m pytest -q -p no:cacheprovider tests_user_terminal.py
+cd plugins/user-terminal && uv run --with pytest --with fastapi --with httpx python -m pytest -q -p no:cacheprovider tests/test_remote_relay.py tests/test_remote_withdrawal.py
 cd plugins/slack-workspace && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_ownerops.py
 cd plugins/mac-ops && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_mac_ops.py
 cd plugins/session-mentions && node --test --test-reporter=tap tests/user-terminal.test.mjs tests/courier-liveness.test.mjs

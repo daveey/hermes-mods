@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Exercise the real hygiene tools against isolated passing/failing source files.
+
+Run after installing Ruff 0.17.6; npm scripts provision pinned JS tools. This is
+separate from test-all so ordinary Python suite runs need no Node/network setup.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='hygiene-') as directory:
+        fixture = Path(directory)
+        for name in ('package.json', 'eslint.config.mjs', 'knip.json', 'ruff.toml'):
+            shutil.copyfile(ROOT / name, fixture / name)
+
+        def write(path, source):
+            target = fixture / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source)
+
+        def check(command, expected, diagnostic=None):
+            result = subprocess.run(command, cwd=fixture, capture_output=True, text=True)
+            output = result.stdout + result.stderr
+            assert result.returncode == expected, (command, result.returncode, output)
+            if diagnostic:
+                assert diagnostic in output, output
+
+        python_path = 'plugins/runners/store.py'
+        write(python_path, 'import os\n')
+        check([os.environ.get('RUFF', 'ruff'), 'check', '.'], 1, 'F401')
+        write(python_path, 'import os\nprint(os.name)\n')
+        check([os.environ.get('RUFF', 'ruff'), 'check', '.'], 0)
+
+        plugin_path = 'desktop-plugins/example/plugin.js'
+        write(plugin_path, 'const unused = 1\nexport default {}\n')
+        check(['npm', 'run', 'lint:js'], 1, 'no-unused-vars')
+        write(plugin_path, 'const used = 1\nexport default { used }\n')
+        check(['npm', 'run', 'lint:js'], 0)
+
+        # Host-loaded plugin exports are public API. Helper exports are checked
+        # through the actual import graph, not blanket entry-export suppression.
+        write(plugin_path, 'export const hostAPI = 1\nexport default {}\n')
+        write('desktop-plugins/example/example.test.mjs',
+              "import { used } from './helper.mjs'\nconsole.log(used)\n")
+        write('desktop-plugins/example/helper.mjs',
+              'export const used = 1\nexport const dead = 2\n')
+        check(['npm', 'run', 'lint:exports'], 1, 'dead')
+        write('desktop-plugins/example/helper.mjs', 'export const used = 1\n')
+        check(['npm', 'run', 'lint:exports'], 0)
+        # Unreachable modules are reported as files, not individual exports.
+        write('desktop-plugins/example/orphan.mjs', 'export const dead = 1\n')
+        check(['npm', 'run', 'lint:exports'], 1, 'orphan.mjs')
+        (fixture / 'desktop-plugins/example/orphan.mjs').unlink()
+        check(['npm', 'run', 'lint:exports'], 0)
+    print('hygiene controls: Ruff, ESLint and Knip each reject dead code and accept live code')
+
+
+if __name__ == '__main__':
+    main()

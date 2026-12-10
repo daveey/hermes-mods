@@ -3466,7 +3466,7 @@ export function createStore(ctx) {
         if (!rowId) return ''
         const classified = classifyLaneSessionRow(row)
         if (classified && classified.matchedLane) {
-          const { matchedLane, isRepoptPrimary, threadRow } = classified
+          const { matchedLane, threadRow } = classified
           const prevByLane = $laneSessionsByLane.get() || {}
           const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
           probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
@@ -15880,16 +15880,51 @@ export function LaneDeckRightPane({ store }) {
     activePresetLabel
   ].filter(Boolean).join(' · ')
   // Circuit-breaker tripped cards (strictly from Aurora CP's circuit_breaker.tripped flag)
+  const CB_VETTER_STALL_MS = 10 * 60 * 1000
+  const parseCbCardTsMs = card => {
+    const raw = str(card?.circuit_breaker?.triggered_at ?? card?.updated_at ?? card?.updatedAt ?? card?.up).trim()
+    if (!raw) return null
+    const hasTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(raw)
+    const normalized = !hasTz && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(raw)
+      ? `${raw.replace(' ', 'T')}Z`
+      : raw
+    const ms = Date.parse(normalized)
+    return Number.isFinite(ms) ? ms : null
+  }
+  const cbNowMs = Date.now()
+  const classifyCbCard = card => {
+    const bk = str(card?.blockKind ?? card?.block_kind).trim().toLowerCase()
+    if (bk === 'owning_session') {
+      const tsMs = parseCbCardTsMs(card)
+      if (tsMs !== null) {
+        const ageMs = cbNowMs - tsMs
+        if (ageMs >= -120000 && ageMs <= CB_VETTER_STALL_MS) {
+          return { isTriaging: true, tone: '#f59e0b', ageMinutes: Math.max(0, Math.floor(ageMs / 60000)) }
+        }
+        if (ageMs > CB_VETTER_STALL_MS) {
+          return { isTriaging: false, tone: '#ef4444', ageMinutes: Math.floor(ageMs / 60000) }
+        }
+      }
+    }
+    return { isTriaging: false, tone: '#ef4444', ageMinutes: null }
+  }
   const viewTelemetryCards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
-  const cbTrippedCards = viewTelemetryCards.filter(c => {
-    if (!c || !(c.cbTripped === true || c.cb_tripped === true || c.circuit_breaker?.tripped === true)) return false
-    const st = str(c.st ?? c.status).toLowerCase()
-    return st !== 'done' && st !== 'archived' && st !== 'cancelled'
-  })
+  const cbTrippedCards = viewTelemetryCards
+    .filter(c => {
+      if (!c || !(c.cbTripped === true || c.cb_tripped === true || c.circuit_breaker?.tripped === true)) return false
+      const st = str(c.st ?? c.status).toLowerCase()
+      return st !== 'done' && st !== 'archived' && st !== 'cancelled'
+    })
+    .sort((a, b) => Number(classifyCbCard(a).isTriaging) - Number(classifyCbCard(b).isTriaging))
+  const cbRedCards = cbTrippedCards.filter(c => !classifyCbCard(c).isTriaging)
+  const cbTriagingCards = cbTrippedCards.filter(c => classifyCbCard(c).isTriaging)
   const viewCbCount = view?.telemetry?.metrics?.cbTrippedCount ?? view?.telemetry?.metrics?.cb_tripped
   const effectiveCbTripped = viewCbCount != null
     ? Math.max(cbTrippedCards.length, Number(viewCbCount) || 0)
     : Math.max(cbTrippedCards.length, row.cbTripped || 0)
+  const effectiveRedCbCount = cbRedCards.length + Math.max(0, effectiveCbTripped - cbTrippedCards.length)
+  const cbSectionIsAmber = cbTrippedCards.length > 0 && cbRedCards.length === 0
+  const cbSectionColor = cbSectionIsAmber ? '#f59e0b' : '#ef4444'
 
   // Health / Error / Throttle messages
   const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
@@ -15899,7 +15934,8 @@ export function LaneDeckRightPane({ store }) {
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
   if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
-  if (effectiveCbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
+  if (effectiveRedCbCount > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
+  else if (cbTriagingCards.length > 0) healthAlerts.push({ tone: '#f59e0b', text: `${cbTriagingCards.length} circuit-breaker card${cbTriagingCards.length === 1 ? '' : 's'} in Auto-Vetter triage` })
   if (laneViewError) healthAlerts.push({ tone: '#f59e0b', text: `View refresh failed (showing cached): ${firstLine(laneViewError).slice(0, 80)}` })
   else if (serverViewStaleError) healthAlerts.push({ tone: '#f59e0b', text: `View stale (server refresh failed): ${firstLine(serverViewStaleError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
@@ -16743,26 +16779,29 @@ export function LaneDeckRightPane({ store }) {
             ]
           }),
 
-          // ── 3b. Circuit-Breaker Tripped Cards (visible even when block_kind != 'human') ─
+          // ── 3b. Circuit-Breaker Tripped Cards (amber while fresh in Auto-Vetter triage, red if stalled >10m or human) ─
           cbTrippedCards.length > 0
             ? jsxs('div', {
                 'data-slot': 'lane-deck-cb-tripped',
+                'data-severity': cbSectionIsAmber ? 'amber' : 'red',
                 style: {
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 7,
                   padding: 10,
                   borderRadius: 9,
-                  border: '1px solid color-mix(in srgb, #ef4444 45%, var(--border))',
-                  background: 'color-mix(in srgb, #ef4444 6%, transparent)'
+                  border: `1px solid color-mix(in srgb, ${cbSectionColor} 45%, var(--border))`,
+                  background: `color-mix(in srgb, ${cbSectionColor} 6%, transparent)`
                 },
                 children: [
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
                     children: [
                       jsx('strong', {
-                        style: { fontSize: '0.76rem', color: '#ef4444' },
-                        children: `Circuit-Breaker Tripped (${cbTrippedCards.length})`
+                        style: { fontSize: '0.76rem', color: cbSectionColor },
+                        children: cbSectionIsAmber
+                          ? `Auto-Vetter Triaging (${cbTrippedCards.length})`
+                          : `Circuit-Breaker Tripped (${cbTrippedCards.length})`
                       }),
                       cbTrippedCards.length > 6
                         ? jsx('span', { style: { fontSize: '0.62rem', color: C.muted }, children: `showing 6 of ${cbTrippedCards.length}` })
@@ -16773,10 +16812,13 @@ export function LaneDeckRightPane({ store }) {
                     const cid = str(card.id || card.card_id)
                     const blockKind = str(card.blockKind ?? card.block_kind).trim()
                     const st = str(card.st ?? card.status).trim()
+                    const sev = classifyCbCard(card)
                     const ownerLabel = blockKind === 'human'
                       ? 'Waiting on You'
                       : blockKind === 'owning_session'
-                        ? 'Vetter / Owning Session'
+                        ? (sev.isTriaging
+                            ? (sev.ageMinutes >= 1 ? `Auto-Vetter Triaging · ${sev.ageMinutes}m` : 'Auto-Vetter Triaging')
+                            : (sev.ageMinutes != null ? `Vetter / Owning Session (stalled ${sev.ageMinutes}m)` : 'Vetter / Owning Session'))
                         : (blockKind || st || 'blocked')
                     const cbReason = str(card.circuit_breaker?.reason ?? card.blockReason ?? card.block_reason).trim()
                     const waitKind = str(card.wait?.kind || '').trim()
@@ -16795,6 +16837,7 @@ export function LaneDeckRightPane({ store }) {
                     return jsxs('div', {
                       'data-slot': 'lane-cb-tripped-card',
                       'data-card-id': cid,
+                      'data-severity': sev.isTriaging ? 'amber' : 'red',
                       style: {
                         display: 'flex',
                         flexDirection: 'column',
@@ -16813,8 +16856,8 @@ export function LaneDeckRightPane({ store }) {
                               style: {
                                 padding: '1px 5px',
                                 borderRadius: 4,
-                                background: 'color-mix(in srgb, #ef4444 14%, transparent)',
-                                color: '#ef4444',
+                                background: `color-mix(in srgb, ${sev.tone} 14%, transparent)`,
+                                color: sev.tone,
                                 fontSize: '0.6rem',
                                 fontWeight: 700,
                                 flexShrink: 0

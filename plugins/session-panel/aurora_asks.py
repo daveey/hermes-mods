@@ -410,7 +410,7 @@ def _apply_working_session(target: dict[str, Any], card: Optional[Mapping[str, A
 
 
 def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
-    """Extract normalized raw asks, counts, and cards-by-id from a CP response."""
+    """Read CP materialized asks; cards supply metadata, never additional asks."""
     if not isinstance(payload, dict):
         return [], {'needs_you': 0}, {}
     cards_raw = payload.get('cards') if isinstance(payload.get('cards'), list) else []
@@ -421,7 +421,6 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
         asks_raw = payload.get('items') if isinstance(payload.get('items'), list) else []
 
     asks: list[dict[str, Any]] = []
-    seen_card_ids: set[str] = set()
     for item in asks_raw:
         if not isinstance(item, dict):
             continue
@@ -432,44 +431,7 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
         ask_dict['choices'] = normalize_choices(ask_dict.get('choices'))
         cid = str(ask_dict.get('card_id') or '').strip()
         _apply_working_session(ask_dict, cards_by_id.get(cid) if cid else None)
-        if cid:
-            seen_card_ids.add(cid)
         asks.append(ask_dict)
-
-    for cid, card in cards_by_id.items():
-        if cid in seen_card_ids:
-            continue
-        cp_bucket = card.get('panel_bucket')
-        if isinstance(cp_bucket, str) and cp_bucket:
-            is_red = cp_bucket == 'needs_you'
-        else:
-            holds = card.get('holds')
-            active_holds = [
-                h for h in holds
-                if isinstance(h, Mapping) and str(h.get('state') or 'active').strip().lower() == 'active'
-            ] if isinstance(holds, list) else []
-            status = str(card.get('status') or '').strip().lower()
-            is_red = (
-                status == 'blocked' and any(str(h.get('clear_authority') or '').strip().lower() == 'human' for h in active_holds)
-                if active_holds
-                else bool(card.get('red')) or (status == 'blocked' and str(card.get('block_kind') or '').strip().lower() in ('human', 'needs_input'))
-            )
-        if not is_red:
-            continue
-        question = card.get('blocking_question') or card.get('last_error') or card.get('title') or f'Card {cid} requires human action'
-        synth: dict[str, Any] = {
-            'id': f'card:{cid}',
-            'session_id': str(card.get('owning_session_id') or session_id),
-            'card_id': cid,
-            'title': card.get('title') or question,
-            'question': question,
-            'choices': normalize_choices(card.get('blocking_choices')),
-            'state': 'open',
-            'available_actions': list(card.get('available_actions') or ['answer', 'release', 'archive']),
-            'created_at': card.get('blocked_at') or card.get('updated_at'),
-        }
-        _apply_working_session(synth, card)
-        asks.append(synth)
 
     header = payload.get('header') if isinstance(payload.get('header'), dict) else {}
     counts = dict(header['counts']) if isinstance(header.get('counts'), dict) else {}
@@ -1574,14 +1536,6 @@ class AuroraAsksClient:
             'session_state': payload,
         }
 
-    def get_all_state(self, *, include_archived: bool = False, limit: int = 500) -> dict[str, Any]:
-        data = self._request(
-            'GET',
-            '/v1/state',
-            query={'include_archived': include_archived, 'limit': limit},
-        )
-        return data if isinstance(data, dict) else {}
-
     @staticmethod
     def _unwrap_asks_response(data: Any) -> list[Any]:
         if isinstance(data, list):
@@ -1613,80 +1567,24 @@ class AuroraAsksClient:
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
 
-        try:
-            data = self._request('GET', '/v1/asks', query={'limit': limit})
-            for ask in self._unwrap_asks_response(data):
-                if not isinstance(ask, Mapping):
-                    continue
-                if str(ask.get('state') or 'open').strip().lower() not in ('open', 'needs_context'):
-                    continue
-                card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None
-                self._append_unique_request(
-                    out,
-                    seen,
-                    to_panel_request(
-                        ask,
-                        session_id=ask.get('session_id'),
-                        card=card_obj,
-                        profile=profile,
-                        gateway=gateway,
-                    ),
-                )
-            return out[: max(1, int(limit))]
-        except AuroraAsksError as exc:
-            if exc.status not in (404, 405, 501):
-                raise
-
-        snap = self.get_all_state(limit=limit)
-        seen_card_ids: set[str] = set()
-        for entry in (snap.get('sessions') if isinstance(snap.get('sessions'), list) else ()):
-            if not isinstance(entry, dict):
+        data = self._request('GET', '/v1/asks', query={'limit': limit})
+        for ask in self._unwrap_asks_response(data):
+            if not isinstance(ask, Mapping):
                 continue
-            ident = entry.get('identity') if isinstance(entry.get('identity'), Mapping) else {}
-            sid = str(ident.get('id') or entry.get('session_id') or entry.get('id') or '').strip()
-            sess_title = ident.get('title') or entry.get('title')
-            sess_cwd = ident.get('cwd') or entry.get('cwd')
-            asks_list, _, cards_by_id = _extract_asks_from_state(entry, sid)
-            for ask_item in asks_list:
-                if sess_title and not ask_item.get('session_title'):
-                    ask_item['session_title'] = sess_title
-                if sess_cwd and not ask_item.get('session_cwd'):
-                    ask_item['session_cwd'] = sess_cwd
-                cid = str(ask_item.get('card_id') or '').strip()
-                if cid:
-                    seen_card_ids.add(cid)
-                self._append_unique_request(
-                    out,
-                    seen,
-                    to_panel_request(
-                        ask_item,
-                        session_id=ask_item.get('session_id') or sid,
-                        card=cards_by_id.get(cid),
-                        profile=profile,
-                        gateway=gateway,
-                    ),
-                )
-
-        open_cards = snap.get('open_cards') if isinstance(snap.get('open_cards'), list) else []
-        unseen_cards = [
-            c for c in open_cards
-            if isinstance(c, dict) and str(c.get('id') or '').strip() not in seen_card_ids
-        ]
-        if unseen_cards:
-            card_asks, _, open_cards_by_id = _extract_asks_from_state({'cards': unseen_cards, 'asks': []}, '')
-            for ask_item in card_asks:
-                cid = str(ask_item.get('card_id') or '').strip()
-                self._append_unique_request(
-                    out,
-                    seen,
-                    to_panel_request(
-                        ask_item,
-                        session_id=ask_item.get('session_id'),
-                        card=open_cards_by_id.get(cid),
-                        profile=profile,
-                        gateway=gateway,
-                    ),
-                )
+            if str(ask.get('state') or 'open').strip().lower() not in ('open', 'needs_context'):
+                continue
+            card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None
+            self._append_unique_request(
+                out,
+                seen,
+                to_panel_request(
+                    ask,
+                    session_id=ask.get('session_id'),
+                    card=card_obj,
+                    profile=profile,
+                    gateway=gateway,
+                ),
+            )
         return out[: max(1, int(limit))]
 
     def panel_requests(

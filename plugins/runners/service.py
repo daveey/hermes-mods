@@ -11,14 +11,13 @@ from operator import itemgetter
 import pickle
 from datetime import datetime
 from functools import lru_cache
-from pathlib import Path
 import threading
 import time
 
 from .collector import ident, iso, readiness, operational_evidence, readiness_evidence
 from .health import State, project, Policy
 from .models import validate
-from .pg_client import CPHTTPError, RunnersCPClient, aurora_runners_config
+from .pg_client import RunnersCPClient, aurora_runners_config
 
 try:
     import msgspec

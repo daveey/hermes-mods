@@ -111,8 +111,10 @@ def _aurora_asks():
     return _load_aurora_asks_mod()
 
 
-def _load_mtime_module(path: Path, prefix: str):
+def _load_mtime_module(path: Path, prefix: str, dependencies=()):
     key = f"{prefix}_{int(path.stat().st_mtime_ns)}"
+    if dependencies:
+        key += repr(tuple((p.name, p.stat().st_mtime_ns) for p in dependencies))
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
         with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
@@ -141,7 +143,8 @@ def _store():
 
 
 def _repopt():
-    return _load_mtime_module(_REPOPT, "_hermes_inbox_repopt")
+    components = sorted(_REPOPT.parent.glob("repopt_bridge_*.py"))
+    return _load_mtime_module(_REPOPT, "_hermes_inbox_repopt", components)
 
 
 def _profile() -> str:

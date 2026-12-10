@@ -1,0 +1,18 @@
+# Start with audited standalone modules; exec-composed dashboard namespaces,
+# compatibility probes and pytest fixture re-exports are not safe auto-fixes.
+# Expand this explicit scope only after reviewing each module's loading contract.
+include = [
+  "plugins/compute-rentals/providers/ec2.py",
+  "plugins/pool-llm/router_v2.py",
+  "plugins/runners/probes/lifecycle.py",
+  "plugins/runners/service.py",
+  "plugins/runners/store.py",
+  "plugins/session-panel/model.py",
+  "plugins/throughput/sweeper_series.py",
+  "skills/devops/github-ci-wait/scripts/wait_for_ci.py",
+  "skills/devops/kanban-hands-digest/scripts/hands_digest.py",
+  "skills/devops/recurring-job-state/scripts/job_state.py",
+  "tools/skill-trigger-eval/ablate.py",
+]
+[lint]
+select = ["F401"]

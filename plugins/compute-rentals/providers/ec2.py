@@ -2,7 +2,6 @@
 import copy
 import json
 import os
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed

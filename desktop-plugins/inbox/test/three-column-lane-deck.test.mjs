@@ -1355,6 +1355,86 @@ test('LaneDeckRightPane: surfaces circuit-breaker tripped cards even when block_
     const clearedDeck = render(m.LaneDeckRightPane({ store }))
     assert.doesNotMatch(text(slot(clearedDeck, 'lane-deck-health-strip')[0]), /circuit-breaker/i)
     assert.equal(slot(clearedDeck, 'lane-deck-cb-tripped').length, 0)
+
+    // Fresh owning_session CB card (<=10m old, bare UTC `up` format from repopt telemetry) renders muted amber triage
+    const twoMinAgoBareUtc = new Date(Date.now() - 2 * 60 * 1000).toISOString().slice(0, 16)
+    const twentyFiveMinAgoBareUtc = new Date(Date.now() - 25 * 60 * 1000).toISOString().slice(0, 16)
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        active: [],
+        working_soon: [],
+        waiting_on_you: [],
+        specs: [],
+        telemetry: {
+          metrics: { cbTrippedCount: 1 },
+          cards: [
+            {
+              id: 't_cb_fresh',
+              title: 'craftmax: fresh vetter triage card',
+              st: 'blocked',
+              blockKind: 'owning_session',
+              blockReason: 'consecutive_noop_releases',
+              cbTripped: true,
+              rc: 3,
+              mr: 10,
+              up: twoMinAgoBareUtc
+            }
+          ]
+        }
+      }
+    })
+    const amberDeck = render(m.LaneDeckRightPane({ store }))
+    const amberHealth = slot(amberDeck, 'lane-deck-health-strip')[0]
+    assert.match(text(amberHealth), /1 circuit-breaker card in Auto-Vetter triage/)
+    const amberSection = slot(amberDeck, 'lane-deck-cb-tripped')[0]
+    assert.equal(amberSection.props['data-severity'], 'amber')
+    assert.match(text(amberSection), /Auto-Vetter Triaging \(1\)/)
+    const amberCard = slot(amberSection, 'lane-cb-tripped-card')[0]
+    assert.equal(amberCard.props['data-severity'], 'amber')
+    assert.match(text(amberCard), /Auto-Vetter Triaging/)
+
+    // Stalled owning_session (>10m) + fresh owning_session: section turns red, stalled card sorts first as red, fresh stays amber
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        active: [],
+        working_soon: [],
+        waiting_on_you: [],
+        specs: [],
+        telemetry: {
+          metrics: { cbTrippedCount: 2 },
+          cards: [
+            {
+              id: 't_cb_fresh',
+              title: 'craftmax: fresh vetter triage card',
+              st: 'blocked',
+              blockKind: 'owning_session',
+              cbTripped: true,
+              up: twoMinAgoBareUtc
+            },
+            {
+              id: 't_cb_stalled',
+              title: 'craftmax: stalled vetter card',
+              st: 'blocked',
+              blockKind: 'owning_session',
+              cbTripped: true,
+              up: twentyFiveMinAgoBareUtc
+            }
+          ]
+        }
+      }
+    })
+    const mixedDeck = render(m.LaneDeckRightPane({ store }))
+    assert.match(text(slot(mixedDeck, 'lane-deck-health-strip')[0]), /2 circuit-breaker cards tripped/)
+    const mixedSection = slot(mixedDeck, 'lane-deck-cb-tripped')[0]
+    assert.equal(mixedSection.props['data-severity'], 'red')
+    const mixedCards = slot(mixedSection, 'lane-cb-tripped-card')
+    assert.equal(mixedCards[0].props['data-card-id'], 't_cb_stalled')
+    assert.equal(mixedCards[0].props['data-severity'], 'red')
+    assert.match(text(mixedCards[0]), /Vetter \/ Owning Session \(stalled \d+m\)/)
+    assert.equal(mixedCards[1].props['data-card-id'], 't_cb_fresh')
+    assert.equal(mixedCards[1].props['data-severity'], 'amber')
   } finally {
     store.dispose?.()
     globalThis.window = prevWin
