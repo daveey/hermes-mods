@@ -9,6 +9,7 @@ import { applySnapshot, pushCovers, sweeperQueryKey, validSeries, validSweeper, 
 import { Spark } from './charts.js'
 import { Panel } from './panel.js'
 import { GrafanaLink } from './grafana.js'
+import { BurnRateStrip, burnTokenRates, freshSpend } from './burn-rate.js'
 function useVisible() {
   const [visible, setVisible] = useState(() => globalThis.document?.visibilityState !== 'hidden')
   useEffect(() => {
@@ -140,6 +141,18 @@ export function Throughput({ ctx, placement = 'bar' }) {
     staleTime: 10000,
     placeholderData: (prev) => prev
   })
+  const spendQuery = useQuery({
+    queryKey: ['throughput', 'spend'],
+    queryFn: async () => {
+      const body = await fleetRest(ctx, '/v1/spend', { timeoutMs: REQUEST_TIMEOUT_MS })
+      if (body?.source !== 'cp_run_usage' || !Array.isArray(body.lanes) || !body.total) throw Error('Invalid spend response')
+      return body
+    },
+    refetchInterval: visible ? POLL_MS : false, refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false, retry: false, staleTime: 10000
+  })
+  const spendPayload = spendQuery.isError ? null : freshSpend(spendQuery.data, clock)
+  const burnTokens = burnTokenRates(query.data)
   const hasValueApi = !!query.data?.value_summary
   const hasSweeperApi = !!query.data?.sweeper_api
   const prefetch = (range) => {
@@ -347,6 +360,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
   const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
+    h('span', { 'data-chip-usd': '' }, spendPayload?.total?.coverage === 'complete' && Number.isFinite(spendPayload.total.usd_per_hour) && spendPayload.total.usd_per_hour >= 0 ? `$${spendPayload.total.usd_per_hour.toFixed(2)}/hr · ` : '$/hr unknown · '),
     n ? h(Spark, { values: n.spark, kind: 'tokens' }) : null,
     n ? h('span', { className: `hermes-tp-chiptext${n.tokUnknown?.length ? ' is-partial' : ''}`, 'data-tok-unknown': n.tokUnknown?.length ? n.tokUnknown.join(' ') : undefined, title: tokNote ? `Token rate${tokNote}` : undefined }, `${tokText} tok/${view.unit}`) : null,
     n ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
@@ -402,7 +416,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       // Close on an outside click (or Escape, or the chip), never because focus or the pointer moved away.
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
-    }, frame
+    }, h(BurnRateStrip, { spend: spendPayload, tokens: burnTokens }), frame
       ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, onHoverRange: prefetch, view, setView, filter, setFilter, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sinkPayload, sinkStatus, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
 }
