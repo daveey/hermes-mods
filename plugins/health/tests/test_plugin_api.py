@@ -1,0 +1,200 @@
+"""Tests for plugins/health/dashboard/plugin_api.py proxy and unreachable fallback."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+PLUGIN_API_PATH = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+
+
+def _load_api():
+    spec = importlib.util.spec_from_file_location("health_plugin_api_test", PLUGIN_API_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _unused_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _BridgeFixture:
+    def __init__(self, handler_fn):
+        self.requests = []
+        self._handler_fn = handler_fn
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                parsed = urlparse(self.path)
+                params = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
+                parent.requests.append((parsed.path, params))
+                status, body = parent._handler_fn(parsed.path, params)
+                raw = body.encode("utf-8") if isinstance(body, str) else json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def make_client():
+    api = _load_api()
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/health")
+    return TestClient(app)
+
+
+def test_ping(make_client):
+    resp = make_client.get("/api/plugins/health/ping")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "api": 1}
+
+
+def test_snapshot_proxies_query_params(make_client, monkeypatch):
+    sample = {
+        "schema_version": "hermes-health/v1",
+        "status": "degraded",
+        "score": 82,
+        "window": "7d",
+        "incidents": [],
+        "domains": {},
+    }
+    bridge = _BridgeFixture(lambda path, params: (200, sample))
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        resp = make_client.get(
+            "/api/plugins/health/snapshot",
+            params={"window": "7d", "compact": "1", "domain": "aurora-cp", "include_sparklines": "0"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == sample
+        assert bridge.requests == [
+            (
+                "/v1/health/snapshot",
+                {"window": "7d", "compact": "1", "domain": "aurora-cp", "include_sparklines": "0"},
+            )
+        ]
+    finally:
+        bridge.close()
+
+
+def test_incidents_and_domain_proxy(make_client, monkeypatch):
+    def handle(path, params):
+        if path == "/v1/health/incidents":
+            return 200, {"schema_version": "hermes-health/v1", "incidents": [{"id": "i1"}]}
+        if path == "/v1/health/domain/worker-fleet":
+            return 200, {"schema_version": "hermes-health/v1", "domain": {"id": "worker-fleet", "status": "healthy"}}
+        return 404, {"error": "not found"}
+
+    bridge = _BridgeFixture(handle)
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        inc = make_client.get("/api/plugins/health/incidents", params={"lens": "stuck", "severity": "critical"})
+        assert inc.status_code == 200
+        assert inc.json()["incidents"] == [{"id": "i1"}]
+
+        dom = make_client.get("/api/plugins/health/domain/worker-fleet", params={"window": "1h"})
+        assert dom.status_code == 200
+        assert dom.json()["domain"]["id"] == "worker-fleet"
+
+        assert bridge.requests == [
+            ("/v1/health/incidents", {"lens": "stuck", "severity": "critical"}),
+            ("/v1/health/domain/worker-fleet", {"window": "1h"}),
+        ]
+    finally:
+        bridge.close()
+
+
+def test_invalid_domain_id_rejected(make_client):
+    resp = make_client.get("/api/plugins/health/domain/BAD$ID")
+    assert resp.status_code == 400
+
+
+def test_unreachable_bridge_returns_critical_fallback(make_client, monkeypatch):
+    dead_url = f"http://127.0.0.1:{_unused_port()}"
+    monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", dead_url)
+    monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_TIMEOUT_S", "0.3")
+
+    snap = make_client.get("/api/plugins/health/snapshot", params={"window": "1h"})
+    assert snap.status_code == 200
+    body = snap.json()
+    assert body["schema_version"] == "hermes-health/v1"
+    assert body["status"] == "critical"
+    assert body["score"] == 0
+    assert body["window"] == "1h"
+    assert len(body["uptime_strip"]) == 24
+    assert body["uptime_strip"][-1] == "critical"
+    assert len(body["incidents"]) == 1
+    assert body["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
+    assert body["incidents"][0]["severity"] == "critical"
+    assert set(body["domains"].keys()) == {
+        "aurora-cp",
+        "worker-fleet",
+        "hub-core",
+        "kanban-lanes",
+        "llm-pool",
+        "mac-fleet",
+        "e2e-ci",
+        "telemetry-self",
+    }
+    assert body["domains"]["telemetry-self"]["status"] == "critical"
+
+    inc = make_client.get("/api/plugins/health/incidents")
+    assert inc.status_code == 200
+    assert inc.json()["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
+
+    dom = make_client.get("/api/plugins/health/domain/aurora-cp", params={"window": "24h"})
+    assert dom.status_code == 200
+    assert dom.json()["status"] == "critical"
+    assert dom.json()["domain"]["id"] == "aurora-cp"
+
+
+def test_timeout_and_http_error_fallback(make_client, monkeypatch):
+    def slow_or_err(path, params):
+        if params.get("window") == "7d":
+            time.sleep(0.35)
+            return 200, {"status": "healthy"}
+        return 503, {"error": "unavailable"}
+
+    bridge = _BridgeFixture(slow_or_err)
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_TIMEOUT_S", "0.1")
+
+        r_timeout = make_client.get("/api/plugins/health/snapshot", params={"window": "7d"})
+        assert r_timeout.status_code == 200
+        assert r_timeout.json()["status"] == "critical"
+        assert "timeout" in r_timeout.json()["incidents"][0]["detail"]
+
+        r_503 = make_client.get("/api/plugins/health/snapshot", params={"window": "1h"})
+        assert r_503.status_code == 200
+        assert r_503.json()["status"] == "critical"
+        assert "HTTP 503" in r_503.json()["incidents"][0]["detail"]
+    finally:
+        bridge.close()

@@ -1,0 +1,9 @@
+{
+  "name": "health",
+  "label": "Fleet Health",
+  "description": "Fleet health snapshot, incidents, and domain telemetry proxy for Hermes Desktop.",
+  "icon": "Activity",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}
