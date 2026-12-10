@@ -182,8 +182,8 @@ Not covered: embeddings (no pool path) and models the pool doesn't carry; those 
 `serve` exposes Prometheus text format at `GET /metrics`. It is the only route that skips the token
 (scrapers cannot hold it); the loopback-bind, exact `Host` and no-`Origin` checks still apply, so
 non-loopback binds, rebinding hosts and browsers get 403. `/metrics/`, `/health`, `/status` and every
-other path still need the token. The payload is provider/status aggregates only: no account labels or
-ids, models, prompts or errors. Counters are process-local and reset on restart; do not publish this
+other path still need the token. The payload contains bounded aggregate labels including resolved model IDs:
+no account/session/card IDs, prompts or errors. Counters are process-local and reset on restart; do not publish this
 port through a proxy.
 
 | series | labels | meaning |
@@ -203,6 +203,44 @@ else `other`; status is a common exact code, else its class like `4xx`, else `er
 bounded; updates take one lock and are safe under the threaded server.
 Regression coverage: `tests/test_metrics.py` (real loopback HTTP with 429 rotation, exhaustion, streaming,
 local refusals, auth boundary, label bounds, concurrency).
+
+### Token counters and minute export
+
+`hermes_llm_pool_tokens_total{provider,model,kind,source_class}` records raw provider usage before
+protocol translation or policy reroute. `kind="io"` is provider input + output; `kind="cache"` is
+Anthropic cache read + cache creation or OpenAI-compatible cached input. Anthropic cache tokens
+are separate from its input count; OpenAI cached input is already included in input, so do not sum
+io + cache as a provider-independent total. Native Gemini usage includes reported thoughts in output.
+Missing usage is never estimated; missing resolved model is `unknown`, not the requested alias.
+Actual model IDs are preserved only when present in `telemetry.MODEL_LABELS`; unlisted IDs become
+`other`. Operators can add up to 128 explicit model IDs via comma-separated `HERMES_POOL_TOKEN_MODELS`
+at process startup. This preserves a strict bound even for adversarial upstream strings.
+
+Attribution headers are optional and advisory, never authorization:
+
+- `X-Hermes-Source-Class`: interactive, product, background, cron, triage, summary, self_work, worker.
+- `X-Hermes-Host`: hub, worker, desktop (a host class, not a hostname).
+- `X-Hermes-Lane`: hermes, product, research, ops.
+
+Missing/empty values become `unknown`; other values become `other`. Host/lane are retained only in
+minute export, not Prometheus labels. Context is scoped to one HTTP request across all retries/failovers.
+Each completed upstream response counts once, including a content-filter response before reroute;
+local synthetic SSE replay adds nothing. Live Anthropic SSE merges start + cumulative final usage,
+and interruption records only usage received before disconnect (unreported tokens cannot be recovered).
+
+Authenticated `GET /v1/usage/minutes` is the lightweight Slice 2 export hook (no timer, disk or external
+IO on the hot path). It returns version 1, `process_started_at` (nanoseconds, a restart discriminator),
+and rows with `minute` (UTC epoch seconds at completion), provider/model/kind/source_class/host/lane
+and tokens. It retains current + previous minute, expires old buckets even without traffic, and reads
+non-destructively. Poll at least once per minute and upsert/deduplicate by process_started_at + minute
++ all labels; never add the same bucket on every poll. Current minute is provisional. Restarts lose
+unexported minute data; this is not a durable billing ledger. Consumers must handle process resets.
+
+Required invariant: scraper ingestion retains `hermes_llm_pool_tokens_total` and uses process-reset-aware
+counter queries. Suggested mechanism: add `tokens_total` to an existing metric-name keep allowlist;
+verify both `/metrics` and the scraper query API after service reload. No scraper is bundled here.
+Tests: `tests/test_token_metrics.py` covers raw provider formats, Responses final SSE usage, real HTTP
+Anthropic SSE, retry/policy-failover accounting, attribution/auth, bounded labels, retention and concurrency.
 
 ## Hooks
 
