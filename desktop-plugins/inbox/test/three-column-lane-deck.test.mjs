@@ -22,6 +22,73 @@ const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgement releases drawer before hanging refreshes and fences stale reads`, async () => {
+  const reads = []
+  let cap = 12
+  const store = m.createStore({ rest: (path, opts = {}) => {
+    if (opts.method === 'PUT') return Promise.resolve({ ok: true, lane: {
+      lane: 'sample', max_concurrent_runs: cap, max_concurrent_runs_set_by: 'human:operator',
+      max_concurrent_runs_reason: 'operator_governor', max_concurrent_runs_expires_at: null, paused: false
+    } })
+    return new Promise(resolve => reads.push({ path, resolve }))
+  } })
+  const oldLane = { lane: 'sample', max_concurrent_runs: 4, max_concurrent_runs_set_by: 'repopt:watch-main' }
+  store.$loopsData.set({ available: true, loops: [oldLane] })
+  store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: oldLane } })
+  store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
+  try {
+    const save = () => writer === 'throttle'
+      ? store.setLaneThrottle('sample', { maxConcurrentRuns: cap })
+      : store.updateLoopGovernor('sample', { max_concurrent_runs: cap })
+    let settled = false
+    const first = save().then(() => { settled = true })
+    await sleep(0)
+    assert.equal(store.$loopActionBusy.get(), '', 'PUT, not the projection refresh, owns busy')
+    assert.equal(settled, true, 'save returns while GETs remain unresolved')
+    assert.equal(store.$localThrottleOverrides.get().sample, undefined, 'ack is committed before dropping optimism')
+    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 12)
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 12)
+    assert.match(text(render(m.LaneDeckRightPane({ store }))), /Human ceiling: 12.*human:operator/)
+    cap = 18
+    await save()
+    for (const read of reads.splice(0)) read.resolve(read.path.startsWith('/loops/view')
+      ? { lane: 'sample', lane_summary: oldLane }
+      : { available: true, loops: [oldLane] })
+    await sleep(0)
+    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 18, 'old list read cannot undo newer save')
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 18, 'old detail read cannot undo newer save')
+    assert.match(text(render(m.LaneDeckRightPane({ store }))), /Human ceiling: 18.*human:operator/)
+    assert.ok(reads.every(r => !r.path.includes('refresh=1')))
+    await first
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('throttle slider debounces change events for mouse, keyboard and touch and cancels on dispose', async () => {
+  const puts = []
+  const store = m.createStore({ rest: async (path, opts = {}) => {
+    if (opts.method === 'PUT') puts.push(opts.body)
+    return { ok: true, lane: { max_concurrent_runs: opts.body?.max_concurrent_runs, paused: false } }
+  } })
+  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: 4 }] })
+  store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
+  try {
+    const slider = slot(render(m.LaneDeckRightPane({ store })), 'lane-throttle-cap-slider')[0]
+    for (const value of ['5', '8', '13']) slider.props.onChange({ target: { value } })
+    assert.equal(puts.length, 0)
+    await sleep(300)
+    assert.deepEqual(puts.map(p => p.max_concurrent_runs), [13], 'only final event value is sent, not stale render state')
+    slider.props.onChange({ target: { value: '17' } })
+    store.dispose()
+    await sleep(300)
+    assert.equal(puts.length, 1, 'unmounted slider never writes')
+  } finally { store.dispose?.() }
+})
+
 function render(node) {
   if (node == null || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(render)

@@ -2472,6 +2472,53 @@ export function createStore(ctx) {
     return { ...base, ...extra }
   }
 
+  // Keep acknowledged controls while slower projections catch up. Read snapshots
+  // also fence responses that started before a newer acknowledgement.
+  let throttleOvSeq = 0
+  const laneWriteTokens = new Map()
+  const laneControlAcks = new Map()
+  const beginLaneControl = lane => {
+    const token = ++throttleOvSeq
+    laneWriteTokens.set(lane, token)
+    return token
+  }
+  const mergeLaneControls = (lane, row, snapshot, surface) => {
+    const ack = laneControlAcks.get(lane)
+    if (!ack) return row
+    row = row || {}
+    const matches = ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'paused', 'target_share_pct']
+      .filter(key => key in ack.patch).every(key => row[key] === ack.patch[key])
+    if (snapshot.get(lane) === ack && matches) ack[surface] = false
+    return snapshot.get(lane) !== ack || ack[surface] ? { ...row, ...ack.patch } : row
+  }
+  const mergeControlList = (rows, snapshot) => Array.isArray(rows)
+    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, 'listPending')) : []
+  const acknowledgeLaneControl = (lane, res, token) => {
+    if (laneWriteTokens.get(lane) !== token) return
+    const row = res?.lane
+    if (!row || typeof row !== 'object') return
+    const patch = {}
+    for (const [key, value] of Object.entries(row)) {
+      if (key.startsWith('max_concurrent_runs') || ['paused', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
+    }
+    if (!Object.keys(patch).length) return
+    laneControlAcks.set(lane, { token, patch, listPending: true, viewPending: true, governorPending: true })
+    const data = $loopsData.get() || {}
+    const snapshot = new Map()
+    $loopsData.set({ ...data,
+      loops: mergeControlList(data.loops, snapshot),
+      project_role_mixes: mergeControlList(data.project_role_mixes, snapshot),
+      lanes_without_loop: mergeControlList(data.lanes_without_loop, snapshot),
+      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, mergeLaneControls(key, value, snapshot, 'listPending')]))
+    })
+    const views = $loopViewByLane.get() || {}
+    const view = views[lane] || { lane }
+    $loopViewByLane.set({ ...views, [lane]: { ...view,
+      lane_summary: { ...(view.lane_summary || {}), ...patch },
+      governor: { ...(view.governor || {}), ...patch }
+    } })
+  }
+
   let loopsFetchSeq = 0
   let loopsInflight = null
   let loopsInflightWin = ''
@@ -2487,6 +2534,7 @@ export function createStore(ctx) {
       }
       return loopsInflight
     }
+    const controlSnapshot = new Map(laneControlAcks)
     const seq = ++loopsFetchSeq
     loopsInflightWin = win
     loopsInflightLoud = !silent || Boolean($loopsLoading.get())
@@ -2537,14 +2585,14 @@ export function createStore(ctx) {
           available: Boolean(chosen.available),
           cp_available: Boolean(chosen.cp_available),
           window: str(chosen.window || win),
-          loops: Array.isArray(chosen.loops) ? chosen.loops : [],
+          loops: mergeControlList(chosen.loops, controlSnapshot),
           workers: Array.isArray(chosen.workers) ? chosen.workers : [],
           role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
           factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
-          project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
+          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot),
           role_policy_presets: rawPresets,
           rolePolicyPresets: rawPresets,
-          lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
+          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot),
           aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
@@ -2601,6 +2649,7 @@ export function createStore(ctx) {
   const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const controlSnapshot = new Map(laneControlAcks)
     if (!silent) $loopViewLoading.set(true)
     $loopViewError.set('')
     try {
@@ -2608,7 +2657,7 @@ export function createStore(ctx) {
       if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
       const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
       if (res && typeof res === 'object') {
-        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: res })
+        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
       }
       return res
     } catch (e) {
@@ -2619,9 +2668,10 @@ export function createStore(ctx) {
     }
   }
 
-  const updateLoopGovernor = async (lane, payload = {}) => {
+  const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const token = writeToken ?? beginLaneControl(laneKey)
     $loopActionBusy.set(`governor:${laneKey}`)
     try {
       const res = await ctx.rest(`/loops/${encodeURIComponent(laneKey)}/governor`, loopsRestOpts({
@@ -2629,7 +2679,8 @@ export function createStore(ctx) {
         timeoutMs: 12_000,
         body: payload
       }))
-      await Promise.allSettled([
+      acknowledgeLaneControl(laneKey, res, token)
+      void Promise.allSettled([
         fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
         fetchLoops({ silent: true })
       ])
@@ -3844,7 +3895,6 @@ export function createStore(ctx) {
     }
   }
 
-  let throttleOvSeq = 0
   const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
@@ -3879,7 +3929,7 @@ export function createStore(ctx) {
       nextTtl = nextTtl || 7200
       reason = 'operator_override_ci_guard'
     }
-    const myToken = ++throttleOvSeq
+    const myToken = beginLaneControl(laneKey)
     $localThrottleOverrides.set({
       ...prevOv,
       [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
@@ -3939,16 +3989,17 @@ export function createStore(ctx) {
           timeoutMs: 12_000,
           body: apiPayload
         }))
-        await Promise.allSettled([
+        acknowledgeLaneControl(laneKey, res, myToken)
+        void Promise.allSettled([
           fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true, force: true })
+          fetchLoops({ silent: true })
         ])
         clearInflightThrottleOverride()
         return res
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
-      const res = await updateLoopGovernor(laneKey, payload)
+      const res = await updateLoopGovernor(laneKey, payload, myToken)
       clearInflightThrottleOverride()
       return res
     } catch (e) {
@@ -3958,6 +4009,21 @@ export function createStore(ctx) {
     } finally {
       $loopActionBusy.set('')
     }
+  }
+
+  const pendingThrottleSliders = new Map()
+  const cancelThrottleSlider = lane => {
+    const pending = pendingThrottleSliders.get(lane)
+    if (pending) clearTimeout(pending.timer)
+    pendingThrottleSliders.delete(lane)
+  }
+  const scheduleThrottleSlider = (lane, payload) => {
+    cancelThrottleSlider(lane)
+    const commit = () => {
+      pendingThrottleSliders.delete(lane)
+      void setLaneThrottle(lane, payload)
+    }
+    pendingThrottleSliders.set(lane, { timer: setTimeout(commit, 250) })
   }
 
   const toApiLogRole = roleKey => {
@@ -5664,6 +5730,7 @@ export function createStore(ctx) {
 
   const dispose = () => {
     storeDisposed = true
+    for (const lane of pendingThrottleSliders.keys()) cancelThrottleSlider(lane)
     if (flushTimer) {
       clearTimeout(flushTimer)
       flushTimer = null
@@ -5797,6 +5864,8 @@ export function createStore(ctx) {
     toggleLaneDeck,
     setLaneRoleFrequency,
     setLaneThrottle,
+    scheduleThrottleSlider,
+    cancelThrottleSlider,
     triggerLaneRole,
     openRoleSessionLogs,
     selectRoleSessionRun,
@@ -15471,6 +15540,7 @@ export function LaneDeckRightPane({ store }) {
     if (laneKey && !viewsByLane?.[laneKey]) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
+    return () => store.cancelThrottleSlider?.(laneKey)
   }, [laneKey])
 
   // Portfolio ("All Lanes") mode inside the Right Column
@@ -16162,8 +16232,11 @@ export function LaneDeckRightPane({ store }) {
                     min: 0,
                     max: 32,
                     value: curSliderVal,
-                    onChange: e => setSliderCap(Number(e.target.value)),
-                    onMouseUp: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
+                    onChange: e => {
+                      const cap = Number(e.target.value)
+                      setSliderCap(cap)
+                      store.scheduleThrottleSlider?.(laneKey, { mode: 'pin', maxConcurrentRuns: cap, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct })
+                    },
                     style: { width: '100%' }
                   })
                 ]
