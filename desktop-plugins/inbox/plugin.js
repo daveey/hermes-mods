@@ -3466,7 +3466,7 @@ export function createStore(ctx) {
         if (!rowId) return ''
         const classified = classifyLaneSessionRow(row)
         if (classified && classified.matchedLane) {
-          const { matchedLane, isRepoptPrimary, threadRow } = classified
+          const { matchedLane, threadRow } = classified
           const prevByLane = $laneSessionsByLane.get() || {}
           const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
           probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })
@@ -17388,81 +17388,86 @@ export function LaneDeckRightPane({ store }) {
             onToggle: toggleSection('milestones'),
             children: jsxs('div', {
               'data-slot': 'lane-deck-milestones',
-              style: { display: 'flex', flexDirection: 'column', gap: 6 },
+              style: { display: 'flex', flexDirection: 'column', gap: 1 },
               children: [
-                jsxs('div', {
-                  style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', fontSize: '0.6rem', color: C.muted },
-                  children: [
-                    jsx('span', { children: 'Click any milestone row to inspect its cards' }),
-                    jsxs('div', {
-                      style: { display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-                      children: [
-                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#22c55e' } }), 'Done'] }),
-                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#3b82f6' } }), 'Running'] }),
-                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#f59e0b' } }), 'CI / Queue'] }),
-                        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [jsx('span', { style: { width: 6, height: 6, borderRadius: 999, background: '#6b7280' } }), 'Dep-Gated'] })
-                      ]
-                    })
-                  ]
+                jsx('div', {
+                  'data-slot': 'lane-deck-milestone-legend',
+                  title: 'Click any milestone row to inspect its cards',
+                  style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: '0.58rem', color: C.muted, padding: '0 4px 3px' },
+                  children: [['#22c55e', 'Done'], ['#3b82f6', 'Running'], ['#f59e0b', 'CI/Q'], ['#6b7280', 'Dep-Gated']].map(([bg, lbl]) => jsxs('span', {
+                    style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+                    children: [jsx('span', { style: { width: 5, height: 5, borderRadius: 999, background: bg } }), lbl]
+                  }, lbl))
                 }),
                 !view
                   ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'Loading milestones…' })
                   : milestoneRows.length === 0
                     ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No milestones or tracks recorded for this lane.' })
-                    : milestoneRows.map(ms => jsxs('button', {
+                    : milestoneRows.map(ms => {
+                      // One line per milestone: label · (sub) · bar · done/total · running/CI chips · pct.
+                      // A sub that just repeats the label ("Track M4") is noise; it stays in the tooltip only.
+                      const sub = ms.sub && ms.sub !== `Track ${ms.label}` && ms.sub !== ms.label ? ms.sub : ''
+                      const tip = [
+                        `${ms.label}${ms.sub && ms.sub !== ms.label ? ` — ${ms.sub}` : ''}`,
+                        `${ms.done}/${ms.total} done (${ms.pct}%)`,
+                        ms.running > 0 ? `${ms.running} running` : '',
+                        ms.ciQueue > 0 ? `${ms.ciQueue} in CI / queue` : '',
+                        'Click to inspect its cards'
+                      ].filter(Boolean).join('\n')
+                      return jsxs('button', {
                         type: 'button',
                         'data-slot': 'lane-deck-milestone-row',
                         'data-milestone': ms.id,
+                        title: tip,
                         onClick: () => store.openLoopDetail?.(laneKey, 'explorer', { group: ms.id }),
+                        onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                        onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
                         style: {
                           display: 'flex',
-                          flexDirection: 'column',
-                          gap: 4,
-                          padding: '7px 8px',
-                          borderRadius: 7,
-                          border: `1px solid ${C.border}`,
-                          background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '2px 4px',
+                          borderRadius: 4,
+                          border: 'none',
+                          background: 'transparent',
                           color: 'inherit',
                           cursor: 'pointer',
                           textAlign: 'left',
-                          minWidth: 0
+                          minWidth: 0,
+                          width: '100%',
+                          fontSize: '0.64rem',
+                          lineHeight: 1.3,
+                          fontVariantNumeric: 'tabular-nums'
                         },
                         children: [
-                          jsxs('div', {
-                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 },
+                          jsxs('span', {
+                            style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                             children: [
-                              jsx('span', {
-                                style: { fontSize: '0.72rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
-                                children: ms.label
-                              }),
-                              jsxs('span', {
-                                style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.64rem', fontVariantNumeric: 'tabular-nums', flexShrink: 0, whiteSpace: 'nowrap' },
-                                children: [
-                                  jsx('span', { style: { color: C.muted }, children: `${ms.done}/${ms.total} done` }),
-                                  ms.running > 0 ? jsx('span', { style: { color: '#3b82f6', fontWeight: 650 }, children: `· ${ms.running} running` }) : null,
-                                  ms.ciQueue > 0 ? jsx('span', { style: { color: '#f59e0b', fontWeight: 600 }, children: `· ${ms.ciQueue} CI/Q` }) : null
-                                ]
-                              })
+                              jsx('span', { style: { fontWeight: 650 }, children: ms.label }),
+                              sub ? jsx('span', { style: { color: C.muted, marginLeft: 5 }, children: sub }) : null
                             ]
                           }),
-                          jsxs('div', {
-                            style: { width: '100%', height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                          jsxs('span', {
+                            style: { flex: '1 1 auto', minWidth: 30, height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
                             children: [
-                              ms.donePct > 0 ? jsx('div', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
-                              ms.runningPct > 0 ? jsx('div', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
-                              ms.ciQueuePct > 0 ? jsx('div', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
-                              ms.depGatedPct > 0 ? jsx('div', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
+                              ms.donePct > 0 ? jsx('span', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
+                              ms.runningPct > 0 ? jsx('span', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                              ms.ciQueuePct > 0 ? jsx('span', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
+                              ms.depGatedPct > 0 ? jsx('span', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
                             ]
                           }),
-                          jsxs('div', {
-                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: '0.61rem', color: C.muted, minWidth: 0 },
+                          jsxs('span', {
+                            style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap' },
                             children: [
-                              jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }, children: ms.sub || ms.id }),
-                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', flexShrink: 0 }, children: `${ms.pct}%` })
+                              jsx('span', { style: { color: C.muted, minWidth: '4.2em', textAlign: 'right' }, children: `${ms.done}/${ms.total}` }),
+                              ms.running > 0 ? jsx('span', { 'data-chip': 'running', style: { color: '#3b82f6', fontWeight: 650 }, children: `▶${ms.running}` }) : null,
+                              ms.ciQueue > 0 ? jsx('span', { 'data-chip': 'ciq', style: { color: '#f59e0b', fontWeight: 650 }, children: `◆${ms.ciQueue}` }) : null,
+                              jsx('span', { style: { color: C.muted, minWidth: '2.6em', textAlign: 'right' }, children: `${ms.pct}%` })
                             ]
                           })
                         ]
-                      }, ms.id))
+                      }, ms.id)
+                    })
               ]
             })
           }),

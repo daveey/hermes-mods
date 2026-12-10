@@ -60,7 +60,6 @@ it prints only state changes and one final line.
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import re
 import subprocess

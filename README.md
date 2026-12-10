@@ -8,6 +8,8 @@ optional helpers. MIT-licensed, so take whatever is useful.
 Several plugins are workarounds for open upstream issues. Each one says so in its `plugin.yaml` and
 can be deleted once upstream ships the fix.
 
+Fast unused-code checks and their initial audit scope: [Hygiene](docs/hygiene.md).
+
 ## Storage policy
 
 Production session, board and plugin stores use Aurora Control Plane only. Local

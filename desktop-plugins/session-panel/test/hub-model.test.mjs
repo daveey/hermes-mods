@@ -237,7 +237,6 @@ for (const age of [599, 600, 601, 6 * 86400]) {
   const red = age > 600
   assert.equal(model.sections.needs_you.length, 0)
   await paint(m.renderModel(model, { now }))
-  const row = model.sections[red ? 'stuck' : 'waiting'][0]
   const pip = document.querySelector(`[data-row-pip="${red ? 'stuck' : 'waiting'}"]`)
   assert.ok(pip)
   if (red) {

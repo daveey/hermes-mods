@@ -7,7 +7,6 @@ record time is retained, so a fresh probe cannot freshen an old log message.
 """
 import datetime
 import json
-import math
 import os
 import re
 import stat

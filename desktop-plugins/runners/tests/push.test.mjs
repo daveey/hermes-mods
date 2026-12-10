@@ -2,7 +2,7 @@
 // polls resume when it stops; plugin.throughput.snapshot carries the throttle.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { React, loadPlugin, mount, host, route } from './sdk-mock.mjs'
+import { React, loadPlugin, mount, route } from './sdk-mock.mjs'
 
 const P = await loadPlugin()
 const NOW = Date.parse('2026-11-20T06:00:00Z')

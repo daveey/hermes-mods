@@ -202,7 +202,6 @@ export function transportFor(ctx) {
   return t
 }
 
-const ID_PATTERN = /^[a-z]{2,12}_[0-9a-f]{16,64}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const repairSafeError = (message) => Object.assign(new Error(message), { safe: true })
 const repairRouteKey = (r) => JSON.stringify([r.connectionId, r.mode, r.profile, r.targetProfile])
@@ -729,17 +728,6 @@ export function loadParts(load, now = Date.now()) {
   return { parts, stale: load.stale ? `${ago(now - load.at).replace(' ago', '')} old` : null }
 }
 
-function Meters({ load, now }) {
-  const v = loadParts(load, now)
-  if (!v) return h('span', { className: 'hermes-fleet-load is-none' }, 'load not reported')
-  return h('span', { className: `hermes-fleet-load${v.stale ? ' is-stale' : ''}` },
-    ...v.parts.map((p) => h('span', { key: p.key, className: 'hermes-fleet-meter', 'data-meter': p.key, title: `${p.label} ${p.text}` },
-      `${p.label} `,
-      p.pct == null ? null : h('span', { className: `hermes-fleet-bar${p.pct >= 90 ? ' is-high' : ''}` },
-        h('span', { style: { width: `${p.pct}%` } })),
-      ` ${p.text}`)),
-    v.stale ? h('span', { className: 'hermes-fleet-meter' }, `(${v.stale})`) : null)
-}
 
 function openCard(run) {
   const hook = globalThis.__hermesKanbanOpenTask
@@ -1738,7 +1726,6 @@ export function Runners({ ctx }) {
   const now = useNow(visible)
   const view = query.data
   // The token throttle and per-gateway slot limits (throughput plugin). Absent or failing: nothing is crossed out.
-  const [throttleError, setThrottleError] = useState(null)
   const tq = useQuery({
     queryKey: ['runners', 'throttle'],
     queryFn: async () => { try { return await bridge(THROTTLE_PATH) } catch { return null } },
@@ -1750,15 +1737,7 @@ export function Runners({ ctx }) {
     staleTime: 5000
   })
   const throttle = tq.data && typeof tq.data === 'object' && 'percent' in tq.data ? tq.data : null
-  const onThrottle = async (capPerMin) => {
-    try {
-      await bridge(THROTTLE_PATH, { method: 'PUT', body: { cap_per_min: capPerMin } })
-      setThrottleError(null)
-    } catch (e) {
-      setThrottleError(`throttle not set: ${e?.message || e}`)
-    }
-    tq.refetch()
-  }
+
   const s = view ? summarize(view, throttle, now) : null
   const groups = view ? pipGroups(view, throttle, now) : []
   const launching = groups.filter((g) => g.state === 'launching').map((g) => `${g.name} launching`)

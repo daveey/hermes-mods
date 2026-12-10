@@ -67,7 +67,7 @@ test('focus/owner change during GET discards response, including away-and-back',
 test('pending mutation locks replace/cancel and never refetches another tab', async () => {
  const {plugin,ctx,state,calls}=await setup(); const s=plugin.createSelectionStore(ctx); await s.refresh()
  const orig=ctx.rest; let resolve; ctx.rest=(path,opts)=>opts?.method==='PUT' ? (calls.push({path,...opts}), new Promise(r=>resolve=r)) : orig(path,opts)
- const p=s.select('anthropic',{id:'B',state:'ready'}); const cancel=s.cancel(); const replace=s.select('anthropic',{id:'C',state:'ready'})
+ const p=s.select('anthropic',{id:'B',state:'ready'}); s.cancel(); s.select('anthropic',{id:'C',state:'ready'})
  assert.equal(calls.filter(x=>x.method).length,1)
  state.focusedSessionId.set('runtime-b'); resolve({}); await p
  assert.equal(s.$state.get().selection,null)

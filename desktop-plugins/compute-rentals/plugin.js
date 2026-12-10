@@ -143,7 +143,7 @@ function Inventory({ ctx, identity }) {
   const [collapsed, setCollapsed] = useState({})
   const [, setTick] = useState(0)
   const forceRefresh = useRef(false)
-  const client = useQueryClient()
+  useQueryClient()
   // Relative times ("12s ago") re-render while the popover is open.
   useEffect(() => {
     if (!open) return undefined
