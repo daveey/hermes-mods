@@ -19,7 +19,7 @@ def assert_legacy_refusal(path, job):
         ut._board_check(owner, 0)
     for _ in range(2):
         ut.sweep_jobs()
-        assert job not in ut._SWEEP_FINAL
+        assert job in ut._SWEEP_FINAL
     assert not (job / 'terminal-result-receipt.json').exists()
     assert not ut._SWEEP_DBS
     assert (path.read_bytes() if path.exists() else None) == before
@@ -99,6 +99,45 @@ def test_legacy_wal_commit_does_not_grant_authority(board):
         assert_legacy_refusal(path, job)
         assert wal.read_bytes() == before
         assert writer.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
+
+@pytest.mark.parametrize('owner_source', ['meta', 'card', 'kanban'])
+def test_retired_owner_is_skipped_once_without_observing_db(board, caplog, owner_source):
+    import logging
+    path, job, _ = board
+    end(job)
+    if owner_source != 'meta':
+        meta = json.loads((job / 'meta.json').read_text())
+        meta.pop('owner')
+        (job / 'meta.json').write_text(json.dumps(meta))
+        (job / 'owner.json').write_text(json.dumps({
+            'kind': owner_source, 'task_id': 't_card', 'task': 't_card',
+            'db': str(path), 'board_backend': 'sqlite',
+        }))
+    before = {p: p.read_bytes() for p in job.rglob('*') if p.is_file()}
+    with caplog.at_level(logging.DEBUG, logger=ut.log.name), \
+            patch.object(ut, '_sweep_db_stamp') as observe, \
+            patch.object(ut, 'watch_once') as watch, \
+            patch.object(ut, '_job_meta_owner', wraps=ut._job_meta_owner) as inspect:
+        for _ in range(8):
+            ut.sweep_jobs()
+    observe.assert_not_called()
+    watch.assert_not_called()
+    assert inspect.call_count == 1
+    assert job in ut._SWEEP_FINAL
+    assert not ut._SWEEP_DBS
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert sum('retired local board owner' in r.getMessage() for r in caplog.records) == 1
+    assert {p: p.read_bytes() for p in job.rglob('*') if p.is_file()} == before
+    # An edited owner must be inspected again, not permanently blacklisted.
+    meta = json.loads((job / 'meta.json').read_text())
+    meta['owner'] = {'kind': 'relayed'}
+    (job / 'meta.json').write_text(json.dumps(meta))
+    with patch.object(ut, '_job_meta_owner', wraps=ut._job_meta_owner) as inspect:
+        ut.sweep_jobs()
+        ut.sweep_jobs()
+    assert inspect.call_count == 1
+    assert ut._SWEEP_FINAL[job][1] == ''
+
 
 def test_cp_snapshot_is_fresh_without_local_file_changes(tmp_path, monkeypatch):
     from cp_lifecycle_fixture import Board

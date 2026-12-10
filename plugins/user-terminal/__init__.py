@@ -2422,6 +2422,14 @@ def sweep_jobs(skip: Path | None = None) -> None:
                     continue
                 db = (str(owner.get('db') or '')
                       if owner.get('kind') == 'card' and owner.get('board_backend') != 'cp' else '')
+                if db:
+                    # Historical local-board jobs have no completion authority. Do
+                    # not call the retired observer (or reconcile them) on each tick.
+                    # File-only memoization still retries when owner/state changes.
+                    if not malformed():
+                        log.debug("user_terminal: %s has a retired local board owner; skipping", job)
+                        _sweep_remember(job, (files, None), '')
+                    continue
                 stamp = (files, db_stamp(db))
                 # completion.deliver treats an existing receipt as terminal before any
                 # authority/route lookup. Pending/backoff/lock contention are NOT receipts.
