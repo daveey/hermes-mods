@@ -58,6 +58,9 @@ def test_long_wait_amber_then_red_and_skips_unalarmed():
     assert kinds(detect([repo(entries=[entry(1, 5, wait=W)])], warn_wait_s=W, crit_wait_s=C)) == [('long_wait', 'amber')]
     assert kinds(detect([repo(entries=[entry(1, 5, wait=C)])], warn_wait_s=W, crit_wait_s=C)) == [('long_wait', 'red')]
     assert kinds(detect([repo(mode='pr_queue', entries=[entry(1, 5, wait=C * 5, alarm=False)])], warn_wait_s=W, crit_wait_s=C)) == []
+    e_reason = dict(entry(1, 7, 'UNMERGEABLE', wait=C), hold_reason='merge conflict')
+    bs = detect([repo(entries=[e_reason])], warn_wait_s=W, crit_wait_s=C)
+    assert bs[0]['detail'] == 'merge conflict'
 
 
 def test_order_red_before_amber():
