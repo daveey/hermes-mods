@@ -286,7 +286,39 @@ class BoardChanges:
 
 # Bound HTTP work across membership prefetch and foreground/detail reads together.
 # More concurrent sessions must not multiply the load on a single CP worker.
-_AURORA_READ_WORKERS = 3
+_AURORA_READ_WORKERS = 8
+_AURORA_PASS_BUDGET_S = 0.75
+
+
+class _AuroraReadPool:
+    """Reader-lifetime I/O capacity: hung transports cannot grow subsequent passes."""
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
+                                       thread_name_prefix='panel-aurora-io')
+        self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
+
+    def submit(self, fetch, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.slots.acquire(timeout=remaining):
+            raise TimeoutError('Aurora panel pass deadline exceeded')
+        def run():
+            try:
+                # No Feed/cache mutations here: a late response belongs only to
+                # its abandoned Future, never to a later pass.
+                try:
+                    from hermes_cli.aurora_read_cache import poller_reads
+                except ImportError:
+                    poller_reads = contextlib.nullcontext
+                with poller_reads():
+                    return fetch()
+            finally:
+                self.slots.release()
+        try:
+            return self.pool.submit(run)
+        except BaseException:
+            self.slots.release()
+            raise
 
 
 class _AuroraPassReads:
@@ -297,12 +329,14 @@ class _AuroraPassReads:
     assumption; reads opt into core's bounded display cache on their actual
     executor thread (comments, parents and run heartbeats still revalidate).
     """
-    def __init__(self, client, *, implicit_client=True):
+    def __init__(self, client, *, implicit_client=True, io_pool=None, deadline=None):
         from concurrent.futures import ThreadPoolExecutor
         self.client = client
+        self.deadline = deadline if deadline is not None else time.monotonic() + _AURORA_PASS_BUDGET_S
+        self._owns_io = io_pool is None
+        self._io = io_pool if io_pool is not None else _AuroraReadPool()
         self._implicit_client = implicit_client
         self._lock = threading.Lock()
-        self._gate = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
         self._reads = {}
         self._warming = set()
         self._stopped = threading.Event()
@@ -321,15 +355,8 @@ class _AuroraPassReads:
                 future = self._reads[key] = Future()
         if owner:
             try:
-                # Executor threads do not inherit core's display-poller scope.
-                # Enter it at the actual read, including speculative prefetches,
-                # so list-stamped details and concurrent panels share its cache.
-                try:
-                    from hermes_cli.aurora_read_cache import poller_reads
-                except ImportError:
-                    poller_reads = contextlib.nullcontext
-                with self._gate, poller_reads():
-                    value = fetch()
+                raw = self._io.submit(fetch, self.deadline)
+                value = raw.result(timeout=max(0.0, self.deadline - time.monotonic()))
                 keep = cacheable(value)
                 # Neither translators nor consumers can modify another read's snapshot.
                 future.set_result(copy.deepcopy(value))
@@ -342,7 +369,7 @@ class _AuroraPassReads:
                 with self._lock:
                     if self._reads.get(key) is future:
                         del self._reads[key]  # an outage/404 is never a successful empty read
-        return copy.deepcopy(future.result())
+        return copy.deepcopy(future.result(timeout=max(0.0, self.deadline - time.monotonic())))
 
     def list_cards(self, **kwargs):
         key = ('list', tuple(sorted(kwargs.items())))
@@ -418,6 +445,8 @@ class _AuroraPassReads:
     def close(self):
         self._stopped.set()
         self._pool.shutdown(wait=True, cancel_futures=True)
+        if self._owns_io:
+            self._io.pool.shutdown(wait=False, cancel_futures=True)
 
 
 class CoreReaders:
@@ -425,6 +454,8 @@ class CoreReaders:
 
     def __init__(self, state_db: Optional[Path] = None):
         self._local = threading.local()
+        self._aurora_io_lock = threading.Lock()
+        self._aurora_io = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
         self._unavailable_lock = threading.Lock()
@@ -633,20 +664,27 @@ class CoreReaders:
             client = bound[0]
         else:
             client = ak.AuroraKanbanClient()
-        held['aurora_client'] = _AuroraPassReads(client, implicit_client=bound[0] is None)
+        # Keep I/O capacity across passes: timed-out calls still occupy their
+        # slots until transport completion, instead of spawning replacement pools.
+        with self._aurora_io_lock:
+            if self._aurora_io is None:
+                self._aurora_io = _AuroraReadPool()
+        held['aurora_client'] = _AuroraPassReads(
+            client, implicit_client=bound[0] is None, io_pool=self._aurora_io,
+            deadline=held.get('deadline'))
         return held['aurora_client']
 
     @contextmanager
     def pass_scope(self):
         """One feed pass on this thread: chunks share card records and Aurora raw reads, including nested parent
-        hydration and per-owner listings. Prefetch has three workers with a shared three-request HTTP budget;
+        hydration and per-owner listings. Prefetch has eight workers with a shared eight-request HTTP budget;
         the foreground can consume any completed read without joining other sessions.
         Created by the pass and dropped when it ends: never a cross-pass memo.
         """
         if getattr(self._local, 'pass_reads', None) is not None:
             yield
             return
-        self._local.pass_reads = {'cards': {}}
+        self._local.pass_reads = {'cards': {}, 'deadline': time.monotonic() + _AURORA_PASS_BUDGET_S}
         try:
             yield
         finally:
@@ -656,6 +694,12 @@ class CoreReaders:
                     client.close()
             finally:
                 self._local.pass_reads = None
+
+    def prepare_pass(self, sessions):
+        # Warm all watched membership/details, not just the first tiny UI chunk.
+        # Reduction and publication remain serial on the Feed owner thread.
+        with self.batch(sessions):
+            pass
 
     def _batch_scope(self):
         return getattr(self._local, 'batch', None)

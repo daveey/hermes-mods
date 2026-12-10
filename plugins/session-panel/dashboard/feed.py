@@ -1983,6 +1983,9 @@ class Feed:
             self._active_refresh = set(refresh_due)
         try:
             with pass_scope() if callable(pass_scope) else nullcontext():
+                prepare = getattr(self.readers, 'prepare_pass', None)
+                if callable(prepare):
+                    prepare(sorted(pending))
                 pushed = self._sweep(pending, tried, priority=sorted(refresh_due | visible_due))
         finally:
             with self.lock:
