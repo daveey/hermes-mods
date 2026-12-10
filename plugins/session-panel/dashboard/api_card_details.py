@@ -185,7 +185,8 @@ class _CardDetailReaders:
                             captured_detail['events'] = normalize_events(raw['events'])
                     return raw
 
-            rec = detail_fn(card_id, board=board or 'default', client=CaptureClient())
+            translate = shared.translate if shared is not None else lambda fn, *a, **kw: fn(*a, **kw)
+            rec = translate(detail_fn, card_id, board=board or 'default', client=CaptureClient())
             if isinstance(rec, dict):
                 detail = rec.get('detail') or {}
                 task = detail.get('task')

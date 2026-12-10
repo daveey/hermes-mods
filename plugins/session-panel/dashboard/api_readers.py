@@ -321,7 +321,7 @@ class CoreReaders(_CardDetailReaders):
         scope = self._batch_scope()
         client = scope.get('aurora_client') if scope is not None else None
         if client is not None:
-            return panel_fn(list(ids), tuple(statuses), client=client.session_tasks_client(ids))
+            return client.translate(panel_fn, list(ids), tuple(statuses), client=client.session_tasks_client(ids))
         return panel_fn(list(ids), tuple(statuses))
 
     def _aurora_profile_gateway(self):

@@ -39,6 +39,7 @@ class _AuroraReadPool:
         self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                        thread_name_prefix='panel-aurora-io')
         self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
+        self._local = threading.local()
         # Resolve optional core integration once, not once per HTTP request.
         # Failed imports are not cached by Python and can repeatedly scan slow
         # import paths in standalone/no-core panel hosts.
@@ -49,6 +50,18 @@ class _AuroraReadPool:
         self.poller_reads = poller_reads
 
     def submit(self, fetch, deadline):
+        # A translator may call this same pool for a raw read. Run that nested
+        # transport in its already-accounted slot, never wait for a second slot.
+        if getattr(self._local, 'active', False):
+            from concurrent.futures import Future
+            future = Future()
+            try:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Aurora panel pass deadline exceeded')
+                future.set_result(fetch())
+            except BaseException as exc:
+                future.set_exception(exc)
+            return future
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
@@ -58,9 +71,11 @@ class _AuroraReadPool:
                 # its abandoned Future, never to a later pass.
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Aurora panel pass deadline exceeded')
+                self._local.active = True
                 with self.poller_reads():
                     return fetch()
             finally:
+                self._local.active = False
                 self.slots.release()
         try:
             return self.pool.submit(run)
@@ -118,6 +133,11 @@ class _AuroraPassReads:
                     if self._reads.get(key) is future:
                         del self._reads[key]  # an outage/404 is never a successful empty read
         return copy.deepcopy(future.result(timeout=max(0.0, self.deadline - time.monotonic())))
+
+    def translate(self, fn, *args, **kwargs):
+        # Core enrichment can do I/O outside the injected client (wait history).
+        future = self._io.submit(lambda: fn(*args, **kwargs), self.deadline)
+        return future.result(timeout=max(0.0, self.deadline - time.monotonic()))
 
     def list_cards(self, **kwargs):
         key = ('list', tuple(sorted(kwargs.items())))

@@ -230,6 +230,56 @@ def test_thirty_watched_sessions_tick_under_one_second(monkeypatch, tmp_path):
     print(f'30-session tick: {elapsed:.3f}s; peak HTTP concurrency: {cp.peak}')
 
 
+def test_ci_history_enrichment_cannot_escape_tick_deadline(monkeypatch, tmp_path):
+    ak = pytest.importorskip('hermes_cli.aurora_kanban')
+    cp = CountingCP(1)
+    cp.cards = {'S0-a': cp.cards['S0-a']}
+    cp.cards['S0-a']['dependencies'] = []
+    cp.cards['S0-a']['card'].update(status='scheduled', metadata={
+        'external_watch': {'adapter': 'github_pr_checks',
+                           'url': 'https://github.com/example/repo/pull/1'}})
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda **kw: cp)
+    monkeypatch.setattr(ak, '_WAIT_HIST_CACHE', {})
+    entered, release = threading.Event(), threading.Event()
+
+    def history(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {'samples': {}}
+
+    cp.get_wait_history = history
+    f = api._load_feed().Feed(r, emit=lambda _: None)
+    f.watch(['S0'])
+    try:
+        began = time.monotonic()
+        f.tick()
+        assert time.monotonic() - began < 1.0
+        assert entered.is_set(), 'exercise core enrichment, not just raw card reads'
+        assert f.failures or f._retry_sessions
+        before = copy.deepcopy(f.bundles)
+        release.set()
+        r._aurora_io.pool.shutdown(wait=True)
+        assert f.bundles == before, 'late translation cannot publish a model'
+    finally:
+        release.set()
+        r._aurora_io.pool.shutdown(wait=True)
+
+
+def test_nested_transport_does_not_acquire_another_pool_slot():
+    api = _load_api()
+    shared = api._AuroraPassReads(CountingCP(1))
+    try:
+        # Hold all other slots: translation already owns the last one.
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            assert shared._io.slots.acquire(timeout=1)
+        assert shared.translate(lambda: shared.get_card('S0-a'))['card']['id'] == 'S0-a'
+    finally:
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            shared._io.slots.release()
+        shared.close()
+
+
 def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
     """CI without core still exercises Feed + CoreReaders batching + raw I/O."""
     cp = CountingCP(30)
