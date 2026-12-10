@@ -277,6 +277,20 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
         io.pool.shutdown(wait=True)
 
 
+def test_model_snapshot_is_shared_only_inside_one_tick_pass():
+    feed = _load_api()._load_feed()
+    outside = feed._model()
+    with feed._model_pass():
+        first = feed._model()
+        assert first is not outside
+        assert feed._model() is first
+        with feed._model_pass():
+            assert feed._model() is first
+    with feed._model_pass():
+        assert feed._model() is not first
+    assert feed._model() is not first
+
+
 def test_optional_poller_import_is_resolved_once_per_io_pool(monkeypatch):
     import builtins
     api = _load_api()

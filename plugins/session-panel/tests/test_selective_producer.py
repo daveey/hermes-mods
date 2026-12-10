@@ -368,6 +368,8 @@ def test_current_reader_cp_hint_publishes_changed_chat_only(tmp_path, monkeypatc
     assert r.reconcile_sources(chats) == set()
     pushed = []
     now = {'value': time.time()}
+    # Core translation uses wall time independently of Feed.clock.
+    monkeypatch.setattr(api.time, 'time', lambda: 1800000000.0)
     f = feedmod.Feed(r, emit=pushed.append, clock=lambda: now['value'])
     try:
         f.watch(chats)
