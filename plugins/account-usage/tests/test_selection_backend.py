@@ -88,6 +88,18 @@ class Backend(unittest.TestCase):
                     self.s.resolve_owner(sid, profile_home=home, server=self.server, agent=agent)
 
     def database(self):
+        # Admit the historical backend only for this disposable seed's lifetime.
+        try:
+            import persistence_assembly
+        except ImportError:
+            pass  # Older cores expose SessionDB without persistence_assembly.
+        else:
+            if hasattr(persistence_assembly, '_test_backend_loader'):
+                from tests._fixtures.persistence_backend import load_sqlite_test_module
+                backend_patch = patch.object(
+                    persistence_assembly, '_test_backend_loader', load_sqlite_test_module)
+                backend_patch.start()
+                self.addCleanup(backend_patch.stop)
         from hermes_state import SessionDB
         # Local persistence is only a seed for the CP session projection.
         # Keep its assembly on the disposable SQLite backend regardless of CI flags.
