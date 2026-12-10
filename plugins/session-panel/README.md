@@ -7,6 +7,27 @@
 
 The backend half of the Desktop `session-panel` plugin (same name, so hermes-sync's desktop pairing enables it wherever the Desktop half is served and `session-panel` is in plugins-enabled.txt). The gateway precomputes the panel's data for the chats a window watches and **pushes** what changed on the gateway event stream. The Desktop renders it; switching to a watched chat needs no request.
 
+## API implementation layout
+
+`dashboard/plugin_api.py` is the compatibility entry point. Its implementation is
+split by responsibility into `api_bootstrap`, `api_reader_support`, `api_readers`,
+`api_card_details`, `api_serialization`, `api_lifecycle`, `api_watch`,
+`api_producer`, `api_routes`, and `api_working_session` beside it.
+
+These source components intentionally execute in the facade's generation-local
+namespace rather than being cached Python imports. The dashboard loads the entry
+point under arbitrary module names, injects request/lifecycle bindings there, and
+keeps mounted routes while replacing producer generations. Existing callers also
+patch facade globals. Ordinary import/re-export would split that state and leave
+saved functions using stale globals. Keep component order explicit in the facade;
+all components compile before any executes, and fresh source bytes are read on
+each load. The existing generation digest covers every dashboard `.py` file.
+`CoreReaders` uses a private card-detail mixin to keep reader units bounded.
+
+`tests/test_api_handoff.py` covers facade globals, per-generation isolation,
+component-only same-mtime reloads, compilation failure before side effects, and
+failed candidate recovery; existing route tests cover the unchanged HTTP surface.
+
 ## Contract
 
 Urgent mitigation `HERMES_PANEL_BOARD_VISIBLE_ONLY` defaults ON. BoardLane marks
