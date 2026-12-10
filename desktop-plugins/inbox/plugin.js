@@ -1861,6 +1861,7 @@ export function createStore(ctx) {
   const $loopActionBusy = atom('')
   const $decidedSpecFiles = atom({})
   const $expandedIdeaDetails = atom({})
+  const $expandedLaneMilestones = atom({})
   const $setupPreview = atom(null)
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
@@ -3603,6 +3604,13 @@ export function createStore(ctx) {
     $expandedIdeaDetails.set({ ...cur, [key]: !cur[key] })
   }
 
+  const toggleLaneMilestone = milestoneKey => {
+    const key = str(milestoneKey).trim()
+    if (!key) return
+    const cur = $expandedLaneMilestones.get() || {}
+    $expandedLaneMilestones.set({ ...cur, [key]: !cur[key] })
+  }
+
   const openLaneHumanSession = async (sessionId, { fallbackExitRoute = true } = {}) => {
     const sid = str(sessionId).trim()
     const gw = str($loopsGateway.get() || routedGateway()).trim() || LOCAL
@@ -4200,6 +4208,7 @@ export function createStore(ctx) {
       transcriptByRun: {}
     })
     if (wide) host.navigate?.(ROLE_LOG_PATH)
+    else setLaneDeckSection('ops', true)
     try {
       let runs = []
       let initialEntriesBySession = {}
@@ -5880,6 +5889,8 @@ export function createStore(ctx) {
     submitSpecDecision,
     $expandedIdeaDetails,
     toggleIdeaDetails,
+    $expandedLaneMilestones,
+    toggleLaneMilestone,
     saturateLoops,
     openLoopsPortfolio,
     openLoopDetail,
@@ -15103,6 +15114,37 @@ function fmtDurationCompact(ts, nowMs = Date.now()) {
 
 const CI_QUEUE_WAIT_KINDS = new Set(['github_pr_checks', 'merge_queue', 'github_pr_merged', 'github_run'])
 
+function classifyMilestoneCard(c) {
+  const st = str(c?.st ?? c?.status ?? '').toLowerCase()
+  const waitKind = str(c?.wait?.kind || '').toLowerCase()
+  const unmet = Number(c?.unmet || 0) || 0
+  const cbTripped = Boolean(c?.cbTripped === true || c?.cb_tripped === true || c?.circuit_breaker?.tripped === true)
+  if (st === 'done' || st === 'settled' || st === 'completed') {
+    return { bucket: 'done', rank: 4, color: '#22c55e', label: 'DONE' }
+  }
+  if (st === 'running' || st === 'in_progress') {
+    return { bucket: 'running', rank: 0, color: '#3b82f6', label: 'RUN' }
+  }
+  if (
+    st === 'review'
+    || st === 'ci'
+    || st === 'ci_waiting'
+    || st === 'merge_queue'
+    || (st === 'scheduled' && (CI_QUEUE_WAIT_KINDS.has(waitKind) || c?.pr != null))
+  ) {
+    return { bucket: 'ciQueue', rank: 1, color: '#f59e0b', label: st === 'merge_queue' ? 'MQ' : 'CI' }
+  }
+  if (st === 'blocked' || st === 'dep_gated' || st === 'waiting' || unmet > 0) {
+    return {
+      bucket: 'depGated',
+      rank: 2,
+      color: cbTripped ? '#ef4444' : '#6b7280',
+      label: cbTripped ? 'CB' : (unmet > 0 ? `dep:${unmet}` : (st === 'blocked' ? 'BLK' : 'WAIT'))
+    }
+  }
+  return { bucket: 'ready', rank: 3, color: '#94a3b8', label: st ? st.toUpperCase() : 'READY' }
+}
+
 export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   const rawGroups = Array.isArray(view?.telemetry?.groups) ? view.telemetry.groups : []
   const allCards = Array.isArray(view?.telemetry?.cards)
@@ -15144,24 +15186,11 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
     if (gCards.length > 0) {
       total = gCards.length
       for (const c of gCards) {
-        const st = str(c?.st ?? c?.status ?? '').toLowerCase()
-        const waitKind = str(c?.wait?.kind || '').toLowerCase()
-        const unmet = Number(c?.unmet || 0) || 0
-        if (st === 'done' || st === 'settled' || st === 'completed') {
-          done += 1
-        } else if (st === 'running' || st === 'in_progress') {
-          running += 1
-        } else if (
-          st === 'review'
-          || st === 'ci'
-          || st === 'ci_waiting'
-          || st === 'merge_queue'
-          || (st === 'scheduled' && (CI_QUEUE_WAIT_KINDS.has(waitKind) || c?.pr != null))
-        ) {
-          ciQueue += 1
-        } else if (st === 'blocked' || st === 'dep_gated' || st === 'waiting' || unmet > 0) {
-          depGated += 1
-        }
+        const cls = classifyMilestoneCard(c)
+        if (cls.bucket === 'done') done += 1
+        else if (cls.bucket === 'running') running += 1
+        else if (cls.bucket === 'ciQueue') ciQueue += 1
+        else if (cls.bucket === 'depGated') depGated += 1
       }
     } else {
       done = Number(g?.done ?? g?.settled ?? 0) || 0
@@ -15177,7 +15206,7 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
     const ciQueuePct = total > 0 ? (ciQueue / total) * 100 : 0
     const depGatedPct = total > 0 ? (depGated / total) * 100 : 0
 
-    return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct }
+    return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct, cards: gCards }
   })
 
   if (includeEmpty) return rows
@@ -15494,6 +15523,7 @@ export function LaneDeckRightPane({ store }) {
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
+  const expandedMilestones = useValue(store.$expandedLaneMilestones || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
@@ -17170,7 +17200,7 @@ export function LaneDeckRightPane({ store }) {
               children: [
                 jsx('div', {
                   'data-slot': 'lane-deck-milestone-legend',
-                  title: 'Click any milestone row to inspect its cards',
+                  title: 'Click any milestone row to expand its cards inline',
                   style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: '0.58rem', color: C.muted, padding: '0 4px 3px' },
                   children: [['#22c55e', 'Done'], ['#3b82f6', 'Running'], ['#f59e0b', 'CI/Q'], ['#6b7280', 'Dep-Gated']].map(([bg, lbl]) => jsxs('span', {
                     style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
@@ -17182,67 +17212,158 @@ export function LaneDeckRightPane({ store }) {
                   : milestoneRows.length === 0
                     ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No milestones or tracks recorded for this lane.' })
                     : milestoneRows.map(ms => {
-                      // One line per milestone: label · (sub) · bar · done/total · running/CI chips · pct.
-                      // A sub that just repeats the label ("Track M4") is noise; it stays in the tooltip only.
+                      // One line per milestone: chevron · label · (sub) · bar · done/total · running/CI chips · pct.
+                      // Clicking expands/collapses its cards inline inside the Lane Deck (never navigates the center pane).
+                      const msKey = `${laneKey}:${ms.id}`
+                      const isExpanded = Boolean(expandedMilestones[msKey])
                       const sub = ms.sub && ms.sub !== `Track ${ms.label}` && ms.sub !== ms.label ? ms.sub : ''
                       const tip = [
                         `${ms.label}${ms.sub && ms.sub !== ms.label ? ` — ${ms.sub}` : ''}`,
                         `${ms.done}/${ms.total} done (${ms.pct}%)`,
                         ms.running > 0 ? `${ms.running} running` : '',
                         ms.ciQueue > 0 ? `${ms.ciQueue} in CI / queue` : '',
-                        'Click to inspect its cards'
+                        isExpanded ? 'Click to collapse cards' : 'Click to expand cards inline'
                       ].filter(Boolean).join('\n')
-                      return jsxs('button', {
-                        type: 'button',
-                        'data-slot': 'lane-deck-milestone-row',
+                      const sortedCards = isExpanded && Array.isArray(ms.cards) && ms.cards.length > 0
+                        ? [...ms.cards].sort((a, b) => classifyMilestoneCard(a).rank - classifyMilestoneCard(b).rank)
+                        : []
+                      return jsxs('div', {
+                        'data-slot': 'lane-deck-milestone-item',
                         'data-milestone': ms.id,
-                        title: tip,
-                        onClick: () => store.openLoopDetail?.(laneKey, 'explorer', { group: ms.id }),
-                        onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
-                        onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
-                        style: {
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          padding: '2px 4px',
-                          borderRadius: 4,
-                          border: 'none',
-                          background: 'transparent',
-                          color: 'inherit',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          minWidth: 0,
-                          width: '100%',
-                          fontSize: '0.64rem',
-                          lineHeight: 1.3,
-                          fontVariantNumeric: 'tabular-nums'
-                        },
+                        style: { display: 'flex', flexDirection: 'column', gap: 2 },
                         children: [
-                          jsxs('span', {
-                            style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                          jsxs('button', {
+                            type: 'button',
+                            'data-slot': 'lane-deck-milestone-row',
+                            'data-milestone': ms.id,
+                            'aria-expanded': isExpanded ? 'true' : 'false',
+                            title: tip,
+                            onClick: () => store.toggleLaneMilestone?.(msKey),
+                            onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                            onMouseLeave: e => { e.currentTarget.style.background = isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent' },
+                            style: {
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '2px 4px',
+                              borderRadius: 4,
+                              border: 'none',
+                              background: isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent',
+                              color: 'inherit',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              minWidth: 0,
+                              width: '100%',
+                              fontSize: '0.64rem',
+                              lineHeight: 1.3,
+                              fontVariantNumeric: 'tabular-nums'
+                            },
                             children: [
-                              jsx('span', { style: { fontWeight: 650 }, children: ms.label }),
-                              sub ? jsx('span', { style: { color: C.muted, marginLeft: 5 }, children: sub }) : null
+                              jsxs('span', {
+                                style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 3 },
+                                children: [
+                                  jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.56rem', color: C.muted, flexShrink: 0 }, children: isExpanded ? '▾' : '▸' }),
+                                  jsx('span', { style: { fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis' }, children: ms.label }),
+                                  sub ? jsx('span', { style: { color: C.muted, marginLeft: 3, overflow: 'hidden', textOverflow: 'ellipsis' }, children: sub }) : null
+                                ]
+                              }),
+                              jsxs('span', {
+                                style: { flex: '1 1 auto', minWidth: 30, height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                                children: [
+                                  ms.donePct > 0 ? jsx('span', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
+                                  ms.runningPct > 0 ? jsx('span', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                                  ms.ciQueuePct > 0 ? jsx('span', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
+                                  ms.depGatedPct > 0 ? jsx('span', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
+                                ]
+                              }),
+                              jsxs('span', {
+                                style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap' },
+                                children: [
+                                  jsx('span', { style: { color: C.muted, minWidth: '4.2em', textAlign: 'right' }, children: `${ms.done}/${ms.total}` }),
+                                  ms.running > 0 ? jsx('span', { 'data-chip': 'running', style: { color: '#3b82f6', fontWeight: 650 }, children: `▶${ms.running}` }) : null,
+                                  ms.ciQueue > 0 ? jsx('span', { 'data-chip': 'ciq', style: { color: '#f59e0b', fontWeight: 650 }, children: `◆${ms.ciQueue}` }) : null,
+                                  jsx('span', { style: { color: C.muted, minWidth: '2.6em', textAlign: 'right' }, children: `${ms.pct}%` })
+                                ]
+                              })
                             ]
                           }),
-                          jsxs('span', {
-                            style: { flex: '1 1 auto', minWidth: 30, height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
-                            children: [
-                              ms.donePct > 0 ? jsx('span', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
-                              ms.runningPct > 0 ? jsx('span', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
-                              ms.ciQueuePct > 0 ? jsx('span', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
-                              ms.depGatedPct > 0 ? jsx('span', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
-                            ]
-                          }),
-                          jsxs('span', {
-                            style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap' },
-                            children: [
-                              jsx('span', { style: { color: C.muted, minWidth: '4.2em', textAlign: 'right' }, children: `${ms.done}/${ms.total}` }),
-                              ms.running > 0 ? jsx('span', { 'data-chip': 'running', style: { color: '#3b82f6', fontWeight: 650 }, children: `▶${ms.running}` }) : null,
-                              ms.ciQueue > 0 ? jsx('span', { 'data-chip': 'ciq', style: { color: '#f59e0b', fontWeight: 650 }, children: `◆${ms.ciQueue}` }) : null,
-                              jsx('span', { style: { color: C.muted, minWidth: '2.6em', textAlign: 'right' }, children: `${ms.pct}%` })
-                            ]
-                          })
+                          isExpanded
+                            ? jsx('div', {
+                                'data-slot': 'lane-deck-milestone-cards',
+                                'data-milestone': ms.id,
+                                style: {
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 2,
+                                  marginLeft: 8,
+                                  paddingLeft: 8,
+                                  paddingTop: 2,
+                                  paddingBottom: 4,
+                                  borderLeft: `1px solid ${C.border}`,
+                                  maxHeight: 260,
+                                  overflowY: 'auto'
+                                },
+                                children: sortedCards.length === 0
+                                  ? jsx('div', { style: { fontSize: '0.62rem', color: C.muted, padding: '2px 4px' }, children: 'No individual cards loaded for this milestone.' })
+                                  : sortedCards.map((c, idx) => {
+                                    const cid = str(c?.id || c?.card_id || idx)
+                                    const cls = classifyMilestoneCard(c)
+                                    const title = str(c?.title || cid).trim()
+                                    const prNum = extractPrNum(c)
+                                    const worker = str(c?.wk || c?.worker || c?.lease?.owner || c?.lease?.worker_id || '').trim()
+                                    const rc = Number(c?.rc ?? c?.runs ?? c?.run_count ?? 0) || 0
+                                    const mr = Number(c?.mr ?? c?.max_runs ?? 0) || 0
+                                    const workingSessionId = str(c?.working_session_id || c?.worker_session_id || '').trim()
+                                    const runsLabel = rc > 0 ? (mr > 0 ? `${rc}/${mr}` : `#${rc}`) : ''
+                                    const cardTip = [
+                                      title,
+                                      `${cls.label}${worker ? ` · ${worker}` : ''}${prNum ? ` · PR #${prNum}` : ''}${runsLabel ? ` · Runs ${runsLabel}` : ''}`,
+                                      'Click to open card session'
+                                    ].filter(Boolean).join('\n')
+                                    return jsxs('button', {
+                                      type: 'button',
+                                      'data-slot': 'lane-deck-milestone-card-row',
+                                      'data-card-id': cid,
+                                      'data-bucket': cls.bucket,
+                                      title: cardTip,
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId }),
+                                      onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                                      onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
+                                      style: {
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 5,
+                                        padding: '2px 4px',
+                                        borderRadius: 4,
+                                        border: 'none',
+                                        background: 'transparent',
+                                        color: 'inherit',
+                                        cursor: 'pointer',
+                                        textAlign: 'left',
+                                        minWidth: 0,
+                                        width: '100%',
+                                        fontSize: '0.62rem',
+                                        lineHeight: 1.3,
+                                        fontVariantNumeric: 'tabular-nums',
+                                        opacity: cls.bucket === 'done' ? 0.65 : 1
+                                      },
+                                      children: [
+                                        jsx('span', { style: { width: 5, height: 5, borderRadius: 999, background: cls.color, flexShrink: 0 } }),
+                                        jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: cls.bucket === 'running' ? 600 : 450 }, children: title }),
+                                        prNum
+                                          ? jsx('span', { style: { fontSize: '0.58rem', color: C.accent, flexShrink: 0 }, children: `#${prNum}` })
+                                          : null,
+                                        cls.bucket === 'running' && worker
+                                          ? jsx('span', { style: { fontSize: '0.57rem', color: '#3b82f6', fontFamily: 'monospace', maxWidth: 64, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }, children: worker })
+                                          : jsx('span', { style: { fontSize: '0.56rem', color: cls.color, fontWeight: 650, flexShrink: 0 }, children: cls.label }),
+                                        runsLabel
+                                          ? jsx('span', { style: { fontSize: '0.56rem', color: C.muted, flexShrink: 0 }, children: runsLabel })
+                                          : null
+                                      ]
+                                    }, cid)
+                                  })
+                              })
+                            : null
                         ]
                       }, ms.id)
                     })

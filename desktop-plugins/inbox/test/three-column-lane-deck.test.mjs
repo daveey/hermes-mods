@@ -620,8 +620,27 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     for (const row of msRows) {
       assert.notEqual(row.props.style.flexDirection, 'column', 'milestone row is one line, not a stacked card')
       assert.equal(row.props.style.border, 'none', 'milestone row has no boxed border')
+      assert.equal(row.props['aria-expanded'], 'false', 'milestone row starts collapsed')
     }
     assert.match(msRows[1].props.title, /0\/2 done \(0%\)\n1 running\n1 in CI \/ queue/)
+    // Clicking a milestone row expands its cards inline in the Lane Deck (never navigates the center pane to /loops)
+    const navCountBeforeMsClick = navCalls.length
+    msRows[1].props.onClick()
+    assert.equal(navCalls.length, navCountBeforeMsClick, 'clicking a milestone row does not navigate the center panel')
+    const deckWithExpandedMs = render(m.LaneDeckRightPane({ store }))
+    const expandedMsBtn = slot(deckWithExpandedMs, 'lane-deck-milestone-row').find(b => b.props['data-milestone'] === 'WORKERS')
+    assert.equal(expandedMsBtn.props['aria-expanded'], 'true', 'clicked milestone row marks aria-expanded=true')
+    const msCardsWrap = slot(deckWithExpandedMs, 'lane-deck-milestone-cards')
+    assert.equal(msCardsWrap.length, 1, 'renders inline card list inside the side panel for the expanded milestone')
+    assert.equal(msCardsWrap[0].props['data-milestone'], 'WORKERS')
+    const msCardRows = slot(msCardsWrap[0], 'lane-deck-milestone-card-row')
+    assert.equal(msCardRows.length, 2, 'renders both cards in the expanded milestone')
+    assert.equal(msCardRows[0].props['data-bucket'], 'running', 'sorts running card ahead of CI/queue card')
+    assert.equal(msCardRows[1].props['data-bucket'], 'ciQueue')
+    // Clicking the expanded milestone row again collapses it inline
+    expandedMsBtn.props.onClick()
+    const deckWithCollapsedMs = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(deckWithCollapsedMs, 'lane-deck-milestone-cards').length, 0, 'clicking again collapses inline milestone cards')
     const infRows = slot(deckWithMilestonesInflight, 'lane-deck-inflight-row')
     assert.equal(infRows.length, 1, 'renders active in-flight row by default')
     assert.match(text(infRows[0]), /WORKERS.*Fixguarded quota authority on pool workers.*worker-a1.*26m.*50m.*#3/)
