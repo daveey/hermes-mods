@@ -3,6 +3,77 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { m, host, sleep, render, all, text, slot } from '../test-support/attention-inbox.mjs'
 
+for (const tweet of [false, true]) {
+  test(`shared draft editor preserves ${tweet ? 'tweet' : 'proposal'} controls and submission`, async () => {
+    const action = { id: tweet ? 'post' : 'run_note', label: 'Submit note', kind: 'resolve', input: { max: 10 } }
+    const item = { session_id: 'editor', type: tweet ? 'x-reply-draft' : 'custom-proposal', title: 'Editor', actions: [action] }
+    const store = m.createStore({ rest: async () => ({ items: [item], asks: [], social_sessions: [] }) })
+    await store.refresh()
+    const entry = store.$attention.get().find(e => e.session_id === 'editor')
+    const calls = []
+    store.act = async (...args) => { calls.push(['act', ...args]); return true }
+    store.schedulePublishWithUndo = (...args) => calls.push(['undo', ...args])
+    const setDraft = (value, editAction = action) => store.$nuanceDraft.set({ uid: entry.uid, mode: 'edit', value, action: editAction })
+    const editor = () => {
+      const tree = render(m.AttentionCardDetail({ store, entry }))
+      const box = slot(tree, tweet ? 'attention-tweet-editor' : 'attention-proposal-editor')[0]
+      assert.ok(box)
+      return {
+        input: slot(box, 'attention-edit-textarea')[0],
+        count: slot(box, 'attention-edit-count')[0],
+        submit: all(box, n => n.props?.['data-action'] === (tweet ? 'submit-tweet-edit' : 'submit-proposal-edit'))[0],
+        cancel: all(box, n => n.type === 'button' && text(n) === 'Cancel')[0]
+      }
+    }
+    const key = (input, name, modifiers = {}) => {
+      let prevented = false
+      input.props.onKeyDown({ key: name, ...modifiers, preventDefault: () => { prevented = true } })
+      return prevented
+    }
+    try {
+      setDraft('hello')
+      let view = editor()
+      assert.equal(view.input.props.rows, tweet ? 4 : 3)
+      assert.equal(view.input.props.autoFocus, true)
+      assert.equal(text(view.submit), tweet ? 'Post (5s Undo)' : action.label)
+      assert.equal(text(view.count), '5/10')
+      assert.equal(view.submit.props.disabled, false)
+      view.input.props.onChange({ target: { value: 'changed' } })
+      assert.equal(store.$nuanceDraft.get().value, 'changed')
+      view = editor()
+      assert.equal(key(view.input, 'Enter'), false, 'plain Enter does not submit')
+      view.submit.props.onClick()
+      await sleep(0)
+      assert.equal(calls[0][0], tweet ? 'undo' : 'act')
+      assert.equal(calls[0][3], 'changed')
+      if (!tweet) assert.equal(store.$nuanceDraft.get(), null)
+      calls.length = 0
+      for (const modifiers of [{ metaKey: true }, { ctrlKey: true }]) {
+        setDraft('hello')
+        assert.equal(key(editor().input, 'Enter', modifiers), true)
+        await sleep(0)
+        assert.equal(calls.pop()[3], 'hello')
+      }
+      for (const value of ['', 'eleven chars']) {
+        setDraft(value)
+        view = editor()
+        assert.equal(view.submit.props.disabled, true)
+        assert.equal(key(view.input, 'Enter', { metaKey: true }), false)
+      }
+      setDraft('', { ...action, input: { max: 10, required: false } })
+      assert.equal(editor().submit.props.disabled, tweet, 'only proposals permit optional empty input')
+      setDraft('hello')
+      assert.equal(key(editor().input, 'Escape'), true)
+      assert.equal(store.$nuanceDraft.get(), null)
+      setDraft('hello')
+      editor().cancel.props.onClick()
+      assert.equal(store.$nuanceDraft.get(), null)
+    } finally {
+      store.dispose()
+    }
+  })
+}
+
 test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox act(), secondary Tweet Skip, inline Proposal input, and registration shapes', async () => {
   // 0. PALETTE_AREA and KEYBINDS_AREA registration shapes (no legacy sidebar/layout registrations)
   const registrations = []

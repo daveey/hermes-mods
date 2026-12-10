@@ -7235,6 +7235,50 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
   const showTopRecommended = entry.kind === 'inbox'
   const showIfSkipped = Boolean(entry.ifSkipped && !isBoilerplateIfSkipped(entry.ifSkipped))
 
+  // Plain render helper: share editor chrome without introducing a remounting component.
+  const renderEditDraft = ({ slot, rows, max, over, empty, action, label, submit }) => jsxs('div', {
+    'data-slot': slot,
+    style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.accent}` },
+    children: [
+      jsx('textarea', {
+        rows,
+        autoFocus: true,
+        'data-slot': 'attention-edit-textarea',
+        value: str(draft.value),
+        className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] outline-none focus:border-(--accent)',
+        onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+        onKeyDown: e => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            store.$nuanceDraft.set(null)
+          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !over && !empty) {
+            e.preventDefault()
+            submit()
+          }
+        }
+      }),
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 8 },
+        children: [
+          jsx('span', {
+            'data-slot': 'attention-edit-count',
+            style: { flex: 1, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', color: over ? 'var(--destructive, #e5484d)' : C.muted },
+            children: counterText(draft.value, max)
+          }),
+          jsx('button', {
+            type: 'button', className: BTN,
+            onClick: () => store.$nuanceDraft.set(null), children: 'Cancel'
+          }),
+          jsx('button', {
+            type: 'button', className: BTN, 'data-action': action, style: ACCENT,
+            disabled: disabled || !!over || empty,
+            onClick: submit, children: label
+          })
+        ]
+      })
+    ]
+  })
+
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
@@ -7650,67 +7694,18 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                 })
               : null,
         draft && draft.mode === 'edit'
-          ? jsxs('div', {
-              'data-slot': 'attention-tweet-editor',
-              style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.accent}` },
-              children: [
-                jsx('textarea', {
-                  rows: 4,
-                  autoFocus: true,
-                  'data-slot': 'attention-edit-textarea',
-                  value: str(draft.value),
-                  className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !editOver && str(draft.value).trim()) {
-                      e.preventDefault()
-                      if (isLiveSocialPublishAction(entry, draft.action)) {
-                        store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
-                      } else if (entry.raw) {
-                        void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
-                          if (ok) store.$nuanceDraft.set(null)
-                        })
-                      }
-                    }
-                  }
-                }),
-                jsxs('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: 8 },
-                  children: [
-                    jsx('span', {
-                      'data-slot': 'attention-edit-count',
-                      style: { flex: 1, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', color: editOver ? 'var(--destructive, #e5484d)' : C.muted },
-                      children: counterText(draft.value, editMax)
-                    }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      onClick: () => store.$nuanceDraft.set(null),
-                      children: 'Cancel'
-                    }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      'data-action': 'submit-tweet-edit',
-                      style: ACCENT,
-                      disabled: disabled || !!editOver || !str(draft.value).trim(),
-                      onClick: () => {
-                        if (isLiveSocialPublishAction(entry, draft.action)) {
-                          store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
-                        } else if (entry.raw) {
-                          void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
-                            if (ok) store.$nuanceDraft.set(null)
-                          })
-                        }
-                      },
-                      children: 'Post (5s Undo)'
-                    })
-                  ]
-                })
-              ]
+          ? renderEditDraft({
+              slot: 'attention-tweet-editor', rows: 4, max: editMax, over: editOver,
+              empty: !str(draft.value).trim(), action: 'submit-tweet-edit', label: 'Post (5s Undo)',
+              submit: () => {
+                if (isLiveSocialPublishAction(entry, draft.action)) {
+                  store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
+                } else if (entry.raw) {
+                  void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                    if (ok) store.$nuanceDraft.set(null)
+                  })
+                }
+              }
             })
           : null,
         !isWeeklyBatch && (primary || secondaryTweetActions.length > 0 || entry.kind === 'inbox')
@@ -7796,63 +7791,16 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
             })
           : null,
         draft && draft.mode === 'edit'
-          ? jsxs('div', {
-              'data-slot': 'attention-proposal-editor',
-              style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.accent}` },
-              children: [
-                jsx('textarea', {
-                  rows: 3,
-                  autoFocus: true,
-                  'data-slot': 'attention-edit-textarea',
-                  value: str(draft.value),
-                  className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] outline-none focus:border-(--accent)',
-                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
-                  onKeyDown: e => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !propEditOver && !propEditEmpty) {
-                      e.preventDefault()
-                      if (entry.raw && draft.action) {
-                        void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
-                          if (ok) store.$nuanceDraft.set(null)
-                        })
-                      }
-                    }
-                  }
-                }),
-                jsxs('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: 8 },
-                  children: [
-                    jsx('span', {
-                      'data-slot': 'attention-edit-count',
-                      style: { flex: 1, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', color: propEditOver ? 'var(--destructive, #e5484d)' : C.muted },
-                      children: counterText(draft.value, propEditMax)
-                    }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      onClick: () => store.$nuanceDraft.set(null),
-                      children: 'Cancel'
-                    }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      'data-action': 'submit-proposal-edit',
-                      style: ACCENT,
-                      disabled: disabled || !!propEditOver || propEditEmpty,
-                      onClick: () => {
-                        if (entry.raw && draft.action) {
-                          void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
-                            if (ok) store.$nuanceDraft.set(null)
-                          })
-                        }
-                      },
-                      children: str(draft.action?.label || 'Submit')
-                    })
-                  ]
-                })
-              ]
+          ? renderEditDraft({
+              slot: 'attention-proposal-editor', rows: 3, max: propEditMax, over: propEditOver,
+              empty: propEditEmpty, action: 'submit-proposal-edit', label: str(draft.action?.label || 'Submit'),
+              submit: () => {
+                if (entry.raw && draft.action) {
+                  void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                    if (ok) store.$nuanceDraft.set(null)
+                  })
+                }
+              }
             })
           : null,
         jsxs('div', {
