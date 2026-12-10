@@ -1478,6 +1478,17 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         children: `${glyph}${anom.label}`
       }, 'health'))
     }
+    if (row.transitively_stuck === true && anom.state === 'warn') {
+      for (const root of Array.isArray(row.stuck_roots) ? row.stuck_roots : []) {
+        if (!root?.id || !Number.isInteger(root.waiting_count) || root.waiting_count < 1) continue
+        badges.push(jsx('span', {
+          'data-stuck-root': root.id,
+          title: 'Distinct waiting cards in this panel snapshot; not a global total',
+          style: { color: SECTION_COLOR.waiting, fontSize: 10, whiteSpace: 'normal' },
+          children: `${root.waiting_count} waiting behind ${root.id} (this panel)`
+        }, `root:${root.gateway}:${root.profile}:${root.board}:${root.id}`))
+      }
+    }
     if (anom.attempts.length > 1) {
       badges.push(jsx('span', {
         'data-attempt-sparkline': '',

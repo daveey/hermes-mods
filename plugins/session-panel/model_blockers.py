@@ -49,7 +49,8 @@ def stuck_waiting_roots(rows, bundle):
     """
     roots_by_card, dependents = {}, {}
     for row in rows:
-        if row.get('transitively_stuck') is not True or row.get('effectively_deferred') is True:
+        if (row.get('source') != 'aurora' or row.get('panel_bucket') != 'waiting'
+                or row.get('transitively_stuck') is not True or row.get('effectively_deferred') is True):
             continue
         pending = list(wait_parents(row, bundle, primary=False))
         visited, roots = {key(row)}, {}

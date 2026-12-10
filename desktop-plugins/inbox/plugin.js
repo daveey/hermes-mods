@@ -11810,6 +11810,46 @@ function LoopsMiniSparkline({ series = [], windowLabel = '' }) {
   })
 }
 
+// Display-only waiting evidence: never turn a blocked status into a stuck graph.
+export function waitingGraphBadge(card, view = {}) {
+  if (card?.panel_bucket ? card.panel_bucket !== 'waiting' : !['blocked', 'waiting', 'scheduled', 'todo', 'ready'].includes(str(card?.st ?? card?.status))) return null
+  if (card?.effectively_deferred === true || card?.is_deferred === true) return null
+  if (card?.transitively_stuck === false) return { state: 'active', label: 'Waiting · active graph' }
+  if (card?.transitively_stuck !== true) return null
+  const id = str(card.id || card.card_id)
+  const nodes = Array.isArray(view.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+  const byKey = new Map(nodes.map(n => [str(n.key || n.id || n.card_id), n]))
+  const roots = Array.isArray(view.telemetry?.rootBlockers) ? view.telemetry.rootBlockers : []
+  const rootKeys = new Map(roots.map(r => [str(r.nodeKey ?? r.cardId ?? r.id ?? r.key ?? r.card_id), r]))
+  const start = nodes.find(n => str(n.card_id || n.id || n.key) === id || n.cardIds?.includes(id))
+  const pending = start ? [...(start.deps || start.depends_on || [])] : []
+  const seen = new Set(), labels = []
+  for (let i = 0; pending.length && i < 80; i++) {
+    const k = str(pending.shift())
+    if (seen.has(k)) continue
+    seen.add(k)
+    if (rootKeys.has(k)) {
+      const root = rootKeys.get(k)
+      const rootId = str(root.cardId ?? root.card_id ?? root.id ?? k)
+      const count = root.transitiveUnblocks ?? root.fanout ?? root.downstreamCount ?? root.unblocks
+      labels.push(`${rootId}${Number.isInteger(count) && count >= 0 ? ` · blast radius ${count}` : ''}`)
+    } else {
+      const node = byKey.get(k)
+      pending.push(...(node?.deps || node?.depends_on || []))
+    }
+  }
+  return { state: 'stuck', label: `Waiting · behind stuck root${labels.length ? ': ' + labels.join('; ') : ' (root unavailable)'}` }
+}
+
+export function WaitingGraphBadge({ card, view }) {
+  const badge = waitingGraphBadge(card, view)
+  return badge ? jsx('span', {
+    'data-slot': 'waiting-graph-badge', 'data-waiting-state': badge.state,
+    style: { color: badge.state === 'stuck' ? '#f59e0b' : C.muted, fontSize: '0.7rem', whiteSpace: 'normal' },
+    children: badge.label
+  }) : null
+}
+
 function buildDagCardMap(view) {
   const map = new Map()
   const cards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
@@ -13219,6 +13259,7 @@ export function LoopsPage({ store }) {
                             children: [
                               jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: loopToneColor(st), flexShrink: 0 } }),
                               jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(c.title || cid) }),
+                              jsx(WaitingGraphBadge, { card: c, view }),
                               wk ? jsx('span', { style: { fontSize: '0.66rem', color: C.muted }, children: wk }) : null,
                               jsx('span', {
                                 'data-slot': 'run-heat-squares',
@@ -13444,6 +13485,7 @@ export function LoopsPage({ store }) {
                           children: [
                             jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(st) } }),
                             jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 550 }, children: str(c.title || cid) }),
+                            jsx(WaitingGraphBadge, { card: c, view }),
                             grp ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: grp }) : null,
                             jsxs('div', {
                               'data-slot': 'card-runs-bar',

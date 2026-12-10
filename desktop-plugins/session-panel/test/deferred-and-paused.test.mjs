@@ -173,6 +173,7 @@ test('rowAnomaly and renderModel handle effectively_deferred and transitively_st
   const stuckDepRow = {
     key: 'card:t_trans_stuck',
     id: 't_trans_stuck',
+    stuck_roots: [{ id: 't_root', waiting_count: 143, count_scope: 'panel_snapshot' }],
     kind: 'card',
     source: 'card',
     status: 'blocked',
@@ -239,6 +240,7 @@ test('rowAnomaly and renderModel handle effectively_deferred and transitively_st
   const warnBadge = stuckEl.querySelector('[data-health-badge="warn"]')
   assert.ok(warnBadge, 'transitively_stuck waiting card renders warning badge')
   assert.match(warnBadge.textContent, /Blocked on stuck prerequisite/)
+  assert.equal(stuckEl.querySelector('[data-stuck-root]').textContent, '143 waiting behind t_root (this panel)')
 
   const effDefEl = document.querySelector('[data-panel-row="card:t_eff_def"]')
   assert.equal(effDefEl.hasAttribute('data-deferred'), true)

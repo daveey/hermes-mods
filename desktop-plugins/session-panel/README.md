@@ -30,6 +30,23 @@ A bundle without a supported model invalidates
 only its own cached scope. Cached models are last-known presentation, not proof
 that a worker is still running; heartbeats never recompute their work states.
 
+## Stuck dependency waits
+
+CP's strict `transitively_stuck` boolean distinguishes a frozen dependency graph
+from active waiting; deferred waits keep precedence. The hub projects accepted,
+owner-qualified dependency roots as `stuck_roots`. A badge such as
+`143 waiting behind t_root (this panel)` counts distinct waiting cards in this
+panel snapshot, not a global blast radius. Missing roots remain unknown; this
+presentation never changes classification or action custody.
+
+Regression coverage: `plugins/session-panel/tests/test_stuck_waiting_roots.py`
+exercises projection, deduplication, missing/cyclic/foreign dependencies;
+`test/deferred-and-paused.test.mjs` mounts the root badge. Inbox's campaign
+Explorer and In Flight feeds additionally badge strict CP waiting evidence and
+published root-blocker blast-radius metadata from the campaign DAG
+(`desktop-plugins/inbox/test/stuck-waiting-ui.test.mjs`). Blast radius is labelled
+as such, not misrepresented as a waiting-card count.
+
 ## Timing visibility
 
 Running metadata stays compact when it fits and wraps within the row when it
