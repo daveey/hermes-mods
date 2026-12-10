@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { loadPlugin } from './sdk-mock.mjs'
+import { React, mount, hubHost, loadPlugin } from './sdk-mock.mjs'
 const P = await loadPlugin()
 
 test('canonical capacity is not recomputed from card details or throttle estimates', () => {
@@ -22,4 +22,28 @@ test('canonical capacity is not recomputed from card details or throttle estimat
   assert.equal(group.pips.filter(p => p === 'busy').length, 3)
   assert.equal(group.pips.filter(p => p === 'free').length, 2)
   assert.equal(group.pips.filter(p => p === 'thr').length, 3)
+})
+
+test('CI follows only the explicitly declared owner profile on the primary hub', async () => {
+  const calls = []
+  const transport = P.createTransport({ rest: async (path, options) => {
+    calls.push([path, options.connectionId])
+    const owner = path.includes('profile=ci-owner')
+    return { contract_version: 1, gateways: { state: 'ready', machines: [], marker: owner ? 'wrong' : 'canonical' },
+      ci: owner ? { state: 'ready', machines: [] } :
+        { state: 'unavailable', reason: 'owner_profile_mismatch', owner_profile: 'ci-owner', machines: [] } }
+  } }, hubHost('primary'))
+  const view = await transport.poll()
+  assert.deepEqual(calls, [['/v1/fleet?profile=default', 'primary'], ['/v1/fleet?profile=ci-owner', 'primary']])
+  assert.equal(view.ci.state, 'ready')
+  assert.equal(view.ci.route.targetProfile, 'ci-owner')
+  assert.equal(view.gateways.marker, 'canonical')
+})
+
+test('stale banner age reflects the frozen producer, not the fresh fetch', async () => {
+  const now = Date.now()
+  const view = { at: now, gateways: { at: now, state: 'stale', machines: [],
+    snapshot_at: new Date(now - 3600000).toISOString() }, ci: { state: 'not_configured', machines: [] } }
+  const ui = await mount(React.createElement(P.Panel, { view, now }))
+  try { assert.match(ui.container.textContent, /1h/) } finally { await ui.close() }
 })

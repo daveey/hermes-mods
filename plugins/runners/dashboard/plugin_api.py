@@ -503,7 +503,8 @@ def _ci_section():
     except FileNotFoundError:
         return dict(state='not_configured', machines=[])
     if backend.config['owner_profile'] != active_profile():
-        return dict(state='unavailable', reason='owner_profile_mismatch', machines=[])
+        return dict(state='unavailable', reason='owner_profile_mismatch',
+                    owner_profile=backend.config['owner_profile'], machines=[])
     import time
     # Both reads are read-only: the shared memo, not a per-call copy (service.py, card L).
     # ci_workers publishes os/provider/size from raw labels before platform labels are stripped.

@@ -121,9 +121,18 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     const connectionId = await resolveFleetConnectionId(hostRef)
     const list = connectionId ? [{ connectionId, targetProfile: 'default' }] : []
     const keys = new Set(list.map(routeKey))
-    for (const k of routes.keys()) if (!keys.has(k)) routes.delete(k)
+    for (const [k, s] of routes) if (!keys.has(k) && (!s.route.ciOnly || s.route.connectionId !== connectionId)) routes.delete(k)
     for (const id of connections.keys()) if (id !== connectionId) connections.delete(id)
-    if (connectionId) await pollConnection(connectionId, list, force)
+    if (connectionId) {
+      await pollConnection(connectionId, list, force)
+      const ci = routes.get(routeKey(list[0]))?.body?.ci
+      const profile = ci?.reason === 'owner_profile_mismatch' ? ci.owner_profile : null
+      const owner = typeof profile === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(profile) && profile !== 'default'
+        ? { connectionId, targetProfile: profile, ciOnly: true } : null
+      for (const [key, s] of routes) if (s.route.ciOnly && (!owner || key !== routeKey(owner))) routes.delete(key)
+      // One server-declared CI owner on the same hub, never discovery or scaler peer fan-out.
+      if (owner) await pollConnection(connectionId, [owner], force)
+    }
     return merge([...routes.values()], clock())
   }
   // One `plugin.runners.fleet` push: apply it to every route whose last answer came from that gateway process and
@@ -251,7 +260,7 @@ const effectiveRank = (s) => (s.error ? Math.max(RANK[s.state] ?? 9, RANK.stale)
 export function merge(sources, now = Date.now()) {
   const pick = (name) => {
     const options = sources
-      .filter((s) => s.body?.[name])
+      .filter((s) => s.body?.[name] && (name !== 'gateways' || !s.route.ciOnly))
       .map((s) => ({ ...s.body[name], connectionId: s.route.connectionId, route: { ...s.route }, at: s.at, error: s.error }))
       .sort((a, b) =>
         (name === 'gateways' ? gatewayAuthority(a) - gatewayAuthority(b) : 0) ||
@@ -1444,7 +1453,7 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
   const snapshotAgeMs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? Math.max(0, now - updatedAt) : 0
   const producerAgeMs = view.gateways.snapshot_at ? now - Date.parse(view.gateways.snapshot_at) : 0
   const snapshotStale = view.gateways.state === 'stale' || snapshotAgeMs > SNAPSHOT_STALE_MS || producerAgeMs > 30000
-  const staleAgeText = ago(snapshotAgeMs).replace(/ ago$/, '')
+  const staleAgeText = ago(Math.max(snapshotAgeMs, Number.isFinite(producerAgeMs) ? producerAgeMs : 0)).replace(/ ago$/, '')
   return h('div', { className: 'hermes-fleet', 'data-runners-version': RUNNERS_VERSION, 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers',
