@@ -543,7 +543,7 @@ export async function resolveFleetConnectionId(hostRef = host, win = globalThis.
       const hit = pickHubConnectionId(conns.list)
       if (hit) return hit
     } else if (typeof conns?.list === 'function') {
-      const listed = await conns.list()
+      const listed = await deadline(Promise.resolve(conns.list()), 250)
       const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
       if (hit) return hit
     }
@@ -1615,7 +1615,7 @@ export function Runners({ ctx }) {
     return () => { offFleet?.(); offThrottle?.() }
   }, [ctx, transport, client])
   const now = useNow(visible)
-  const view = query.data
+  const view = query.data || transport.view()
   // The token throttle and per-gateway slot limits (throughput plugin). Absent or failing: nothing is crossed out.
   const tq = useQuery({
     queryKey: ['runners', 'throttle'],
