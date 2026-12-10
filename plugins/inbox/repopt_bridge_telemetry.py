@@ -324,7 +324,28 @@ def _extract_portfolio_telemetry(
 
     active_list = view.get("active")
     if isinstance(active_list, list):
-        out["active_count"] = len(active_list)
+        def _is_running_row(row: Any) -> bool:
+            if not isinstance(row, dict):
+                return False
+            raw_st = str(row.get("status") or row.get("st") or "").strip().lower()
+            if raw_st and raw_st not in {"running", "in_progress"}:
+                return False
+            grp = str(row.get("group") or "").strip().lower()
+            if grp:
+                return grp == "running"
+            if raw_st:
+                return True
+            lease = row.get("lease") if isinstance(row.get("lease"), dict) else {}
+            return bool(
+                row.get("current_run_id")
+                or lease.get("owner")
+                or lease.get("worker_id")
+                or row.get("worker")
+                or row.get("wk")
+                or row.get("claimed_at")
+            )
+
+        out["active_count"] = sum(1 for r in active_list if _is_running_row(r))
 
     groups = tel.get("groups")
     cards = tel.get("cards") if isinstance(tel.get("cards"), list) else []

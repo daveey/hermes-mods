@@ -12352,7 +12352,7 @@ export function LoopsPage({ store }) {
     const cardMr = c => Math.max(1, Number(c.mr ?? c.max_runs ?? 5) || 5)
     const cardPr = extractPrNum
     const cardWait = c => str(c.wait?.note ?? c.wait_note ?? '')
-    const cardWk = c => str(c.wk ?? c.worker ?? '')
+    const cardWk = c => str(c.wk ?? c.worker ?? c.lease?.owner ?? c.lease?.worker_id ?? '')
     const fmtEta = v => {
       if (v == null || v === '') return '—'
       if (typeof v === 'number' && Number.isFinite(v)) return `${Number(v.toFixed(1))}d`
@@ -13191,7 +13191,7 @@ export function LoopsPage({ store }) {
                                 className: BTN,
                                 'data-action': 'inflight-worker',
                                 style: { height: 20, padding: '0 6px', fontSize: '0.68rem' },
-                                onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.worker_session_id || '' }),
+                                onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.working_session_id || c.worker_session_id || '' }),
                                 children: 'Worker Session ↗'
                               })
                             ]
@@ -15214,16 +15214,25 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   return nonEmpty.length > 0 ? nonEmpty : rows
 }
 
+export function isLoopCardActivelyRunning(c, telCard = null) {
+  if (!c || typeof c !== 'object') return false
+  const rawSt = str(c.status ?? c.st ?? '').trim().toLowerCase()
+  if (rawSt && rawSt !== 'running' && rawSt !== 'in_progress') return false
+  const grp = str(c.group || '').trim().toLowerCase()
+  if (grp) return grp === 'running'
+  if (rawSt) return true
+  const telSt = str(telCard?.st ?? telCard?.status ?? '').trim().toLowerCase()
+  if (telSt) return telSt === 'running' || telSt === 'in_progress'
+  return Boolean(c.current_run_id || c.lease?.owner || c.lease?.worker_id || c.worker || c.wk || c.claimed_at)
+}
+
 export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.now()) {
-  const allCards = Array.isArray(view?.telemetry?.cards)
-    ? view.telemetry.cards
-    : (Array.isArray(view?.cards) ? view.cards : [])
+  const allCards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : (Array.isArray(view?.cards) ? view.cards : [])
   const telById = new Map()
   for (const c of allCards) {
     const cid = str(c?.id || c?.card_id || '').trim()
     if (cid) telById.set(cid, c)
   }
-
   const seen = new Set()
   const rows = []
   const pushItem = (c, telCard) => {
@@ -15234,7 +15243,7 @@ export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.no
     const track = str(telCard?.ms || telCard?.milestone || c?.subsystem || c?.ms || c?.phase || '').trim()
     const worker = str(c?.lease?.owner || c?.lease?.worker_id || c?.worker || telCard?.wk || telCard?.worker || '').trim()
     const nowStartedMs = parseUtcTsMs(c?.claimed_at || c?.phase_since || telCard?.rs || c?.started_at)
-    const totalStartedMs = parseUtcTsMs(telCard?.sa || c?.first_started_at || c?.claimed_at || c?.phase_since || telCard?.rs)
+    const totalStartedMs = parseUtcTsMs(telCard?.sa || c?.first_started_at || c?.started_at || c?.claimed_at || c?.phase_since || telCard?.rs)
     const nowElapsedMs = nowStartedMs != null ? Math.max(0, nowMs - nowStartedMs) : 0
     const nowLabel = nowStartedMs != null ? (fmtDurationCompact(nowStartedMs, nowMs) || '—') : '—'
     const totalLabel = totalStartedMs != null ? (fmtDurationCompact(totalStartedMs, nowMs) || nowLabel) : nowLabel
@@ -15242,33 +15251,25 @@ export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.no
     const maxRuns = Number(c?.max_runs ?? telCard?.mr ?? 0) || 0
     const prNum = extractPrNum(c) || (telCard ? extractPrNum(telCard) : null)
     const workingSessionId = str(c?.working_session_id || telCard?.working_session_id || telCard?.worker_session_id || '').trim()
-    rows.push({
-      cardId,
-      title,
-      track,
-      worker,
-      nowElapsedMs,
-      nowLabel,
-      totalLabel,
-      runs,
-      maxRuns,
-      prNum,
-      workingSessionId
-    })
+    rows.push({ cardId, title, track, worker, nowElapsedMs, nowLabel, totalLabel, runs, maxRuns, prNum, workingSessionId })
   }
-
+  for (const c of (Array.isArray(view?.active) ? view.active : [])) {
+    const cid = str(c?.card_id || c?.id || '').trim()
+    if (cid && !isLoopCardActivelyRunning(c, telById.get(cid))) seen.add(cid)
+  }
   for (const c of (Array.isArray(activeNowCards) ? activeNowCards : [])) {
     if (!c) continue
     const cid = str(c.card_id || c.id || '').trim()
-    pushItem(c, cid ? telById.get(cid) : null)
+    const telCard = cid ? telById.get(cid) : null
+    if (!isLoopCardActivelyRunning(c, telCard)) {
+      if (cid) seen.add(cid)
+      continue
+    }
+    pushItem(c, telCard)
   }
   for (const tc of allCards) {
-    const st = str(tc?.st ?? tc?.status ?? '').toLowerCase()
-    if (st === 'running' || st === 'in_progress') {
-      pushItem(tc, tc)
-    }
+    if (isLoopCardActivelyRunning(tc, tc)) pushItem(tc, tc)
   }
-
   rows.sort((a, b) => (b.nowElapsedMs - a.nowElapsedMs) || a.cardId.localeCompare(b.cardId))
   return rows
 }
@@ -15768,8 +15769,7 @@ export function LaneDeckRightPane({ store }) {
   const presets = normalizeRolePolicyPresets(loopsData?.role_policy_presets)
 
   // Working On Now & Working On Soon
-  const activeNowCards = (Array.isArray(view?.active) ? view.active : [])
-    .filter(c => c && str(c.status).toLowerCase() !== 'done' && str(c.group) !== 'needs_you')
+  const activeNowCards = (Array.isArray(view?.active) ? view.active : []).filter(c => isLoopCardActivelyRunning(c))
   const workingSoonCards = Array.isArray(view?.working_soon) && view.working_soon.length > 0
     ? view.working_soon
     : (Array.isArray(view?.telemetry?.working_soon) ? view.telemetry.working_soon : [])

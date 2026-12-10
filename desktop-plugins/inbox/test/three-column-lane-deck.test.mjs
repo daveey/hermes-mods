@@ -1308,6 +1308,91 @@ test('buildLaneMilestoneRows & buildLaneInFlightRows: handles UTC naive timestam
   assert.equal(inf[1].cardId, 'c5')
   assert.equal(inf[1].nowLabel, '10m')
   assert.equal(inf[1].totalLabel, '10m')
+
+  // Regression guard: view.active includes non-running RepoLoopView groups (`manager`, `needs_you`, `pr_ci`, `merge_queue`)
+  // such as owning_session outage holds (`status: 'blocked'`, `lease: null`, `phase_since` = blocked_at 45m ago).
+  // None of those non-running rows may leak into In Flight Right Now.
+  const mixedActive = [
+    { card_id: 'c_mgr', title: 'Blocked owning_session card', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: '2026-12-09T11:15:00+00:00', claimed_at: null, lease: null, runs: 6 },
+    { card_id: 'c_ny', title: 'Blocked human ask', group: 'needs_you', status: 'blocked', phase: 'blocked', phase_since: '2026-12-09T11:10:00+00:00', claimed_at: null, lease: null, runs: 2 },
+    { card_id: 'c_ci', title: 'Parked PR CI wait', group: 'pr_ci', status: 'scheduled', phase: 'pr_open', phase_since: '2026-12-09T11:20:00+00:00', claimed_at: null, lease: null, runs: 3 },
+    { card_id: 'c_mq', title: 'Parked merge queue wait', group: 'merge_queue', status: 'scheduled', phase: 'merge_queue', phase_since: '2026-12-09T11:25:00+00:00', claimed_at: null, lease: null, runs: 1 },
+    { card_id: 'c2', title: 'Live card', group: 'running', status: 'running', phase: 'working', claimed_at: '2026-12-09T11:30:00+00:00', lease: { owner: 'worker-a2' }, runs: 4, working_session_id: 'sess-c2' }
+  ]
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[0]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[1]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[2]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[3]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[4]), true)
+  const filteredInf = m.buildLaneInFlightRows(view, mixedActive, nowMs)
+  assert.deepEqual(filteredInf.map(r => r.cardId), ['c2', 'c5'], 'excludes blocked manager/needs_you and parked pr_ci/merge_queue rows from In Flight Right Now')
+})
+
+test('LaneDeckRightPane: In Flight Right Now excludes non-running view.active groups (manager, pr_ci, merge_queue, needs_you)', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = {
+    location: { hash: '#/local-hermes', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: { api: async () => ({ sessions: [{ id: 'local-hermes', title: 'repopt: Hermes', cwd: '/home/ubuntu/code/hermes' }] }) }
+  }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  const viewPayload = {
+    version: 2,
+    lane: 'hermes',
+    lane_status: 'active',
+    header: {
+      title: 'hermes',
+      concurrency: { running: 1, max: 8 },
+      pipeline: { running: 1, pr_ci: 1, merge_queue: 1, next_up: 0, waiting: 0 }
+    },
+    active: [
+      { card_id: 't_mgr_1', title: 'Outage held owning_session 1', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 45 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 6 },
+      { card_id: 't_mgr_2', title: 'Outage held owning_session 2', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 45 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 6 },
+      { card_id: 't_ci_1', title: 'Parked on PR checks', group: 'pr_ci', status: 'scheduled', phase: 'pr_open', phase_since: new Date(Date.now() - 40 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 2 },
+      { card_id: 't_mq_1', title: 'Parked in merge queue', group: 'merge_queue', status: 'scheduled', phase: 'merge_queue', phase_since: new Date(Date.now() - 35 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 1 },
+      { card_id: 't_ny_1', title: 'Waiting on human', group: 'needs_you', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 50 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 1 },
+      { card_id: 't_live_1', title: 'Real running task', group: 'running', status: 'running', phase: 'working', claimed_at: new Date(Date.now() - 12 * 60_000).toISOString(), started_at: new Date(Date.now() - 75 * 60_000).toISOString(), lease: { owner: 'worker-a4' }, runs: 3, working_session_id: 'sess-live-1' }
+    ],
+    telemetry: {
+      metrics: { done: 10, running: 1, total: 20 },
+      cards: [
+        { id: 't_mgr_1', st: 'blocked', title: 'Outage held owning_session 1' },
+        { id: 't_mgr_2', st: 'running', title: 'Stale telemetry snapshot must not resurrect blocked view.active card' },
+        { id: 't_ci_1', st: 'scheduled', title: 'Parked on PR checks' },
+        { id: 't_live_1', st: 'running', title: 'Real running task', wk: 'worker-a4', rc: 3, mr: 10 }
+      ]
+    }
+  }
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/loops' || path.startsWith('/loops?')) {
+        return { loops: [{ lane: 'hermes', title: 'hermes', running: 1, ready: 0, scheduled: 2, blocked: 3, status: 'active' }] }
+      }
+      if (path.startsWith('/loops/view')) return viewPayload
+      return {}
+    }
+  })
+  try {
+    await store.fetchLoops()
+    await store.fetchLoopView('hermes')
+    store.$selectedLoopLane.set('hermes')
+
+    const deckTree = render(m.LaneDeckRightPane({ store }))
+    const deckRows = slot(deckTree, 'lane-deck-inflight-row')
+    assert.equal(deckRows.length, 1, 'LaneDeckRightPane renders only the 1 genuinely running card')
+    assert.equal(deckRows[0].props['data-card-id'], 't_live_1')
+    assert.match(text(deckRows[0]), /Real running task.*worker-a4/)
+    const summaryMap = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
+    assert.match(summaryMap.inflight, /^1 active · 1 worker · longest 12m$/)
+  } finally {
+    store.dispose()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
 })
 
 test('LaneDeckRightPane: surfaces circuit-breaker tripped cards even when block_kind != human, hides misleading Adjust button, and ignores stale portfolio counts', () => {

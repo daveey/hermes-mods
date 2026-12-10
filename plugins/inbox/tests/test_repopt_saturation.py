@@ -300,10 +300,18 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             "telemetry": {
                 "metrics": {"total": 100, "done": 70, "running": 16, "scheduled": 3, "blocked": 10},
             },
+            "active": [
+                {"card_id": "t_run", "group": "running", "status": "running"},
+                {"card_id": "t_mgr", "group": "manager", "status": "blocked"},
+                {"card_id": "t_ci", "group": "pr_ci", "status": "scheduled"},
+                {"card_id": "t_mq", "group": "merge_queue", "status": "scheduled"},
+                {"card_id": "t_ny", "group": "needs_you", "status": "blocked"},
+            ],
         }
         out, _ = self.bridge._extract_portfolio_telemetry(view, {"running": 1, "total": 100})
         self.assertEqual(out["running"], 1)
         self.assertEqual(out["in_ci_mq"], 3)
+        self.assertEqual(out["active_count"], 1)
 
 
     def test_fleet_saturation_aligns_with_loop_pipeline_running_and_force_refresh_bypasses_cache(self):
