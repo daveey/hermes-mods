@@ -3907,7 +3907,7 @@ export function createStore(ctx) {
     }
   }
 
-  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
+  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, restoreCap = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     cancelThrottleSlider(laneKey)
@@ -3945,7 +3945,7 @@ export function createStore(ctx) {
     const myToken = beginLaneControl(laneKey)
     $localThrottleOverrides.set({
       ...prevOv,
-      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
+      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl }
     })
     const payload = {
       mode,
@@ -3954,7 +3954,6 @@ export function createStore(ctx) {
       ...(mode === 'auto' ? { clear_max_concurrent_runs: true } : {}),
       paused: nextPaused,
       ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
-      ...(targetSharePct != null ? { target_share_pct: Number(targetSharePct) } : {}),
       reason
     }
     const clearInflightThrottleOverride = () => {
@@ -3987,15 +3986,11 @@ export function createStore(ctx) {
           ? null
           : apiMode === 'paused'
             ? 0
-            : Math.max(0, Math.min(32, Math.round(Number(nextCap ?? 8))))
-        const shareInt = targetSharePct != null && Number.isFinite(Number(targetSharePct))
-          ? Math.max(5, Math.min(60, Math.round(Number(targetSharePct))))
-          : null
+            : Math.max(0, Math.round(Number(nextCap ?? 8)))
         const apiPayload = {
           mode: apiMode,
           max_concurrent_runs: normCap,
-          ttl_seconds: normTtl,
-          ...(shareInt !== null ? { target_share_pct: shareInt } : {})
+          ttl_seconds: normTtl
         }
         const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
           method: 'PUT',
@@ -10442,6 +10437,15 @@ export function saturationTierMeta(tier) {
   }
 }
 
+// Parse a typed lane concurrency limit. Returns a positive integer, or null when
+// the text is empty/invalid (no limit is applied; lanes default to unlimited).
+export function parseLaneCapInput(value) {
+  const t = str(value).trim()
+  if (!/^\d+$/.test(t)) return null
+  const n = Number(t)
+  return Number.isSafeInteger(n) && n >= 1 ? n : null
+}
+
 export function isLaneMainCiRed({ watchMain = null, saturation = null, concAttr = null, mainState = '' } = {}) {
   const state = str(watchMain?.main_state || mainState || saturation?.main_state || '').trim().toLowerCase()
   return (
@@ -15526,9 +15530,8 @@ export function LaneDeckRightPane({ store }) {
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
-  const [sliderCap, setSliderCap] = useState(null)
-  const [pinTtl, setPinTtl] = useState('7200')
-  const [sharePct, setSharePct] = useState(25)
+  const [capDraft, setCapDraft] = useState(null)
+  const [pinTtl, setPinTtl] = useState('')
   const [policyTtl, setPolicyTtl] = useState('')
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
@@ -15548,7 +15551,7 @@ export function LaneDeckRightPane({ store }) {
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
-    setSliderCap(null)
+    setCapDraft(null)
     setQuickIdeaOpen(false)
     if (laneKey && !viewsByLane?.[laneKey]) {
       void store.fetchLoopView?.(laneKey, { silent: true })
@@ -15871,7 +15874,15 @@ export function LaneDeckRightPane({ store }) {
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 
-  const curSliderVal = sliderCap !== null ? sliderCap : (effectiveCap != null ? effectiveCap : Math.max(8, row.running || 8))
+  // Lanes are unlimited (no CP cap) by default; a numeric limit is an explicit, secondary operation.
+  const isUnlimited = effectiveCap == null && !effectivePaused
+  const limitEditorOpen = capDraft !== null
+  const parsedCapDraft = parseLaneCapInput(capDraft)
+  const applyCapDraft = () => {
+    if (parsedCapDraft == null) return
+    setCapDraft(null)
+    void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: parsedCapDraft, ttlSeconds: pinTtl ? Number(pinTtl) : null })
+  }
 
   return jsxs('div', {
     'data-slot': 'lane-deck-pane',
@@ -16139,50 +16150,46 @@ export function LaneDeckRightPane({ store }) {
               jsxs('div', {
                 style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
                 children: [
-                  jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Throttle & Concurrency Governor' }),
-                  jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: concAttr.badgeLabel || (effectiveCap != null ? `Cap: ${effectiveCap}` : 'Auto Elastic') })
+                  jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Concurrency' }),
+                  jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: effectiveCap != null ? (concAttr.badgeLabel || `Limit ${effectiveCap}`) : 'Unlimited' })
                 ]
               }),
               concAttr.tooltip
                 ? jsx('div', { style: { fontSize: '0.66rem', color: C.muted, lineHeight: 1.35 }, children: concAttr.tooltip })
                 : null,
               jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
+                'data-slot': 'lane-throttle-state',
+                style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
                 children: [
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-auto',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => {
-                      setSliderCap(null)
-                      void store.setLaneThrottle?.(laneKey, { mode: 'auto', restoreCap: concAttr.restoreCap, targetSharePct: sharePct })
-                    },
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(effectiveCap == null && !effectivePaused ? ACCENT : {}) },
-                    children: 'Auto Elastic'
+                  jsx('span', {
+                    style: { fontWeight: 600, marginRight: 'auto', fontVariantNumeric: 'tabular-nums' },
+                    children: effectivePaused ? 'Paused · no new runs' : (isUnlimited ? 'Unlimited concurrency' : `Limited to ${effectiveCap} concurrent`)
                   }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-pin',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(concAttr.kind === 'human' && !effectivePaused ? ACCENT : {}) },
-                    children: `Pin Ceiling (${curSliderVal})`
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-burst',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => {
-                      const burstVal = Math.max(16, curSliderVal)
-                      setSliderCap(burstVal)
-                      void store.setLaneThrottle?.(laneKey, { mode: 'burst', maxConcurrentRuns: burstVal, ttlSeconds: 7200, targetSharePct: sharePct })
-                    },
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#06b6d4', borderColor: 'color-mix(in srgb, #06b6d4 50%, var(--border))' },
-                    children: '🚀 Burst (2h)'
-                  }),
+                  !isUnlimited && !effectivePaused
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-mode-auto',
+                        disabled: Boolean(actionBusy),
+                        onClick: () => {
+                          setCapDraft(null)
+                          void store.setLaneThrottle?.(laneKey, { mode: 'auto' })
+                        },
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
+                        children: 'Remove limit'
+                      })
+                    : null,
+                  !limitEditorOpen && !effectivePaused
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-limit-open',
+                        disabled: Boolean(actionBusy),
+                        onClick: () => setCapDraft(effectiveCap != null ? String(effectiveCap) : ''),
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: C.muted },
+                        children: isUnlimited ? 'Limit lane…' : 'Change limit…'
+                      })
+                    : null,
                   jsx('button', {
                     type: 'button',
                     className: BTN,
@@ -16195,7 +16202,7 @@ export function LaneDeckRightPane({ store }) {
                     style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#f59e0b' },
                     children: effectivePaused ? '▶ Resume' : '⏸ Pause'
                   }),
-                  isCiRed
+                  isCiRed && !isUnlimited
                     ? jsx('button', {
                         type: 'button',
                         className: BTN,
@@ -16208,74 +16215,63 @@ export function LaneDeckRightPane({ store }) {
                     : null
                 ]
               }),
-              jsxs('div', {
-                style: { display: 'flex', flexDirection: 'column', gap: 4 },
-                children: [
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.67rem' },
+              limitEditorOpen
+                ? jsxs('form', {
+                    'data-slot': 'lane-throttle-limit-editor',
+                    onSubmit: e => { e?.preventDefault?.(); applyCapDraft() },
+                    style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
                     children: [
-                      jsx('span', { children: `Max Concurrent Slots: ${curSliderVal}` }),
-                      jsxs('div', {
-                        style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
-                        children: [
-                          jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'TTL:' }),
-                          ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
-                            jsx('button', {
-                              type: 'button',
-                              onClick: () => setPinTtl(sec),
-                              style: {
-                                padding: '1px 5px',
-                                borderRadius: 4,
-                                border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
-                                background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
-                                color: pinTtl === sec ? 'var(--foreground)' : C.muted,
-                                fontSize: '0.61rem',
-                                cursor: 'pointer'
-                              },
-                              children: lbl
-                            }, sec || 'always')
-                          )
-                        ]
+                      jsx('label', { htmlFor: `lane-cap-${laneKey}`, children: 'Max concurrent runs' }),
+                      jsx('input', {
+                        id: `lane-cap-${laneKey}`,
+                        type: 'number',
+                        inputMode: 'numeric',
+                        'data-slot': 'lane-throttle-cap-input',
+                        min: 1,
+                        step: 1,
+                        autoFocus: true,
+                        placeholder: 'e.g. 8',
+                        value: capDraft,
+                        onChange: e => setCapDraft(str(e?.target?.value)),
+                        onKeyDown: e => { if (e?.key === 'Escape') setCapDraft(null) },
+                        style: { width: 64, height: 22, padding: '0 6px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' }
+                      }),
+                      jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'for' }),
+                      ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
+                        jsx('button', {
+                          type: 'button',
+                          onClick: () => setPinTtl(sec),
+                          style: {
+                            padding: '1px 5px',
+                            borderRadius: 4,
+                            border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
+                            background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
+                            color: pinTtl === sec ? 'var(--foreground)' : C.muted,
+                            fontSize: '0.61rem',
+                            cursor: 'pointer'
+                          },
+                          children: lbl
+                        }, sec || 'always')
+                      ),
+                      jsx('button', {
+                        type: 'submit',
+                        className: BTN,
+                        'data-action': 'throttle-mode-pin',
+                        disabled: Boolean(actionBusy) || parsedCapDraft == null,
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...ACCENT },
+                        children: 'Apply limit'
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-limit-cancel',
+                        onClick: () => setCapDraft(null),
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
+                        children: 'Cancel'
                       })
                     ]
-                  }),
-                  jsx('input', {
-                    type: 'range',
-                    'data-slot': 'lane-throttle-cap-slider',
-                    min: 0,
-                    max: 32,
-                    value: curSliderVal,
-                    onChange: e => {
-                      const cap = Number(e.target.value)
-                      setSliderCap(cap)
-                      store.scheduleThrottleSlider?.(laneKey, { mode: 'pin', maxConcurrentRuns: cap, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct })
-                    },
-                    style: { width: '100%' }
                   })
-                ]
-              }),
-              jsxs('div', {
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
-                children: [
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.66rem', color: C.muted },
-                    children: [
-                      jsx('span', { children: 'Target Fleet Pool Share' }),
-                      jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${sharePct}%` })
-                    ]
-                  }),
-                  jsx('input', {
-                    type: 'range',
-                    'data-slot': 'lane-throttle-share-slider',
-                    min: 5,
-                    max: 60,
-                    step: 5,
-                    value: sharePct,
-                    onChange: e => setSharePct(Number(e.target.value)),
-                    style: { width: '100%' }
-                  })
-                ]
-              })
+                : null
             ]
           })
         : null,

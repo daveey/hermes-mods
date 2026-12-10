@@ -86,7 +86,7 @@ def test_throttle_modes_and_human_pin(env, mode, cap, ttl):
     bridge.update_throttle(home, "a", {"mode": mode, "max_concurrent_runs": cap, "ttl_seconds": ttl, "target_share_pct": 40, "actor": "repopt:watch-main"})
     body = bridge._cp_request.call_args.kwargs["body"]
     assert body["actor"] == "operator:desktop"
-    assert body["target_share_pct"] == 40
+    assert "target_share_pct" not in body, "fleet pool share was removed; legacy field is ignored"
     if mode == "elastic":
         assert body["clear_max_concurrent_runs"] is True
     else:
@@ -95,7 +95,7 @@ def test_throttle_modes_and_human_pin(env, mode, cap, ttl):
         assert "pin-red" in body["reason"]
 
 
-@pytest.mark.parametrize("payload", [{"mode": []}, {"mode": "elastic", "max_concurrent_runs": 4}, {"mode": "pinned", "max_concurrent_runs": True}, {"mode": "pinned", "max_concurrent_runs": 33}, {"mode": "burst", "max_concurrent_runs": 8}, {"mode": "paused", "ttl_seconds": 1}, {"mode": "elastic", "target_share_pct": 61}])
+@pytest.mark.parametrize("payload", [{"mode": []}, {"mode": "elastic", "max_concurrent_runs": 4}, {"mode": "pinned", "max_concurrent_runs": True}, {"mode": "pinned", "max_concurrent_runs": -1}, {"mode": "pinned", "max_concurrent_runs": 100_001}, {"mode": "burst", "max_concurrent_runs": 8}, {"mode": "paused", "ttl_seconds": 1}])
 def test_throttle_rejects_invalid_before_write(env, payload):
     bridge, home = env
     with pytest.raises(ValueError):
@@ -491,3 +491,10 @@ def test_match_existing_lane_session_preserves_stable_identity_over_retired_titl
     assert matched is not None
     assert matched["id"] == "parent"
 
+
+
+@pytest.mark.parametrize("cap", [33, 44, 200])
+def test_throttle_limit_has_no_32_slot_ceiling(env, cap):
+    bridge, home = env
+    bridge.update_throttle(home, "a", {"mode": "pinned", "max_concurrent_runs": cap, "ttl_seconds": None})
+    assert bridge._cp_request.call_args.kwargs["body"]["max_concurrent_runs"] == cap

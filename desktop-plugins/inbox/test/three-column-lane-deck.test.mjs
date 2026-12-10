@@ -132,26 +132,38 @@ test('saving another lane preserves a converged lane newer authoritative cap on 
   }
 })
 
-test('throttle slider debounces change events for mouse, keyboard and touch and cancels on dispose', async () => {
+test('lanes default to unlimited; a typed limit is a secondary explicit action with no 32/44 ceiling', async () => {
   const puts = []
   const store = m.createStore({ rest: async (path, opts = {}) => {
     if (opts.method === 'PUT') puts.push(opts.body)
-    return { ok: true, lane: { max_concurrent_runs: opts.body?.max_concurrent_runs, paused: false } }
+    return { ok: true, lane: { max_concurrent_runs: opts.body?.max_concurrent_runs ?? null, paused: false } }
   } })
-  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: 4 }] })
+  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: null }] })
   store.$selectedLoopLane.set('sample')
   store.$throttleDrawerOpen.set(true)
   try {
-    const slider = slot(render(m.LaneDeckRightPane({ store })), 'lane-throttle-cap-slider')[0]
-    for (const value of ['5', '8', '13']) slider.props.onChange({ target: { value } })
+    const tree = render(m.LaneDeckRightPane({ store }))
+    const body = text(tree)
+    assert.match(body, /Unlimited concurrency/)
+    assert.doesNotMatch(body, /Target Fleet Pool Share|Burst \(2h\)|Max Concurrent Slots/)
+    assert.equal(slot(tree, 'lane-throttle-cap-slider').length, 0, 'no slider')
+    assert.equal(slot(tree, 'lane-throttle-share-slider').length, 0, 'no pool share')
+    assert.equal(slot(tree, 'lane-throttle-cap-input').length, 0, 'limit editor is collapsed by default')
+    assert.match(body, /Limit lane…/)
     assert.equal(puts.length, 0)
-    await sleep(300)
-    assert.deepEqual(puts.map(p => p.max_concurrent_runs), [13], 'only final event value is sent, not stale render state')
-    slider.props.onChange({ target: { value: '17' } })
-    store.dispose()
-    await sleep(300)
-    assert.equal(puts.length, 1, 'unmounted slider never writes')
+    await store.setLaneThrottle('sample', { mode: 'pin', maxConcurrentRuns: 200 })
+    assert.equal(puts.at(-1).max_concurrent_runs, 200, 'no client-side 32 clamp')
+    assert.equal('target_share_pct' in puts.at(-1), false)
+    await store.setLaneThrottle('sample', { mode: 'auto' })
+    assert.equal(puts.at(-1).mode, 'elastic')
+    assert.equal(puts.at(-1).max_concurrent_runs, null, 'remove limit clears the cap (unlimited)')
   } finally { store.dispose?.() }
+})
+
+test('parseLaneCapInput accepts positive integers only', () => {
+  assert.equal(m.parseLaneCapInput('12'), 12)
+  assert.equal(m.parseLaneCapInput(' 450 '), 450)
+  for (const bad of ['', '0', '-3', '2.5', 'abc', null, undefined]) assert.equal(m.parseLaneCapInput(bad), null, String(bad))
 })
 
 test('throttle acknowledgement fences out-of-order detail and aurora dictionary reads', async () => {
