@@ -306,7 +306,6 @@ class Feed:
     """One feed per gateway process (one profile: the process's own)."""
     model_pass = staticmethod(_model_pass)
     decision_projection = staticmethod(decision_projection)
-
     def __init__(self, readers: Any, *, emit: Callable[[dict], None], clock: Callable[[], float] = time.time,
                  full_every_s: float = FULL_EVERY_S, interest_ttl_s: float = INTEREST_TTL_S,
                  heartbeat_s: float = HEARTBEAT_S):
