@@ -1861,6 +1861,7 @@ export function createStore(ctx) {
   const $loopActionBusy = atom('')
   const $decidedSpecFiles = atom({})
   const $expandedIdeaDetails = atom({})
+  const $expandedLaneMilestones = atom({})
   const $setupPreview = atom(null)
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
@@ -3603,6 +3604,13 @@ export function createStore(ctx) {
     $expandedIdeaDetails.set({ ...cur, [key]: !cur[key] })
   }
 
+  const toggleLaneMilestone = milestoneKey => {
+    const key = str(milestoneKey).trim()
+    if (!key) return
+    const cur = $expandedLaneMilestones.get() || {}
+    $expandedLaneMilestones.set({ ...cur, [key]: !cur[key] })
+  }
+
   const openLaneHumanSession = async (sessionId, { fallbackExitRoute = true } = {}) => {
     const sid = str(sessionId).trim()
     const gw = str($loopsGateway.get() || routedGateway()).trim() || LOCAL
@@ -4200,6 +4208,7 @@ export function createStore(ctx) {
       transcriptByRun: {}
     })
     if (wide) host.navigate?.(ROLE_LOG_PATH)
+    else setLaneDeckSection('ops', true)
     try {
       let runs = []
       let initialEntriesBySession = {}
@@ -5880,6 +5889,8 @@ export function createStore(ctx) {
     submitSpecDecision,
     $expandedIdeaDetails,
     toggleIdeaDetails,
+    $expandedLaneMilestones,
+    toggleLaneMilestone,
     saturateLoops,
     openLoopsPortfolio,
     openLoopDetail,
@@ -12341,7 +12352,7 @@ export function LoopsPage({ store }) {
     const cardMr = c => Math.max(1, Number(c.mr ?? c.max_runs ?? 5) || 5)
     const cardPr = extractPrNum
     const cardWait = c => str(c.wait?.note ?? c.wait_note ?? '')
-    const cardWk = c => str(c.wk ?? c.worker ?? '')
+    const cardWk = c => str(c.wk ?? c.worker ?? c.lease?.owner ?? c.lease?.worker_id ?? '')
     const fmtEta = v => {
       if (v == null || v === '') return '—'
       if (typeof v === 'number' && Number.isFinite(v)) return `${Number(v.toFixed(1))}d`
@@ -13180,7 +13191,7 @@ export function LoopsPage({ store }) {
                                 className: BTN,
                                 'data-action': 'inflight-worker',
                                 style: { height: 20, padding: '0 6px', fontSize: '0.68rem' },
-                                onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.worker_session_id || '' }),
+                                onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.working_session_id || c.worker_session_id || '' }),
                                 children: 'Worker Session ↗'
                               })
                             ]
@@ -14927,8 +14938,8 @@ export function LoopsPage({ store }) {
 
 // ── Three-Column Right-Pane Lane Deck (`inbox:lane-deck`) & Wide Role Log ──
 
-export const LANE_DECK_SECTION_IDS = ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops']
-export const LANE_DECK_SECTION_DEFAULTS = { meta: false, burndown: true, milestones: false, inflight: true, dag: false, ops: false }
+export const LANE_DECK_SECTION_IDS = ['meta', 'ideas', 'burndown', 'milestones', 'inflight', 'dag', 'ops']
+export const LANE_DECK_SECTION_DEFAULTS = { meta: false, ideas: true, burndown: true, milestones: false, inflight: true, dag: false, ops: false }
 
 /** Open/closed map for the Lane Deck's collapsible sections; unknown/missing ids fall back to defaults. */
 export function normalizeLaneDeckSections(raw) {
@@ -14945,13 +14956,29 @@ function fmtDeckEta(v) {
   return `${Number(Number(v).toFixed(1))}d`
 }
 
+/** Render a one-line collapsible section summary with semantic colors matching the expanded panel. */
+function renderDeckSummaryParts(parts) {
+  const valid = (Array.isArray(parts) ? parts : []).filter(p => p && str(p.text).trim())
+  if (!valid.length) return ''
+  const out = []
+  valid.forEach((p, idx) => {
+    if (idx > 0) out.push(jsx('span', { style: { color: C.muted }, children: ' · ' }, `sep-${idx}`))
+    out.push(jsx('span', {
+      'data-summary-part': p.key || undefined,
+      style: { ...(p.color ? { color: p.color } : {}), ...(p.bold ? { fontWeight: 650 } : {}) },
+      children: p.text
+    }, p.key || `p-${idx}`))
+  })
+  return out
+}
+
 /** One collapsible Lane Deck panel: a one-line header (title + summary) that expands into details. */
-function LaneDeckSection({ id, title, summary, open, onToggle, children }) {
+function LaneDeckSection({ id, title, summary, open, onToggle, borderColor, children }) {
   return jsxs('div', {
     'data-slot': 'lane-deck-section',
     'data-section': id,
     'data-open': open ? 'true' : 'false',
-    style: { display: 'flex', flexDirection: 'column', borderRadius: 9, border: `1px solid ${C.border}`, minWidth: 0 },
+    style: { display: 'flex', flexDirection: 'column', borderRadius: 9, border: `1px solid ${borderColor || C.border}`, minWidth: 0 },
     children: [
       jsxs('button', {
         type: 'button',
@@ -14959,20 +14986,7 @@ function LaneDeckSection({ id, title, summary, open, onToggle, children }) {
         'data-section': id,
         'aria-expanded': open ? 'true' : 'false',
         onClick: onToggle,
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          gap: 6,
-          width: '100%',
-          minWidth: 0,
-          padding: '6px 9px',
-          border: 0,
-          borderRadius: 9,
-          background: 'transparent',
-          color: 'var(--foreground)',
-          cursor: 'pointer',
-          textAlign: 'left'
-        },
+        style: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', minWidth: 0, padding: '6px 9px', border: 0, borderRadius: 9, background: 'transparent', color: 'var(--foreground)', cursor: 'pointer', textAlign: 'left' },
         children: [
           jsx('span', { style: { width: 10, flexShrink: 0, fontSize: '0.62rem', color: C.muted }, children: open ? '▾' : '▸' }),
           jsx('strong', { style: { fontSize: '0.74rem', flexShrink: 0 }, children: title }),
@@ -14985,12 +14999,7 @@ function LaneDeckSection({ id, title, summary, open, onToggle, children }) {
         ]
       }),
       open
-        ? jsx('div', {
-            'data-slot': 'lane-deck-section-body',
-            'data-section': id,
-            style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '0 9px 9px', minWidth: 0 },
-            children
-          })
+        ? jsx('div', { 'data-slot': 'lane-deck-section-body', 'data-section': id, style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '0 9px 9px', minWidth: 0 }, children })
         : null
     ]
   })
@@ -15105,6 +15114,37 @@ function fmtDurationCompact(ts, nowMs = Date.now()) {
 
 const CI_QUEUE_WAIT_KINDS = new Set(['github_pr_checks', 'merge_queue', 'github_pr_merged', 'github_run'])
 
+function classifyMilestoneCard(c) {
+  const st = str(c?.st ?? c?.status ?? '').toLowerCase()
+  const waitKind = str(c?.wait?.kind || '').toLowerCase()
+  const unmet = Number(c?.unmet || 0) || 0
+  const cbTripped = Boolean(c?.cbTripped === true || c?.cb_tripped === true || c?.circuit_breaker?.tripped === true)
+  if (st === 'done' || st === 'settled' || st === 'completed') {
+    return { bucket: 'done', rank: 4, color: '#22c55e', label: 'DONE' }
+  }
+  if (st === 'running' || st === 'in_progress') {
+    return { bucket: 'running', rank: 0, color: '#3b82f6', label: 'RUN' }
+  }
+  if (
+    st === 'review'
+    || st === 'ci'
+    || st === 'ci_waiting'
+    || st === 'merge_queue'
+    || (st === 'scheduled' && (CI_QUEUE_WAIT_KINDS.has(waitKind) || c?.pr != null))
+  ) {
+    return { bucket: 'ciQueue', rank: 1, color: '#f59e0b', label: st === 'merge_queue' ? 'MQ' : 'CI' }
+  }
+  if (st === 'blocked' || st === 'dep_gated' || st === 'waiting' || unmet > 0) {
+    return {
+      bucket: 'depGated',
+      rank: 2,
+      color: cbTripped ? '#ef4444' : '#6b7280',
+      label: cbTripped ? 'CB' : (unmet > 0 ? `dep:${unmet}` : (st === 'blocked' ? 'BLK' : 'WAIT'))
+    }
+  }
+  return { bucket: 'ready', rank: 3, color: '#94a3b8', label: st ? st.toUpperCase() : 'READY' }
+}
+
 export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   const rawGroups = Array.isArray(view?.telemetry?.groups) ? view.telemetry.groups : []
   const allCards = Array.isArray(view?.telemetry?.cards)
@@ -15146,24 +15186,11 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
     if (gCards.length > 0) {
       total = gCards.length
       for (const c of gCards) {
-        const st = str(c?.st ?? c?.status ?? '').toLowerCase()
-        const waitKind = str(c?.wait?.kind || '').toLowerCase()
-        const unmet = Number(c?.unmet || 0) || 0
-        if (st === 'done' || st === 'settled' || st === 'completed') {
-          done += 1
-        } else if (st === 'running' || st === 'in_progress') {
-          running += 1
-        } else if (
-          st === 'review'
-          || st === 'ci'
-          || st === 'ci_waiting'
-          || st === 'merge_queue'
-          || (st === 'scheduled' && (CI_QUEUE_WAIT_KINDS.has(waitKind) || c?.pr != null))
-        ) {
-          ciQueue += 1
-        } else if (st === 'blocked' || st === 'dep_gated' || st === 'waiting' || unmet > 0) {
-          depGated += 1
-        }
+        const cls = classifyMilestoneCard(c)
+        if (cls.bucket === 'done') done += 1
+        else if (cls.bucket === 'running') running += 1
+        else if (cls.bucket === 'ciQueue') ciQueue += 1
+        else if (cls.bucket === 'depGated') depGated += 1
       }
     } else {
       done = Number(g?.done ?? g?.settled ?? 0) || 0
@@ -15179,7 +15206,7 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
     const ciQueuePct = total > 0 ? (ciQueue / total) * 100 : 0
     const depGatedPct = total > 0 ? (depGated / total) * 100 : 0
 
-    return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct }
+    return { id, label, sub, done, running, ciQueue, depGated, total, pct, donePct, runningPct, ciQueuePct, depGatedPct, cards: gCards }
   })
 
   if (includeEmpty) return rows
@@ -15187,16 +15214,25 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   return nonEmpty.length > 0 ? nonEmpty : rows
 }
 
+export function isLoopCardActivelyRunning(c, telCard = null) {
+  if (!c || typeof c !== 'object') return false
+  const rawSt = str(c.status ?? c.st ?? '').trim().toLowerCase()
+  if (rawSt && rawSt !== 'running' && rawSt !== 'in_progress') return false
+  const grp = str(c.group || '').trim().toLowerCase()
+  if (grp) return grp === 'running'
+  if (rawSt) return true
+  const telSt = str(telCard?.st ?? telCard?.status ?? '').trim().toLowerCase()
+  if (telSt) return telSt === 'running' || telSt === 'in_progress'
+  return Boolean(c.current_run_id || c.lease?.owner || c.lease?.worker_id || c.worker || c.wk || c.claimed_at)
+}
+
 export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.now()) {
-  const allCards = Array.isArray(view?.telemetry?.cards)
-    ? view.telemetry.cards
-    : (Array.isArray(view?.cards) ? view.cards : [])
+  const allCards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : (Array.isArray(view?.cards) ? view.cards : [])
   const telById = new Map()
   for (const c of allCards) {
     const cid = str(c?.id || c?.card_id || '').trim()
     if (cid) telById.set(cid, c)
   }
-
   const seen = new Set()
   const rows = []
   const pushItem = (c, telCard) => {
@@ -15207,7 +15243,7 @@ export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.no
     const track = str(telCard?.ms || telCard?.milestone || c?.subsystem || c?.ms || c?.phase || '').trim()
     const worker = str(c?.lease?.owner || c?.lease?.worker_id || c?.worker || telCard?.wk || telCard?.worker || '').trim()
     const nowStartedMs = parseUtcTsMs(c?.claimed_at || c?.phase_since || telCard?.rs || c?.started_at)
-    const totalStartedMs = parseUtcTsMs(telCard?.sa || c?.first_started_at || c?.claimed_at || c?.phase_since || telCard?.rs)
+    const totalStartedMs = parseUtcTsMs(telCard?.sa || c?.first_started_at || c?.started_at || c?.claimed_at || c?.phase_since || telCard?.rs)
     const nowElapsedMs = nowStartedMs != null ? Math.max(0, nowMs - nowStartedMs) : 0
     const nowLabel = nowStartedMs != null ? (fmtDurationCompact(nowStartedMs, nowMs) || '—') : '—'
     const totalLabel = totalStartedMs != null ? (fmtDurationCompact(totalStartedMs, nowMs) || nowLabel) : nowLabel
@@ -15215,33 +15251,25 @@ export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.no
     const maxRuns = Number(c?.max_runs ?? telCard?.mr ?? 0) || 0
     const prNum = extractPrNum(c) || (telCard ? extractPrNum(telCard) : null)
     const workingSessionId = str(c?.working_session_id || telCard?.working_session_id || telCard?.worker_session_id || '').trim()
-    rows.push({
-      cardId,
-      title,
-      track,
-      worker,
-      nowElapsedMs,
-      nowLabel,
-      totalLabel,
-      runs,
-      maxRuns,
-      prNum,
-      workingSessionId
-    })
+    rows.push({ cardId, title, track, worker, nowElapsedMs, nowLabel, totalLabel, runs, maxRuns, prNum, workingSessionId })
   }
-
+  for (const c of (Array.isArray(view?.active) ? view.active : [])) {
+    const cid = str(c?.card_id || c?.id || '').trim()
+    if (cid && !isLoopCardActivelyRunning(c, telById.get(cid))) seen.add(cid)
+  }
   for (const c of (Array.isArray(activeNowCards) ? activeNowCards : [])) {
     if (!c) continue
     const cid = str(c.card_id || c.id || '').trim()
-    pushItem(c, cid ? telById.get(cid) : null)
+    const telCard = cid ? telById.get(cid) : null
+    if (!isLoopCardActivelyRunning(c, telCard)) {
+      if (cid) seen.add(cid)
+      continue
+    }
+    pushItem(c, telCard)
   }
   for (const tc of allCards) {
-    const st = str(tc?.st ?? tc?.status ?? '').toLowerCase()
-    if (st === 'running' || st === 'in_progress') {
-      pushItem(tc, tc)
-    }
+    if (isLoopCardActivelyRunning(tc, tc)) pushItem(tc, tc)
   }
-
   rows.sort((a, b) => (b.nowElapsedMs - a.nowElapsedMs) || a.cardId.localeCompare(b.cardId))
   return rows
 }
@@ -15496,6 +15524,7 @@ export function LaneDeckRightPane({ store }) {
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
+  const expandedMilestones = useValue(store.$expandedLaneMilestones || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
@@ -15678,19 +15707,16 @@ export function LaneDeckRightPane({ store }) {
             ? { label: 'RUNNING', color: '#22c55e' }
             : { label: 'IDLE', color: C.muted }
 
-  // Waiting on You items (lane-filtered attention asks + view.waiting_on_you fallback + pending idea/spec approvals)
-  const laneAttentionAsks = attention.filter(e => {
-    if (!e || e.resolvedByAgent) return false
-    if (waitingScope === 'all') return true
-    const m = store.matchLoopForEntry?.(e)
-    const raw = e.raw || {}
-    const ln = str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase()
-    return ln === laneKey.toLowerCase()
-  })
-  const allLanesAskCount = attention.filter(e => e && !e.resolvedByAgent).length
-  const viewWaitingFallback = (waitingScope === 'lane' && laneAttentionAsks.length === 0 && Array.isArray(view?.waiting_on_you))
-    ? view.waiting_on_you.filter(w => w && w.ask && w.kind !== 'idea_approval')
-    : []
+  // Waiting on You items (strictly blocking cards preventing work; pending idea approvals live in their own section)
+  const allBlockingAsks = attention.filter(e => e && !e.resolvedByAgent && e.kind !== 'idea_approval' && e.raw?.kind !== 'idea_approval')
+  const allLanesAskCount = allBlockingAsks.length
+  const laneAttentionAsks = waitingScope === 'all'
+    ? allBlockingAsks
+    : allBlockingAsks.filter(e => {
+        const m = store.matchLoopForEntry?.(e)
+        const raw = e.raw || {}
+        return str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase() === laneKey.toLowerCase()
+      })
   const rawPendingIdeas = (
     Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
       ? view.pending_idea_approvals
@@ -15700,7 +15726,7 @@ export function LaneDeckRightPane({ store }) {
     const base = ref.split('/').pop()
     return !decidedSpecs[`${laneKey}:${ref}`] && !decidedSpecs[`${laneKey}:${base}`]
   })
-  const waitingTotal = laneAttentionAsks.length + viewWaitingFallback.length + rawPendingIdeas.length
+  const waitingTotal = laneAttentionAsks.length
 
   // Guardian & Active Meta-Operations (Accelerate Graph & Retro)
   const guardianSummary = summarizeLaneGuardian(view || loop || {})
@@ -15743,8 +15769,7 @@ export function LaneDeckRightPane({ store }) {
   const presets = normalizeRolePolicyPresets(loopsData?.role_policy_presets)
 
   // Working On Now & Working On Soon
-  const activeNowCards = (Array.isArray(view?.active) ? view.active : [])
-    .filter(c => c && str(c.status).toLowerCase() !== 'done' && str(c.group) !== 'needs_you')
+  const activeNowCards = (Array.isArray(view?.active) ? view.active : []).filter(c => isLoopCardActivelyRunning(c))
   const workingSoonCards = Array.isArray(view?.working_soon) && view.working_soon.length > 0
     ? view.working_soon
     : (Array.isArray(view?.telemetry?.working_soon) ? view.telemetry.working_soon : [])
@@ -15761,36 +15786,43 @@ export function LaneDeckRightPane({ store }) {
     ? view.telemetry.burnSeries
     : (Array.isArray(loop?.burn_series) ? loop.burn_series : [])
 
-  // One-line summaries for the collapsed Lane Deck sections
+  // One-line summaries for the collapsed Lane Deck sections (colored to match expanded sections)
   const accelGates = accelLastNum?.gates_boosted ?? accelLastNum?.priority_boosts ?? guardianSummary.suggestions.filter(sg => sg.kind === 'root_blocker').length
   const accelDrag = accelLastNum?.edges_cut ?? guardianSummary.anomalyCount
-  const metaSummary = [
-    isAccelRunning ? 'Accelerate RUNNING' : `Accelerate ${accelTl?.last_run_at ? fmtRelShort(accelTl.last_run_at) : 'idle'}`,
-    `${accelGates} boosted`,
-    `${accelDrag} drag`,
-    isRetroRunning ? 'Retro RUNNING' : `Retro ${guardianSummary.retroCommits}/${guardianSummary.retroCommitThreshold} commits`
-  ].join(' · ')
+  const retroReady = guardianSummary.retroCommitThreshold > 0 && guardianSummary.retroCommits >= guardianSummary.retroCommitThreshold
+  const metaSummary = renderDeckSummaryParts([
+    { key: 'accel', text: isAccelRunning ? 'Accelerate RUNNING' : `Accelerate ${accelTl?.last_run_at ? fmtRelShort(accelTl.last_run_at) : 'idle'}`, color: isAccelRunning ? '#3b82f6' : null, bold: isAccelRunning },
+    { key: 'boosted', text: `${accelGates} boosted`, color: Number(accelGates) > 0 ? '#3b82f6' : null, bold: Number(accelGates) > 0 },
+    { key: 'drag', text: `${accelDrag} drag`, color: Number(accelDrag) > 0 ? '#f59e0b' : null, bold: Number(accelDrag) > 0 },
+    { key: 'retro', text: isRetroRunning ? 'Retro RUNNING' : `Retro ${guardianSummary.retroCommits}/${guardianSummary.retroCommitThreshold} commits`, color: isRetroRunning || retroReady ? '#ec4899' : null, bold: isRetroRunning }
+  ])
+  const ideasSummary = renderDeckSummaryParts([
+    { key: 'ideas', text: `${rawPendingIdeas.length} pending`, color: '#a855f7', bold: true }
+  ])
   const burnEta = fmtDeckEta(loop?.rolling_eta_days ?? loop?.rollingEtaDays)
   const burnClosedToday = Number(loop?.closed_today ?? loop?.closedToday ?? 0) || 0
-  const burndownSummary = [
-    totalCards > 0 ? `${settled}/${totalCards} settled (${settledPct}%)` : 'no scope yet',
-    `${Math.max(0, totalCards - settled)} left`,
-    burnClosedToday > 0 ? `+${burnClosedToday} today` : '',
-    burnEta ? `ETA ${burnEta}` : ''
-  ].filter(Boolean).join(' · ')
+  const burnRemaining = Math.max(0, totalCards - settled)
+  const burndownSummary = renderDeckSummaryParts([
+    totalCards > 0 ? { key: 'settled', text: `${settled}/${totalCards} settled (${settledPct}%)`, color: settled > 0 ? '#22c55e' : null, bold: settled > 0 } : { key: 'settled', text: 'no scope yet' },
+    { key: 'left', text: `${burnRemaining} left`, color: burnRemaining > 0 ? '#f59e0b' : null },
+    burnClosedToday > 0 ? { key: 'today', text: `+${burnClosedToday} today`, color: '#22c55e', bold: true } : null,
+    burnEta ? { key: 'eta', text: `ETA ${burnEta}` } : null
+  ])
   const milestoneRows = buildLaneMilestoneRows(view)
   const msTotalCards = milestoneRows.reduce((acc, m) => acc + m.total, 0)
   const msDoneCards = milestoneRows.reduce((acc, m) => acc + m.done, 0)
   const msRunningCards = milestoneRows.reduce((acc, m) => acc + m.running, 0)
+  const msCiQueueCards = milestoneRows.reduce((acc, m) => acc + m.ciQueue, 0)
   const msPct = msTotalCards > 0 ? Math.round((msDoneCards / msTotalCards) * 100) : 0
   const milestonesSummary = !view
     ? 'loading…'
     : (milestoneRows.length > 0
-        ? [
-            `${milestoneRows.length} track${milestoneRows.length === 1 ? '' : 's'}`,
-            msTotalCards > 0 ? `${msDoneCards}/${msTotalCards} done (${msPct}%)` : '',
-            msRunningCards > 0 ? `${msRunningCards} running` : ''
-          ].filter(Boolean).join(' · ')
+        ? renderDeckSummaryParts([
+            { key: 'tracks', text: `${milestoneRows.length} track${milestoneRows.length === 1 ? '' : 's'}` },
+            msTotalCards > 0 ? { key: 'done', text: `${msDoneCards}/${msTotalCards} done (${msPct}%)`, color: msDoneCards > 0 ? '#22c55e' : null, bold: msDoneCards > 0 } : null,
+            msRunningCards > 0 ? { key: 'running', text: `${msRunningCards} running`, color: '#3b82f6', bold: true } : null,
+            msCiQueueCards > 0 ? { key: 'ciq', text: `${msCiQueueCards} CI/Q`, color: '#f59e0b', bold: true } : null
+          ])
         : 'no milestones')
 
   const inFlightRows = buildLaneInFlightRows(view, activeNowCards)
@@ -15799,11 +15831,11 @@ export function LaneDeckRightPane({ store }) {
   const inflightSummary = !view && inFlightRows.length === 0
     ? 'loading…'
     : (inFlightRows.length > 0
-        ? [
-            `${inFlightRows.length} active`,
-            inFlightWorkers > 0 ? `${inFlightWorkers} worker${inFlightWorkers === 1 ? '' : 's'}` : '',
-            longestNowLabel ? `longest ${longestNowLabel}` : ''
-          ].filter(Boolean).join(' · ')
+        ? renderDeckSummaryParts([
+            { key: 'active', text: `${inFlightRows.length} active`, color: '#3b82f6', bold: true },
+            inFlightWorkers > 0 ? { key: 'workers', text: `${inFlightWorkers} worker${inFlightWorkers === 1 ? '' : 's'}`, color: '#3b82f6' } : null,
+            longestNowLabel ? { key: 'longest', text: `longest ${longestNowLabel}`, color: 'var(--foreground)' } : null
+          ])
         : '0 active')
 
   const dagNodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
@@ -15812,16 +15844,19 @@ export function LaneDeckRightPane({ store }) {
   const dagSummary = !view
     ? 'loading…'
     : (dagNodes.length
-        ? [`${dagNodes.length} node${dagNodes.length === 1 ? '' : 's'}`, dagBlocked ? `${dagBlocked} blocked` : ''].filter(Boolean).join(' · ')
+        ? renderDeckSummaryParts([
+            { key: 'nodes', text: `${dagNodes.length} node${dagNodes.length === 1 ? '' : 's'}` },
+            dagBlocked ? { key: 'blocked', text: `${dagBlocked} blocked`, color: '#ef4444', bold: true } : null
+          ])
         : 'no dependency nodes')
   const activeRoleCount = roleTimeline.filter(r => (Number(r?.active_count) || 0) > 0).length
   const activePresetLabel = presets.find(p => p.id === policyState.activePreset)?.label || ''
-  const opsSummary = [
-    `${activeNowCards.length} running`,
-    `${workingSoonCards.length || row.ready || 0} soon`,
-    `${activeRoleCount}/${CANONICAL_DECK_ROLES.length} roles active`,
-    activePresetLabel
-  ].filter(Boolean).join(' · ')
+  const soonCount = workingSoonCards.length || row.ready || 0
+  const opsSummary = renderDeckSummaryParts([
+    { key: 'soon', text: `${soonCount} soon`, color: soonCount > 0 ? '#06b6d4' : null },
+    { key: 'roles', text: `${activeRoleCount}/${CANONICAL_DECK_ROLES.length} roles active`, color: activeRoleCount > 0 ? '#22c55e' : null, bold: activeRoleCount > 0 },
+    activePresetLabel ? { key: 'preset', text: activePresetLabel } : null
+  ])
   // Circuit-breaker tripped cards (strictly from Aurora CP's circuit_breaker.tripped flag)
   const CB_VETTER_STALL_MS = 10 * 60 * 1000
   const parseCbCardTsMs = card => {
@@ -15937,7 +15972,7 @@ export function LaneDeckRightPane({ store }) {
                     style: { height: 21, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
                     children: '← All'
                   }),
-                  jsx('strong', { 'data-slot': 'lane-deck-title', style: { fontSize: '0.86rem', truncate: 'true' }, children: row.title }),
+                  jsx('strong', { 'data-slot': 'lane-deck-title', style: { fontSize: '0.86rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: row.title }),
                   jsx('span', {
                     'data-slot': 'lane-deck-status-badge',
                     style: {
@@ -16082,7 +16117,7 @@ export function LaneDeckRightPane({ store }) {
                 children: [
                   jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Needs You' }),
                   jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: waitingTotal > 0 ? '#ef4444' : '#22c55e', fontVariantNumeric: 'tabular-nums' }, children: String(waitingTotal) }),
-                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: rawPendingIdeas.length > 0 ? `${rawPendingIdeas.length} ideas` : (waitingTotal > 0 ? 'blocked' : 'all clear') })
+                  jsx('div', { style: { fontSize: '0.6rem', color: C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: waitingTotal > 0 ? (rawPendingIdeas.length > 0 ? `blocked · ${rawPendingIdeas.length} ideas` : 'blocked') : (rawPendingIdeas.length > 0 ? `${rawPendingIdeas.length} ideas` : 'all clear') })
                 ]
               }),
               jsxs('div', {
@@ -16851,32 +16886,16 @@ export function LaneDeckRightPane({ store }) {
               })
             : null,
 
-          // ── 4. Pinned Waiting on You (Blocked Cards + Pending Idea Approvals) ─
+          // ── 4. Pinned Waiting on You (Blocking Cards Only) ────────────────────
           waitingTotal === 0
             ? jsxs('div', {
                 'data-slot': 'lane-deck-waiting',
                 'data-empty': 'true',
-                style: {
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  padding: '7px 10px',
-                  borderRadius: 8,
-                  border: `1px solid ${C.border}`,
-                  background: 'color-mix(in srgb, #22c55e 6%, transparent)',
-                  fontSize: '0.72rem'
-                },
+                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, #22c55e 6%, transparent)', fontSize: '0.72rem' },
                 children: [
-                  jsx('span', { style: { color: '#22c55e', fontWeight: 600 }, children: `✓ 0 blocked cards or ideas waiting on you in ${row.title}` }),
+                  jsx('span', { style: { color: '#22c55e', fontWeight: 600 }, children: `✓ 0 blocked cards waiting on you in ${row.title}` }),
                   allLanesAskCount > 0
-                    ? jsx('button', {
-                        type: 'button',
-                        className: BTN,
-                        onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'),
-                        style: { height: 20, padding: '0 7px', fontSize: '0.63rem', color: '#ef4444' },
-                        children: `All Lanes (${allLanesAskCount})`
-                      })
+                    ? jsx('button', { type: 'button', className: BTN, onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'), style: { height: 20, padding: '0 7px', fontSize: '0.63rem', color: '#ef4444' }, children: `All Lanes (${allLanesAskCount})` })
                     : null
                 ]
               })
@@ -17019,250 +17038,104 @@ export function LaneDeckRightPane({ store }) {
                         })
                       ]
                     }, entry.uid)
-                  }),
-                  ...viewWaitingFallback.slice(0, 4).map(w =>
-                    jsxs('div', {
-                      'data-slot': 'lane-waiting-ask-card',
-                      style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '8px 9px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'var(--background)' },
-                      children: [
-                        jsx('strong', { style: { fontSize: '0.74rem' }, children: str(w.title || w.card_id) }),
-                        w.ask?.question
-                          ? jsx('div', { style: { fontSize: '0.69rem', color: C.muted, lineHeight: 1.35 }, children: firstLine(w.ask.question).slice(0, 140) })
-                          : null,
-                        jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', gap: 5 },
-                          children: [
-                            jsx('button', {
-                              type: 'button',
-                              className: BTN,
-                              onClick: () => void store.openCardWorkingSession?.({ cardId: w.card_id, workerSessionId: w.working_session_id || '' }),
-                              style: { ...ACCENT, height: 22, padding: '0 8px', fontSize: '0.66rem' },
-                              children: '← Open in Chat'
-                            }),
-                            jsx('button', {
-                              type: 'button', className: BTN,
-                              'data-action': 'lane-waiting-fallback-discuss',
-                              onClick: () => void store.discussInLaneChat?.({ ...w, lane: laneKey }),
-                              children: 'Discuss in Lane Chat'
-                            })
-                          ]
-                        })
-                      ]
-                    }, str(w.card_id))
-                  ),
-                  rawPendingIdeas.length > 0
-                    ? jsxs('div', {
-                        'data-slot': 'lane-waiting-ideas-header',
-                        style: {
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 6,
-                          padding: '2px 2px 0',
-                          fontSize: '0.61rem',
-                          fontWeight: 700,
-                          letterSpacing: '0.05em',
-                          textTransform: 'uppercase',
-                          color: C.muted
-                        },
-                        children: [
-                          jsx('span', { children: `Ideas to Approve (${rawPendingIdeas.length})` }),
-                          jsx('span', { style: { fontWeight: 500, textTransform: 'none', letterSpacing: 0 }, children: 'Click idea to read details' })
-                        ]
-                      })
-                    : null,
-                  ...rawPendingIdeas.slice(0, 12).map((sp, idx) => {
-                    const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
-                    const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
-                    const ideaKey = `${laneKey}:${specFile || idx}`
-                    const isExpanded = Boolean(expandedIdeas[ideaKey])
-                    const sections = Array.isArray(sp.sections)
-                      ? sp.sections.filter(s => s && str(s.body).trim())
-                      : []
-                    const summaryText = str(sp.summary || '').trim()
-                    const bodyMarkdown = str(sp.body_markdown || sp.description || sp.body || '').trim()
-                    const issueTag = sp.issue ? `#${str(sp.issue).replace(/^#/, '')}` : ''
-                    const metaTags = [
-                      issueTag,
-                      sp.priority ? `priority: ${str(sp.priority)}` : '',
-                      sp.source ? `source: ${str(sp.source)}` : '',
-                      sp.created ? str(sp.created) : '',
-                      sp.estimate?.cost_usd != null ? `~$${Number(sp.estimate.cost_usd).toFixed(0)}` : '',
-                      sp.estimate?.slices != null ? `${sp.estimate.slices} slices` : ''
-                    ].filter(Boolean)
-                    return jsxs('div', {
-                      'data-slot': 'lane-waiting-idea-card',
-                      'data-expanded': isExpanded ? 'true' : 'false',
-                      style: {
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                        padding: '8px 9px',
-                        borderRadius: 7,
-                        border: `1px solid ${isExpanded ? 'color-mix(in srgb, var(--accent) 45%, var(--border))' : C.border}`,
-                        background: 'var(--background)'
-                      },
-                      children: [
-                        jsxs('button', {
-                          type: 'button',
-                          'data-action': 'toggle-idea-details',
-                          'aria-expanded': isExpanded ? 'true' : 'false',
-                          onClick: () => store.toggleIdeaDetails?.(ideaKey),
-                          style: {
-                            display: 'flex',
-                            alignItems: 'flex-start',
-                            justifyContent: 'space-between',
-                            gap: 6,
-                            width: '100%',
-                            padding: 0,
-                            border: 'none',
-                            background: 'transparent',
-                            color: 'var(--foreground)',
-                            textAlign: 'left',
-                            cursor: 'pointer'
-                          },
-                          children: [
-                            jsxs('span', {
-                              style: { display: 'flex', alignItems: 'flex-start', gap: 6, minWidth: 0, flex: 1 },
-                              children: [
-                                jsx('span', {
-                                  'aria-hidden': 'true',
-                                  style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.4, flexShrink: 0, width: 10 },
-                                  children: isExpanded ? '▾' : '▸'
-                                }),
-                                jsx('strong', {
-                                  style: { fontSize: '0.73rem', lineHeight: 1.35, fontWeight: 650 },
-                                  children: specTitle
-                                })
-                              ]
-                            }),
-                            issueTag
-                              ? jsx('span', {
-                                  style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums', flexShrink: 0, paddingTop: 1 },
-                                  children: issueTag
-                                })
-                              : null
-                          ]
-                        }),
-                        !isExpanded && summaryText
-                          ? jsx('div', {
-                              'data-slot': 'lane-idea-summary-teaser',
-                              onClick: () => store.toggleIdeaDetails?.(ideaKey),
-                              style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.38, paddingLeft: 16, cursor: 'pointer' },
-                              children: summaryText.length > 180 ? `${summaryText.slice(0, 180)}…` : summaryText
-                            })
-                          : null,
-                        isExpanded
-                          ? jsxs('div', {
-                              'data-slot': 'lane-idea-details',
-                              style: {
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: 8,
-                                padding: '8px 9px',
-                                borderRadius: 6,
-                                border: `1px solid ${C.border}`,
-                                background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
-                                maxHeight: 300,
-                                overflowY: 'auto'
-                              },
-                              children: [
-                                (metaTags.length > 0 || specFile)
-                                  ? jsxs('div', {
-                                      style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.61rem', color: C.muted },
-                                      children: [
-                                        ...metaTags.map(tag => jsx('span', {
-                                          style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
-                                          children: tag
-                                        }, tag)),
-                                        specFile
-                                          ? jsx('code', {
-                                              style: { fontSize: '0.6rem', color: C.muted, wordBreak: 'break-all' },
-                                              children: specFile
-                                            })
-                                          : null
-                                      ]
-                                    })
-                                  : null,
-                                sections.length > 0
-                                  ? sections.map((sec, sIdx) => jsxs('div', {
-                                      'data-slot': 'lane-idea-section',
-                                      style: { display: 'flex', flexDirection: 'column', gap: 3 },
-                                      children: [
-                                        jsx('div', {
-                                          style: { fontSize: '0.64rem', fontWeight: 700, color: 'var(--foreground)', letterSpacing: '0.02em' },
-                                          children: str(sec.heading)
-                                        }),
-                                        jsx('div', {
-                                          style: {
-                                            fontSize: '0.69rem',
-                                            lineHeight: 1.45,
-                                            color: 'color-mix(in srgb, var(--foreground) 86%, transparent)',
-                                            whiteSpace: 'pre-wrap',
-                                            overflowWrap: 'anywhere'
-                                          },
-                                          children: str(sec.body)
-                                        })
-                                      ]
-                                    }, `${sec.heading}-${sIdx}`))
-                                  : jsx('div', {
-                                      style: {
-                                        fontSize: '0.69rem',
-                                        lineHeight: 1.45,
-                                        color: (bodyMarkdown || summaryText) ? 'color-mix(in srgb, var(--foreground) 86%, transparent)' : C.muted,
-                                        whiteSpace: 'pre-wrap',
-                                        overflowWrap: 'anywhere'
-                                      },
-                                      children: bodyMarkdown || summaryText || 'No additional markdown details available for this idea.'
-                                    })
-                              ]
-                            })
-                          : null,
-                        jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5, paddingLeft: 16 },
-                          children: [
-                            jsxs('div', {
-                              style: { display: 'flex', alignItems: 'center', gap: 5 },
-                              children: [
-                                jsx('button', {
-                                  type: 'button',
-                                  className: BTN,
-                                  'data-action': 'approve-spec-idea',
-                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }),
-                                  style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' },
-                                  children: 'Approve Build'
-                                }),
-                                jsx('button', {
-                                  type: 'button',
-                                  className: BTN,
-                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }),
-                                  style: { height: 21, padding: '0 7px', fontSize: '0.65rem' },
-                                  children: 'Backlog'
-                                }),
-                                jsx('button', {
-                                  type: 'button',
-                                  className: BTN,
-                                  onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }),
-                                  style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' },
-                                  children: 'Reject'
-                                })
-                              ]
-                            }),
-                            jsx('button', {
-                              type: 'button',
-                              className: BTN,
-                              'data-action': 'toggle-idea-details-btn',
-                              onClick: () => store.toggleIdeaDetails?.(ideaKey),
-                              style: { height: 21, padding: '0 7px', fontSize: '0.63rem', color: C.muted },
-                              children: isExpanded ? 'Hide ▴' : 'Details ▾'
-                            })
-                          ]
-                        })
-                      ]
-                    }, specFile || `idea-${idx}`)
                   })
                 ]
               }),
+
+          // ── 4b. Ideas to Approve (Separate non-blocking review queue) ─────────
+          rawPendingIdeas.length > 0
+            ? jsx(LaneDeckSection, {
+                id: 'ideas',
+                title: 'Ideas to Approve',
+                summary: ideasSummary,
+                borderColor: 'color-mix(in srgb, #a855f7 35%, var(--border))',
+                open: deckSections.ideas,
+                onToggle: toggleSection('ideas'),
+                children: jsx('div', {
+                  'data-slot': 'lane-deck-ideas',
+                  style: { display: 'flex', flexDirection: 'column', gap: 7 },
+                  children: rawPendingIdeas.slice(0, 12).map((sp, idx) => {
+                      const specFile = str(sp.file || sp.path || sp.spec_file || sp.basename || sp.id || '')
+                      const specTitle = str(sp.title || sp.basename || specFile || `Idea #${idx + 1}`)
+                      const ideaKey = `${laneKey}:${specFile || idx}`
+                      const isExpanded = Boolean(expandedIdeas[ideaKey])
+                      const sections = Array.isArray(sp.sections) ? sp.sections.filter(s => s && str(s.body).trim()) : []
+                      const summaryText = str(sp.summary || '').trim()
+                      const bodyMarkdown = str(sp.body_markdown || sp.description || sp.body || '').trim()
+                      const issueTag = sp.issue ? `#${str(sp.issue).replace(/^#/, '')}` : ''
+                      const metaTags = [issueTag, sp.priority ? `priority: ${str(sp.priority)}` : '', sp.source ? `source: ${str(sp.source)}` : '', sp.created ? str(sp.created) : '', sp.estimate?.cost_usd != null ? `~$${Number(sp.estimate.cost_usd).toFixed(0)}` : '', sp.estimate?.slices != null ? `${sp.estimate.slices} slices` : ''].filter(Boolean)
+                      return jsxs('div', {
+                        'data-slot': 'lane-waiting-idea-card',
+                        'data-expanded': isExpanded ? 'true' : 'false',
+                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 9px', borderRadius: 7, border: `1px solid ${isExpanded ? 'color-mix(in srgb, var(--accent) 45%, var(--border))' : C.border}`, background: 'var(--background)' },
+                        children: [
+                          jsxs('button', {
+                            type: 'button',
+                            'data-action': 'toggle-idea-details',
+                            'aria-expanded': isExpanded ? 'true' : 'false',
+                            onClick: () => store.toggleIdeaDetails?.(ideaKey),
+                            style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6, width: '100%', padding: 0, border: 'none', background: 'transparent', color: 'var(--foreground)', textAlign: 'left', cursor: 'pointer' },
+                            children: [
+                              jsxs('span', {
+                                style: { display: 'flex', alignItems: 'flex-start', gap: 6, minWidth: 0, flex: 1 },
+                                children: [
+                                  jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.4, flexShrink: 0, width: 10 }, children: isExpanded ? '▾' : '▸' }),
+                                  jsx('strong', { style: { fontSize: '0.73rem', lineHeight: 1.35, fontWeight: 650 }, children: specTitle })
+                                ]
+                              }),
+                              issueTag ? jsx('span', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums', flexShrink: 0, paddingTop: 1 }, children: issueTag }) : null
+                            ]
+                          }),
+                          !isExpanded && summaryText
+                            ? jsx('div', { 'data-slot': 'lane-idea-summary-teaser', onClick: () => store.toggleIdeaDetails?.(ideaKey), style: { fontSize: '0.68rem', color: C.muted, lineHeight: 1.38, paddingLeft: 16, cursor: 'pointer' }, children: summaryText.length > 180 ? `${summaryText.slice(0, 180)}…` : summaryText })
+                            : null,
+                          isExpanded
+                            ? jsxs('div', {
+                                'data-slot': 'lane-idea-details',
+                                style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 9px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 3%, transparent)', maxHeight: 300, overflowY: 'auto' },
+                                children: [
+                                  (metaTags.length > 0 || specFile)
+                                    ? jsxs('div', {
+                                        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.61rem', color: C.muted },
+                                        children: [
+                                          ...metaTags.map(tag => jsx('span', { style: { padding: '1px 5px', borderRadius: 4, background: 'color-mix(in srgb, var(--foreground) 6%, transparent)' }, children: tag }, tag)),
+                                          specFile ? jsx('code', { style: { fontSize: '0.6rem', color: C.muted, wordBreak: 'break-all' }, children: specFile }) : null
+                                        ]
+                                      })
+                                    : null,
+                                  sections.length > 0
+                                    ? sections.map((sec, sIdx) => jsxs('div', {
+                                        'data-slot': 'lane-idea-section',
+                                        style: { display: 'flex', flexDirection: 'column', gap: 3 },
+                                        children: [
+                                          jsx('div', { style: { fontSize: '0.64rem', fontWeight: 700, color: 'var(--foreground)', letterSpacing: '0.02em' }, children: str(sec.heading) }),
+                                          jsx('div', { style: { fontSize: '0.69rem', lineHeight: 1.45, color: 'color-mix(in srgb, var(--foreground) 86%, transparent)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }, children: str(sec.body) })
+                                        ]
+                                      }, `${sec.heading}-${sIdx}`))
+                                    : jsx('div', { style: { fontSize: '0.69rem', lineHeight: 1.45, color: (bodyMarkdown || summaryText) ? 'color-mix(in srgb, var(--foreground) 86%, transparent)' : C.muted, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }, children: bodyMarkdown || summaryText || 'No additional markdown details available for this idea.' })
+                                ]
+                              })
+                            : null,
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5, paddingLeft: 16 },
+                            children: [
+                              jsxs('div', {
+                                style: { display: 'flex', alignItems: 'center', gap: 5 },
+                                children: [
+                                  jsx('button', { type: 'button', className: BTN, 'data-action': 'approve-spec-idea', onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'approve' }), style: { ...ACCENT, height: 21, padding: '0 8px', fontSize: '0.65rem' }, children: 'Approve Build' }),
+                                  jsx('button', { type: 'button', className: BTN, onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'defer' }), style: { height: 21, padding: '0 7px', fontSize: '0.65rem' }, children: 'Backlog' }),
+                                  jsx('button', { type: 'button', className: BTN, onClick: () => void store.submitSpecDecision?.({ lane: laneKey, repo_path: loop?.repo_path || '', spec_file: specFile, decision: 'reject' }), style: { height: 21, padding: '0 7px', fontSize: '0.65rem', color: '#ef4444' }, children: 'Reject' })
+                                ]
+                              }),
+                              jsx('button', { type: 'button', className: BTN, 'data-action': 'toggle-idea-details-btn', onClick: () => store.toggleIdeaDetails?.(ideaKey), style: { height: 21, padding: '0 7px', fontSize: '0.63rem', color: C.muted }, children: isExpanded ? 'Hide ▴' : 'Details ▾' })
+                            ]
+                          })
+                        ]
+                      }, specFile || `idea-${idx}`)
+                    })
+                })
+              })
+            : null,
 
           // ── 5. Collapsible Sections (Burndown | Milestone Progress | In Flight Right Now | Blocker DAG | Ops & Roles) ──
           // Independent panels, each collapsible to a one-line summary. Burndown & In Flight Right Now open by default; Milestones, Blocker DAG & Ops default minimized.
@@ -17293,7 +17166,7 @@ export function LaneDeckRightPane({ store }) {
               children: [
                 jsx('div', {
                   'data-slot': 'lane-deck-milestone-legend',
-                  title: 'Click any milestone row to inspect its cards',
+                  title: 'Click any milestone row to expand its cards inline',
                   style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: '0.58rem', color: C.muted, padding: '0 4px 3px' },
                   children: [['#22c55e', 'Done'], ['#3b82f6', 'Running'], ['#f59e0b', 'CI/Q'], ['#6b7280', 'Dep-Gated']].map(([bg, lbl]) => jsxs('span', {
                     style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
@@ -17305,67 +17178,114 @@ export function LaneDeckRightPane({ store }) {
                   : milestoneRows.length === 0
                     ? jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: 'No milestones or tracks recorded for this lane.' })
                     : milestoneRows.map(ms => {
-                      // One line per milestone: label · (sub) · bar · done/total · running/CI chips · pct.
-                      // A sub that just repeats the label ("Track M4") is noise; it stays in the tooltip only.
+                      // One line per milestone: chevron · label · (sub) · bar · done/total · running/CI chips · pct.
+                      // Clicking expands/collapses its cards inline inside the Lane Deck (never navigates the center pane).
+                      const msKey = `${laneKey}:${ms.id}`
+                      const isExpanded = Boolean(expandedMilestones[msKey])
                       const sub = ms.sub && ms.sub !== `Track ${ms.label}` && ms.sub !== ms.label ? ms.sub : ''
                       const tip = [
                         `${ms.label}${ms.sub && ms.sub !== ms.label ? ` — ${ms.sub}` : ''}`,
                         `${ms.done}/${ms.total} done (${ms.pct}%)`,
                         ms.running > 0 ? `${ms.running} running` : '',
                         ms.ciQueue > 0 ? `${ms.ciQueue} in CI / queue` : '',
-                        'Click to inspect its cards'
+                        isExpanded ? 'Click to collapse cards' : 'Click to expand cards inline'
                       ].filter(Boolean).join('\n')
-                      return jsxs('button', {
-                        type: 'button',
-                        'data-slot': 'lane-deck-milestone-row',
+                      const sortedCards = isExpanded && Array.isArray(ms.cards) && ms.cards.length > 0
+                        ? [...ms.cards].sort((a, b) => classifyMilestoneCard(a).rank - classifyMilestoneCard(b).rank)
+                        : []
+                      return jsxs('div', {
+                        'data-slot': 'lane-deck-milestone-item',
                         'data-milestone': ms.id,
-                        title: tip,
-                        onClick: () => store.openLoopDetail?.(laneKey, 'explorer', { group: ms.id }),
-                        onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
-                        onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
-                        style: {
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          padding: '2px 4px',
-                          borderRadius: 4,
-                          border: 'none',
-                          background: 'transparent',
-                          color: 'inherit',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          minWidth: 0,
-                          width: '100%',
-                          fontSize: '0.64rem',
-                          lineHeight: 1.3,
-                          fontVariantNumeric: 'tabular-nums'
-                        },
+                        style: { display: 'flex', flexDirection: 'column', gap: 2 },
                         children: [
-                          jsxs('span', {
-                            style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                          jsxs('button', {
+                            type: 'button',
+                            'data-slot': 'lane-deck-milestone-row',
+                            'data-milestone': ms.id,
+                            'aria-expanded': isExpanded ? 'true' : 'false',
+                            title: tip,
+                            onClick: () => store.toggleLaneMilestone?.(msKey),
+                            onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                            onMouseLeave: e => { e.currentTarget.style.background = isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent' },
+                            style: { display: 'flex', alignItems: 'center', gap: 6, padding: '2px 4px', borderRadius: 4, border: 'none', background: isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left', minWidth: 0, width: '100%', fontSize: '0.64rem', lineHeight: 1.3, fontVariantNumeric: 'tabular-nums' },
                             children: [
-                              jsx('span', { style: { fontWeight: 650 }, children: ms.label }),
-                              sub ? jsx('span', { style: { color: C.muted, marginLeft: 5 }, children: sub }) : null
+                              jsxs('span', {
+                                style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 3 },
+                                children: [
+                                  jsx('span', { 'aria-hidden': 'true', style: { fontSize: '0.56rem', color: C.muted, flexShrink: 0 }, children: isExpanded ? '▾' : '▸' }),
+                                  jsx('span', { style: { fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis' }, children: ms.label }),
+                                  sub ? jsx('span', { style: { color: C.muted, marginLeft: 3, overflow: 'hidden', textOverflow: 'ellipsis' }, children: sub }) : null
+                                ]
+                              }),
+                              jsxs('span', {
+                                style: { flex: '1 1 auto', minWidth: 30, height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                                children: [
+                                  ms.donePct > 0 ? jsx('span', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
+                                  ms.runningPct > 0 ? jsx('span', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                                  ms.ciQueuePct > 0 ? jsx('span', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
+                                  ms.depGatedPct > 0 ? jsx('span', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
+                                ]
+                              }),
+                              jsxs('span', {
+                                style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap' },
+                                children: [
+                                  jsx('span', { style: { color: C.muted, minWidth: '4.2em', textAlign: 'right' }, children: `${ms.done}/${ms.total}` }),
+                                  ms.running > 0 ? jsx('span', { 'data-chip': 'running', style: { color: '#3b82f6', fontWeight: 650 }, children: `▶${ms.running}` }) : null,
+                                  ms.ciQueue > 0 ? jsx('span', { 'data-chip': 'ciq', style: { color: '#f59e0b', fontWeight: 650 }, children: `◆${ms.ciQueue}` }) : null,
+                                  jsx('span', { style: { color: C.muted, minWidth: '2.6em', textAlign: 'right' }, children: `${ms.pct}%` })
+                                ]
+                              })
                             ]
                           }),
-                          jsxs('span', {
-                            style: { flex: '1 1 auto', minWidth: 30, height: 4, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
-                            children: [
-                              ms.donePct > 0 ? jsx('span', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done') : null,
-                              ms.runningPct > 0 ? jsx('span', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
-                              ms.ciQueuePct > 0 ? jsx('span', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
-                              ms.depGatedPct > 0 ? jsx('span', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
-                            ]
-                          }),
-                          jsxs('span', {
-                            style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap' },
-                            children: [
-                              jsx('span', { style: { color: C.muted, minWidth: '4.2em', textAlign: 'right' }, children: `${ms.done}/${ms.total}` }),
-                              ms.running > 0 ? jsx('span', { 'data-chip': 'running', style: { color: '#3b82f6', fontWeight: 650 }, children: `▶${ms.running}` }) : null,
-                              ms.ciQueue > 0 ? jsx('span', { 'data-chip': 'ciq', style: { color: '#f59e0b', fontWeight: 650 }, children: `◆${ms.ciQueue}` }) : null,
-                              jsx('span', { style: { color: C.muted, minWidth: '2.6em', textAlign: 'right' }, children: `${ms.pct}%` })
-                            ]
-                          })
+                          isExpanded
+                            ? jsx('div', {
+                                'data-slot': 'lane-deck-milestone-cards',
+                                'data-milestone': ms.id,
+                                style: { display: 'flex', flexDirection: 'column', gap: 2, marginLeft: 8, paddingLeft: 8, paddingTop: 2, paddingBottom: 4, borderLeft: `1px solid ${C.border}`, maxHeight: 260, overflowY: 'auto' },
+                                children: sortedCards.length === 0
+                                  ? jsx('div', { style: { fontSize: '0.62rem', color: C.muted, padding: '2px 4px' }, children: 'No individual cards loaded for this milestone.' })
+                                  : sortedCards.map((c, idx) => {
+                                    const cid = str(c?.id || c?.card_id || idx)
+                                    const cls = classifyMilestoneCard(c)
+                                    const title = str(c?.title || cid).trim()
+                                    const prNum = extractPrNum(c)
+                                    const worker = str(c?.wk || c?.worker || c?.lease?.owner || c?.lease?.worker_id || '').trim()
+                                    const rc = Number(c?.rc ?? c?.runs ?? c?.run_count ?? 0) || 0
+                                    const mr = Number(c?.mr ?? c?.max_runs ?? 0) || 0
+                                    const workingSessionId = str(c?.working_session_id || c?.worker_session_id || '').trim()
+                                    const runsLabel = rc > 0 ? (mr > 0 ? `${rc}/${mr}` : `#${rc}`) : ''
+                                    const cardTip = [
+                                      title,
+                                      `${cls.label}${worker ? ` · ${worker}` : ''}${prNum ? ` · PR #${prNum}` : ''}${runsLabel ? ` · Runs ${runsLabel}` : ''}`,
+                                      'Click to open card session'
+                                    ].filter(Boolean).join('\n')
+                                    return jsxs('button', {
+                                      type: 'button',
+                                      'data-slot': 'lane-deck-milestone-card-row',
+                                      'data-card-id': cid,
+                                      'data-bucket': cls.bucket,
+                                      title: cardTip,
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: workingSessionId }),
+                                      onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
+                                      onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
+                                      style: { display: 'flex', alignItems: 'center', gap: 5, padding: '2px 4px', borderRadius: 4, border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left', minWidth: 0, width: '100%', fontSize: '0.62rem', lineHeight: 1.3, fontVariantNumeric: 'tabular-nums', opacity: cls.bucket === 'done' ? 0.65 : 1 },
+                                      children: [
+                                        jsx('span', { style: { width: 5, height: 5, borderRadius: 999, background: cls.color, flexShrink: 0 } }),
+                                        jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: cls.bucket === 'running' ? 600 : 450 }, children: title }),
+                                        prNum
+                                          ? jsx('span', { style: { fontSize: '0.58rem', color: C.accent, flexShrink: 0 }, children: `#${prNum}` })
+                                          : null,
+                                        cls.bucket === 'running' && worker
+                                          ? jsx('span', { style: { fontSize: '0.57rem', color: '#3b82f6', fontFamily: 'monospace', maxWidth: 64, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }, children: worker })
+                                          : jsx('span', { style: { fontSize: '0.56rem', color: cls.color, fontWeight: 650, flexShrink: 0 }, children: cls.label }),
+                                        runsLabel
+                                          ? jsx('span', { style: { fontSize: '0.56rem', color: C.muted, flexShrink: 0 }, children: runsLabel })
+                                          : null
+                                      ]
+                                    }, cid)
+                                  })
+                              })
+                            : null
                         ]
                       }, ms.id)
                     })
@@ -17389,17 +17309,7 @@ export function LaneDeckRightPane({ store }) {
                   : [
                       jsxs('div', {
                         'data-slot': 'lane-deck-inflight-header',
-                        style: {
-                          display: 'grid',
-                          gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
-                          gap: 6,
-                          padding: '2px 6px',
-                          fontSize: '0.58rem',
-                          fontWeight: 700,
-                          letterSpacing: '0.04em',
-                          color: C.muted,
-                          textTransform: 'uppercase'
-                        },
+                        style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px', gap: 6, padding: '2px 6px', fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.04em', color: C.muted, textTransform: 'uppercase' },
                         children: [
                           jsx('span', { children: 'Task' }),
                           jsx('span', { children: 'Resource' }),
@@ -17416,68 +17326,20 @@ export function LaneDeckRightPane({ store }) {
                           'data-card-id': item.cardId,
                           title: `${item.title}${item.worker ? ` · ${item.worker}` : ''}${item.runs ? ` · Run #${item.runs}` : ''}`,
                           onClick: () => void store.openCardWorkingSession?.({ cardId: item.cardId, workerSessionId: item.workingSessionId }),
-                          style: {
-                            display: 'grid',
-                            gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
-                            alignItems: 'center',
-                            gap: 6,
-                            padding: '5px 6px',
-                            borderRadius: 6,
-                            border: `1px solid ${C.border}`,
-                            background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
-                            color: 'inherit',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            fontSize: '0.67rem',
-                            minWidth: 0
-                          },
+                          style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px', alignItems: 'center', gap: 6, padding: '5px 6px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)', color: 'inherit', cursor: 'pointer', textAlign: 'left', fontSize: '0.67rem', minWidth: 0 },
                           children: [
                             jsxs('span', {
                               style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                               children: [
-                                item.track
-                                  ? jsx('span', {
-                                      style: {
-                                        padding: '0 4px',
-                                        borderRadius: 4,
-                                        border: `1px solid ${C.border}`,
-                                        fontSize: '0.56rem',
-                                        fontWeight: 700,
-                                        color: C.muted,
-                                        flexShrink: 0,
-                                        maxWidth: 68,
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap'
-                                      },
-                                      children: item.track
-                                    })
-                                  : null,
-                                jsx('span', {
-                                  style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 },
-                                  children: item.title
-                                }),
-                                item.prNum
-                                  ? jsx('span', { style: { fontSize: '0.6rem', color: C.accent, flexShrink: 0 }, children: `#${item.prNum}` })
-                                  : null
+                                item.track ? jsx('span', { style: { padding: '0 4px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.56rem', fontWeight: 700, color: C.muted, flexShrink: 0, maxWidth: 68, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: item.track }) : null,
+                                jsx('span', { style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }, children: item.title }),
+                                item.prNum ? jsx('span', { style: { fontSize: '0.6rem', color: C.accent, flexShrink: 0 }, children: `#${item.prNum}` }) : null
                               ]
                             }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: '#3b82f6', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-                              children: item.worker || '—'
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: 'var(--foreground)', fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.nowLabel
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.totalLabel
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.runs > 0 ? `#${item.runs}` : '—'
-                            })
+                            jsx('span', { style: { fontSize: '0.62rem', color: '#3b82f6', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: item.worker || '—' }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: 'var(--foreground)', fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.nowLabel }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.totalLabel }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.runs > 0 ? `#${item.runs}` : '—' })
                           ]
                         }, item.cardId))
                       }, 'rows')
@@ -17744,62 +17606,39 @@ export function LaneDeckRightPane({ store }) {
 
                   // 7. Working On Soon (active tasks live in top-level "In Flight Right Now" section)
                   jsxs('div', {
-                    'data-slot': 'lane-deck-work-queues',
-                    style: { display: 'flex', flexDirection: 'column', gap: 8 },
+                    'data-slot': 'lane-deck-working-soon',
+                    style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
                     children: [
-                      // Working On Soon
                       jsxs('div', {
-                        'data-slot': 'lane-deck-working-soon',
-                        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 10, borderRadius: 9, border: `1px solid ${C.border}` },
+                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
                         children: [
-                          jsxs('div', {
-                            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-                            children: [
-                              jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Soon (${workingSoonCards.length})` }),
-                              jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: 'Ready + Unblocking' })
-                            ]
-                          }),
-                          workingSoonCards.length > 0
-                            ? workingSoonCards.slice(0, 6).map((w, idx) => {
-                                const cid = str(w.card_id || w.id || idx)
-                                const st = str(w.state || 'READY').toUpperCase()
-                                const isUnblocking = st.includes('UNBLOCK')
-                                const badgeCol = isUnblocking ? '#06b6d4' : '#22c55e'
-                                return jsxs('div', {
-                                  'data-slot': 'lane-working-soon-row',
-                                  'data-card-id': cid,
-                                  style: {
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    gap: 6,
-                                    padding: '5px 8px',
-                                    borderRadius: 6,
-                                    border: `1px solid ${C.border}`
-                                  },
-                                  children: [
-                                    jsx('span', {
-                                      style: { fontSize: '0.71rem', minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-                                      children: str(w.title || cid)
-                                    }),
-                                    jsxs('div', {
-                                      style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
-                                      children: [
-                                        Number(w.downstream_fanout) > 0
-                                          ? jsx('span', { style: { fontSize: '0.6rem', color: '#f59e0b', fontWeight: 700 }, children: `+${w.downstream_fanout}` })
-                                          : null,
-                                        jsx('span', {
-                                          style: { padding: '0 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${badgeCol} 45%, transparent)`, color: badgeCol, fontSize: '0.57rem', fontWeight: 700 },
-                                          children: isUnblocking ? 'UNBLOCKING' : 'READY'
-                                        })
-                                      ]
-                                    })
-                                  ]
-                                }, cid)
-                              })
-                            : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: row.ready === 0 && (row.scheduled || 0) === 0 ? 'No tasks currently scheduled.' : `${row.ready} ready cards queued.` })
+                          jsx('strong', { style: { fontSize: '0.75rem' }, children: `Working On Soon (${workingSoonCards.length})` }),
+                          jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: 'Ready + Unblocking' })
                         ]
-                      })
+                      }),
+                      workingSoonCards.length > 0
+                        ? workingSoonCards.slice(0, 6).map((w, idx) => {
+                            const cid = str(w.card_id || w.id || idx)
+                            const st = str(w.state || 'READY').toUpperCase()
+                            const isUnblocking = st.includes('UNBLOCK')
+                            const badgeCol = isUnblocking ? '#06b6d4' : '#22c55e'
+                            return jsxs('div', {
+                              'data-slot': 'lane-working-soon-row',
+                              'data-card-id': cid,
+                              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, padding: '5px 8px', borderRadius: 6, border: `1px solid ${C.border}` },
+                              children: [
+                                jsx('span', { style: { fontSize: '0.71rem', minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(w.title || cid) }),
+                                jsxs('div', {
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+                                  children: [
+                                    Number(w.downstream_fanout) > 0 ? jsx('span', { style: { fontSize: '0.6rem', color: '#f59e0b', fontWeight: 700 }, children: `+${w.downstream_fanout}` }) : null,
+                                    jsx('span', { style: { padding: '0 5px', borderRadius: 4, border: `1px solid color-mix(in srgb, ${badgeCol} 45%, transparent)`, color: badgeCol, fontSize: '0.57rem', fontWeight: 700 }, children: isUnblocking ? 'UNBLOCKING' : 'READY' })
+                                  ]
+                                })
+                              ]
+                            }, cid)
+                          })
+                        : jsx('div', { style: { fontSize: '0.7rem', color: C.muted }, children: row.ready === 0 && (row.scheduled || 0) === 0 ? 'No tasks currently scheduled.' : `${row.ready} ready cards queued.` })
                     ]
                   })
                 ]

@@ -430,6 +430,28 @@ def build_main_incident(
     }
 
 
+def _is_actively_running_row(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    raw_st = str(row.get("status") or row.get("st") or "").strip().lower()
+    if raw_st and raw_st not in {"running", "in_progress"}:
+        return False
+    grp = str(row.get("group") or "").strip().lower()
+    if grp:
+        return grp == "running"
+    if raw_st:
+        return True
+    lease = row.get("lease") if isinstance(row.get("lease"), dict) else {}
+    return bool(
+        row.get("current_run_id")
+        or lease.get("owner")
+        or lease.get("worker_id")
+        or row.get("worker")
+        or row.get("wk")
+        or row.get("claimed_at")
+    )
+
+
 def enrich_view(view, lane, wm_entry=None):
     """Project existing unified-view and lane signals, without N+1 CP reads."""
     state = lane.get("guardian_state") or {}
@@ -444,7 +466,7 @@ def enrich_view(view, lane, wm_entry=None):
             waiting.append(row)
             seen.add(key)
     view["waiting_on_you"] = waiting
-    view["working_now"] = [r for r in view.get("active", []) if r.get("group") != "needs_you"]
+    view["working_now"] = [r for r in view.get("active", []) if _is_actively_running_row(r)]
     view.setdefault("working_soon", (view.get("queue") or {}).get("next_up", []))
     measured = [r.get("tok_per_min") for r in view["role_timeline"] if isinstance(r.get("tok_per_min"), (int, float))]
     view["live_tokens_per_min"] = sum(measured) if measured else None

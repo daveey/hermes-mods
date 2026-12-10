@@ -1,0 +1,7 @@
+name: health
+version: 0.1.0
+description: >
+  Proxies hermes-telemetry-bridge (/v1/health/*) to Hermes Desktop's Fleet Health
+  titlebar chip and dashboard pane, with a graceful critical fallback when the bridge
+  is unreachable.
+author: daveey

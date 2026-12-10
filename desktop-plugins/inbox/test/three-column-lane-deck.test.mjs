@@ -548,7 +548,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(text(slot(deckTree, 'lane-deck-title')[0]), 'babybear')
     assert.equal(text(slot(deckTree, 'lane-deck-status-badge')[0]), 'CI RED')
     assert.match(text(slot(deckTree, 'lane-kpi-running')[0]), /6\/4/)
-    assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /2/)
+    assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /Needs You1blocked · 1 ideas/)
     assert.match(text(slot(deckTree, 'lane-kpi-burn')[0]), /4\.9k|4\.8k/)
     assert.match(text(slot(deckTree, 'lane-kpi-ci')[0]), /MAIN RED/)
 
@@ -567,25 +567,45 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(slot(deckTree, 'lane-ci-incident-extra')[0]), /\+1 more fix card/)
     assert.ok(all(ciIncident, n => n?.props?.['data-action'] === 'open-ci-fixer-session').length === 1, 'renders Session button for active fixer')
 
-    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
-    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, bogus: true }), { meta: false, burndown: false, milestones: true, inflight: true, dag: false, ops: true })
-    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: false }), { meta: true, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, ideas: true, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, ideas: false, bogus: true }), { meta: false, ideas: false, burndown: false, milestones: true, inflight: true, dag: false, ops: true })
+    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: false }), { meta: true, ideas: true, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
 
-    // Sections replace tabs: no tab strip; Burndown & In Flight Right Now open by default; Milestones + Blocker DAG + Ops & Roles collapsed to one summary line
+    // Sections replace tabs: no tab strip; Ideas, Burndown & In Flight Right Now open by default; Meta, Milestones, Blocker DAG & Ops & Roles collapsed to one colored summary line
     assert.equal(slot(deckTree, 'lane-deck-tabs').length, 0, 'no tab strip')
     const sections = slot(deckTree, 'lane-deck-section')
-    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
-    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'true', 'false', 'false'])
+    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'ideas', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
+    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'true', 'false', 'true', 'false', 'false'])
+    assert.equal(slot(deckTree, 'lane-deck-ideas').length, 1, 'Ideas to Approve renders as its own separate section')
+    assert.equal(slot(slot(deckTree, 'lane-deck-waiting')[0], 'lane-waiting-idea-card').length, 0, 'Waiting on You never mixes pending ideas with blocking cards')
+    assert.equal(slot(slot(deckTree, 'lane-deck-ideas')[0], 'lane-waiting-idea-card').length, 1, 'pending ideas live exclusively in the Ideas to Approve section')
     assert.equal(slot(deckTree, 'lane-deck-burndown').length, 1, 'burndown chart body shown by default')
     assert.equal(slot(deckTree, 'lane-deck-milestones').length, 0, 'milestones body hidden while collapsed by default')
     assert.equal(slot(deckTree, 'lane-deck-inflight').length, 1, 'in-flight body shown by default')
     assert.equal(slot(deckTree, 'lane-role-row').length, 0, 'roles hidden while Ops & Roles is collapsed')
-    const summaries = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
+    const summaryNodes = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], s]))
+    const summaries = Object.fromEntries(Object.entries(summaryNodes).map(([k, s]) => [k, text(s)]))
+    assert.match(summaries.ideas, /1 pending/)
     assert.match(summaries.burndown, /settled|no scope yet/)
-    assert.match(summaries.milestones, /2 tracks · 2\/4 done \(50%\) · 1 running/)
+    assert.match(summaries.milestones, /2 tracks · 2\/4 done \(50%\) · 1 running · 1 CI\/Q/)
     assert.match(summaries.inflight, /1 active · 1 worker · longest 26m/)
-    assert.match(summaries.ops, /running · .* soon · \d+\/7 roles active/)
+    assert.match(summaries.ops, /\d+ soon · \d+\/7 roles active/)
+    assert.doesNotMatch(summaries.ops, /running/, 'Ops & Roles omits duplicate running count shown in In Flight Right Now')
     assert.ok(summaries.dag.length > 0, 'dag summary line present')
+    // Collapsed section summaries preserve the same semantic colors as their expanded views (e.g. running tasks in blue)
+    const partColor = (sec, key) => all(summaryNodes[sec], n => n?.props?.['data-summary-part'] === key)[0]?.props?.style?.color
+    assert.equal(partColor('inflight', 'active'), '#3b82f6', 'In Flight active count uses blue')
+    assert.equal(partColor('inflight', 'workers'), '#3b82f6', 'In Flight workers count uses blue')
+    assert.equal(partColor('ops', 'soon'), '#06b6d4', 'Ops & Roles soon tasks use cyan')
+    assert.equal(partColor('ops', 'roles'), '#22c55e', 'Ops & Roles active roles use green')
+    assert.equal(partColor('milestones', 'done'), '#22c55e', 'Milestones done count uses green')
+    assert.equal(partColor('milestones', 'running'), '#3b82f6', 'Milestones running count uses blue')
+    assert.equal(partColor('milestones', 'ciq'), '#f59e0b', 'Milestones CI/Q count uses amber')
+    assert.equal(partColor('burndown', 'settled'), '#22c55e', 'Burndown settled count uses green')
+    assert.equal(partColor('burndown', 'left'), '#f59e0b', 'Burndown remaining count uses amber')
+    assert.equal(partColor('meta', 'accel'), '#3b82f6', 'Meta-Ops Accelerate RUNNING uses blue')
+    assert.equal(partColor('meta', 'drag'), '#f59e0b', 'Meta-Ops drag signals use amber')
+    assert.equal(partColor('ideas', 'ideas'), '#a855f7', 'Ideas to Approve count uses purple')
 
     // In Flight Right Now is already expanded by default; expanding Milestone Architecture Progress shows both panels
     slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
@@ -600,8 +620,27 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     for (const row of msRows) {
       assert.notEqual(row.props.style.flexDirection, 'column', 'milestone row is one line, not a stacked card')
       assert.equal(row.props.style.border, 'none', 'milestone row has no boxed border')
+      assert.equal(row.props['aria-expanded'], 'false', 'milestone row starts collapsed')
     }
     assert.match(msRows[1].props.title, /0\/2 done \(0%\)\n1 running\n1 in CI \/ queue/)
+    // Clicking a milestone row expands its cards inline in the Lane Deck (never navigates the center pane to /loops)
+    const navCountBeforeMsClick = navCalls.length
+    msRows[1].props.onClick()
+    assert.equal(navCalls.length, navCountBeforeMsClick, 'clicking a milestone row does not navigate the center panel')
+    const deckWithExpandedMs = render(m.LaneDeckRightPane({ store }))
+    const expandedMsBtn = slot(deckWithExpandedMs, 'lane-deck-milestone-row').find(b => b.props['data-milestone'] === 'WORKERS')
+    assert.equal(expandedMsBtn.props['aria-expanded'], 'true', 'clicked milestone row marks aria-expanded=true')
+    const msCardsWrap = slot(deckWithExpandedMs, 'lane-deck-milestone-cards')
+    assert.equal(msCardsWrap.length, 1, 'renders inline card list inside the side panel for the expanded milestone')
+    assert.equal(msCardsWrap[0].props['data-milestone'], 'WORKERS')
+    const msCardRows = slot(msCardsWrap[0], 'lane-deck-milestone-card-row')
+    assert.equal(msCardRows.length, 2, 'renders both cards in the expanded milestone')
+    assert.equal(msCardRows[0].props['data-bucket'], 'running', 'sorts running card ahead of CI/queue card')
+    assert.equal(msCardRows[1].props['data-bucket'], 'ciQueue')
+    // Clicking the expanded milestone row again collapses it inline
+    expandedMsBtn.props.onClick()
+    const deckWithCollapsedMs = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(deckWithCollapsedMs, 'lane-deck-milestone-cards').length, 0, 'clicking again collapses inline milestone cards')
     const infRows = slot(deckWithMilestonesInflight, 'lane-deck-inflight-row')
     assert.equal(infRows.length, 1, 'renders active in-flight row by default')
     assert.match(text(infRows[0]), /WORKERS.*Fixguarded quota authority on pool workers.*worker-a1.*26m.*50m.*#3/)
@@ -770,8 +809,9 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     store.selectSidebarLane('babybear')
     await sleep(10)
 
-    // Waiting on You: single Ideas to Approve header (no per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
-    assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 1, 'renders single compact Ideas to Approve section header')
+    // Ideas to Approve: standalone collapsible section (no redundant subheader or per-card IDEA APPROVAL badge), expandable details, and optimistic Approve Build
+    assert.equal(slot(deckWithLogs, 'lane-deck-ideas').length, 1, 'renders Ideas to Approve as its own section')
+    assert.equal(slot(deckWithLogs, 'lane-waiting-ideas-header').length, 0, 'removes redundant inner hint header now that Ideas to Approve has its own section header')
     assert.doesNotMatch(text(deckWithLogs), /IDEA APPROVAL/, 'removes wasteful per-card IDEA APPROVAL badge')
     assert.equal(slot(deckWithLogs, 'lane-idea-details').length, 0, 'idea details start collapsed')
     const toggleIdeaBtn = all(deckWithLogs, n => n?.props?.['data-action'] === 'toggle-idea-details')[0]
@@ -792,6 +832,22 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && String(c.body?.spec_file || '').endsWith('.md')))
     assert.equal(slot(deckWithExpandedIdea, 'lane-deck-working-now').length, 0, 'redundant Working On Now block removed from Ops & Roles in favor of top-level In Flight Right Now')
     assert.equal(slot(deckWithExpandedIdea, 'lane-working-soon-row').length, 2)
+
+    // Lane with 0 blocking cards and pending ideas: Waiting on You stays green/clear while Ideas to Approve renders separately
+    const prevAttention = store.$attention.get()
+    const prevDecided = store.$decidedSpecFiles.get()
+    store.$attention.set([])
+    store.$decidedSpecFiles.set({})
+    const ideasOnlyTree = render(m.LaneDeckRightPane({ store }))
+    const waitingClear = slot(ideasOnlyTree, 'lane-deck-waiting')[0]
+    assert.equal(waitingClear.props['data-empty'], 'true', 'Waiting on You shows clear banner when only ideas are pending')
+    assert.match(text(waitingClear), /0 blocked cards waiting on you/)
+    const kpiWaiting = slot(ideasOnlyTree, 'lane-kpi-waiting')[0]
+    assert.match(text(kpiWaiting), /Needs You01 ideas/)
+    assert.equal(slot(ideasOnlyTree, 'lane-deck-ideas').length, 1, 'Ideas to Approve stays mounted independently when Waiting on You is empty')
+    assert.equal(slot(slot(ideasOnlyTree, 'lane-deck-ideas')[0], 'lane-waiting-idea-card').length, 1)
+    store.$attention.set(prevAttention)
+    store.$decidedSpecFiles.set(prevDecided)
   } finally {
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
@@ -1252,6 +1308,91 @@ test('buildLaneMilestoneRows & buildLaneInFlightRows: handles UTC naive timestam
   assert.equal(inf[1].cardId, 'c5')
   assert.equal(inf[1].nowLabel, '10m')
   assert.equal(inf[1].totalLabel, '10m')
+
+  // Regression guard: view.active includes non-running RepoLoopView groups (`manager`, `needs_you`, `pr_ci`, `merge_queue`)
+  // such as owning_session outage holds (`status: 'blocked'`, `lease: null`, `phase_since` = blocked_at 45m ago).
+  // None of those non-running rows may leak into In Flight Right Now.
+  const mixedActive = [
+    { card_id: 'c_mgr', title: 'Blocked owning_session card', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: '2026-12-09T11:15:00+00:00', claimed_at: null, lease: null, runs: 6 },
+    { card_id: 'c_ny', title: 'Blocked human ask', group: 'needs_you', status: 'blocked', phase: 'blocked', phase_since: '2026-12-09T11:10:00+00:00', claimed_at: null, lease: null, runs: 2 },
+    { card_id: 'c_ci', title: 'Parked PR CI wait', group: 'pr_ci', status: 'scheduled', phase: 'pr_open', phase_since: '2026-12-09T11:20:00+00:00', claimed_at: null, lease: null, runs: 3 },
+    { card_id: 'c_mq', title: 'Parked merge queue wait', group: 'merge_queue', status: 'scheduled', phase: 'merge_queue', phase_since: '2026-12-09T11:25:00+00:00', claimed_at: null, lease: null, runs: 1 },
+    { card_id: 'c2', title: 'Live card', group: 'running', status: 'running', phase: 'working', claimed_at: '2026-12-09T11:30:00+00:00', lease: { owner: 'worker-a2' }, runs: 4, working_session_id: 'sess-c2' }
+  ]
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[0]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[1]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[2]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[3]), false)
+  assert.equal(m.isLoopCardActivelyRunning(mixedActive[4]), true)
+  const filteredInf = m.buildLaneInFlightRows(view, mixedActive, nowMs)
+  assert.deepEqual(filteredInf.map(r => r.cardId), ['c2', 'c5'], 'excludes blocked manager/needs_you and parked pr_ci/merge_queue rows from In Flight Right Now')
+})
+
+test('LaneDeckRightPane: In Flight Right Now excludes non-running view.active groups (manager, pr_ci, merge_queue, needs_you)', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = {
+    location: { hash: '#/local-hermes', search: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    hermesDesktop: { api: async () => ({ sessions: [{ id: 'local-hermes', title: 'repopt: Hermes', cwd: '/home/ubuntu/code/hermes' }] }) }
+  }
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
+
+  const viewPayload = {
+    version: 2,
+    lane: 'hermes',
+    lane_status: 'active',
+    header: {
+      title: 'hermes',
+      concurrency: { running: 1, max: 8 },
+      pipeline: { running: 1, pr_ci: 1, merge_queue: 1, next_up: 0, waiting: 0 }
+    },
+    active: [
+      { card_id: 't_mgr_1', title: 'Outage held owning_session 1', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 45 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 6 },
+      { card_id: 't_mgr_2', title: 'Outage held owning_session 2', group: 'manager', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 45 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 6 },
+      { card_id: 't_ci_1', title: 'Parked on PR checks', group: 'pr_ci', status: 'scheduled', phase: 'pr_open', phase_since: new Date(Date.now() - 40 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 2 },
+      { card_id: 't_mq_1', title: 'Parked in merge queue', group: 'merge_queue', status: 'scheduled', phase: 'merge_queue', phase_since: new Date(Date.now() - 35 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 1 },
+      { card_id: 't_ny_1', title: 'Waiting on human', group: 'needs_you', status: 'blocked', phase: 'blocked', phase_since: new Date(Date.now() - 50 * 60_000).toISOString(), claimed_at: null, lease: null, runs: 1 },
+      { card_id: 't_live_1', title: 'Real running task', group: 'running', status: 'running', phase: 'working', claimed_at: new Date(Date.now() - 12 * 60_000).toISOString(), started_at: new Date(Date.now() - 75 * 60_000).toISOString(), lease: { owner: 'worker-a4' }, runs: 3, working_session_id: 'sess-live-1' }
+    ],
+    telemetry: {
+      metrics: { done: 10, running: 1, total: 20 },
+      cards: [
+        { id: 't_mgr_1', st: 'blocked', title: 'Outage held owning_session 1' },
+        { id: 't_mgr_2', st: 'running', title: 'Stale telemetry snapshot must not resurrect blocked view.active card' },
+        { id: 't_ci_1', st: 'scheduled', title: 'Parked on PR checks' },
+        { id: 't_live_1', st: 'running', title: 'Real running task', wk: 'worker-a4', rc: 3, mr: 10 }
+      ]
+    }
+  }
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/loops' || path.startsWith('/loops?')) {
+        return { loops: [{ lane: 'hermes', title: 'hermes', running: 1, ready: 0, scheduled: 2, blocked: 3, status: 'active' }] }
+      }
+      if (path.startsWith('/loops/view')) return viewPayload
+      return {}
+    }
+  })
+  try {
+    await store.fetchLoops()
+    await store.fetchLoopView('hermes')
+    store.$selectedLoopLane.set('hermes')
+
+    const deckTree = render(m.LaneDeckRightPane({ store }))
+    const deckRows = slot(deckTree, 'lane-deck-inflight-row')
+    assert.equal(deckRows.length, 1, 'LaneDeckRightPane renders only the 1 genuinely running card')
+    assert.equal(deckRows[0].props['data-card-id'], 't_live_1')
+    assert.match(text(deckRows[0]), /Real running task.*worker-a4/)
+    const summaryMap = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
+    assert.match(summaryMap.inflight, /^1 active · 1 worker · longest 12m$/)
+  } finally {
+    store.dispose()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
 })
 
 test('LaneDeckRightPane: surfaces circuit-breaker tripped cards even when block_kind != human, hides misleading Adjust button, and ignores stale portfolio counts', () => {
