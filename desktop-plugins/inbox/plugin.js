@@ -8613,7 +8613,6 @@ export function LanesSidebarSection({ store }) {
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
   const loopsMode = useValue(store.$loopsMode || FALLBACK_BOOL_ATOM)
   const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
-  const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM)
   const laneDeckOpen = Boolean(useValue(store.$laneDeckOpen || FALLBACK_BOOL_ATOM))
   const laneDeckAutoHidden = Boolean(useValue(store.$laneDeckAutoHidden || FALLBACK_BOOL_ATOM))
   const laneDeckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM)
@@ -13476,13 +13475,12 @@ export function LoopsPage({ store }) {
                 const {
                   lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, concAttr, totals,
                   settled, total, pct, running, ready, hasMaxCap, maxR, scheduled, blocked,
-                  cbTripped, missingLane, isPaused, throttleReason, isThrottled,
+                  cbTripped, missingLane, throttleReason, isThrottled,
                   nextGate, hasHumanHold, statusBadge,
                   pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
                 } = item
                 const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
                 const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
-                const hasHeartbeats = Boolean(mgrHealth || wmHealth)
                 const utilPct = hasMaxCap && maxR > 0
                   ? Math.round((running / maxR) * 100)
                   : null
