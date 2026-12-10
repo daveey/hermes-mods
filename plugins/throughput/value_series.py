@@ -79,7 +79,7 @@ def _total_tokens_io(token_store: Optional[Store], since: int, until: int) -> Op
     return total if any_row else None
 
 
-def _event_is_overhead(event: dict[str, Any]) -> bool:
+def _event_is_overhead(event: dict[str, Any], stored_categories: Optional[dict[str, str]] = None) -> bool:
     """True only for positive settlement events booked on a Hermes/meta overhead card.
 
     Never filters human overrides, rework/failure/clawback penalties, or negative deltas
@@ -91,6 +91,12 @@ def _event_is_overhead(event: dict[str, Any]) -> bool:
         return False
     if str(event.get("item_kind") or "") != "card":
         return False
+    if stored_categories is not None:
+        cat = stored_categories.get(str(event.get("item_id") or ""))
+        if cat in ("product", "platform"):
+            return False
+        if cat == "ceremony":
+            return True
     return is_overhead_card(str(event.get("title") or ""))
 
 
@@ -198,7 +204,10 @@ def build(
     # Read extra lookback before `since` so rolling net velocity is warm at bucket 0.
     lookback_since = since - roll_s
     raw_all_events = value_store.events_in(lookback_since, until)
-    all_events = [e for e in raw_all_events if not _event_is_overhead(e)]
+    stored_cats = value_store.card_categories(
+        str(e.get("item_id") or "") for e in raw_all_events if str(e.get("item_kind") or "") == "card"
+    )
+    all_events = [e for e in raw_all_events if not _event_is_overhead(e, stored_cats)]
 
     raw_window_events = [e for e in raw_all_events if since <= float(e["created_at"]) < until]
     window_events = [e for e in all_events if since <= float(e["created_at"]) < until]
@@ -306,7 +315,10 @@ def chip_summary(
     span_s = 6 * 3600
     since = until - span_s
     raw_events = value_store.events_in(since - CHIP_WINDOW_MIN * 60, until)
-    events = [e for e in raw_events if not _event_is_overhead(e)]
+    stored_cats = value_store.card_categories(
+        str(e.get("item_id") or "") for e in raw_events if str(e.get("item_kind") or "") == "card"
+    )
+    events = [e for e in raw_events if not _event_is_overhead(e, stored_cats)]
     has_data = len(events) > 0
     trailing_since = until - CHIP_WINDOW_MIN * 60
     raw_trailing = [e for e in raw_events if trailing_since <= float(e["created_at"]) < until]

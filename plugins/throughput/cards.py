@@ -142,7 +142,9 @@ def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tu
         has_meta = any(k in row for k in ("category", "is_overhead", "lane", "title", "body", "tags", "labels", "metadata", "role", "non_blocking", "overhead_reason"))
         category = event_category(row)
         role, nb = _meta_role_nb(row.get("metadata"))
-        _, reason = classify_card_category(title, body, lane=lane, tags=tags, role=role, non_blocking=nb)
+        eff_role = row.get("role") or role
+        eff_nb = row["non_blocking"] if isinstance(row.get("non_blocking"), bool) else nb
+        _, reason = classify_card_category(title, body, lane=lane, tags=tags, role=eff_role, non_blocking=eff_nb)
         reason = str(row.get("overhead_reason") or reason)
         return CardEvent(t, gw, category=category, lane=lane, overhead_reason=reason), has_meta
     if isinstance(row, (list, tuple)) and len(row) >= 2:
