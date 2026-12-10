@@ -333,7 +333,7 @@ def backlog_entries(r, prs, now):
         position = int(match.group(1)) if match else None
         e = _entry(p['number'], p.get('title'), p.get('url'), p.get('headRefName'), status.get('head'),
                    'UNMERGEABLE' if held else 'AWAITING_CHECKS' if testing else 'QUEUED',
-                   parse_ts(first), parse_checks(None), now, position=position)
+                   parse_ts(first), parse_checks(None), now, position=position, alarm=not held)
         reason = str(status.get('reason') or status.get('message') or state).splitlines()
         e.update(train_state=word, lane=status.get('lane'), lane_position=position,
                  position_text=position_text, hold_reason=reason[0][:300] if held and reason else None)

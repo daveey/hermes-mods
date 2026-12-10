@@ -105,4 +105,6 @@ def _long_wait_detail(e):
     s = e.get('slowest')
     if s:
         return f'Slowest check: {s.get("name")} · {s.get("phase", "running")} {_fmt_wait(s.get("elapsed_s"))}'
+    if e.get('hold_reason'):
+        return str(e['hold_reason'])[:200]
     return f'State {e.get("state", "QUEUED").lower().replace("_", " ")}'
