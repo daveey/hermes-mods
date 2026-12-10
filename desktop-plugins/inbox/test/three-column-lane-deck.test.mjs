@@ -89,6 +89,47 @@ test('throttle slider debounces change events for mouse, keyboard and touch and 
   } finally { store.dispose?.() }
 })
 
+test('throttle acknowledgement fences out-of-order detail and aurora dictionary reads', async () => {
+  const ack = { lane: 'sample', max_concurrent_runs: 12, max_concurrent_runs_set_by: 'human:operator', paused: false }
+  const stale = { ...ack, max_concurrent_runs: 4 }
+  const reads = []
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: ack })
+    : new Promise(resolve => reads.push({ path, resolve })) })
+  store.$loopsData.set({ available: true, loops: [stale], aurora_lanes: { sample: stale } })
+  store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: stale, governor: stale } })
+  try {
+    await store.setLaneThrottle('sample', { maxConcurrentRuns: 12 })
+    const oldView = reads.find(r => r.path.startsWith('/loops/view'))
+    const newer = store.fetchLoopView('sample', { silent: true })
+    reads.filter(r => r.path.startsWith('/loops/view'))[1].resolve({ lane: 'sample', lane_summary: ack, governor: ack })
+    await newer
+    oldView.resolve({ lane: 'sample', lane_summary: stale, governor: stale })
+    reads.find(r => r.path === '/loops').resolve({ available: true, loops: [stale], aurora_lanes: { sample: stale } })
+    await sleep(0)
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 12)
+    assert.equal(store.$loopViewByLane.get().sample.governor.max_concurrent_runs, 12)
+    assert.equal(store.$loopsData.get().aurora_lanes.sample.max_concurrent_runs, 12)
+  } finally {
+    for (const r of reads) r.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('explicit throttle action supersedes an older debounced slider change', async () => {
+  const writes = []
+  const store = m.createStore({ rest: async (_path, opts = {}) => {
+    if (opts.method === 'PUT') writes.push(opts.body)
+    return { ok: true, lane: { max_concurrent_runs: 0, paused: true } }
+  } })
+  try {
+    store.scheduleThrottleSlider('sample', { maxConcurrentRuns: 8 })
+    await store.setLaneThrottle('sample', { mode: 'pause' })
+    await sleep(300)
+    assert.deepEqual(writes.map(w => w.mode), ['paused'])
+  } finally { store.dispose?.() }
+})
+
 function render(node) {
   if (node == null || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(render)

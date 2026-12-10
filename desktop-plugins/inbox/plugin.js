@@ -2491,8 +2491,8 @@ export function createStore(ctx) {
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
     return snapshot.get(lane) !== ack || ack[surface] ? { ...row, ...ack.patch } : row
   }
-  const mergeControlList = (rows, snapshot) => Array.isArray(rows)
-    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, 'listPending')) : []
+  const mergeControlList = (rows, snapshot, surface = 'listPending') => Array.isArray(rows)
+    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, surface)) : []
   const acknowledgeLaneControl = (lane, res, token) => {
     if (laneWriteTokens.get(lane) !== token) return
     const row = res?.lane
@@ -2502,7 +2502,7 @@ export function createStore(ctx) {
       if (key.startsWith('max_concurrent_runs') || ['paused', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
     }
     if (!Object.keys(patch).length) return
-    laneControlAcks.set(lane, { token, patch, listPending: true, viewPending: true, governorPending: true })
+    laneControlAcks.set(lane, { token, patch, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
     const data = $loopsData.get() || {}
     const snapshot = new Map()
     $loopsData.set({ ...data,
@@ -2589,11 +2589,11 @@ export function createStore(ctx) {
           workers: Array.isArray(chosen.workers) ? chosen.workers : [],
           role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
           factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
-          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot),
+          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot, 'mixPending'),
           role_policy_presets: rawPresets,
           rolePolicyPresets: rawPresets,
-          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot),
-          aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
+          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot, 'noLoopPending'),
+          aurora_lanes: Object.fromEntries(Object.entries(chosen.aurora_lanes || {}).map(([key, row]) => [key, mergeLaneControls(key, row, controlSnapshot, 'auroraPending')])),
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
           fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
@@ -2646,16 +2646,20 @@ export function createStore(ctx) {
     return fetchLoops({ window: next })
   }
 
+  const loopViewFetchSeq = new Map()
   const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const controlSnapshot = new Map(laneControlAcks)
+    const seq = (loopViewFetchSeq.get(laneKey) || 0) + 1
+    loopViewFetchSeq.set(laneKey, seq)
     if (!silent) $loopViewLoading.set(true)
     $loopViewError.set('')
     try {
       const qs = new URLSearchParams({ lane: laneKey })
       if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
       const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
+      if (seq !== loopViewFetchSeq.get(laneKey)) return null
       if (res && typeof res === 'object') {
         $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
       }
@@ -2689,7 +2693,7 @@ export function createStore(ctx) {
       host.notifyError?.(e, 'Could not update loop governor')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (laneWriteTokens.get(laneKey) === token && $loopActionBusy.get() === `governor:${laneKey}`) $loopActionBusy.set('')
     }
   }
 
@@ -3898,6 +3902,7 @@ export function createStore(ctx) {
   const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    cancelThrottleSlider(laneKey)
     const prevOv = $localThrottleOverrides.get() || {}
     let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : undefined
     let nextPaused = Boolean(paused)
@@ -4003,11 +4008,11 @@ export function createStore(ctx) {
       clearInflightThrottleOverride()
       return res
     } catch (e) {
-      $localThrottleOverrides.set(prevOv)
+      clearInflightThrottleOverride()
       host.notifyError?.(e, 'Could not update lane throttle')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (laneWriteTokens.get(laneKey) === myToken && [`throttle:${laneKey}`, `governor:${laneKey}`].includes($loopActionBusy.get())) $loopActionBusy.set('')
     }
   }
 
