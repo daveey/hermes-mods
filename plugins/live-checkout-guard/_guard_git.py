@@ -146,6 +146,56 @@ def _git_worktree_remove_target(rest: list[str], cwd: str, *, in_live: bool = Fa
     return None
 
 
+def _git_worktree_sprawl(rest: list[str], cwd: str) -> Optional[str]:
+    """Keep ad-hoc linked trees out of the top-level code discovery root.
+
+    Repository-internal managed trees and scratch fixtures elsewhere are unaffected.
+    This is a tool-call guard, not a Git wrapper or an OS sandbox.
+    """
+    if not rest or rest[0] not in {"add", "move"}:
+        return None
+    operands = []
+    i, opts_done = 1, False
+    while i < len(rest):
+        arg = rest[i]
+        if not opts_done and arg == "--":
+            opts_done = True
+        elif not opts_done and arg.startswith("--"):
+            # Git accepts unambiguous long-option abbreviations.
+            option = arg.split("=", 1)[0]
+            if "--reason".startswith(option) and "=" not in arg:
+                i += 1
+        elif not opts_done and arg.startswith("-"):
+            # parse-options accepts short bundles, including -fb <branch>.
+            for pos, flag in enumerate(arg[1:], 1):
+                if flag in "bB":
+                    if pos == len(arg) - 1:
+                        i += 1
+                    break
+        else:
+            operands.append(arg)
+        i += 1
+    index = 0 if rest[0] == "add" else 1
+    if len(operands) <= index:
+        return None  # Git itself rejects a missing destination.
+    target = operands[index]
+    resolved = _resolve(target, cwd)
+    code = os.path.realpath(os.path.expanduser("~/code"))
+    expanded = _expand(target)
+    lexical = os.path.abspath(os.path.join(cwd, expanded)) if expanded is not None else None
+    # Resolve the parent independently: an outward final symlink must not hide
+    # a directory entry in code, even when code itself is reached via an alias.
+    paths = [p for p in (resolved, lexical) if p is not None]
+    if lexical is not None:
+        paths.append(os.path.join(os.path.realpath(os.path.dirname(lexical)),
+                                  os.path.basename(lexical)))
+    # `move <tree> <existing-directory>` appends the source basename.
+    into_code = rest[0] == "move" and resolved == code
+    if into_code or any(os.path.dirname(p) == code for p in paths):
+        return f"worktree discovery-root sprawl: git worktree {rest[0]} destination {target}"
+    return None
+
+
 def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Optional[str]:
     """``git_env``: GIT_DIR / GIT_WORK_TREE assignments that prefixed the command (relative to ``cwd``)."""
     git_env = git_env or {}
@@ -181,8 +231,11 @@ def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Opt
         via = " (via --work-tree/GIT_WORK_TREE)"
     elif not git_dir and not work_tree:
         base = root_of(d)
-    if sub == "worktree" and (why := _git_worktree_remove_target(rest, d, in_live=base is not None)):
-        return why
+    if sub == "worktree":
+        if why := _git_worktree_sprawl(rest, d):
+            return why
+        if why := _git_worktree_remove_target(rest, d, in_live=base is not None):
+            return why
     if base is None:
         return None  # an explicit git dir / work tree elsewhere wins over the cwd
     if base != root():
