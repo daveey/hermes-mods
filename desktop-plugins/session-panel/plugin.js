@@ -845,7 +845,7 @@ export function expireNativeWaits(model, now, vouched) {
       sections[key].push(row.attention === 'triage_overdue' ? kept : row)
       continue
     }
-    const { attention: _overdue, last_wait_kind: _category, ...old } = clockRow(row, now)  // stale evidence never claims fresh operational red
+    const { attention: _overdue, last_wait_kind: _category, transitively_stuck: _stuck, stuck_roots: _roots, ...old } = clockRow(row, now)  // stale evidence never claims fresh operational red
     sections.waiting.push({ ...old, reason: 'source-stale', evidence_state: 'unknown',
       // A row the reducer already made historical keeps its one "status unknown · last known:" prefix.
       detail: old.retained_disposition?.text
@@ -1056,7 +1056,7 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
     }
     return { state: 'stuck', label: str(h.label) || (row?.attention === 'triage_overdue' ? 'Overdue triage' : 'Stuck'), severity: 'error', attempts, recentEvents }
   }
-  if (section === 'waiting' && !deferred && row?.transitively_stuck === true) {
+  if (section === 'waiting' && !deferred && row?.evidence_state !== 'unknown' && row?.transitively_stuck === true) {
     return { state: 'warn', label: 'Blocked on stuck prerequisite', severity: 'warning', attempts, recentEvents }
   }
   const b = row?.blocker
@@ -1102,7 +1102,6 @@ export function buildResolvePrompt(row, { note = '', now = Date.now() / 1000, se
   const ctx = parts.length ? ` — ${parts.join(', ')}` : ''
   return `Look at ${idPart}${ctx}. Inspect its recent runs, events, and blocker, figure out why it isn't progressing, and do what you think is best (unblock, adjust scope, fix, or archive; only ask me if it needs a genuine product or spend decision).${trimmedNote ? `\n\nGuidance: ${trimmedNote}` : ''}`
 }
-
 /** Build a structured prompt asking the active session to inspect and resolve multiple stalled/looping cards. */
 export function buildBatchResolvePrompt(rows, { now = Date.now() / 1000 } = {}) {
   const list = rows.map(({ row, section }) => {
@@ -1116,7 +1115,6 @@ export function buildBatchResolvePrompt(rows, { now = Date.now() / 1000 } = {}) 
   }).join('\n')
   return `Look at these ${rows.length} stalled/looping cards in this session:\n${list}\n\nInspect each one's runs, events, and blockers, figure out what's stuck or looping, and do what you think is best to get the session moving again (unblock, adjust, fix, or archive duplicates; only ask me if something needs a genuine product or spend decision).`
 }
-
 async function sendResolveToSession(sessionId, prompt) {
   if (!sessionId || !prompt) return null
   try {
@@ -1135,12 +1133,10 @@ async function sendResolveToSession(sessionId, prompt) {
   }
   return null
 }
-
 const aiDiamondSvg = () => jsx('svg', {
   width: 13, height: 13, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': true,
   children: jsx('path', { d: 'M8 1.2L9.8 6.2L14.8 8L9.8 9.8L8 14.8L6.2 9.8L1.2 8L6.2 6.2L8 1.2Z' })
 })
-
 function formatEventClock(ts) {
   if (!Number.isFinite(ts) || ts <= 0) return ''
   try {
@@ -1148,7 +1144,6 @@ function formatEventClock(ts) {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   } catch { return '' }
 }
-
 /** Optional 1-line guidance input + Resolve in session submit button (no nested <form>). */
 function ResolveNoteBox({ resolving, onResolve }) {
   const [note, setNote] = useState('')
@@ -1189,7 +1184,6 @@ function ResolveNoteBox({ resolving, onResolve }) {
     ]
   })
 }
-
 export function detectSessionLane(model, currentSession = null) {
   const fromHeader = str(model?.header?.lane).trim()
   if (fromHeader) return fromHeader
@@ -1205,12 +1199,10 @@ export function detectSessionLane(model, currentSession = null) {
   if (sid.startsWith('project_inbox_')) return sid.slice('project_inbox_'.length)
   return ''
 }
-
 // All operator requests stay on the focused/qualified Desktop gateway; CP credentials never enter the renderer.
 const panelApi = (path, panel, opts = {}) => modelApi(`/api/plugins/session-panel/${path}`, {
   connectionId: panel?.connectionId, profile: panel?.profile || 'default', ...opts
 })
-
 /** IPC errors may wrap a JSON HTTP detail in a message string. Keep the useful conflict text. */
 export function panelErrorMessage(error) {
   let message = String(error?.message || error).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
@@ -1226,7 +1218,6 @@ export function panelErrorMessage(error) {
   }
   return String(message)
 }
-
 export function readLaneControl(lane, panel = panelRoute()) {
   return panelApi(`lane-control?lane=${encodeURIComponent(lane)}`, panel, { method: 'GET' })
 }
@@ -1235,7 +1226,6 @@ export function updateLaneControl(lane, action, expected_epoch, reason = '', pan
   return panelApi('lane-control', panel, { method: 'POST', body: { lane, action, expected_epoch, reason } })
 }
 const knownLane = (value, lane) => value?.name === lane && typeof value.paused === 'boolean' && Number.isSafeInteger(value.pause_epoch) && value.pause_epoch >= 0
-
 /** Keyed by route + lane at the call site: late reads/writes never paint another owner. */
 export function LaneControl({ lane, panel }) {
   const [value, setValue] = useState(null), [error, setError] = useState(''), [pending, setPending] = useState(false)
@@ -1284,7 +1274,6 @@ export function LaneControl({ lane, panel }) {
     error && jsx('button', { type: 'button', disabled: pending, onClick: () => { setError(''); void read() }, style: { ...ghostBtn, fontSize: 11 }, children: 'Refresh lane' })
   ] })
 }
-
 export function directiveRoute(row, panel = panelRoute()) {
   const target = (row.actions || []).find(a => a.kind === 'open_card')?.target
     || (row.actions || []).find(a => a.target?.id)?.target
@@ -1477,6 +1466,17 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         style: { fontSize: 10, fontWeight: 600, color: col, border: `1px solid color-mix(in srgb, ${col} 50%, transparent)`, background: `color-mix(in srgb, ${col} 10%, transparent)`, borderRadius: 3, padding: '0 5px', whiteSpace: 'nowrap' },
         children: `${glyph}${anom.label}`
       }, 'health'))
+    }
+    if (row.transitively_stuck === true && anom.state === 'warn') {
+      for (const root of Array.isArray(row.stuck_roots) ? row.stuck_roots : []) {
+        if (!root?.id || !Number.isInteger(root.waiting_count) || root.waiting_count < 1) continue
+        badges.push(jsx('span', {
+          'data-stuck-root': root.id,
+          title: 'Distinct waiting cards in this panel snapshot; not a global total',
+          style: { color: SECTION_COLOR.waiting, fontSize: 10, whiteSpace: 'normal' },
+          children: `${root.waiting_count} waiting behind ${root.id} (this panel)`
+        }, `root:${root.gateway}:${root.profile}:${root.board}:${root.id}`))
+      }
     }
     if (anom.attempts.length > 1) {
       badges.push(jsx('span', {
