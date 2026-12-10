@@ -612,23 +612,20 @@ def provider_of_model(model) -> str:
 
 
 def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:
-    """Fleet in+out tokens/s per provider now: the series' per-model rows (``tokens_io:<model>``, every gateway)
-    over the sampled minutes among the last ``RATE_MINUTES``, attributed by ``provider_of_model``. ``unreported``
-    and ``other`` tokens belong to no provider. None when no minute in the window was sampled by model."""
+    """Pool in+out tokens/s over sampled minutes, using the resolved provider, never model prefixes."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
     try:
-        io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
+        rows = _store_mod.Store(Path(series_db)).pool_minutes(until - RATE_MINUTES * 60, until)
     except Exception:
         return None
-    minutes = {int(m) for per_m in io.values() for m in per_m}
+    minutes = {m for (_, _, kind), per in rows.items() if kind == "io" for m in per}
     if not minutes:
         return None
     totals: dict[str, float] = {}
-    for model, per_m in io.items():
-        if model in ("unreported", "other"):
+    for (provider, _model, kind), per_m in rows.items():
+        if kind != "io":
             continue
-        provider = provider_of_model(model)
         totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
     return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
 

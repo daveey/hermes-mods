@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -241,6 +243,38 @@ class Store:
         return
 
     # --- reads --------------------------------------------------------------------------------------
+    def pool_minutes(self, since: int, until: int) -> dict:
+        """Provider-resolved pool counts, keyed by (provider, model, kind), then UTC minute.
+
+        Reset-aware increases are computed per counter before summing replicas/source classes.
+        No legacy token fallback: an empty result is missing telemetry, not measured zero.
+        Scraper host labels are deliberately not caller/gateway attribution.
+        """
+        if _aurora_guard()["pytest_live_aurora_blocked"]():
+            return {}
+        url = os.environ.get("HERMES_VICTORIA_URL", "http://127.0.0.1:8428").rstrip("/")
+        query = "sum by (provider, model, kind) (increase(hermes_llm_pool_tokens_total[60s]))"
+        qs = urllib.parse.urlencode({"query": query, "start": since + 60, "end": until, "step": 60})
+        request = urllib.request.Request(url + "/api/v1/query_range?" + qs,
+                                         headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=4.0) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        if body.get("status") != "success" or body.get("data", {}).get("resultType") != "matrix":
+            raise ValueError("invalid pool token query response")
+        out = {}
+        for row in body["data"]["result"]:
+            labels = row["metric"]
+            kind = labels.get("kind")
+            if kind not in ("io", "cache"):
+                continue
+            key = (labels.get("provider") or "unknown", labels.get("model") or "unknown", kind)
+            per = out.setdefault(key, {})
+            for timestamp, raw in row.get("values", []):
+                minute, value = int(float(timestamp)) - 60, float(raw)
+                if since <= minute < until and minute % 60 == 0 and math.isfinite(value) and value >= 0:
+                    per[minute] = per.get(minute, 0.0) + value
+        return out
+
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
         res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
