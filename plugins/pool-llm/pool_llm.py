@@ -441,11 +441,43 @@ def gemini_client(entry: Any):
     key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "") or ""
     base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None)
     try:
-        from agent.gemini_native_adapter import GeminiNativeClient
-        return GeminiNativeClient(api_key=key, base_url=base)
+        # Newer Hermes ships Google as a provider plugin; discovery installs its
+        # import namespace. Keep the legacy import for older runtimes.
+        from providers import get_provider_profile
+        profile = get_provider_profile("gemini")
+        client = profile.create_client(api_key=key, base_url=base, auxiliary_chain=True) if profile else None
     except ImportError:
-        from openai import OpenAI
-        return OpenAI(api_key=key, base_url=base or "https://generativelanguage.googleapis.com/v1beta/openai/")
+        client = None
+    if client is None:
+        try:
+            from agent.gemini_native_adapter import GeminiNativeClient
+            client = GeminiNativeClient(api_key=key, base_url=base)
+        except ImportError:
+            from openai import OpenAI
+            return OpenAI(api_key=key, base_url=base or "https://generativelanguage.googleapis.com/v1beta/openai/")
+    return _meter_gemini_native_client(client)
+
+
+def _meter_gemini_native_client(client: Any):
+    """Observe native JSON before Google normalizes away modelVersion/usageMetadata.
+
+    The unary adapter's _generate seam returns one actual HTTP response per hop.
+    Meter there, including continuation hops and envelopes whose translation raises
+    (e.g. prompt blocks), rather than counting its lossy chat envelope as well.
+    This is instance-local: no global adapter patch or cross-request metadata.
+    """
+    generate = getattr(client, "_generate", None)
+    if not callable(generate) or getattr(client, "_pool_records_raw_usage", False):
+        return client
+
+    def metered_generate(*args, **kwargs):
+        raw = generate(*args, **kwargs)
+        telemetry.record_response("gemini", raw)
+        return raw
+
+    client._generate = metered_generate
+    client._pool_records_raw_usage = True
+    return client
 
 
 def oauth_messages_body(body: dict) -> tuple[dict, dict]:
@@ -577,10 +609,32 @@ def _responses_call(
                 call_body = {k: v for k, v in wire_body.items() if k in allowed}
         except (TypeError, ValueError):
             pass
-        with stream_fn(**call_body) as stream:
-            final = stream.get_final_response()
-        dumped = final.model_dump(exclude_none=True)
-        telemetry.record_response(provider, dumped)
+        dumped = None
+        try:
+            with stream_fn(**call_body) as stream:
+                # get_final_response() only retains response.completed in the SDK;
+                # incomplete/failed terminal envelopes otherwise become RuntimeError
+                # and their real usage is lost. Capture them through the public events.
+                if hasattr(stream, "__iter__"):
+                    for event in stream:
+                        if getattr(event, "type", None) in (
+                            "response.completed", "response.incomplete", "response.failed"
+                        ):
+                            dumped = _ns_to_dict(event.response)
+                inc = (dumped or {}).get("incomplete_details")
+                blocked = ((dumped or {}).get("status") == "incomplete"
+                           and isinstance(inc, dict) and inc.get("reason") == "content_filter")
+                # Preserve SDK errors for failed/non-policy incomplete responses.
+                # Policy blocks must reach the router's existing reroute path instead.
+                if not blocked:
+                    final = stream.get_final_response()
+                    dumped = _ns_to_dict(final)
+        finally:
+            # Also retain a received terminal envelope if finalization/close fails.
+            # A completed event and its SDK final object are one observation, not two.
+            if dumped is not None:
+                telemetry.record_response(provider, dumped)
+        assert isinstance(dumped, dict)
         # Some safety blocks return a completed/incomplete envelope with incomplete_details.reason == "content_filter".
         inc = dumped.get("incomplete_details")
         if dumped.get("status") == "incomplete" and isinstance(inc, dict) and inc.get("reason") == "content_filter":
@@ -706,9 +760,11 @@ def gemini_chat(
         def call(entry):
             if route is not None:
                 route.update(provider="gemini", model=model, account=entry_label(entry))
-            resp = gemini_client(entry).chat.completions.create(**call_kwargs)
+            client = gemini_client(entry)
+            resp = client.chat.completions.create(**call_kwargs)
             dumped = _ns_to_dict(resp)
-            telemetry.record_response("gemini", dumped)
+            if not getattr(client, "_pool_records_raw_usage", False):
+                telemetry.record_response("gemini", dumped)
             return dumped
 
         out = with_rotation(

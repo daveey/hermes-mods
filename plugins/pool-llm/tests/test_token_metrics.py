@@ -67,6 +67,52 @@ def test_responses_sse_final_including_policy_block(monkeypatch, provider, block
     assert tokens(provider, model) == 25 and tokens(provider, model, 'cache') == 8
 
 
+@pytest.mark.parametrize('provider', ['openai-codex', 'xai-oauth'])
+@pytest.mark.parametrize('status,reason', [
+    ('completed', None), ('incomplete', 'content_filter'),
+    ('incomplete', 'max_output_tokens'), ('failed', None),
+])
+def test_responses_real_sdk_terminal_usage(provider, status, reason):
+    """The actual SDK raises at finalization unless response.completed was seen."""
+    openai = pytest.importorskip('openai')
+    httpx = pytest.importorskip('httpx')
+    model = 'gpt-6.1-sol' if provider == 'openai-codex' else 'grok-4.7'
+    raw = {'id': 'resp_usage', 'object': 'response', 'created_at': 1,
+           'model': model, 'status': status, 'output': [], 'tools': [],
+           'parallel_tool_calls': True, 'tool_choice': 'auto',
+           'error': {'code': 'server_error', 'message': 'failed'} if status == 'failed' else None,
+           'incomplete_details': {'reason': reason} if reason else None,
+           'usage': {'input_tokens': 19, 'output_tokens': 6, 'total_tokens': 25,
+                     'input_tokens_details': {'cached_tokens': 8},
+                     'output_tokens_details': {'reasoning_tokens': 2}}}
+    created = {**raw, 'status': 'in_progress', 'usage': None, 'error': None, 'incomplete_details': None}
+    events = [{'type': 'response.created', 'sequence_number': 0, 'response': created},
+              {'type': f'response.{status}', 'sequence_number': 1, 'response': raw}]
+    sse = ''.join(f'event: {e["type"]}\ndata: {json.dumps(e)}\n\n' for e in events)
+    with openai.OpenAI(api_key='fixture', base_url='https://example.com/v1',
+                       http_client=httpx.Client(transport=httpx.MockTransport(
+                           lambda request: httpx.Response(200, text=sse,
+                               headers={'content-type': 'text/event-stream'})))) as client:
+        if status != 'completed':
+            # Guard against replacing this regression with a fake final-response API.
+            with client.responses.stream(model='requested-alias', input='x') as stream:
+                with pytest.raises(RuntimeError, match='response.completed'):
+                    stream.get_final_response()
+        invoke = lambda: pl._responses_call(provider, lambda e: client,
+                    {'model': 'requested-alias', 'input': 'x'}, pool=Pool(['one']))
+        if reason == 'content_filter':
+            with pytest.raises(pl.ContentPolicyBlocked):
+                invoke()
+        elif status != 'completed':
+            with pytest.raises(RuntimeError, match='response.completed'):
+                invoke()
+        else:
+            assert invoke()['status'] == 'completed'
+    assert tokens(provider, model) == 25
+    assert tokens(provider, model, 'cache') == 8
+    assert tokens(provider, 'other') == 0
+
+
 def test_gemini_normalized_chat(monkeypatch):
     model = 'gemini-3.8-flash'
     tracker = NS(check_and_reserve=lambda *a, **kw: None, commit=lambda *a, **kw: 0,
@@ -77,6 +123,93 @@ def test_gemini_normalized_chat(monkeypatch):
     monkeypatch.setattr(pl, 'gemini_client', lambda e: NS(chat=NS(completions=NS(create=lambda **kw: raw))))
     pl.gemini_chat({'model': model, 'messages': []}, pool=Pool(['one']))
     assert tokens('gemini', model) == 30 and tokens('gemini', model, 'cache') == 10
+
+
+@pytest.fixture
+def gemini_spend_stub(monkeypatch):
+    tracker = NS(check_and_reserve=lambda *a, **kw: None, commit=lambda *a, **kw: 0,
+                 release=lambda *a: None)
+    monkeypatch.setattr(pl, '_router_state', lambda: (None, tracker, None))
+    return tracker
+
+
+@pytest.mark.parametrize('translate_fails', [False, True])
+def test_gemini_raw_native_usage_before_lossy_translation(monkeypatch, gemini_spend_stub, translate_fails):
+    model = 'gemini-3.8-flash'
+    payloads = [
+        {'modelVersion': model, 'usageMetadata': {'promptTokenCount': 21, 'candidatesTokenCount': 9,
+            'thoughtsTokenCount': 7, 'cachedContentTokenCount': 10}},
+        {'modelVersion': model, 'usageMetadata': {'promptTokenCount': 5, 'candidatesTokenCount': 2,
+            'thoughtsTokenCount': 3, 'cachedContentTokenCount': 2}},
+    ]
+    class NativeClient:
+        def __init__(self):
+            self.chat = NS(completions=NS(create=self.create))
+        def _generate(self, *args):
+            return payloads.pop(0)
+        def create(self, **kw):
+            self._generate('url', {}, None)
+            self._generate('url', {}, None)
+            if translate_fails:
+                raise RuntimeError('translation failed after real usage')
+            # A requested model alias and incomplete normalization must not win
+            # over Google's actual modelVersion and thoughtsTokenCount.
+            return {'model': kw['model'], 'usage': {'prompt_tokens': 26, 'completion_tokens': 11}}
+    client = pl._meter_gemini_native_client(NativeClient())
+    assert pl._meter_gemini_native_client(client) is client  # no double wrapping
+    monkeypatch.setattr(pl, 'gemini_client', lambda e: client)
+    invoke = lambda: pl.gemini_chat({'model': 'gemini-3.1-pro-preview', 'messages': []}, pool=Pool(['one']))
+    if translate_fails:
+        with pytest.raises(RuntimeError, match='translation failed'):
+            invoke()
+    else:
+        invoke()
+    assert tokens('gemini', model) == 47
+    assert tokens('gemini', model, 'cache') == 12
+    assert tokens('gemini', 'gemini-3.1-pro-preview') == 0
+
+
+def test_gemini_native_missing_raw_usage_never_falls_back_to_alias_estimates(monkeypatch, gemini_spend_stub):
+    class NativeClient:
+        def __init__(self):
+            self.chat = NS(completions=NS(create=self.create))
+        def _generate(self, *args):
+            return {'modelVersion': 'gemini-3.8-flash'}
+        def create(self, **kw):
+            self._generate('url', {}, None)
+            return {'model': kw['model'], 'usage': {'prompt_tokens': 100, 'completion_tokens': 100}}
+    monkeypatch.setattr(pl, 'gemini_client', lambda e: pl._meter_gemini_native_client(NativeClient()))
+    pl.gemini_chat({'model': 'gemini-3.8-flash', 'messages': []}, pool=Pool(['one']))
+    assert tokens('gemini', 'gemini-3.8-flash') == 0
+
+
+def test_gemini_real_native_adapter_preserves_raw_model_and_thought_usage(monkeypatch, gemini_spend_stub):
+    providers = pytest.importorskip('providers', reason='requires Hermes core Google provider')
+    httpx = pytest.importorskip('httpx')
+    profile = providers.get_provider_profile('gemini')
+    if profile is None:
+        pytest.skip('Hermes core Google provider not installed')
+    assert profile is not None
+    actual = 'gemini-3.8-flash'
+    raw = {'modelVersion': actual, 'candidates': [{'content': {'parts': [{'text': 'answer'}]},
+                'finishReason': 'STOP'}],
+           'usageMetadata': {'promptTokenCount': 21, 'candidatesTokenCount': 9,
+               'thoughtsTokenCount': 7, 'cachedContentTokenCount': 10, 'totalTokenCount': 37}}
+    # Exercise the production factory as well as the actual native transport and translator.
+    create_client = profile.create_client
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=raw)))
+    monkeypatch.setattr(profile, 'create_client', lambda **kw: create_client(**kw, http_client=http))
+    client = pl.gemini_client(NS(runtime_api_key='fixture', runtime_base_url=None))
+    monkeypatch.setattr(pl, 'gemini_client', lambda e: client)
+    try:
+        out = pl.gemini_chat({'model': 'gemini-3.1-pro-preview', 'messages': []}, pool=Pool(['one']))
+        # The core translator reports the requested model, not Google's resolved one.
+        assert out['model'] == 'gemini-3.1-pro-preview'
+        assert tokens('gemini', actual) == 37
+        assert tokens('gemini', actual, 'cache') == 10
+        assert tokens('gemini', 'gemini-3.1-pro-preview') == 0
+    finally:
+        client.close()
 
 
 def test_retry_accounts_each_completed_attempt_once(monkeypatch):
