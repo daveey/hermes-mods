@@ -367,6 +367,9 @@ def test_current_reader_cp_hint_publishes_changed_chat_only(tmp_path, monkeypatc
     monkeypatch.setattr(r, 'lineage', lambda s: [s])
     assert r.reconcile_sources(chats) == set()
     pushed = []
+    # Core translation computes card ages independently of Feed.clock. Hold
+    # wall time fixed so heartbeat-only publication is the sole variable.
+    monkeypatch.setattr(api.time, 'time', lambda: 1800000000.0)
     now = {'value': time.time()}
     f = feedmod.Feed(r, emit=pushed.append, clock=lambda: now['value'])
     try:
