@@ -1,28 +1,13 @@
-"""Cards created / done per minute and gateway, from the Board replicas ``kanban/sync-shadow/*.db``.
+"""Cards created / done per minute and gateway, from Aurora Control Plane ``/v1/cards/throughput``.
 
-* created: ``tasks.created_at``, attributed to ``tasks.created_on`` only when it is a known gateway;
+* created: ``cards.created_at``, attributed to ``created_on`` / ``created_by`` when it is a known gateway;
   actors/unknown creators share ``unattributed``. ``hub:gw:<name>`` normalizes to ``<name>``.
-* done: ``tasks.completed_at`` with status done/archived, attributed to the holder of the task's last
-  ``claimed`` event: payload ``holder`` (a Board lease, e.g. ``worker-4``) or ``lock`` (``hermes-worker-4:<pid>``
-  → ``worker-4``).
-* ``hwp-*`` / ``rec-*`` (short-lived pool/recovery workers) → ``ephemeral``.
-* ``boot-<uuid>:<pid>`` locks are macOS claims (core ``kanban_host_identity``: the host's boot-session UUID,
-  stable across hostname changes). Nothing on the Board records which machine a boot UUID belongs to, so it is
-  learned from the replicas: a Mac only runs its own cards (pinned_only, no pickup), so the ``created_on`` of the
-  cards claimed under one boot UUID names its machine. A UUID whose cards don't agree (< 80 %) or that has no
-  known creator stays ``unattributed``.
+* done: ``cards.completed_at`` with status done/archived, attributed to the last run's ``worker_id`` /
+  ``lease_owner``. ``hwp-*`` / ``rec-*`` (short-lived pool/recovery workers) → ``ephemeral``.
 * anything else (no claim, a hostname that isn't a known machine) → ``unattributed``.
-
-The replica ``tasks`` tables have no index on created_at/completed_at; one scan of ~10k rows is ~20 ms and the
-result is cached for 30 s. The per-card last-claim lookup uses ``idx_events_task (task_id, created_at)`` and is
-memoized per completed card (a completed card's last claim never changes). Every read crosses into Python as one
-``store.batch_rows`` row (the hub's 8-day window is ~5k created + ~5k done cards: per-row transfers cost seconds
-of GIL waits inside the Desktop backend), and the claims of not-yet-memoized cards come in one batched statement
-in the same read snapshot as the done rows.
 """
 from __future__ import annotations
 
-import glob
 import json
 import threading
 import time
@@ -31,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from .overhead import classify_card_category, normalize_lane
-from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, minute_of
+from .store import RETENTION_S, _aurora_throughput_config, _cp_request, minute_of
 
 
 class CardEvent(tuple):
@@ -191,10 +176,6 @@ CACHE_S = 30
 BOOT_AGREEMENT = 0.8
 
 
-def _is_aurora_primary(root: Optional[Path] = None) -> bool:
-    return bool(_aurora_guard()["is_flag_enabled"](root, ("HERMES_AURORA_PRIMARY",)))
-
-
 def _aurora_cards_config(root: Path) -> tuple[str, str]:
     """Aurora is mandatory, independent of retired opt-in/opt-out flags."""
     cfg = _aurora_throughput_config(root / "cache/throughput/series.sqlite")
@@ -297,12 +278,6 @@ def learn_boot_map(votes: Iterable[tuple[str, Optional[str]]], known: Optional[s
     return out
 
 
-_CLAIM_CHUNK = 500  # bound parameters per statement (old SQLite builds allow 999)
-
-
-
-
-
 class Cards:
     """Per-minute created/done events for the retention window, cached for CACHE_S."""
 
@@ -315,8 +290,6 @@ class Cards:
         self._lock = threading.Lock()
         self._cache: Optional[tuple[float, dict]] = None
         self._advisory_known = None
-        self._claims: dict[tuple[str, str, float], tuple[Optional[str], Optional[str]]] = {}
-        self._schema_variant: dict[str, int] = {}
 
     def events(self) -> dict:
         """``{"created": [(t, gw)], "done": [(t, gw)], "boot_map": {...}}`` for the last RETENTION_S."""
