@@ -93,8 +93,11 @@ class RateLimit:
             except (TypeError, ValueError):
                 pass
 
-    def lowest(self) -> Optional[int]:
-        vals = [v for v in (self.remaining, self.graphql_remaining) if v is not None]
+    def lowest(self, now: Optional[float] = None) -> Optional[int]:
+        t = time.time() if now is None else now
+        vals = [v for v, reset in ((self.remaining, self.reset_at),
+                                   (self.graphql_remaining, self.graphql_reset_at))
+                if v is not None and (reset is None or t <= reset)]
         return min(vals) if vals else None
 
     def as_dict(self):

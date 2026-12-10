@@ -171,6 +171,15 @@ def test_held_train_entries_do_not_alarm_or_hijack_long_wait():
     assert len(bs) == 1 and bs[0]['number'] == 3
 
 
+def test_rate_limit_lowest_ignores_expired_reset_window():
+    rl = github.RateLimit()
+    rl.remaining, rl.reset_at = 50, 1000.0
+    rl.graphql_remaining, rl.graphql_reset_at = 4500, 2000.0
+    assert rl.lowest(now=900.0) == 50
+    assert rl.lowest(now=1001.0) == 4500
+    assert rl.lowest(now=2001.0) is None
+
+
 @pytest.mark.parametrize('values', [dict(train_comment_marker='status'), dict(train_bot_login='bot'),
                                     dict(train_comment_marker='bad marker', train_bot_login='bot')])
 def test_config_requires_valid_paired_marker_and_bot(values):
