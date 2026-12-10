@@ -41,7 +41,7 @@ The routing suite covers desktop-SSH, gateway/TUI, and worker caller attribution
 relay failure without direct fallback; single-shot launch configuration and
 scrubbed identity; exact-label cleanup on success and bootstrap failure; and a
 helper refusing incorrect responsibility. The direct-terminal suite remains
-`plugins/user-terminal/tests_user_terminal.py` and isolates app discovery so mocked
+`plugins/user-terminal/tests/test_window_ops.py` and isolates app discovery so mocked
 subprocesses cannot accidentally submit launchd jobs on the developer's machine.
 
 Live acceptance additionally requires an actual SSH-attributed caller to return

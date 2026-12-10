@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests_user_terminal import ut
+from user_terminal_test_support import ut
 
 
 def test_helper_registration_dataclass_and_cleanup(tmp_path):
