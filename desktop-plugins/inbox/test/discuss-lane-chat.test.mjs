@@ -17,26 +17,22 @@ export async function resolve(spec, ctx, next) {
 const { createStore, AttentionCardDetail, LaneDeckRightPane } = await import('../plugin.js')
 const { host } = await import('@hermes/plugin-sdk')
 
-function fixture({ owner = null, ensure = 'standing', ensureRow = null, error = false } = {}) {
+function fixture({ binding = 'standing', rows = [], error = false } = {}) {
   const calls = [], opened = [], drafts = [], errors = []
   host.openSession = async (...args) => opened.push(args)
   host.composer = { setDraft: async (...args) => { drafts.push(args); return true }, focus() {} }
   host.notifyError = (...args) => errors.push(args)
   const store = createStore({
     storage: { get: (_k, d) => d, set() {} }, onDispose() {},
-    api: async opts => {
-      calls.push(opts)
-      if (error) throw new Error('offline')
-      return { session: opts.path?.endsWith(`/${ensure}`)
-        ? (ensureRow || { id: ensure, title: 'repopt: Example', source: 'desktop', cwd: '/code/example' })
-        : owner }
-    },
+    api: async opts => { calls.push(opts); return { sessions: rows } },
     rest: async (path, opts) => {
       calls.push({ path, ...opts })
-      return { session_id: ensure, title: 'repopt: Example' }
+      if (error) throw new Error('offline')
+      if (!binding) throw new Error('lane has no canonical session binding')
+      return { session_id: binding, created: false }
     }
   })
-  store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example', repo_path: '/code/example' }] })
+  store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example', repo_path: '/code/example', session_id: binding }] })
   return { store, calls, opened, drafts, errors }
 }
 
@@ -44,99 +40,41 @@ const entry = { uid: 'ask:a1', kind: 'ask', card_id: 't_example', ask_id: 'a1',
   title: 'Choose implementation', question: 'Small or large?', lane: 'example',
   session_id: 'card_sess_t_example', workerSessionId: 'card_sess_t_example', raw: { lane: 'example' } }
 
-test('discussion uses verified owning repopt Desktop chat and prefills context without dispatch', async () => {
-  const f = fixture({ owner: { id: 'owner', title: 'repopt: Example', source: 'desktop', cwd: '/code/example' } })
-  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
-  assert.equal(f.opened[0][0], 'owner')
-  assert.equal(f.drafts[0][0], 'owner')
+test('discussion ignores owner lookalikes and drafts only in CP-bound lane chat without dispatch', async () => {
+  const f = fixture()
+  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'lookalike-owner' }), true)
+  assert.equal(f.opened[0][0], 'standing')
+  assert.equal(f.drafts[0][0], 'standing')
   assert.match(f.drafts[0][1], /t_example.*lane example/)
   assert.match(f.drafts[0][1], /Ask: a1/)
   assert.match(f.drafts[0][1], /Small or large\?/)
   assert.match(f.drafts[0][1], /Do not release or dispatch/)
-  assert.equal(f.calls.filter(c => c.method === 'POST').length, 0)
+  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
+  assert.deepEqual(f.calls[0].body, {})
 })
 
-for (const suffix of [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)']) {
-  test(`discussion does not reuse retired title suffix ${suffix}`, async () => {
-    const f = fixture({ owner: { id: 'owner', title: 'repopt: Example' + suffix, source: 'desktop' } })
-    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
-    assert.equal(f.opened[0][0], 'standing')
-    assert.equal(f.calls.some(c => c.path === '/lanes/example/ensure-session'), true)
-  })
-  test(`lane deck does not classify retired title-only suffix ${suffix}`, async () => {
-    const f = fixture()
-    f.store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example' }] })
-    // No cwd: classification must use the title, not a repository fallback.
-    const row = { id: 'rotated', title: 'repopt: Example' + suffix, source: 'desktop' }
-    // The core API is injected through the existing window boundary.
-    globalThis.window = { hermesDesktop: { api: async () => ({ sessions: [row] }) } }
-    try {
-      const lanes = await f.store.fetchLaneSessions()
-      assert.equal(lanes.example.primarySessionId, '')
-      assert.deepEqual(lanes.example.threads, [])
-    } finally { delete globalThis.window }
-  })
-}
-
-test('lane deck chooses newest active primary regardless of list order and ignores archived', async () => {
-  const rows = [
-    { id: 'old', title: 'repopt: Example', last_active: 100 },
-    { id: 'new', title: 'repopt: Example', last_activity_at: '2026-01-02T00:00:00Z' },
-    { id: 'archived', title: 'repopt: Example', last_active: 9999999999, archived: true },
-    { id: 'middle', title: 'repopt: Example', started_at: '2026-01-01T00:00:00Z' }
-  ].map(r => ({ ...r, source: 'desktop' }))
-  for (const sessions of [rows, [...rows].reverse()]) {
-    const f = fixture()
-    globalThis.window = { hermesDesktop: { api: async () => ({ sessions }) } }
-    try {
-      const lanes = await f.store.fetchLaneSessions()
-      assert.equal(lanes.example.primarySessionId, 'new')
-      assert.equal(lanes.example.threads.some(t => t.id === 'archived'), false)
-    } finally { delete globalThis.window }
-  }
-})
-
-test('lane deck preserves stable lane identity despite newer retired titles', async () => {
-  const rows = [
-    { id: 'parent', title: 'repopt: Example', last_active: 50, source: 'desktop' },
-    { id: 'cont1', title: 'repopt: Example (Cont.)', last_active: 500, source: 'desktop' },
-    { id: 'cont2', title: 'repopt: Example (Cont. 2)', last_active: 100, source: 'desktop' }
+test('canonical binding wins regardless of title, cwd, activity, source or list presence', async () => {
+  const lookalikes = [
+    { id: 'newer', title: 'repopt: Example', cwd: '/code/example', source: 'desktop', last_active: 9999999999 },
+    { id: 'continuation', title: 'repopt: Example (Cont.)', source: 'desktop' },
+    { id: 'project_inbox_example', title: 'Example background tasks', source: 'desktop' }
   ]
-  for (const sessions of [rows, [...rows].reverse()]) {
-    const f = fixture()
-    globalThis.window = { hermesDesktop: { api: async () => ({ sessions }) } }
-    try {
-      const lanes = await f.store.fetchLaneSessions()
-      assert.equal(lanes.example.primarySessionId, 'parent')
-      assert.deepEqual(lanes.example.threads.map(t => t.id), ['parent'])
-    } finally { delete globalThis.window }
-  }
-})
-
-test('Cont in the middle is not a lane title', async () => {
-  for (const title of ['repopt: Example (Cont.) notes', 'Example Cont discussion', 'repopt: Example Cont work']) {
-    const f = fixture({ owner: { id: 'owner', title, source: 'desktop' } })
-    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
+  for (const row of [null, { id: 'standing', title: 'Renamed elsewhere', cwd: '/other', source: 'local', archived: true }]) {
+    const f = fixture({ rows: row ? [row, ...lookalikes] : lookalikes })
+    const lanes = await f.store.fetchLaneSessions()
+    assert.equal(lanes.example.primarySessionId, 'standing')
+    assert.deepEqual(lanes.example.threads.map(t => t.id), ['standing'])
+    assert.equal(await f.store.discussInLaneChat(entry), true)
     assert.equal(f.opened[0][0], 'standing')
   }
 })
 
-test('synthetic worker owner resolves standing lane session, never opens card_sess', async () => {
-  const f = fixture()
-  assert.equal(await f.store.discussInLaneChat(entry), true)
-  assert.equal(f.opened[0][0], 'standing')
-  assert.equal(f.drafts[0][0], 'standing')
-  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session', '/api/sessions/standing'])
-})
-
-test('discussion verifies ensured chat before opening or overwriting its draft', async () => {
-  for (const row of [
-    { id: 'standing', title: 'Fix a test', source: 'desktop', cwd: '/code/example' },
-    { id: 'standing', title: 'repopt: Other', source: 'desktop', cwd: '/code/example' },
-    { id: 'standing', title: 'repopt: Example', source: 'local' },
-    { id: 'standing', title: 'repopt: Example', source: 'cron' }
-  ]) {
-    const f = fixture({ ensureRow: row })
+test('missing/null lane bindings never adopt title/cwd matches', async () => {
+  for (const binding of [null, '']) {
+    const f = fixture({ binding, rows: [{ id: 'lookalike', title: 'repopt: Example', cwd: '/code/example', source: 'desktop' }] })
+    const lanes = await f.store.fetchLaneSessions()
+    assert.equal(lanes.example.primarySessionId, '')
+    assert.deepEqual(lanes.example.threads, [])
     assert.equal(await f.store.discussInLaneChat(entry), false)
     assert.equal(f.opened.length, 0)
     assert.equal(f.drafts.length, 0)
@@ -144,26 +82,47 @@ test('discussion verifies ensured chat before opening or overwriting its draft',
   }
 })
 
-test('automated or CLI repopt lookalikes never receive discussion drafts', async () => {
-  for (const row of [
-    { id: 'owner', title: 'repopt: Example', source: 'cron' },
-    { id: 'owner', title: 'repopt: Example', source: 'local', created_source: 'cli' },
-    { id: 'owner', title: 'repopt: Example', source: 'desktop', automated: true }
-  ]) {
-    const f = fixture({ owner: row })
-    assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
-    assert.equal(f.opened[0][0], 'standing')
+test('discussion resolves a fresh binding instead of a stale cached primary', async () => {
+  const f = fixture({ binding: 'rebound' })
+  f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  assert.equal(await f.store.discussInLaneChat(entry), true)
+  assert.equal(f.opened[0][0], 'rebound')
+})
+
+test('lane clicks ignore cached binding, read current CP binding and fail visibly after a clear', async () => {
+  const f = fixture({ binding: 'rebound' })
+  f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  f.store.selectSidebarLane('example')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.opened[0][0], 'rebound')
+  assert.deepEqual(f.calls.find(c => c.path === '/lanes/example/ensure-session').body, {})
+  const cleared = fixture({ binding: null })
+  cleared.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  cleared.store.selectSidebarLane('example')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(cleared.opened.length, 0)
+  assert.equal(cleared.errors.length, 1)
+  assert.equal(cleared.store.$laneSessionsByLane.get().example.primarySessionId, '')
+})
+
+test('Back to Human Chat resolves current binding and refuses cleared/offline lanes', async () => {
+  for (const options of [{ binding: 'rebound' }, { binding: null }, { error: true }]) {
+    const f = fixture(options)
+    f.store.$roleLogInspector.set({ lane: 'example' })
+    f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+    await f.store.returnFromRoleLogToChat()
+    if (options.binding) {
+      assert.equal(f.opened[0][0], 'rebound')
+    } else {
+      assert.deepEqual(f.opened, [])
+      assert.equal(f.errors.length, 1)
+      assert.equal(f.store.$laneSessionsByLane.get().example.primarySessionId, '')
+    }
+    assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
   }
 })
 
-test('peer-refreshed Desktop owner still receives the lane discussion', async () => {
-  const f = fixture({ owner: { id: 'owner', title: 'repopt: Example', source: 'local', metadata: { created_source: 'desktop' } } })
-  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'owner' }), true)
-  assert.equal(f.opened[0][0], 'owner')
-  assert.equal(f.drafts[0][0], 'owner')
-})
-
-test('unacknowledged draft fails visibly and focus targets the addressed lane session', async () => {
+test('unacknowledged draft fails visibly and focus targets addressed canonical session', async () => {
   const f = fixture()
   const focused = []
   host.composer.setDraft = async () => false
@@ -176,8 +135,8 @@ test('unacknowledged draft fails visibly and focus targets the addressed lane se
   assert.deepEqual(focused, ['standing'])
 })
 
-test('missing lane, failed ensure and absent composer fail visibly without dispatch', async () => {
-  const f = fixture({ ensure: '' })
+test('missing lane, offline CP and absent composer fail visibly without dispatch', async () => {
+  const f = fixture({ error: true })
   assert.equal(await f.store.discussInLaneChat(entry), false)
   assert.equal(f.drafts.length, 0)
   assert.equal(f.errors.length, 1)

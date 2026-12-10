@@ -186,19 +186,16 @@ export function createLaneNavigation({
     setLaneDeckOpen(true)
     void fetchLoopView(laneKey)
     if (openChat) {
-      const cachedSid = str($laneSessionsByLane.get()?.[laneKey]?.primarySessionId || '').trim()
-      if (cachedSid) {
-        void openLaneHumanSession(cachedSid)
-      } else {
-        // Immediately exit /loops, /attention, or /role-log back to chat, then open (or lazily create) repopt: <Repo> session
-        const curPath = currentHashPath()
-        if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
-          host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
-        }
-        void resolvePrimaryLaneSessionId(laneKey, { autoCreate: true }).then(sid => {
-          if (sid && $selectedLoopLane.get() === laneKey) void openLaneHumanSession(sid, { fallbackExitRoute: false })
-        })
+      const curPath = currentHashPath()
+      if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
+        host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
       }
+      // Resolve on each deliberate click so an explicit rebind/null clear is
+      // never overridden by a cached primary or a lookalike session.
+      void resolvePrimaryLaneSessionId(laneKey).then(sid => {
+        if (!sid) throw new Error('The lane has no canonical chat session')
+        if ($selectedLoopLane.get() === laneKey) return openLaneHumanSession(sid, { fallbackExitRoute: false })
+      }).catch(e => host.notifyError?.(e, 'Could not open lane chat'))
     }
   }
 

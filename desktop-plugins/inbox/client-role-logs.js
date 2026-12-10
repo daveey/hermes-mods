@@ -25,6 +25,7 @@ export function createRoleLogs({
   $loopViewByLane,
   $lastSessionRoute,
   $laneSessionsByLane,
+  resolvePrimaryLaneSessionId,
   openLaneHumanSession
 }) {
   const toApiLogRole = roleKey => {
@@ -208,31 +209,6 @@ export function createRoleLogs({
             numerical_summary: t.numerical_summary || null
           })
         }
-        // Also discover recent cron/automated sessions for this lane from /api/sessions
-        try {
-          const sessRes = await callDesktopCoreApi('/api/sessions?limit=35', { timeoutMs: 8_000 })
-          const allSess = Array.isArray(sessRes?.sessions) ? sessRes.sessions : []
-          for (const s of allSess) {
-            const stitle = str(s?.title || '').trim()
-            const scwd = str(s?.cwd || '').trim().replace(/\/+$/, '')
-            const sid = str(s?.id || '').trim()
-            if (!sid) continue
-            const matchesLane = stitle.toLowerCase().includes(`repo-manager-${laneKey.toLowerCase()}`)
-              || scwd.endsWith(`/${laneKey}`)
-            const isAutoOrCron = Boolean(s?.automated) || str(s?.source || '') === 'cron' || /^repo-manager-/i.test(stitle)
-            if (matchesLane && isAutoOrCron && !runs.some(r => r.session_id === sid || r.id === sid)) {
-              runs.push({
-                id: sid,
-                run_id: sid,
-                session_id: sid,
-                title: stitle || `repo-manager-${laneKey}`,
-                status: str(s?.outcome?.kind || 'done'),
-                started_at: s?.started_at || s?.last_active || null,
-                summary: str(s?.preview || '').slice(0, 220)
-              })
-            }
-          }
-        } catch {}
       }
       const chosenId = (runId && runs.some(r => str(r.id || r.run_id || r.session_id) === str(runId)))
         ? str(runId)
@@ -302,13 +278,18 @@ export function createRoleLogs({
     host.navigate?.(ROLE_LOG_PATH)
   }
 
-  const returnFromRoleLogToChat = () => {
+  const returnFromRoleLogToChat = async () => {
     const cur = $roleLogInspector.get()
     const laneKey = str(cur?.lane || $selectedLoopLane.get() || '').trim()
-    const cachedSid = laneKey ? str($laneSessionsByLane.get()?.[laneKey]?.primarySessionId || '').trim() : ''
-    if (cachedSid) {
-      void openLaneHumanSession(cachedSid)
-      return
+    if (laneKey) {
+      try {
+        const sid = await resolvePrimaryLaneSessionId(laneKey)
+        if (!sid) throw new Error('The lane has no canonical chat session')
+        return await openLaneHumanSession(sid, { fallbackExitRoute: false })
+      } catch (e) {
+        host.notifyError?.(e, 'Could not open lane chat')
+        return false
+      }
     }
     host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
   }

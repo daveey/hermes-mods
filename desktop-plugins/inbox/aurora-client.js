@@ -513,6 +513,7 @@ export function createStore(ctx) {
     $loopViewByLane,
     $lastSessionRoute,
     $laneSessionsByLane,
+    resolvePrimaryLaneSessionId,
     openLaneHumanSession
   })
 

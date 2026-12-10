@@ -123,6 +123,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(ln, dict):
         return {
             "status": "missing_lane",
+            "session_id": None,
             "running": 0,
             "ready": 0,
             "scheduled": 0,
@@ -179,6 +180,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     paused = bool(ln.get("paused"))
     return {
         "status": "paused" if paused else "active",
+        "session_id": ln.get("session_id"),
         "running": running,
         "ready": ready,
         "scheduled": scheduled,
