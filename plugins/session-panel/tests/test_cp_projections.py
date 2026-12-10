@@ -209,7 +209,7 @@ def test_failure_rows_deduplicates_materialized_turn_failed_and_stuck_card_asks(
 def test_aurora_asks_consumes_panel_bucket_and_passthrough_normalized_asks():
     aa = _load('_sp_cp_proj_aa', 'aurora_asks.py')
 
-    # 1. _extract_asks_from_state trusts CP's panel_bucket over stale red/block_kind
+    # 1. Card metadata never creates asks: only CP materialized asks are rendered.
     asks, _, _ = aa._extract_asks_from_state(
         {
             'asks': [],
@@ -220,7 +220,7 @@ def test_aurora_asks_consumes_panel_bucket_and_passthrough_normalized_asks():
         },
         'sess_1',
     )
-    assert [a['card_id'] for a in asks] == ['c_need']
+    assert asks == []
 
     # 2. Server-normalized ask passes through to_panel_request + normalize_attention_ask intact
     server_ask = {

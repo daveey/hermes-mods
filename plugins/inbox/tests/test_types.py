@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import sqlite3
+from sqlite_fixture import _SCHEMA
 from pathlib import Path
 
 import pytest
@@ -368,10 +369,13 @@ def test_legacy_row_without_type_is_the_default_type(env, tmp_path):
     assert inbox.outcome("k")["outcome"] == "do_it"
 
 
-def test_migration_adds_columns_to_an_old_sidecar(tmp_path):
+def test_fixture_migration_adds_columns_to_an_old_sidecar(tmp_path):
+    # Legacy DDL is test-owned; the injected adapter must not need runtime exports.
+    assert not hasattr(store, "_SCHEMA")
+    assert not hasattr(store, "_COLUMNS")
     (tmp_path / "inbox").mkdir()
     con = sqlite3.connect(tmp_path / "inbox" / "inbox.db")
-    con.executescript(store._SCHEMA)
+    con.executescript(_SCHEMA)
     con.execute("INSERT INTO items(session_id,key,title,poster,accept_prompt,created_at,updated_at) "
                 "VALUES ('s','k','t',NULL,'p',1,1)")
     con.commit()
