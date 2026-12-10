@@ -325,17 +325,86 @@ def test_shares_are_a_quarter_even_the_rest_by_use_and_sum_to_one():
 
 def test_usage_and_local_name_come_from_the_series(pool_minutes, tmp_path):
     db = _series(pool_minutes, tmp_path, [("hub", END - 60, 30_000.0), ("hub", END - 120, 6_000.0), ("worker-1", END - 300, 4_000.0),
-                            ("mini", END - 600, None),  # sampled as missing: no usage, not listed
+                            ("mini", END - 600, None),  # known reporter, but occupancy remains unknown
                             ("hub", END - T.SHARE_WINDOW_S - 60, 9e9), ("hub", END, 9e9)])  # outside the window
-    # Allocation weights are occupancy, independent of the canonical token rows.
+    # Series identifies the known fleet, but retired busy/token counters do not
+    # supply occupancy when CP has no worker observations.
     st = Store(db)
     st.put("hub", "slot_busy", [(END - 60, 9.0)])
     st.put("worker-1", "slot_busy", [(END - 60, 1.0)])
-    assert T.usage_by_gateway(db, NOW) == {"hub": 9.0, "worker-1": 1.0}
+    assert T.usage_by_gateway(db, NOW) == {"hub": None, "worker-1": None, "mini": None}
     assert T.local_name(db) is None
     Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     assert T.local_name(db) == "hub"
     assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {} and T.local_name(tmp_path / "missing.sqlite") is None
+
+
+@pytest.fixture(autouse=True)
+def _no_live_worker_usage(monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": []})
+
+
+def test_worker_occupancy_reads_cp_not_retired_busy_or_token_counters(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    Store(db).put("hub", "slot_busy", [(END - 60, 999.0)])
+    calls = []
+    def get(url, token, method, endpoint, **kwargs):
+        calls.append((url, token, method, endpoint, kwargs))
+        return {"workers": [{"worker_id": "hub", "busy_s_window": 90.0},
+                            {"worker_id": "worker-1", "busy_s_window": 10.0},
+                            {"worker_id": "idle", "busy_s_window": 0.0}]}
+    monkeypatch.setattr(store, "_cp_request", get)
+    assert T.usage_by_gateway(db, NOW) == {"hub": 90.0, "worker-1": 10.0, "idle": 0.0}
+    assert calls == [("http://fixture.invalid", "fixture", "GET", "/v1/workers/usage",
+                      {"params": {"window_s": T.SHARE_WINDOW_S}})]
+
+
+def test_worker_occupancy_without_any_busy_producer(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "hub", "busy_s_window": 900.0},
+        {"worker_id": "worker-1", "busy_s_window": 300.0}]})
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage == {"hub": 900.0, "worker-1": 300.0}
+    assert T.local_share(usage, "hub") == pytest.approx(0.6875)
+    assert sum(T.local_share(usage, name) for name in usage) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("body", [{}, {"workers": None}, {"workers": []},
+                                   {"workers": [{"worker_id": "hub", "busy_s_window": 900.0}]}])
+def test_absent_worker_occupancy_is_not_zero_or_dropped(pool_minutes, tmp_path, monkeypatch, body):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 1.0), ("worker-1", END - 60, 9e9)])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: body)
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage["worker-1"] is None
+    assert set(usage) == {"hub", "worker-1"}
+    assert [T.local_share(usage, name) for name in usage] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("bad", [None, True, -1.0, float("nan"), float("inf"), "1"])
+def test_unknown_worker_occupancy_keeps_fleet_membership(pool_minutes, tmp_path, monkeypatch, bad):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "hub", "busy_s_window": 90.0}, {"worker_id": "worker-1", "busy_s_window": bad}]})
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage == {"hub": 90.0, "worker-1": None}
+    assert [T.local_share(usage, name) for name in usage] == [0.5, 0.5]
+
+
+def test_worker_occupancy_failure_uses_known_fleet_not_each_gateways_full_cap(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    def fail(*a, **k):
+        raise OSError("CP unavailable")
+    monkeypatch.setattr(store, "_cp_request", fail)
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage == {"hub": None, "worker-1": None}
+    assert sum(T.local_share(usage, name) for name in usage) == pytest.approx(1.0)
 
 
 def test_call_tokens_is_measured_use_per_paced_call():
@@ -370,8 +439,11 @@ def _paced(pool_minutes, tmp_path, percent=50, cap=1000.0, rows=(), me="hub"):
     return db
 
 
-def test_gate_spaces_calls_so_a_queue_drains_at_the_gateways_share_of_the_cap(pool_minutes, tmp_path):
-    # worker-1 used all of the window's tokens and this gateway none: share = its even part of two = 0.125 of 1000/s
+def test_gate_spaces_calls_so_a_queue_drains_at_the_gateways_share_of_the_cap(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "worker-1", "busy_s_window": 900.0}, {"worker_id": "hub", "busy_s_window": 0.0}]})
+    # worker-1 occupied the window, this gateway was explicitly idle: its even part of two is 0.125.
     db = _paced(pool_minutes, tmp_path, cap=1000.0, rows=[("worker-1", END - 60, 60_000.0)])
     Store(db).put("worker-1", "slot_busy", [(END - 60, 1.0)])
     gate, clock = _gate(tmp_path, db)

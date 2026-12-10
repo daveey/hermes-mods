@@ -748,36 +748,61 @@ def local_name(series_db: Path) -> Optional[str]:
         return None
 
 
-def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
-    """Occupancy weights for cap allocation over ``SHARE_WINDOW_S``.
+def usage_by_gateway(series_db: Path, now: float) -> dict[str, Optional[float]]:
+    """CP worker busy-seconds used only as cap-allocation weights, never tokens.
 
-    Pool tokens are fleet-wide, not caller-attributed. Use busy slot-minutes for
-    allocation only; never present these weights as measured token usage.
+    Keep known series reporters and workers with missing occupancy as unknown
+    (None), so a failed/partial read cannot give each gateway the whole cap.
+    The retired slot_busy producer is not an occupancy source.
     """
     from . import store as _store_mod
     until = int(now) // 60 * 60
+    usage: dict[str, Optional[float]] = {}
     try:
         sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
-        return {
-            str(gw): float(arr[0] or 0.0)
-            for (gw, metric), arr in sums.items()
-            if metric == "slot_busy" and arr and arr[0] is not None
-        }
+        usage = {str(gw): None for gw, _ in sums}
     except Exception:
-        return {}
+        pass
+    try:
+        cfg = _store_mod._aurora_throughput_config(Path(series_db))
+        if cfg is None:
+            return usage
+        url, token, _namespace = cfg
+        body = _store_mod._cp_request(url, token, "GET", "/v1/workers/usage",
+                                     params={"window_s": SHARE_WINDOW_S})
+        workers = body.get("workers") if isinstance(body, dict) else None
+        if not isinstance(workers, list):
+            return usage
+        for worker in workers:
+            if not isinstance(worker, dict):
+                continue
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            value = _number(worker.get("busy_s_window"))
+            usage[name] = value if value is not None and value >= 0 else None
+    except Exception:
+        pass
+    return usage
 
 
-def local_share(usage: dict[str, float], me: Optional[str]) -> float:
+def local_share(usage: dict[str, Optional[float]], me: Optional[str]) -> float:
     """This gateway's occupancy-weighted share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
     (and this one), the rest in proportion to use (an even half left the fleet at half its cap on 2026-11-17: idle
     gateways held shares they did not use). Every gateway computes the same shares from the same series, so they sum to 1; a
-    gateway that used nothing keeps its even half, so it can start."""
+    gateway that used nothing keeps its even part, so it can start. If any known
+    gateway's occupancy is unknown, split evenly across the known fleet instead
+    of silently dropping that gateway or treating its missing observation as zero."""
     names = set(usage) | ({me} if me else set())
     if not names:
         return 1.0
     even = 1.0 / len(names)
-    total = sum(usage.values())
-    mine = usage.get(me, 0.0) if me else 0.0
+    weights = {name: _number(value) for name, value in usage.items()}
+    if any(value is None or value < 0 for value in weights.values()):
+        return even
+    measured = {name: value for name, value in weights.items() if value is not None}
+    total = sum(measured.values())
+    mine = measured.get(me, 0.0) if me else 0.0
     return even if total <= 0 else EVEN_SHARE * even + (1 - EVEN_SHARE) * mine / total
 
 

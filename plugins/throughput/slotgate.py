@@ -72,14 +72,20 @@ def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float,
         # divide fleet tokens by one gateway's occupancy or infer caller identity
         # from the scraper. Include only identically covered occupancy minutes.
         sums, cover = store.bucketed_sampled(since, until, 60)
+        # Fix the fleet for the whole window. Recomputing membership per minute
+        # silently drops missing workers while retaining all their pool tokens.
+        gateways = {g for g, metric in sums if metric in (BUSY_METRIC, WAIT_METRIC)}
+        if not gateways:
+            return None
         busy = wait = tokens = 0.0
         for minute in sorted(minutes):
             i = (minute - since) // 60
-            gateways = {g for (g, metric), arr in sums.items()
-                        if metric == BUSY_METRIC and i < len(arr) and arr[i] is not None}
-            if not gateways or any(not cover.get((g, WAIT_METRIC))
-                                   or not cover[(g, WAIT_METRIC)][i] for g in gateways):
-                return None
+            for g in gateways:
+                for metric in (BUSY_METRIC, WAIT_METRIC):
+                    arr, sampled = sums.get((g, metric), []), cover.get((g, metric), [])
+                    if (i < 0 or i >= len(arr) or i >= len(sampled) or not sampled[i]
+                            or throttle._number(arr[i]) is None or arr[i] < 0):
+                        return None
             tokens += sum(rows.get(minute, 0.0) for (_, _, kind), rows in pool.items() if kind == "io")
             busy += sum(sums[(g, BUSY_METRIC)][i] for g in gateways) * 60.0
             wait += sum(sums[(g, WAIT_METRIC)][i] for g in gateways)

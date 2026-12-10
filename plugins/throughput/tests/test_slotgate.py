@@ -14,6 +14,12 @@ END = NOW // 60 * 60
 CARD = dict(task_id="t_1", lane="ready", assignee="default", board=None)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_worker_usage(monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": []})
+
+
 def _store(root, me="w1"):
     root.mkdir(parents=True, exist_ok=True)
     st = Store(root / "series.sqlite")
@@ -56,6 +62,26 @@ def test_held_time_is_left_out_of_the_tokens_per_slot_estimate(pool_minutes, tmp
     tokens, busy_s, held_s = S.window_totals(st.path, "w1", NOW)
     assert (tokens, busy_s, held_s) == (15 * 120_000, 15 * 600, 15 * 360)
     assert S.raw_estimate(tokens, busy_s, held_s) == pytest.approx(500.0)
+
+
+@pytest.mark.parametrize("missing", ["busy", "wait", "busy_all"])
+def test_fleet_estimate_rejects_partial_gateway_coverage(pool_minutes, tmp_path, missing):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _fill(pool_minutes, st, "w2", tokens_per_min=120_000, busy=10, held_per_min=0)
+    metric = S.WAIT_METRIC if missing == "wait" else S.BUSY_METRIC
+    rows = [(END - 60 * k, None) for k in (range(1, 16) if missing == "busy_all" else [1])]
+    st.put("w2", metric, rows)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_includes_explicit_zero_busy(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _fill(pool_minutes, st, "w2", tokens_per_min=0, busy=0, held_per_min=0)
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 9_000.0, 0.0)
 
 
 def test_no_measurement_under_five_unheld_slot_minutes(tmp_path):
@@ -147,7 +173,10 @@ def test_allowance_is_the_share_of_the_cap_over_the_cost_of_a_slot():
     assert S.allowance(1000.0, 0.5, None) == S.UNMEASURED_SLOTS
 
 
-def test_local_limit_uses_this_gateways_share_and_stored_estimate(pool_minutes, tmp_path):
+def test_local_limit_uses_this_gateways_share_and_stored_estimate(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "w1", "busy_s_window": 900.0}, {"worker_id": "w2", "busy_s_window": 300.0}]})
     st = _store(tmp_path, me="w1")
     for k in range(1, 16):  # w1 used 3x what w2 used: share = 0.25/2 + 0.75 * 3/4 = 0.6875
         _tokens(pool_minutes, st, "w1", [(END - 60 * k, 3000.0)])
