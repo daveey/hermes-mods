@@ -46,3 +46,31 @@ def test_pool_unavailable_is_unknown_not_legacy(tmp_path, monkeypatch):
     monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: {})
     monkeypatch.setattr(store.Store, 'model_minutes', lambda *a: pytest.fail('legacy token fallback'))
     assert throttle.provider_rates(tmp_path / 'series.sqlite', 6180) is None
+
+
+def test_fleet_and_history_use_resolved_pool_only(tmp_path, monkeypatch):
+    from throughput_under_test import budget_view
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    rows = {('gemini', 'other', 'io'): {3600: 600, 3660: 0},
+            ('openai-codex', 'unknown', 'io'): {3600: 1200},
+            ('gemini', 'other', 'cache'): {3600: 9000}}
+    monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: rows)
+    monkeypatch.setattr(store.Store, 'bucketed_sampled', lambda *a: pytest.fail('legacy tokens'))
+    monkeypatch.setattr(store.Store, 'model_minutes', lambda *a: pytest.fail('legacy models'))
+    db = tmp_path / 'series.sqlite'
+    assert throttle._fleet_minutes(db, 3600, 7200) == {3600: 1800, 3660: 0}
+    result = budget_view.history(db, 7200, span_s=3600)
+    assert result['providers']['gemini']['cumulative'] == [600]
+    assert result['providers']['openai-codex']['rate'] == [pytest.approx(1200 / 3600)]
+
+
+def test_pool_missing_and_observed_zero_are_distinct(tmp_path, monkeypatch):
+    from throughput_under_test import budget_view
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: {})
+    db = tmp_path / 'series.sqlite'
+    assert throttle._fleet_minutes(db, 3600, 7200) == {}
+    assert budget_view.history(db, 7200, span_s=3600)['providers'] == {}
+    monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: {('gemini', 'model', 'io'): {3600: 0}})
+    assert throttle.provider_rates(db, 7200) == {'gemini': 0}
+

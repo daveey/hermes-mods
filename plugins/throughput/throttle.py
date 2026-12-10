@@ -507,15 +507,12 @@ def _fleet_minutes(series_db: Path, since: int, until: int) -> dict[int, float]:
     """Fleet in+out tokens per sampled minute in ``[since, until)`` (read-only; a missing db has no minutes)."""
     from . import store as _store_mod
     try:
-        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
+        rows = _store_mod.Store(Path(series_db)).pool_minutes(int(since), int(until))
         out: dict[int, float] = {}
-        for (_, metric), arr in sums.items():
-            if metric != "tokens_io":
-                continue
-            for i, val in enumerate(arr):
-                if val is not None:
-                    m = int(since) + i * 60
-                    out[m] = out.get(m, 0.0) + float(val)
+        for (_, _, kind), per in rows.items():
+            if kind == "io":
+                for minute, value in per.items():
+                    out[minute] = out.get(minute, 0.0) + float(value)
         return out
     except Exception:
         return {}

@@ -144,30 +144,27 @@ def history(series_db: Path, now: float, span_s: int = HISTORY_S) -> dict:
     if not starts:
         return out
     try:
-        io = _store_mod.Store(Path(series_db)).model_minutes(since, until).get("tokens_io", {})
+        io = _store_mod.Store(Path(series_db)).pool_minutes(since, until)
     except Exception:
         return out
     rows = []
-    for model, per_m in io.items():
+    for (provider, _model, kind), per_m in io.items():
+        if kind != "io":
+            continue
         buckets: dict[int, float] = {}
         for m, v in per_m.items():
             idx = (int(m) - since) // BUCKET_S
             buckets[idx] = buckets.get(idx, 0.0) + float(v)
         for idx, val in buckets.items():
-            rows.append((idx, model, val))
+            rows.append((idx, provider, val))
     sampled = [False] * len(starts)
     totals: dict[str, list[float]] = {}
-    providers: dict[str, str] = {}
-    for index, model, value in rows:
+    for index, provider, value in rows:
         i = int(index)
         if not 0 <= i < len(starts):
             continue
-        sampled[i] = True  # ``tokens_io:unreported`` is written for every sampled minute
-        if model in ("unreported", "other"):
-            continue
-        if model not in providers:
-            providers[model] = provider_of_model(model)
-        totals.setdefault(providers[model], [0.0] * len(starts))[i] += float(value or 0.0)
+        sampled[i] = True
+        totals.setdefault(provider, [0.0] * len(starts))[i] += float(value or 0.0)
     for provider, tokens in sorted(totals.items()):
         rate, cumulative, running = [], [], 0.0
         for i, start in enumerate(starts):
