@@ -270,7 +270,6 @@ def _compute_loop_view(
         wm_health = _collect_watch_main_health(home, time.time())
         wm_lanes = wm_health.get("lanes") if isinstance(wm_health.get("lanes"), dict) else {}
         wm_entry = wm_lanes.get(lane_name) if isinstance(wm_lanes.get(lane_name), dict) else None
-        manifest_conc = _read_manifest_concurrency(matched_loop, repopt)
         is_missing = str(view.get("lane_status") or "") == "missing_lane"
         header_obj = view.get("header") if isinstance(view.get("header"), dict) else {}
         conc_obj = header_obj.get("concurrency") if isinstance(header_obj.get("concurrency"), dict) else None
@@ -287,39 +286,15 @@ def _compute_loop_view(
                 or 0
             )
         )
-        eff_ready = (
-            ln_summary["ready"]
-            if raw_ln_obj
-            else int((header_obj.get("pipeline") or {}).get("next_up") or 0)
-        )
         eff_cap = _opt_nonneg_int(
             raw_ln_obj.get("max_concurrent_runs")
             if raw_ln_obj
             else (conc_obj or {}).get("max")
         )
-        eff_paused = bool(
-            raw_ln_obj.get("paused")
-            if raw_ln_obj
-            else header_obj.get("lane_paused")
-        )
         eff_set_by = raw_ln_obj.get("max_concurrent_runs_set_by") or (conc_obj or {}).get("set_by")
         eff_set_reason = raw_ln_obj.get("max_concurrent_runs_reason") or (conc_obj or {}).get("reason")
         eff_expires_at = raw_ln_obj.get("max_concurrent_runs_expires_at") or (conc_obj or {}).get("expires_at")
 
-        sat_obj = _compute_lane_saturation(
-            running=eff_running,
-            ready=eff_ready,
-            cap=eff_cap,
-            paused=eff_paused,
-            missing_lane=is_missing,
-            set_by=eff_set_by,
-            set_reason=eff_set_reason,
-            wm_entry=wm_entry,
-            manifest_conc=manifest_conc,
-            repo_dir=matched_path,
-            has_loop=bool(matched_loop),
-        )
-        view["saturation"] = sat_obj
         if not isinstance(conc_obj, dict) and not is_missing and isinstance(view.get("header"), dict) and raw_ln_obj:
             conc_obj = {"running": eff_running, "max": eff_cap}
             view["header"]["concurrency"] = conc_obj
@@ -330,8 +305,6 @@ def _compute_loop_view(
                 conc_obj["reason"] = eff_set_reason
             if eff_expires_at is not None:
                 conc_obj["expires_at"] = eff_expires_at
-            conc_obj["restore_cap"] = sat_obj.get("restore_cap")
-            conc_obj["burst_active"] = sat_obj.get("burst_active")
 
         raw_lane_obj = captured_lane.get("lane")
         guardian_fields = _extract_guardian(raw_lane_obj)
