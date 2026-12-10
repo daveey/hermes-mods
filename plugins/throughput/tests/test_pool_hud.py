@@ -149,6 +149,11 @@ def test_desktop_consumes_pool_without_gateway_attribution():
     hourly = build(ActivityStore({('provider-a', 'm', 'io'): {END - 120: 600},
                                   ('provider-b', 'm', 'cache'): {END - 60: 900}}), range_key='7d')
     cache_only = build(ActivityStore({('provider-a', 'cache-only', 'cache'): {END - 60: 900}}), by='model')
+    disjoint_rows = {('provider-a', 'a', 'io'): {END - 120: 120},
+                     ('provider-b', 'b', 'io'): {END - 60: 600},
+                     ('provider-b', 'b', 'cache'): {END - 180: 180}}
+    disjoint = build(ActivityStore(disjoint_rows), by='model', range_key='7d')
+    disjoint_fleet = build(ActivityStore(disjoint_rows), range_key='7d')
     script = f"""
 import assert from 'node:assert/strict';
 import {{ fileURLToPath }} from 'node:url';
@@ -187,6 +192,21 @@ assert.equal(P.computeModelBreakdown(model, v)[0].tokens, null);
 assert.equal(P.computeModelBreakdown(model, v)[0].avgRate, null);
 assert.equal(P.computeModelBreakdown(model, {{...v, cache: true}})[0].tokens, 900);
 assert.equal(P.layers(model, 'tokens', model.models, {{...v, cache: true}}).total.at(-1), 900);
+const disjoint = {json.dumps(disjoint)};
+const disjointFleet = {json.dumps(disjoint_fleet)};
+for (const cache of [false, true]) {{
+  const view = {{...v, range: '7d', cache}};
+  const stack = P.layers(disjoint, 'tokens', disjoint.models, view);
+  const fleetStack = P.layers(disjointFleet, 'tokens', disjointFleet.gateways, view);
+  assert.equal(stack.total.at(-1), cache ? 300 : 360);
+  assert.deepEqual(stack.total, fleetStack.total);
+  assert.equal(stack.total.at(-1), P.rateNow(disjoint, 'tokens', disjoint.models, view));
+  assert.equal(P.computeWindowScorecard(disjoint, null, disjoint.models, view).peakTokRate, stack.total.at(-1));
+  assert.equal(stack.layers.find(l => l.g === 'a').v.at(-1), cache ? 40 : 60);
+  assert.equal(stack.layers.find(l => l.g === 'a').v.at(-2), null);
+}}
+assert.equal(disjoint.sampled.tokens_io.a.at(-1), 1);
+assert.equal(disjoint.sampled.tokens_io.b.at(-1), 1);
 p.recent.tokens_io.pool = p.recent.tokens_io.pool.map(x => x == null ? null : 0);
 assert.equal(P.chipNumbers(p, v).tok, 0);
 assert.equal(P.fmtTok(P.chipNumbers(p, v)), '0');

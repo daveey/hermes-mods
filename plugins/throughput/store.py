@@ -83,6 +83,18 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
         timeout=timeout,
     )
 
+def pool_provider_rates(rows: dict) -> Optional[dict[str, float]]:
+    """Resolved-provider IO rates over the union of observed wall minutes."""
+    minutes = {m for (_, _, kind), per in rows.items() if kind == "io" for m in per}
+    if not minutes:
+        return None
+    totals: dict[str, float] = {}
+    for (provider, _model, kind), per in rows.items():
+        if kind == "io":
+            totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per.values())
+    return {provider: total / (len(minutes) * 60.0) for provider, total in totals.items()}
+
+
 def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[str, Optional[float]]]:
     """CP worker busy-seconds used only as cap-allocation weights, never tokens.
 

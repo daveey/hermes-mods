@@ -131,6 +131,11 @@ def pool_token_series(store: Store, since: int, until: int, bucket_s: int, r_sin
         names = ["other", *rest] if model == "other" else [model]
         combined = set().union(*(coverage(mins[kind], names) for kind in MODEL_KINDS))
         sampled['tokens'][model] = counts(combined)
+    # Stacked model contributions need one wall-minute denominator, not
+    # independently normalized rates. Keep each model's own unknown coverage above.
+    fleet_coverage = {kind: set().union(*mins[kind].values()) for kind in MODEL_KINDS}
+    sampled['token_stack'] = {kind: counts(covered) for kind, covered in fleet_coverage.items()}
+    sampled['token_stack']['tokens'] = counts(set().union(*fleet_coverage.values()))
     return models, series, sampled, recent
 
 
@@ -312,6 +317,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     for kind in MODEL_KINDS:
         series[kind], sampled[kind], recent[kind] = m_series[kind], m_sampled[kind], m_recent[kind]
     sampled['tokens'] = m_sampled['tokens']
+    sampled['token_stack'] = m_sampled['token_stack']
     out["token_source"] = "hermes_llm_pool_tokens_total"
     out["token_scope"] = "fleet"
     out["token_groups"] = groups

@@ -124,9 +124,14 @@ export function legendClick(filter, g, shift) {
 export function layers(payload, metric, gws, view) {
   if (metric === 'tokens') gws = tokenGroups(payload, gws)
   const L = []
+  // Model layers are contributions to fleet throughput. Their per-model sample
+  // durations remain available for breakdowns but cannot be added as rates.
+  const stackMinutes = metric === 'tokens' && payload?.token_scope === 'fleet' && payload?.by === 'model'
+    ? payload.sampled?.token_stack?.[view.cache ? 'tokens' : 'tokens_io'] : null
+  const stackSeconds = Array.isArray(stackMinutes) ? stackMinutes.map(n => n * 60) : null
   for (const g of gws) {
     const c = counts(payload, metric, g, view.cache)
-    if (c) L.push({ g, v: toRate(c, sampledSeconds(payload, metric, g, view.cache) ?? payload.bucket_s, view.unit) })
+    if (c) L.push({ g, v: toRate(c, stackSeconds ?? sampledSeconds(payload, metric, g, view.cache) ?? payload.bucket_s, view.unit) })
   }
   const len = L[0]?.v.length ?? Math.round(((payload?.now ?? 0) - (payload?.since ?? 0)) / (payload?.bucket_s || 60))
   const total = Array.from({ length: len }, (_, i) => {
