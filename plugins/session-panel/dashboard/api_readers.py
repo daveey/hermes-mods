@@ -526,8 +526,25 @@ class CoreReaders(_CardDetailReaders):
             if missing_ids:
                 # Current core owns protocol compatibility (including old-server
                 # fallback); the panel must never invent a per-session fallback.
-                fetched = _as.get_sessions_batch(
-                    missing_ids, profile_name=profile, include_lineage=include_lineage)
+                def fetch():
+                    return _as.get_sessions_batch(
+                        missing_ids, profile_name=profile, include_lineage=include_lineage)
+
+                held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+                if held is None:
+                    fetched = fetch()
+                else:
+                    # Session/lineage hydration is transport too: it must share
+                    # the card-read capacity and the same absolute pass deadline.
+                    # Only this foreground owner may publish into the TTL cache.
+                    with self._aurora_io_lock:
+                        if self._aurora_io is None:
+                            self._aurora_io = _AuroraReadPool()
+                    deadline = held['deadline']
+                    future = self._aurora_io.submit(fetch, deadline)
+                    fetched = future.result(timeout=max(0.0, deadline - time.monotonic()))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Aurora panel pass deadline exceeded')
                 if not isinstance(fetched, dict):
                     raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
                 fetched_at = time.monotonic()

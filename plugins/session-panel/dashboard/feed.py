@@ -1855,6 +1855,13 @@ class Feed:
         return result
 
     def _tick(self) -> int:
+        # Admission/stamp reads can hydrate session lineage too. Their I/O must
+        # not happen before (or reset) the hydration deadline below.
+        pass_scope = getattr(self.readers, 'pass_scope', None)
+        with pass_scope() if callable(pass_scope) else nullcontext():
+            return self._tick_inner()
+
+    def _tick_inner(self) -> int:
         """One pass: recompute what changed and push it, else a heartbeat when due. Returns bundles pushed.
         Stored and pushed in chunks, the chats a reader is waiting for first: a click on a chat with no bundle is
         answered after its own compute, not after a whole sweep (requests arriving mid-pass are taken in between

@@ -321,7 +321,8 @@ def test_prefetch_owner_can_run_while_translation_follows_its_future(monkeypatch
         shared.close()
 
 
-def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
+@pytest.mark.parametrize('session_delay', [0.04, 1.2])
+def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay):
     """CI without core still exercises Feed + CoreReaders batching + raw I/O."""
     cp = CountingCP(30)
     cp.delay = 0.04
@@ -344,13 +345,34 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
                 if c.get('owning_session_id') in ids and c['status'] in statuses]
 
     monkeypatch.setattr(r, '_aurora_pass_client', client)
-    monkeypatch.setattr(r, '_aurora_session_rows', lambda *a, **kw: {})
-    monkeypatch.setattr(r, 'lineage', lambda s: [s])
+    import types
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    fake = types.ModuleType('hermes_cli.aurora_sessions')
+    fake.is_aurora_primary_enabled = lambda: True
+    fake.aurora_cp_url = lambda: 'http://127.0.0.1:9'
+    session_calls = []
+
+    def sessions(ids, **kwargs):
+        session_calls.append(list(ids))
+        time.sleep(session_delay)
+        return {s: {'id': s, 'profile_name': 'default', '_lineage_ids': [s]} for s in ids}
+
+    fake.get_sessions_batch = sessions
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', fake)
+    monkeypatch.setattr(parent, 'aurora_sessions', fake, raising=False)
+    monkeypatch.setattr(r, '_session_credential', lambda url: 'fixture')
+    monkeypatch.setattr(r, '_aurora_profile_gateway', lambda: ('default', ''))
+    r._aurora_io = io
+    def panel_stamps(ids):
+        r._aurora_session_rows(ids, include_lineage=True)
+        return {s: (None, (), '') for s in ids}
+
     monkeypatch.setattr(r, '_session_tasks', tasks)
     monkeypatch.setattr(r, '_card', lambda cid, board: {
         'board': board, 'detail': {'task': r._batch_scope()['aurora_client'].get_card(cid)['card']}})
     monkeypatch.setattr(r, 'panel_inputs', lambda *a: {'requests': [], 'processes': [], 'outcome_json': None})
-    monkeypatch.setattr(r, 'panel_stamps', lambda ids: {s: (None, (), '') for s in ids})
+    monkeypatch.setattr(r, 'panel_stamps', panel_stamps)
     monkeypatch.setattr(r, 'stamps', lambda: 1)
     monkeypatch.setattr(r, 'board_stamps', lambda: 1)
     monkeypatch.setattr(r, '_aurora_kanban_active', lambda: True)
@@ -358,14 +380,31 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
     f.watch([f'S{i}' for i in range(30)])
     try:
         began = time.monotonic()
-        assert f.tick() == 30
+        if session_delay < 1:
+            pushed = f.tick()
+        else:
+            with pytest.raises(TimeoutError):
+                f.tick()
         elapsed = time.monotonic() - began
         assert elapsed < 1.0, elapsed
-        assert not f.failures
-        assert len(f.bundles) == 30
-        assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+        assert len(session_calls) == 1
+        assert set(session_calls[0]) == {f'S{i}' for i in range(30)}
+        if session_delay < 1:
+            assert pushed == 30
+            assert not f.failures
+            assert len(f.bundles) == 30
+            assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+        else:
+            assert not f.bundles
+            assert not r._aurora_sessions_cache
     finally:
         io.pool.shutdown(wait=True)
+        io.translators.shutdown(wait=True)
+    if session_delay > 1:
+        # Even after the transport finishes, neither the TTL nor Feed may
+        # publish data from the abandoned pass.
+        assert not r._aurora_sessions_cache
+        assert not f.bundles
 
 
 def test_model_snapshot_is_shared_only_inside_one_tick_pass():
