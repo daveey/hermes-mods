@@ -110,8 +110,12 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   const restCalls = []
   let failNext = false
 
+  let paneDisposed = 0
   const ctx = {
-    register: r => regs.push(r),
+    register: r => {
+      regs.push(r)
+      return () => { if (r.area === 'panes') paneDisposed++ }
+    },
     onDispose: fn => disposers.push(fn),
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
     rest: async (path, opts) => {
@@ -140,24 +144,33 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   assert.equal(intervals[0].ms, 15_000)
 
   const chipReg = regs.find(r => r.area === 'titleBar.tools.right')
-  const paneReg = regs.find(r => r.area === 'panes')
   const paletteReg = regs.find(r => r.area === 'palette')
 
   assert.ok(chipReg, 'registers titlebar chip')
   assert.equal(chipReg.order, 58)
   assert.equal(chipReg.data.span, 5)
 
-  assert.ok(paneReg, 'registers health-dashboard pane')
+  assert.equal(regs.filter(r => r.area === 'panes').length, 0, 'pane stays hidden until toggled open')
+
+  assert.ok(paletteReg, 'registers command palette action')
+  assert.equal(paletteReg.data.title, 'Toggle Hermes Fleet Health')
+
+  // First click on chip mounts & reveals the main pane; second click collapses/disposes it
+  chipReg.data.onSelect()
+  const paneReg = regs.find(r => r.area === 'panes')
+  assert.ok(paneReg, 'registers health-dashboard pane on first toggle')
   assert.equal(paneReg.id, 'health-dashboard')
   assert.equal(paneReg.data.id, 'health:dashboard')
   assert.equal(paneReg.data.placement, 'main')
   assert.equal(paneReg.data.dock, undefined, 'never sets dock.enforce')
+  assert.equal(paneDisposed, 0)
 
-  assert.ok(paletteReg, 'registers command palette action')
-  assert.equal(paletteReg.data.title, 'Show Hermes Fleet Health')
-
-  // Clicking chip & running palette action reveal the pane
   chipReg.data.onSelect()
+  assert.equal(paneDisposed, 1, 'second click on titlebar chip collapses/disposes the pane')
+
+  // Palette action re-opens it
+  paletteReg.data.handler()
+  assert.equal(regs.filter(r => r.area === 'panes').length, 2, 're-opening mounts pane again')
   paletteReg.data.onSelect()
   await tick()
   assert.deepEqual(revealed.slice(0, 2), [['undismiss', 'health:dashboard'], ['reveal', 'health:dashboard']])
