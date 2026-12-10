@@ -217,64 +217,34 @@ def test_frequency_real_cron_profile_isolation(env):
         assert actual["deliver"] == actual["failure_deliver"] == "local"
 
 
-def test_ensure_lane_session_reuses_existing_and_creates_when_missing(env):
+@pytest.mark.parametrize("sid", ["canonical", "renamed-continuation", "bound:exact-id"])
+def test_ensure_lane_session_uses_only_cp_binding(env, sid):
     bridge, home = env
-    # 1. Existing repopt: Relay session is reused without POST /v1/sessions
-    bridge._cp_request.return_value = {
-        "sessions": [
-            {"id": "project_inbox_relay", "title": "Relay background tasks", "cwd": "/home/ubuntu/code/relay", "source": "desktop"},
-            {"id": "local-existing-relay", "title": "repopt: Relay", "cwd": "/home/ubuntu/code/relay", "source": "desktop", "metadata": {"created_source": "desktop"}},
-        ]
-    }
-    res = bridge.ensure_lane_session(home, "relay", {"repo_path": "/home/ubuntu/code/relay"})
-    assert res == {
-        "ok": True,
-        "created": False,
-        "session_id": "local-existing-relay",
-        "title": "repopt: Relay",
-        "cwd": "/home/ubuntu/code/relay",
-    }
-    assert all(call.args[2] != "POST" for call in bridge._cp_request.call_args_list)
-    first_get_params = bridge._cp_request.call_args_list[0].kwargs["params"]
-    assert first_get_params["local_created_sources"] == "desktop,gui,local"
-    assert first_get_params["cwd_prefix"] == "/home/ubuntu/code/relay"
+    bridge._cp_request.return_value = {"lanes": [
+        {"name": "other", "session_id": "wrong"},
+        {"name": "relay", "session_id": sid},
+    ]}
+    result = bridge.ensure_lane_session(home, "relay", {"repo_path": "/code/other", "title": "Other"})
+    assert result == {"ok": True, "created": False, "session_id": sid}
+    bridge._cp_request.assert_called_once_with("https://example.com", "test", "GET", "/v1/lanes")
+    bridge.invalidate_cache.assert_not_called()
 
-    # 2. Missing repopt: Relay (only project_inbox_relay present) creates repopt: Relay, re-homes cards, and archives inbox
-    calls = []
 
-    def fake_cp(url, tok, method, path, body=None, params=None, timeout=None):
-        calls.append((method, path, body, params))
-        if method == "GET" and path == "/v1/sessions":
-            return {"sessions": [{"id": "project_inbox_relay", "title": "Relay background tasks", "cwd": "/home/ubuntu/code/relay", "source": "desktop"}]}
-        if method == "POST" and path == "/v1/sessions":
-            return {"session": {"id": body["id"], "title": body["title"]}}
-        if method == "GET" and path == "/v1/cards":
-            return {"cards": [
-                {"id": "t_r0", "owning_session_id": "project_inbox_relay"},
-                {"id": "t_other", "owning_session_id": "local-someone"},
-            ]}
-        return {"ok": True}
-
-    bridge._cp_request.side_effect = fake_cp
-    created = bridge.ensure_lane_session(home, "relay", {"repo_path": "/home/ubuntu/code/relay", "title": "relay"})
-    assert created["ok"] is True
-    assert created["created"] is True
-    assert created["session_id"].startswith("local-")
-    assert created["title"] == "repopt: Relay"
-    assert created["cwd"] == "/home/ubuntu/code/relay"
-    assert created["rehomed_cards"] == 1
-
-    post_sessions = [c for c in calls if c[0] == "POST" and c[1] == "/v1/sessions"]
-    assert len(post_sessions) == 1
-    post_body = post_sessions[0][2]
-    assert post_body["source"] == "desktop"
-    assert post_body["metadata"]["created_source"] == "desktop"
-    assert post_body["pinned"] is False
-    assert post_body["cwd"] == "/home/ubuntu/code/relay"
-
-    assert any(c[0] == "PATCH" and c[1] == "/v1/cards/t_r0" and c[2] == {"owning_session_id": created["session_id"]} for c in calls)
-    assert any(c[0] == "POST" and c[1] == f"/v1/sessions/{created['session_id']}/refresh-outcome" for c in calls)
-    assert any(c[0] == "PATCH" and c[1] == "/v1/sessions/project_inbox_relay" and c[2] == {"archived": True, "hidden": True} for c in calls)
+@pytest.mark.parametrize("response,error", [
+    ({"lanes": []}, KeyError),
+    ({"lanes": [{"name": "other", "session_id": "lookalike"}]}, KeyError),
+    ({"lanes": [{"name": "relay"}]}, RuntimeError),
+    ({"lanes": [{"name": "relay", "session_id": None}]}, RuntimeError),
+    ({"lanes": [{"name": "relay", "session_id": ""}]}, RuntimeError),
+    ({"lanes": [{"name": "relay", "session_id": 12}]}, RuntimeError),
+    ({"sessions": [{"id": "lookalike", "title": "repopt: Relay", "cwd": "/code/relay"}]}, KeyError),
+])
+def test_ensure_lane_session_missing_binding_fails_without_writes(env, response, error):
+    bridge, home = env
+    bridge._cp_request.return_value = response
+    with pytest.raises(error):
+        bridge.ensure_lane_session(home, "relay", {"repo_path": "/code/relay"})
+    bridge._cp_request.assert_called_once_with("https://example.com", "test", "GET", "/v1/lanes")
 
 
 def test_ensure_lane_session_route(env):
@@ -284,99 +254,13 @@ def test_ensure_lane_session_route(env):
     api = load("_lane_controls_ensure_api_test", HERE / "dashboard" / "plugin_api.py")
     app = fastapi.FastAPI()
     app.include_router(api.router)
-    bridge._cp_request.return_value = {
-        "sessions": [{"id": "local-relay-1", "title": "repopt: Relay", "cwd": "/home/ubuntu/code/relay", "source": "desktop"}]
-    }
+    bridge._cp_request.return_value = {"lanes": [{"name": "relay", "session_id": "local-relay-1"}]}
     with patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)), patch.object(api, "_repopt", return_value=bridge):
         client = TestClient(app)
-        resp = client.post("/lanes/relay/ensure-session", json={"repo_path": "/home/ubuntu/code/relay"})
+        resp = client.post("/lanes/relay/ensure-session", json={"repo_path": "/code/relay"})
         assert resp.status_code == 200
-        assert resp.json()["session_id"] == "local-relay-1"
-        assert resp.json()["created"] is False
-
-
-@pytest.mark.parametrize('row', [
-    {'id': 'unrelated', 'title': 'Fix a test', 'source': 'desktop'},
-    {'id': 'cli', 'title': 'repopt: Relay', 'source': 'local', 'created_source': 'cli'},
-    {'id': 'legacy', 'title': 'repopt: Relay', 'source': 'local'},
-    {'id': 'wrong-lane', 'title': 'repopt: Other', 'source': 'desktop'},
-])
-def test_ensure_lane_session_never_reuses_unrelated_cwd_thread(env, row):
-    bridge, home = env
-    row = {**row, 'cwd': '/code/relay'}
-    def cp(url, token, method, path, **kw):
-        if method == 'GET' and path == '/v1/sessions':
-            return {'sessions': [row]}
-        return {'ok': True}
-    bridge._cp_request.side_effect = cp
-    result = bridge.ensure_lane_session(home, 'relay', {'repo_path': '/code/relay'})
-    assert result['created'] is True
-    assert result['session_id'] != row['id']
-    created = [c.kwargs['body'] for c in bridge._cp_request.call_args_list
-               if c.args[2:] == ('POST', '/v1/sessions')]
-    assert len(created) == 1
-    assert created[0]['source'] == 'desktop'
-    assert created[0]['title'] == 'repopt: Relay'
-
-
-def test_ensure_lane_session_reuses_display_title_and_peer_refreshed_desktop(env):
-    bridge, home = env
-    bridge._cp_request.return_value = {'sessions': [{
-        'id': 'standing', 'title': 'repopt: Example Repo', 'source': 'local',
-        'metadata': {'created_source': 'desktop'}, 'cwd': '/code/example',
-    }]}
-    result = bridge.ensure_lane_session(home, 'example', {
-        'repo_path': '/code/example', 'title': 'Example Repo'})
-    assert result['session_id'] == 'standing'
-    assert result['created'] is False
-    assert all(c.args[2] == 'GET' for c in bridge._cp_request.call_args_list)
-
-
-@pytest.mark.parametrize('suffix', [' (Cont.)', ' (Cont. 3)', ' (cOnT. 12)'])
-def test_lane_session_does_not_treat_retired_suffix_as_lane_identity(env, suffix):
-    bridge, home = env
-    row = {'id': 'rotated', 'title': 'repopt: Relay' + suffix, 'source': 'desktop'}
-    bridge._cp_request.return_value = {'sessions': [row]}
-    result = bridge.ensure_lane_session(home, 'relay')
-    assert result['created'] is True
-    assert result['session_id'] != 'rotated'
-    assert result['title'] == 'repopt: Relay'
-
-
-def test_lane_session_newest_active_wins_independent_of_order(env):
-    bridge, home = env
-    rows = [
-        {'id': 'old', 'title': 'repopt: Relay', 'last_active': 100},
-        {'id': 'new', 'title': 'repopt: Relay', 'last_activity_at': '2026-01-02T00:00:00Z'},
-        {'id': 'archived', 'title': 'repopt: Relay (Cont. 3)', 'last_active': 9999999999, 'archived': True},
-        {'id': 'middle', 'title': 'repopt: Relay', 'started_at': '2026-01-01T00:00:00+00:00'},
-    ]
-    for ordered in (rows, rows[::-1]):
-        bridge._cp_request.return_value = {'sessions': [dict(r, source='desktop') for r in ordered]}
-        result = bridge.ensure_lane_session(home, 'relay')
-        assert result['session_id'] == 'new'
-        assert result['created'] is False
-
-
-def test_lane_session_reuses_scoped_identity_without_global_rotation_lookup(env):
-    bridge, home = env
-    def cp(*args, **kw):
-        row = {'id': 'scoped', 'title': 'repopt: Relay', 'last_active': 100} if kw.get('params', {}).get('cwd_prefix') else {
-            'id': 'global', 'title': 'repopt: Relay (Cont.)', 'last_active': 200}
-        return {'sessions': [dict(row, source='desktop')]}
-    bridge._cp_request.side_effect = cp
-    result = bridge.ensure_lane_session(home, 'relay', {'repo_path': '/code/relay'})
-    assert result['session_id'] == 'scoped'
-    assert result['created'] is False
-    assert bridge._cp_request.call_count == 1
-    assert bridge._cp_request.call_args.kwargs['params']['cwd_prefix'] == '/code/relay'
-
-
-@pytest.mark.parametrize('title', ['repopt: Relay (Cont.) notes', 'Relay Cont discussion', 'repopt: Relay Cont work'])
-def test_lane_session_does_not_strip_cont_in_middle(env, title):
-    bridge, _ = env
-    row = {'id': 'unrelated', 'title': title, 'source': 'desktop'}
-    assert bridge._lane_controls()._match_existing_lane_session([row], 'relay', '') is None
+        assert resp.json() == {"ok": True, "created": False, "session_id": "local-relay-1"}
+        bridge._cp_request.assert_called_once_with("https://example.com", "test", "GET", "/v1/lanes")
 
 
 def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
@@ -489,19 +373,6 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
     assert unassigned_view["main_incident"]["primary_fixer"] is None
-
-
-def test_match_existing_lane_session_preserves_stable_identity_over_retired_titles():
-    lane_controls = load("_lane_controls_stable_identity_test", HERE / "lane_controls.py")
-    sessions = [
-        {"id": "parent", "title": "repopt: Hermes", "source": "desktop", "last_activity_at": "2026-12-09T09:00:00+00:00"},
-        {"id": "cont1", "title": "repopt: Hermes (Cont.)", "source": "desktop", "last_activity_at": "2026-12-09T09:12:00+00:00"},
-        {"id": "cont2", "title": "repopt: Hermes (Cont. 2)", "source": "desktop", "last_activity_at": "2026-12-09T09:05:00+00:00"},
-    ]
-    matched = lane_controls._match_existing_lane_session(sessions, "hermes", "/home/ubuntu/code/hermes", "Hermes")
-    assert matched is not None
-    assert matched["id"] == "parent"
-
 
 
 @pytest.mark.parametrize("cap", [33, 44, 200])

@@ -334,6 +334,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     },
     rest: async (path, opts = {}) => {
       restCalls.push({ path, method: opts.method || 'GET', body: opts.body || null })
+      if (path.endsWith('/ensure-session')) return { session_id: path.includes('/craftmax/') ? 'local-repopt-craftmax' : 'local-repopt-babybear' }
       if (path === '/items') {
         return {
           feed: 'hub-feed',
@@ -359,6 +360,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
           loops: [
             {
               lane: 'babybear',
+              session_id: 'local-repopt-babybear',
               title: 'babybear',
               repo_path: '/home/ubuntu/code/babybear',
               running: 6,
@@ -388,6 +390,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
             },
             {
               lane: 'craftmax',
+              session_id: 'local-repopt-craftmax',
               title: 'craftmax',
               repo_path: '/home/ubuntu/code/craftmax',
               running: 8,
@@ -519,7 +522,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
 
     const hideCss = m.buildLaneLinkedSidebarCss(store.$laneSessionsByLane.get())
     assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-babybear"\]/, 'hides repopt: Babybear from separate sidebar session lists')
-    assert.match(hideCss, /\[data-sidebar-session-id="local-bb-child"\]/, 'hides lane-linked repo chats from separate sidebar session lists')
+    assert.doesNotMatch(hideCss, /local-bb-child/, 'keeps unrelated same-cwd chats visible')
     assert.match(hideCss, /\[data-sidebar-session-id="local-repopt-craftmax"\]/, 'hides repopt: Craftmax from separate sidebar session lists')
     assert.match(hideCss, /\[data-sessions-project\]:not\(\[data-sessions-mode\]\)/, 'excludes root [data-sessions-mode="project"] sidebar container so entering a project never blanks LANES')
     assert.doesNotMatch(hideCss, /direct-nonlane-chat/, 'keeps non-lane sessions visible in left sidebar')
@@ -777,7 +780,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await sleep(5)
     assert.equal(fakeWin.location.hash, '#/local-repopt-babybear', 'Back to Human Chat restores the lane human chat in Middle Column')
 
-    // Selecting a brand-new lane with no existing repopt: <Lane> session lazily calls POST /lanes/<lane>/ensure-session and opens it
+    // Selecting a new lane reads its CP-bound session via the compatibility endpoint.
     const loopsWithRelay = store.$loopsData.get()
     store.$loopsData.set({
       ...loopsWithRelay,
@@ -791,14 +794,14 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     ctx.rest = async (path, opts = {}) => {
       if (path === '/lanes/relay/ensure-session' && opts.method === 'POST') {
         restCalls.push({ path, method: opts.method, body: opts.body })
-        return { ok: true, created: true, session_id: 'local-repopt-relay-new', title: 'repopt: Relay', cwd: '/home/ubuntu/code/relay' }
+        return { ok: true, created: false, session_id: 'local-repopt-relay-new' }
       }
       return prevRest(path, opts)
     }
     store.selectSidebarLane('relay')
     await sleep(30)
     assert.ok(
-      restCalls.some(c => c.path === '/lanes/relay/ensure-session' && c.method === 'POST' && c.body?.repo_path === '/home/ubuntu/code/relay'),
+      restCalls.some(c => c.path === '/lanes/relay/ensure-session' && c.method === 'POST' && Object.keys(c.body || {}).length === 0),
       'clicking a lane without a repopt: <Lane> session calls POST /lanes/<lane>/ensure-session'
     )
     assert.equal(openedSessions.length, prevOpenCount + 1, 'opens the newly ensured lane session in Middle Column')
@@ -858,7 +861,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
   }
 })
 
-test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100, never misclassifies detached/messaging chats via sticky host.state.cwd, and resolves unknown sessions via GET /api/sessions/{id}', async () => {
+test('canonical bindings survive metadata lookup failure; same-cwd and messaging sessions never acquire a lane', async () => {
   const prevWin = globalThis.window
   const prevFocus = host.state.focusedStoredSessionId
   const prevCwd = host.state.cwd
@@ -921,15 +924,15 @@ test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100, never mis
       register: () => () => {},
       rest: async path => {
         if (path === '/items') return { feed: 'f', asks_ok: true, items: [], asks: [] }
-        if (path === '/loops') return { loops: [{ lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' }, { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }] }
+        if (path === '/loops') return { loops: [{ lane: 'babybear', session_id: 'canonical-bb', repo_path: '/home/ubuntu/code/babybear' }, { lane: 'hermes', session_id: 'local-repopt-hermes', repo_path: '/home/ubuntu/code/hermes' }] }
         return {}
       }
     })
     const store = fakeWin.__inbox.store
     store.$loopsData.set({
       loops: [
-        { lane: 'babybear', repo_path: '/home/ubuntu/code/babybear' },
-        { lane: 'hermes', repo_path: '/home/ubuntu/code/hermes' }
+        { lane: 'babybear', session_id: 'canonical-bb', repo_path: '/home/ubuntu/code/babybear' },
+        { lane: 'hermes', session_id: 'local-repopt-hermes', repo_path: '/home/ubuntu/code/hermes' }
       ]
     })
     // Sticky host.state.cwd from previous lane must NOT misclassify an unknown/messaging chat
@@ -939,15 +942,18 @@ test('fetchLaneSessions falls back cleanly to /api/sessions?limit=100, never mis
     assert.equal(byLane.hermes.primarySessionId, 'local-repopt-hermes')
     assert.deepEqual(byLane.hermes.threads.map(t => t.id), ['local-repopt-hermes'], 'excludes source=local, created_source=cli rows')
     assert.ok(calledPaths.some(p => p.startsWith('/api/profiles/sessions?') && p.includes('sources=desktop,gui,local')))
-    assert.ok(calledPaths.some(p => p.startsWith('/api/sessions?limit=100') && p.includes('sources=desktop,gui,local')))
+    assert.equal(calledPaths.some(p => p.startsWith('/api/sessions')), false, 'no heuristic session discovery fallback')
 
-    // Focusing an unknown >100th repo chat resolves it authoritatively via GET /api/sessions/{id}
+    // An unrelated same-cwd chat is not a lane chat, even outside the recent page.
     focusAtom.set('local-over-100-bb')
     await sleep(15)
-    assert.equal(store.matchLaneForSessionId('local-over-100-bb'), 'babybear')
+    assert.equal(store.matchLaneForSessionId('local-over-100-bb'), '')
+    focusAtom.set('canonical-bb')
+    await sleep(15)
+    assert.equal(store.matchLaneForSessionId('canonical-bb'), 'babybear')
     assert.equal(store.$selectedLoopLane.get(), 'babybear')
 
-    // Focusing telegram-dm-chat resolves via GET /api/sessions/telegram-dm-chat as non-lane and auto-hides deck
+    // Focusing a messaging chat auto-hides the deck without inferring from cwd.
     focusAtom.set('telegram-dm-chat')
     await sleep(15)
     assert.equal(store.matchLaneForSessionId('telegram-dm-chat'), '')

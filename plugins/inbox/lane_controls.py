@@ -6,11 +6,7 @@ retrying the same desired frequency reconciles cron (not a distributed commit).
 from __future__ import annotations
 
 import json
-import math
 import re
-import secrets
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -484,230 +480,21 @@ def enrich_view(view, lane, wm_entry=None):
     return view
 
 
-def _is_synthetic_or_automated_session(row: dict[str, Any]) -> bool:
-    if not isinstance(row, dict):
-        return True
-    sid = str(row.get("id") or row.get("session_id") or "").strip()
-    if not sid or sid == "needs_you_inbox" or sid.endswith(":needs_you_inbox"):
-        return True
-    if sid.startswith("project_inbox_") or ":project_inbox_" in sid:
-        return True
-    if sid.startswith("card_sess_") or ":card_sess_" in sid:
-        return True
-    if bool(row.get("archived")) or bool(row.get("automated")):
-        return True
-    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    raw_src = str(row.get("source") or "").strip().lower()
-    created_src = str(row.get("created_source") or meta.get("created_source") or "").strip().lower()
-    src = (created_src or "local") if raw_src == "local" else (raw_src or created_src)
-    if src and src not in {"desktop", "gui", "local"}:
-        return True
-    title = str(row.get("title") or "").strip()
-    if re.match(r"^repo-manager-", title, re.IGNORECASE) or re.search(r"background tasks$", title, re.IGNORECASE):
-        return True
-    return False
-
-
-def _lane_title_key(value: str) -> str:
-    value = re.sub(r"^repopt:\s*", "", value.strip(), flags=re.IGNORECASE)
-    return re.sub(r"[^a-z0-9_-]", "", value.lower())
-
-
-def _lane_session_activity(row: dict[str, Any]) -> float:
-    for field in ("last_active", "last_activity_at", "started_at"):
-        value = row.get(field)
-        if value is None or value == "":
-            continue
-        try:
-            timestamp = float(value)
-        except (TypeError, ValueError):
-            try:
-                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                timestamp = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
-            except (ValueError, OverflowError):
-                continue
-        if math.isfinite(timestamp):
-            return timestamp
-    return 0.0
-
-
-def _match_existing_lane_session(
-    sessions: list[dict[str, Any]],
-    lane_key: str,
-    repo_path: str,
-    display_title: str = '',
-) -> dict[str, Any] | None:
-    targets = {_lane_title_key(lane_key), _lane_title_key(display_title)} - {""}
-    matches = []
-    for row in sessions:
-        if _is_synthetic_or_automated_session(row):
-            continue
-        meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
-        source = str(row.get('source') or '').strip().lower()
-        if source in ('', 'local'):
-            source = str(row.get('created_source') or meta.get('created_source') or '').strip().lower()
-        if source != 'desktop':
-            continue
-        title = str(row.get("title") or "").strip()
-        m = re.match(r"^repopt:\s*(.+)$", title, re.IGNORECASE)
-        if m:
-            if _lane_title_key(m.group(1)) in targets:
-                matches.append(row)
-    # A cwd-only thread is not the standing lane chat: never overwrite its draft.
-    return max(
-        matches,
-        key=_lane_session_activity,
-        default=None,
-    )
-
-
 def ensure_lane_session(bridge, home, lane, payload=None):
-    """Idempotently find or create the standing `repopt: <Lane>` interactive Lane Chat session."""
+    """Resolve CP's canonical lane binding; never create or infer a chat here.
+
+    The compatibility POST endpoint is read-only. CP owns lane/session creation;
+    legacy title/repo_path payloads intentionally cannot influence routing.
+    """
     cfg, _ = _connection(bridge, home, lane)
     lane_key = lane.strip()
-    body_in = payload if isinstance(payload, dict) else {}
-    repo_path = str(body_in.get("repo_path") or "").strip().rstrip("/")
-    if not repo_path:
-        finder = getattr(bridge, "_find_lane_repo_path", None)
-        if callable(finder):
-            try:
-                repo_path = str(finder(home, lane_key) or "").strip().rstrip("/")
-            except Exception:
-                repo_path = ""
-    if not repo_path:
-        candidate = Path.home() / "code" / lane_key
-        if candidate.is_dir():
-            repo_path = str(candidate)
-
-    base_params = {
-        "limit": 200,
-        "sources": "desktop,gui,local",
-        "local_created_sources": "desktop,gui,local",
-        "archived": "exclude",
-    }
-    existing = None
-    # Check cwd_prefix-scoped lookup first when repo_path is known so a quiet
-    # existing lane session is never pushed past the global LIMIT 200 cutoff.
-    if repo_path:
-        scoped_res = bridge._cp_request(
-            *cfg,
-            "GET",
-            "/v1/sessions",
-            params={**base_params, "cwd_prefix": repo_path},
-        )
-        scoped_sessions = scoped_res.get("sessions") if isinstance(scoped_res, dict) else scoped_res
-        existing = _match_existing_lane_session(
-            scoped_sessions if isinstance(scoped_sessions, list) else [],
-            lane_key,
-            repo_path,
-            str(body_in.get('title') or ''),
-        )
-    if existing is None:
-        sess_res = bridge._cp_request(
-            *cfg,
-            "GET",
-            "/v1/sessions",
-            params=base_params,
-        )
-        sessions = sess_res.get("sessions") if isinstance(sess_res, dict) else sess_res
-        existing = _match_existing_lane_session(
-            sessions if isinstance(sessions, list) else [],
-            lane_key,
-            repo_path,
-            str(body_in.get('title') or ''),
-        )
-    if existing is not None:
-        sid = str(existing.get("id") or existing.get("session_id") or "").strip()
-        return {
-            "ok": True,
-            "created": False,
-            "session_id": sid,
-            "title": str(existing.get("title") or "").strip() or f"repopt: {lane_key}",
-            "cwd": str(existing.get("cwd") or "").strip(),
-        }
-
-    raw_title = str(body_in.get("title") or "").strip()
-    raw_title = re.sub(r"^repopt:\s*", "", raw_title, flags=re.IGNORECASE).strip()
-    if raw_title and raw_title.lower() != lane_key.lower():
-        display = raw_title
-    elif raw_title and any(ch.isupper() for ch in raw_title):
-        display = raw_title
-    else:
-        display = lane_key[:1].upper() + lane_key[1:] if lane_key else lane_key
-    session_title = f"repopt: {display}"
-
-    sid = "local-" + secrets.token_hex(32)
-    create_body: dict[str, Any] = {
-        "id": sid,
-        "source": "desktop",
-        "profile_name": "default",
-        "title": session_title,
-        "pinned": False,
-        "archived": False,
-        "title_source": "user",
-        "metadata": {
-            "chat_id": sid,
-            "created_source": "desktop",
-            "title_source": "user",
-        },
-    }
-    if repo_path:
-        create_body["cwd"] = repo_path
-        create_body["git_repo_root"] = repo_path
-        create_body["git_branch"] = "main"
-
-    bridge._cp_request(*cfg, "POST", "/v1/sessions", body=create_body, timeout=WRITE_TIMEOUT_S)
-
-    # Best-effort: re-home any cards parked on project_inbox_<lane> and archive it.
-    inbox_sid = f"project_inbox_{lane_key}"
-    rehomed = 0
-    try:
-        cards_res = bridge._cp_request(
-            *cfg,
-            "GET",
-            "/v1/cards",
-            params={"lane": lane_key, "limit": 200},
-        )
-        cards = cards_res.get("cards") if isinstance(cards_res, dict) else cards_res
-        for card in (cards if isinstance(cards, list) else []):
-            if isinstance(card, dict) and card.get("owning_session_id") == inbox_sid:
-                cid = str(card.get("id") or "").strip()
-                if cid:
-                    bridge._cp_request(
-                        *cfg,
-                        "PATCH",
-                        f"/v1/cards/{quote(cid, safe='')}",
-                        body={"owning_session_id": sid},
-                        timeout=WRITE_TIMEOUT_S,
-                    )
-                    rehomed += 1
-        if rehomed > 0:
-            bridge._cp_request(
-                *cfg,
-                "POST",
-                f"/v1/sessions/{quote(sid, safe='')}/refresh-outcome",
-                body={},
-                timeout=WRITE_TIMEOUT_S,
-            )
-    except Exception:
-        pass
-    try:
-        bridge._cp_request(
-            *cfg,
-            "PATCH",
-            f"/v1/sessions/{quote(inbox_sid, safe='')}",
-            body={"archived": True, "hidden": True},
-            timeout=WRITE_TIMEOUT_S,
-        )
-    except Exception:
-        pass
-
-    bridge.invalidate_cache(lane_key)
-    return {
-        "ok": True,
-        "created": True,
-        "session_id": sid,
-        "title": session_title,
-        "cwd": repo_path,
-        "rehomed_cards": rehomed,
-    }
+    response = bridge._cp_request(*cfg, "GET", "/v1/lanes")
+    lanes = response.get("lanes") if isinstance(response, dict) else None
+    row = next((row for row in lanes
+                if isinstance(row, dict) and row.get("name") == lane_key), None) if isinstance(lanes, list) else None
+    if row is None:
+        raise KeyError(f"Lane {lane_key} not found")
+    sid = row.get("session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        raise RuntimeError(f"Lane {lane_key} has no canonical chat session")
+    return {"ok": True, "created": False, "session_id": sid}

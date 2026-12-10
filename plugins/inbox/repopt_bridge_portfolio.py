@@ -373,6 +373,7 @@ def _compute_loops_and_repos(
         guardian_fields = _extract_guardian(raw_ln)
         project_role_mixes.append({
             "lane": lname,
+            "session_id": raw_ln_dict.get("session_id"),
             "title": title,
             "has_loop": lname in configured_lanes,
             "status": entry_status,
