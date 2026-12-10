@@ -33,11 +33,15 @@ router = APIRouter()
 
 def _ut():
     name = "_user_terminal_plugin"
-    path = Path(__file__).resolve().parent.parent / "__init__.py"
+    plugin_dir = Path(__file__).resolve().parent.parent
+    path = plugin_dir / "__init__.py"
     try:
-        mtime = path.stat().st_mtime
+        mtime = tuple(
+            (p.name, p.stat().st_mtime)
+            for p in sorted(plugin_dir.glob("*.py"))
+        )
     except OSError:
-        mtime = 0.0
+        mtime = ()
     mod = sys.modules.get(name)
     if mod is None or getattr(mod, "_hermes_loading", False) or getattr(mod, "_ut_mtime", None) != mtime:
         import threading as _hermes_threading

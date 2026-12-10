@@ -7,6 +7,27 @@
 
 The backend half of the Desktop `session-panel` plugin (same name, so hermes-sync's desktop pairing enables it wherever the Desktop half is served and `session-panel` is in plugins-enabled.txt). The gateway precomputes the panel's data for the chats a window watches and **pushes** what changed on the gateway event stream. The Desktop renders it; switching to a watched chat needs no request.
 
+## API implementation layout
+
+`dashboard/plugin_api.py` is the compatibility entry point. Its implementation is
+split by responsibility into `api_bootstrap`, `api_reader_support`, `api_readers`,
+`api_card_details`, `api_serialization`, `api_lifecycle`, `api_watch`,
+`api_producer`, `api_routes`, and `api_working_session` beside it.
+
+These source components intentionally execute in the facade's generation-local
+namespace rather than being cached Python imports. The dashboard loads the entry
+point under arbitrary module names, injects request/lifecycle bindings there, and
+keeps mounted routes while replacing producer generations. Existing callers also
+patch facade globals. Ordinary import/re-export would split that state and leave
+saved functions using stale globals. Keep component order explicit in the facade;
+all components compile before any executes, and fresh source bytes are read on
+each load. The existing generation digest covers every dashboard `.py` file.
+`CoreReaders` uses a private card-detail mixin to keep reader units bounded.
+
+`tests/test_api_handoff.py` covers facade globals, per-generation isolation,
+component-only same-mtime reloads, compilation failure before side effects, and
+failed candidate recovery; existing route tests cover the unchanged HTTP surface.
+
 ## Contract
 
 Urgent mitigation `HERMES_PANEL_BOARD_VISIBLE_ONLY` defaults ON. BoardLane marks
@@ -31,6 +52,27 @@ A bundle holds what the panel would otherwise fetch itself, in the same shapes:
 | `tasks` | `/api/session-kanban-tasks?ids=<lineage>` rows |
 | `done` | `/api/plugins/user-steps/session-cards?ids=<lineage>` rows (finished cards and settled remote receipts) |
 | `cards` | `{id: {detail, board}}`: a slim `/api/plugins/kanban/tasks/<id>` for every card on a linked card's dependency chain (open parents and card ids named in waits, parks and asks; six hops, 80 cards, stopping at running or finished cards): the task row with `wake_check` and `ready_since`, parents with status, the newest 40 events, the last run, the queue note, and `owner` for a replica card. Left out because they move without changing anything the chain shows: heartbeat events, `last_heartbeat_at`, and the read-time-stamped `execution_observations` of the queue note (the card rows in `tasks` keep the evidence the panel judges). A full detail is ~48 KB and ~700 ms on the hub; this is a few KB and under 5 ms. |
+
+## Bounded Aurora hydration
+
+Feed ticks warm raw membership and details for all dirty watched sessions before
+serial reduction/publication, rather than warming only the first UI chunk.
+Current core panel translators share a reader-lifetime eight-request raw I/O cap,
+plus one separate translation lane for core enrichment's hidden I/O (at most nine
+concurrent requests total). Translation followers never consume raw I/O slots.
+A single 850 ms monotonic hydration budget covers admission and Future waits
+across all chunks, nested parent reads and CI/deploy history enrichment. Late responses never publish bundles;
+failed hydration stays stale and uses the existing finite retry lane. Hung
+transports retain their capacity slots, so later passes cannot grow more I/O
+threads or enqueue unbounded requests. Raw results are not retained across passes.
+This bounds the Aurora hydration phase, not unrelated source admission or reducer
+CPU; older core translators without client injection retain their compatibility
+path and do not receive this guarantee.
+
+Tests: `test_cards_batch.py` exercises a complete 30-session tick below one second
+with 40 ms per raw request (both offline and real-core translation), shared
+singleflight/concurrency, hung transport deadlines, and retry recovery without a
+new source write.
 
 ## Lane controls and mid-flight directives
 

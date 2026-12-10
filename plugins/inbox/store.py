@@ -422,67 +422,8 @@ def kanban_task_creator(*, title: str, body: str, assignee: str, board=None, ski
                                 idempotency_key=idempotency_key)
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS items (
-  session_id    TEXT PRIMARY KEY,
-  key           TEXT,
-  title         TEXT NOT NULL,
-  poster        TEXT,
-  accept_prompt TEXT NOT NULL,
-  created_at    REAL NOT NULL,
-  updated_at    REAL NOT NULL,
-  state         TEXT NOT NULL DEFAULT 'open'
-);
-CREATE INDEX IF NOT EXISTS items_key ON items(key);
-CREATE TABLE IF NOT EXISTS unmutes (
-  poster     TEXT PRIMARY KEY,
-  unmuted_at REAL NOT NULL,
-  fix_commit TEXT
-);
-CREATE TABLE IF NOT EXISTS junk_mutes (
-  family TEXT NOT NULL,
-  key_prefix TEXT NOT NULL,
-  muted_at REAL NOT NULL,
-  session_id TEXT NOT NULL,
-  PRIMARY KEY(family, key_prefix)
-);
-CREATE TABLE IF NOT EXISTS key_releases (
-  key         TEXT PRIMARY KEY,
-  released_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS handled_archives (
-  session_id TEXT PRIMARY KEY,
-  key TEXT NOT NULL,
-  poster TEXT NOT NULL,
-  outcome TEXT NOT NULL CHECK(outcome='vetoed'),
-  handled_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS discussions (
-  target_key          TEXT PRIMARY KEY,
-  session_id          TEXT NOT NULL,
-  title               TEXT,
-  created_at          REAL NOT NULL,
-  updated_at          REAL NOT NULL,
-  pending_action_json TEXT
-);
-CREATE TABLE IF NOT EXISTS meta (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-"""
 DISCUSS_SEED_PREFIX = "<!-- hermes-inbox-discuss-seed -->"
 MAX_DISCUSS_KEY = 240
-# Added with card types; ALTERed into older sidecars on open (idempotent).
-_COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"), ("outcome", "TEXT"),
-            ("outcome_value", "TEXT"), ("resolved_at", "REAL"), ("resolved_by", "TEXT"), ("outcome_task", "TEXT"),
-            ("cwd_explicit", "INTEGER"), ("ask_json", "TEXT"),
-            # The chat that posted the card (tool call session or the terminal's HERMES_SESSION_ID). Consumers
-            # use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
-            ("origin_session", "TEXT"),  # NULL = legacy/unknown
-            ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("last_riff_prompt", "TEXT"),
-            ("last_riff_at", "REAL"),
-            ("pending_riff", "INTEGER NOT NULL DEFAULT 0"))
 # Not "types.py": a sibling named like the stdlib module shadows it whenever this dir is on sys.path.
 _TYPES = Path(__file__).resolve().parent / "card_types.py"
 

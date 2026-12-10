@@ -33,7 +33,8 @@ def state():
 def digest(path):
     root = Path(path).parent
     h = hashlib.sha256()
-    for file in sorted(root.glob('*.py')) + [root.parent / 'model.py']:
+    model = root.parent / 'model.py'
+    for file in sorted(root.glob('*.py')) + [model, *sorted(model.parent.glob('model_*.py'))]:
         h.update(file.name.encode())
         h.update(file.read_bytes())
     return h.hexdigest()

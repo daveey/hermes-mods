@@ -22,6 +22,191 @@ const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgement releases drawer before hanging refreshes and fences stale reads`, async () => {
+  const reads = []
+  let cap = 12
+  const store = m.createStore({ rest: (path, opts = {}) => {
+    if (opts.method === 'PUT') return Promise.resolve({ ok: true, lane: {
+      lane: 'sample', max_concurrent_runs: cap, max_concurrent_runs_set_by: 'human:operator',
+      max_concurrent_runs_reason: 'operator_governor', max_concurrent_runs_expires_at: null, paused: false
+    } })
+    return new Promise(resolve => reads.push({ path, resolve }))
+  } })
+  const oldLane = { lane: 'sample', max_concurrent_runs: 4, max_concurrent_runs_set_by: 'repopt:watch-main' }
+  store.$loopsData.set({ available: true, loops: [oldLane] })
+  store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: oldLane } })
+  store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
+  try {
+    const save = () => writer === 'throttle'
+      ? store.setLaneThrottle('sample', { maxConcurrentRuns: cap })
+      : store.updateLoopGovernor('sample', { max_concurrent_runs: cap })
+    let settled = false
+    const first = save().then(() => { settled = true })
+    await sleep(0)
+    assert.equal(store.$loopActionBusy.get(), '', 'PUT, not the projection refresh, owns busy')
+    assert.equal(settled, true, 'save returns while GETs remain unresolved')
+    assert.equal(store.$localThrottleOverrides.get().sample, undefined, 'ack is committed before dropping optimism')
+    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 12)
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 12)
+    assert.match(text(render(m.LaneDeckRightPane({ store }))), /Human ceiling: 12.*human:operator/)
+    cap = 18
+    await save()
+    for (const read of reads.splice(0)) read.resolve(read.path.startsWith('/loops/view')
+      ? { lane: 'sample', lane_summary: oldLane }
+      : { available: true, loops: [oldLane] })
+    await sleep(0)
+    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 18, 'old list read cannot undo newer save')
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 18, 'old detail read cannot undo newer save')
+    assert.match(text(render(m.LaneDeckRightPane({ store }))), /Human ceiling: 18.*human:operator/)
+    assert.ok(reads.every(r => !r.path.includes('refresh=1')))
+    await first
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+for (const share of [undefined, 25]) test(`ack convergence respects projected fields and fences same-cap stale metadata (share=${share})`, async () => {
+  const ack = { lane: 'sample', max_concurrent_runs: 12, max_concurrent_runs_set_by: 'human:operator',
+    max_concurrent_runs_reason: 'new-reason', max_concurrent_runs_expires_at: 'new-TTL', max_concurrent_runs_set_at: 'new-time', paused: false,
+    ...(share === undefined ? {} : { target_share_pct: share }) }
+  const reads = []
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: ack }) : new Promise(resolve => reads.push({ path, resolve })) })
+  try {
+    await store.setLaneThrottle('sample', { maxConcurrentRuns: 12 })
+    const settle = async row => {
+      const detail = reads.findIndex(r => r.path.startsWith('/loops/view'))
+      reads.splice(detail, 1)[0].resolve({ lane: 'sample', lane_summary: row })
+      await sleep(0)
+    }
+    const { target_share_pct, max_concurrent_runs_set_at, ...projected } = ack
+    await settle({ ...projected, max_concurrent_runs_reason: 'old-reason', max_concurrent_runs_expires_at: 'old-TTL' })
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_reason, 'new-reason')
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_expires_at, 'new-TTL')
+    const matching = store.fetchLoopView('sample', { silent: true })
+    await settle(projected)
+    await matching
+    const fresh = store.fetchLoopView('sample', { silent: true })
+    await settle({ ...projected, max_concurrent_runs: 20, max_concurrent_runs_set_by: 'another-operator' })
+    await fresh
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 20, 'summary omits share, but must still converge and accept later authoritative caps')
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('saving another lane preserves a converged lane newer authoritative cap on every list surface', async () => {
+  const reads = []
+  const a = { lane: 'a', max_concurrent_runs: 12, paused: false }
+  const b = { lane: 'b', max_concurrent_runs: 8, paused: false }
+  const data = row => ({ available: true, loops: [row, b], project_role_mixes: [row, b], lanes_without_loop: [row, b], aurora_lanes: { a: row, b } })
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: path.includes('/a/') ? a : b })
+    : new Promise(resolve => reads.push({ path, resolve })) })
+  const settleList = async row => {
+    const idx = reads.findIndex(r => r.path === '/loops')
+    assert.ok(idx >= 0)
+    reads.splice(idx, 1)[0].resolve(data(row))
+    await sleep(0)
+  }
+  try {
+    store.$loopsData.set(data({ ...a, max_concurrent_runs: 4 }))
+    await store.setLaneThrottle('a', { maxConcurrentRuns: 12 })
+    await settleList(a)
+    const newer = store.fetchLoops({ silent: true })
+    await settleList({ ...a, max_concurrent_runs: 20 })
+    await newer
+    await store.setLaneThrottle('b', { maxConcurrentRuns: 8 })
+    const state = store.$loopsData.get()
+    for (const surface of ['loops', 'project_role_mixes', 'lanes_without_loop']) {
+      assert.equal(state[surface].find(row => row.lane === 'a').max_concurrent_runs, 20, surface)
+      assert.equal(state[surface].find(row => row.lane === 'b').max_concurrent_runs, 8, surface)
+    }
+    assert.equal(state.aurora_lanes.a.max_concurrent_runs, 20)
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('lanes default to unlimited; a typed limit is a secondary explicit action with no 32/44 ceiling', async () => {
+  const puts = []
+  const store = m.createStore({ rest: async (path, opts = {}) => {
+    if (opts.method === 'PUT') puts.push(opts.body)
+    return { ok: true, lane: { max_concurrent_runs: opts.body?.max_concurrent_runs ?? null, paused: false } }
+  } })
+  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: null }] })
+  store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
+  try {
+    const tree = render(m.LaneDeckRightPane({ store }))
+    const body = text(tree)
+    assert.match(body, /Unlimited concurrency/)
+    assert.doesNotMatch(body, /Target Fleet Pool Share|Burst \(2h\)|Max Concurrent Slots/)
+    assert.equal(slot(tree, 'lane-throttle-cap-slider').length, 0, 'no slider')
+    assert.equal(slot(tree, 'lane-throttle-share-slider').length, 0, 'no pool share')
+    assert.equal(slot(tree, 'lane-throttle-cap-input').length, 0, 'limit editor is collapsed by default')
+    assert.match(body, /Limit lane…/)
+    assert.equal(puts.length, 0)
+    await store.setLaneThrottle('sample', { mode: 'pin', maxConcurrentRuns: 200 })
+    assert.equal(puts.at(-1).max_concurrent_runs, 200, 'no client-side 32 clamp')
+    assert.equal('target_share_pct' in puts.at(-1), false)
+    await store.setLaneThrottle('sample', { mode: 'auto' })
+    assert.equal(puts.at(-1).mode, 'elastic')
+    assert.equal(puts.at(-1).max_concurrent_runs, null, 'remove limit clears the cap (unlimited)')
+  } finally { store.dispose?.() }
+})
+
+test('parseLaneCapInput accepts positive integers only', () => {
+  assert.equal(m.parseLaneCapInput('12'), 12)
+  assert.equal(m.parseLaneCapInput(' 450 '), 450)
+  for (const bad of ['', '0', '-3', '2.5', 'abc', null, undefined]) assert.equal(m.parseLaneCapInput(bad), null, String(bad))
+})
+
+test('throttle acknowledgement fences out-of-order detail and aurora dictionary reads', async () => {
+  const ack = { lane: 'sample', max_concurrent_runs: 12, max_concurrent_runs_set_by: 'human:operator', paused: false }
+  const stale = { ...ack, max_concurrent_runs: 4 }
+  const reads = []
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: ack })
+    : new Promise(resolve => reads.push({ path, resolve })) })
+  store.$loopsData.set({ available: true, loops: [stale], aurora_lanes: { sample: stale } })
+  store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: stale, governor: stale } })
+  try {
+    await store.setLaneThrottle('sample', { maxConcurrentRuns: 12 })
+    const oldView = reads.find(r => r.path.startsWith('/loops/view'))
+    const newer = store.fetchLoopView('sample', { silent: true })
+    reads.filter(r => r.path.startsWith('/loops/view'))[1].resolve({ lane: 'sample', lane_summary: ack, governor: ack })
+    await newer
+    oldView.resolve({ lane: 'sample', lane_summary: stale, governor: stale })
+    reads.find(r => r.path === '/loops').resolve({ available: true, loops: [stale], aurora_lanes: { sample: stale } })
+    await sleep(0)
+    assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 12)
+    assert.equal(store.$loopViewByLane.get().sample.governor.max_concurrent_runs, 12)
+    assert.equal(store.$loopsData.get().aurora_lanes.sample.max_concurrent_runs, 12)
+  } finally {
+    for (const r of reads) r.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('explicit throttle action supersedes an older debounced slider change', async () => {
+  const writes = []
+  const store = m.createStore({ rest: async (_path, opts = {}) => {
+    if (opts.method === 'PUT') writes.push(opts.body)
+    return { ok: true, lane: { max_concurrent_runs: 0, paused: true } }
+  } })
+  try {
+    store.scheduleThrottleSlider('sample', { maxConcurrentRuns: 8 })
+    await store.setLaneThrottle('sample', { mode: 'pause' })
+    await sleep(300)
+    assert.deepEqual(writes.map(w => w.mode), ['paused'])
+  } finally { store.dispose?.() }
+})
+
 function render(node) {
   if (node == null || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(render)
@@ -1236,6 +1421,73 @@ test('stale cached asks render amber stale badge and Retry banner across Lanes s
     // 3. Attention Inbox also renders the stale banner
     const page = render(m.AttentionInboxPage({ store }))
     assert.equal(slot(page, 'inbox-asks-stale-banner').length, 1)
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})
+
+test('fetchLoopView coalesces overlapping silent polls, uses 25s timeout, and surfaces per-lane refresh errors in Lane Deck', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = { location: { hash: '#/' } }
+  globalThis.document = { hidden: false }
+  const restCalls = []
+  let resolveFirst = null
+  let failNext = false
+  const ctx = {
+    rest: (path, opts) => {
+      restCalls.push({ path, opts })
+      if (path.startsWith('/loops/view')) {
+        if (failNext) return Promise.reject(new Error('Request timed out after 25000ms'))
+        return new Promise(resolve => { resolveFirst = resolve })
+      }
+      return Promise.resolve({})
+    },
+    storage: { get: () => null, set: () => {} },
+    onDispose: () => {}
+  }
+  const store = m.createStore(ctx, { state: {}, connections: { items: [] } })
+  try {
+    store.$loopsData.set({
+      available: true,
+      loops: [{ lane: 'craftmax', title: 'craftmax', running: 2, ready: 1, total: 10, cb_tripped: 0 }]
+    })
+    store.$selectedLoopLane.set('craftmax')
+
+    // Overlapping coalesced poll must share the in-flight request instead of superseding/discarding it
+    const p1 = store.fetchLoopView('craftmax', { silent: true, coalesce: true })
+    const p2 = store.fetchLoopView('craftmax', { silent: true, coalesce: true })
+    assert.equal(restCalls.filter(c => c.path.startsWith('/loops/view')).length, 1)
+    assert.equal(restCalls[0].opts.timeoutMs, 25_000)
+
+    resolveFirst({ lane: 'craftmax', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.lane, 'craftmax')
+    assert.equal(r2.lane, 'craftmax')
+    assert.equal(store.$loopViewByLane.get().craftmax.lane, 'craftmax')
+    assert.equal(store.$loopViewErrorByLane.get().craftmax, undefined)
+
+    // Subsequent failure keeps cached view but surfaces stale-view warning in Lane Deck health strip
+    failNext = true
+    await store.fetchLoopView('craftmax', { silent: true })
+    assert.match(store.$loopViewErrorByLane.get().craftmax, /timed out/i)
+    const deck = render(m.LaneDeckRightPane({ store }))
+    const healthStrip = slot(deck, 'lane-deck-health-strip')[0]
+    assert.match(text(healthStrip), /View refresh failed \(showing cached\): Request timed out/)
+    const refreshBtn = all(deck, n => n.props?.['data-action'] === 'lane-deck-refresh')[0]
+    assert.ok(refreshBtn, 'Lane Deck HUD exposes manual refresh button')
+
+    // Successful retry clears per-lane error
+    failNext = false
+    const p3 = store.fetchLoopView('craftmax')
+    resolveFirst({ lane: 'craftmax', view_stale: true, view_stale_error: 'CP 503', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
+    await p3
+    assert.equal(store.$loopViewErrorByLane.get().craftmax, undefined)
+    // Server-side SWR stale error is surfaced in Lane Deck health strip
+    const staleDeck = render(m.LaneDeckRightPane({ store }))
+    assert.match(text(slot(staleDeck, 'lane-deck-health-strip')[0]), /View stale \(server refresh failed\): CP 503/)
   } finally {
     store.dispose?.()
     globalThis.window = prevWin

@@ -209,6 +209,361 @@ def test_aurora_tick_shares_raw_reads_across_chunks_and_matches_real_reducer(mon
     assert r._local.pass_reads is None
 
 
+def test_thirty_watched_sessions_tick_under_one_second(monkeypatch, tmp_path):
+    cp = CountingCP(30)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    # 31 terminal membership reads + 65 details + shared open list. Serial
+    # transport alone costs >4 seconds; all 30 models must actually complete.
+    cp.delay = 0.04
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    sessions = [f'S{i}' for i in range(30)]
+    f.watch(sessions)
+    began = time.monotonic()
+    assert f.tick() == 30
+    elapsed = time.monotonic() - began
+    assert elapsed < 1.0, elapsed
+    assert set(f.bundles) == set(sessions)
+    assert not f.failures
+    assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+    assert all(f.bundles[s]['bundle']['cards'][f'{s}-a'] for s in sessions)
+    print(f'30-session tick: {elapsed:.3f}s; peak HTTP concurrency: {cp.peak}')
+
+
+def test_ci_history_enrichment_cannot_escape_tick_deadline(monkeypatch, tmp_path):
+    ak = pytest.importorskip('hermes_cli.aurora_kanban')
+    cp = CountingCP(1)
+    cp.cards = {'S0-a': cp.cards['S0-a']}
+    cp.cards['S0-a']['dependencies'] = []
+    cp.cards['S0-a']['card'].update(status='scheduled', metadata={
+        'external_watch': {'adapter': 'github_pr_checks',
+                           'url': 'https://github.com/example/repo/pull/1'}})
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda **kw: cp)
+    monkeypatch.setattr(ak, '_WAIT_HIST_CACHE', {})
+    entered, release = threading.Event(), threading.Event()
+
+    def history(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {'samples': {}}
+
+    cp.get_wait_history = history
+    f = api._load_feed().Feed(r, emit=lambda _: None)
+    f.watch(['S0'])
+    try:
+        began = time.monotonic()
+        f.tick()
+        assert time.monotonic() - began < 1.0
+        assert entered.is_set(), 'exercise core enrichment, not just raw card reads'
+        assert f.failures or f._retry_sessions
+        before = copy.deepcopy(f.bundles)
+        release.set()
+        r._aurora_io.pool.shutdown(wait=True)
+        assert f.bundles == before, 'late translation cannot publish a model'
+    finally:
+        release.set()
+        r._aurora_io.pool.shutdown(wait=True)
+
+
+def test_translation_waiting_does_not_consume_a_raw_pool_slot():
+    api = _load_api()
+    shared = api._AuroraPassReads(CountingCP(1))
+    try:
+        # Leave one raw slot free: a translation follower must not consume it.
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            assert shared._io.slots.acquire(timeout=1)
+        assert shared.translate(lambda: shared.get_card('S0-a'))['card']['id'] == 'S0-a'
+    finally:
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            shared._io.slots.release()
+        shared.close()
+
+
+def test_prefetch_owner_can_run_while_translation_follows_its_future(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    api = _load_api()
+    shared = api._AuroraPassReads(CountingCP(1))
+    owner_waiting, release_owner, following = (threading.Event() for _ in range(3))
+    original_submit = shared._io.submit
+    original_read = shared.get_card
+
+    def gated_submit(fetch, deadline):
+        if threading.current_thread().name.startswith('prefetch-probe'):
+            owner_waiting.set()
+            assert release_owner.wait(2)
+        return original_submit(fetch, deadline)
+
+    def follower():
+        following.set()
+        return original_read('S0-a')
+
+    monkeypatch.setattr(shared._io, 'submit', gated_submit)
+    for _ in range(api._AURORA_READ_WORKERS - 1):
+        assert shared._io.slots.acquire(timeout=1)
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='prefetch-probe') as owners, \
+                ThreadPoolExecutor(max_workers=1) as callers:
+            owner = owners.submit(shared.get_card, 'S0-a')
+            assert owner_waiting.wait(1)
+            translated = callers.submit(shared.translate, follower)
+            assert following.wait(1)
+            # Follower is waiting on the owner's pass-local Future. The last raw
+            # slot must remain available, or neither can make forward progress.
+            assert original_submit(lambda: 'free', shared.deadline).result(timeout=1) == 'free'
+            release_owner.set()
+            assert owner.result(timeout=1)['card']['id'] == 'S0-a'
+            assert translated.result(timeout=1)['card']['id'] == 'S0-a'
+    finally:
+        release_owner.set()
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            shared._io.slots.release()
+        shared.close()
+
+
+@pytest.mark.parametrize('session_delay', [0.04, 1.2])
+def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay):
+    """CI without core still exercises Feed + CoreReaders batching + raw I/O."""
+    cp = CountingCP(30)
+    cp.delay = 0.04
+    api = _load_api()
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    io = api._AuroraReadPool()
+
+    def client(held):
+        if 'aurora_client' not in held:
+            held['aurora_client'] = api._AuroraPassReads(cp, io_pool=io, deadline=held.get('deadline'))
+        return held['aurora_client']
+
+    def tasks(ids, statuses):
+        raw = r._batch_scope()['aurora_client']
+        if 'done' in statuses:
+            rows = raw.list_cards(owning_session_id=ids[0], include_terminal=True, limit=200)
+        else:
+            rows = raw.list_cards(include_terminal=False, limit=500)
+        return [dict(c, board='default', session_id=ids[0]) for c in rows
+                if c.get('owning_session_id') in ids and c['status'] in statuses]
+
+    monkeypatch.setattr(r, '_aurora_pass_client', client)
+    import types
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    fake = types.ModuleType('hermes_cli.aurora_sessions')
+    fake.is_aurora_primary_enabled = lambda: True
+    fake.aurora_cp_url = lambda: 'http://127.0.0.1:9'
+    session_calls = []
+
+    def sessions(ids, **kwargs):
+        session_calls.append(list(ids))
+        time.sleep(session_delay)
+        return {s: {'id': s, 'profile_name': 'default', '_lineage_ids': [s]} for s in ids}
+
+    fake.get_sessions_batch = sessions
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', fake)
+    monkeypatch.setattr(parent, 'aurora_sessions', fake, raising=False)
+    monkeypatch.setattr(r, '_session_credential', lambda url: 'fixture')
+    monkeypatch.setattr(r, '_aurora_profile_gateway', lambda: ('default', ''))
+    r._aurora_io = io
+    def panel_stamps(ids):
+        r._aurora_session_rows(ids, include_lineage=True)
+        return {s: (None, (), '') for s in ids}
+
+    monkeypatch.setattr(r, '_session_tasks', tasks)
+    monkeypatch.setattr(r, '_card', lambda cid, board: {
+        'board': board, 'detail': {'task': r._batch_scope()['aurora_client'].get_card(cid)['card']}})
+    monkeypatch.setattr(r, 'panel_inputs', lambda *a: {'requests': [], 'processes': [], 'outcome_json': None})
+    monkeypatch.setattr(r, 'panel_stamps', panel_stamps)
+    monkeypatch.setattr(r, 'stamps', lambda: 1)
+    monkeypatch.setattr(r, 'board_stamps', lambda: 1)
+    monkeypatch.setattr(r, '_aurora_kanban_active', lambda: True)
+    f = api._load_feed().Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(30)])
+    try:
+        began = time.monotonic()
+        if session_delay < 1:
+            pushed = f.tick()
+        else:
+            with pytest.raises(TimeoutError):
+                f.tick()
+        elapsed = time.monotonic() - began
+        assert elapsed < 1.0, elapsed
+        assert len(session_calls) == 1
+        assert set(session_calls[0]) == {f'S{i}' for i in range(30)}
+        if session_delay < 1:
+            assert pushed == 30
+            assert not f.failures
+            assert len(f.bundles) == 30
+            assert 2 <= cp.peak <= api._AURORA_READ_WORKERS
+        else:
+            assert not f.bundles
+            assert not r._aurora_sessions_cache
+    finally:
+        io.pool.shutdown(wait=True)
+        io.translators.shutdown(wait=True)
+    if session_delay > 1:
+        # Even after the transport finishes, neither the TTL nor Feed may
+        # publish data from the abandoned pass.
+        assert not r._aurora_sessions_cache
+        assert not f.bundles
+
+
+def test_session_cache_lock_respects_pass_deadline(monkeypatch, tmp_path):
+    import types
+    api = _load_api()
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    fake = types.SimpleNamespace(is_aurora_primary_enabled=lambda: True,
+                                 aurora_cp_url=lambda: 'http://127.0.0.1:9')
+    entered, release = threading.Event(), threading.Event()
+    def fetch(ids, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return {s: {'id': s, 'profile_name': 'default'} for s in ids}
+    fake.get_sessions_batch = fetch
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setattr(parent, 'aurora_sessions', fake, raising=False)
+    monkeypatch.setattr(r, '_session_credential', lambda url: 'fixture')
+    monkeypatch.setattr(r, '_aurora_profile_gateway', lambda: ('default', ''))
+    # A catch-up outside pass_scope holds the cache lock during real transport.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        other = executor.submit(r._aurora_session_rows, ['S0'])
+        assert entered.wait(1)
+        try:
+            began = time.monotonic()
+            with r.pass_scope(), pytest.raises(TimeoutError):
+                r._aurora_session_rows(['S0'])
+            assert time.monotonic() - began < 1
+        finally:
+            release.set()
+        assert other.result(timeout=1)['S0']['id'] == 'S0'
+    # Deadline refusal must not consume/release another owner's lock.
+    assert r._aurora_sessions_lock.acquire(blocking=False)
+    r._aurora_sessions_lock.release()
+
+
+def test_model_snapshot_is_shared_only_inside_one_tick_pass():
+    feed = _load_api()._load_feed()
+    outside = feed._model()
+    with feed._model_pass():
+        first = feed._model()
+        assert first is not outside
+        assert feed._model() is first
+        with feed._model_pass():
+            assert feed._model() is first
+    with feed._model_pass():
+        assert feed._model() is not first
+    assert feed._model() is not first
+
+
+def test_optional_poller_import_is_resolved_once_per_io_pool(monkeypatch):
+    import builtins
+    api = _load_api()
+    original = builtins.__import__
+    attempts = []
+
+    def without_core(name, *args, **kwargs):
+        if name == 'hermes_cli.aurora_read_cache':
+            attempts.append(name)
+            raise ImportError('standalone panel')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', without_core)
+    io = api._AuroraReadPool()
+    try:
+        deadline = time.monotonic() + 1
+        assert [io.submit(lambda: 1, deadline).result() for _ in range(20)] == [1] * 20
+        assert len(attempts) == 1
+    finally:
+        io.pool.shutdown(wait=True)
+
+
+def test_io_pool_rechecks_deadline_before_starting_transport(monkeypatch):
+    api = _load_api()
+    io = api._AuroraReadPool()
+    queued = []
+    calls = []
+    now = [10.0]
+    monkeypatch.setattr(api.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(io.pool, 'submit', lambda run: queued.append(run))
+    try:
+        io.submit(lambda: calls.append('transport'), 11.0)
+        now[0] = 12.0
+        with pytest.raises(TimeoutError):
+            queued.pop()()
+        assert calls == []
+        # An expired job must release its reader-lifetime capacity too.
+        assert io.slots.acquire(blocking=False)
+        io.slots.release()
+    finally:
+        io.pool.shutdown(wait=True)
+
+
+def test_hung_raw_reads_share_deadline_and_capacity_across_passes():
+    api = _load_api()
+    io = api._AuroraReadPool()
+    release = threading.Event()
+    entered = collections.Counter()
+    lock = threading.Lock()
+
+    class Blocked:
+        def list_cards(self, **kwargs):
+            with lock:
+                entered['calls'] += 1
+            assert release.wait(5)
+            return []
+
+    try:
+        for _ in range(3):
+            shared = api._AuroraPassReads(Blocked(), io_pool=io,
+                                         deadline=time.monotonic() + 0.08)
+            began = time.monotonic()
+            shared.prefetch([[f'S{i}'] for i in range(30)], (), 64)
+            with pytest.raises(TimeoutError):
+                shared.list_cards(include_terminal=False, limit=500)
+            shared.close()
+            assert time.monotonic() - began < 0.25
+        # Only the singleflight open-list request from each pass was admitted;
+        # none of the 90 queued warmers may start transport after its deadline.
+        assert entered['calls'] <= api._AURORA_READ_WORKERS
+    finally:
+        release.set()
+        io.pool.shutdown(wait=True, cancel_futures=True)
+
+
+def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_path):
+    cp = CountingCP(30)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.08)
+    release = threading.Event()
+    original = cp.list_cards
+
+    def blocked(**kwargs):
+        assert release.wait(5)
+        return original(**kwargs)
+
+    cp.list_cards = blocked
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(30)])
+    try:
+        began = time.monotonic()
+        f.tick()
+        assert time.monotonic() - began < 1.0
+        assert len(f.failures) == 30
+        assert not f.bundles
+        assert f._hydrate_retry_at is not None
+    finally:
+        release.set()
+    r._aurora_io.pool.shutdown(wait=True)
+    r._aurora_io = None
+    cp.list_cards = original
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.75)
+    f.tick()  # no source stamp change is needed to recover failed hydration
+    assert not f.failures
+    assert len(f.bundles) == 30
+
+
 def test_aurora_next_tick_sees_card_parent_run_and_membership_mutations(monkeypatch, tmp_path):
     cp = CountingCP(1)
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)

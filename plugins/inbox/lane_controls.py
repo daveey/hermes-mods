@@ -21,6 +21,8 @@ DIALS = {"build", "accelerate", "retro_hygiene", "judge", "discover"}
 PRESETS = {"balanced", "blitz_build", "harden_simplify", "explore_ideate", "custom"}
 ROLES = {"accelerate", "scout", "retro", "probes"}
 LOG_ROLES = ROLES | {"critic", "promoter", "builder", "judge", "vetter", "all"}
+# Sanity bound only (typo guard), not a policy ceiling: unlimited = null cap.
+MAX_LANE_CAP = 100_000
 
 
 def _integer(value, name, lo, hi):
@@ -134,12 +136,14 @@ def throttle(bridge, home, lane, payload):
         if cap is not None or ttl is not None:
             raise ValueError("elastic requires a null cap and TTL")
     else:
-        cap = 0 if mode == "paused" else _integer(cap, "max_concurrent_runs", 0, 32)
+        # No artificial ceiling: lanes are unlimited (null cap) by default and an
+        # explicit limit may be any non-negative integer.
+        cap = 0 if mode == "paused" else _integer(cap, "max_concurrent_runs", 0, MAX_LANE_CAP)
         if mode == "burst" and ttl is None:
             raise ValueError("burst requires a TTL")
+    # target_share_pct (Target Fleet Pool Share) was removed from the UI; older
+    # clients may still send it, so it is ignored rather than rejected.
     body: dict[str, Any] = {"actor": ACTOR}
-    if "target_share_pct" in payload:
-        body["target_share_pct"] = _integer(payload["target_share_pct"], "target_share_pct", 5, 60)
     if mode == "elastic":
         body.update(clear_max_concurrent_runs=True, reason="desktop elastic")
     else:

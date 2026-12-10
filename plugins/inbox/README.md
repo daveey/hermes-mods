@@ -32,7 +32,7 @@ authentication and optional `profile` routing apply. Work runs off the event loo
   failure returns an error; retry reconciles. This is not a distributed commit.
   A policy TTL expires in CP; no background cron-expiry reconciler is installed
   by this bridge, so the displayed cron schedule is the last explicit selection.
-- `PUT /lanes/{lane}/throttle`: `{mode, max_concurrent_runs?, ttl_seconds?, target_share_pct?}`.
+- `PUT /lanes/{lane}/throttle`: `{mode, max_concurrent_runs?, ttl_seconds?}`. `elastic` clears the cap (unlimited, the default); `pinned` sets any integer limit >= 0 (no 32 ceiling). Legacy `target_share_pct` is ignored.
   Modes: elastic (null cap/TTL), pinned, burst (requires TTL), paused (cap zero),
   override_ci_guard. Caps are strict integers 0..32; TTL is null/7200/21600/86400;
   share is 5..60. Non-elastic selections use CP's existing human `no-throttle`

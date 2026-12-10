@@ -43,6 +43,7 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_GEN = 0
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+_VIEW_LAST_ERROR: dict[tuple[str, str, Optional[str]], str] = {}
 _LIST_REFRESHING: set[str] = set()
 _VIEW_REFRESHING: set[tuple[str, str, Optional[str]]] = set()
 _ROLE_MIX_STALE_TTL_S = 300.0
@@ -359,12 +360,14 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
         _UNCONF_SCAN_CACHE.clear()
         if lane is None:
             _VIEW_CACHE.clear()
+            _VIEW_LAST_ERROR.clear()
             _ROLE_MIX_LAST_GOOD.clear()
             _GATEWAY_HEALTH_CACHE = None
         else:
             for k in [k for k in _VIEW_CACHE if k[1] == lane]:
                 _VIEW_CACHE.pop(k, None)
+            for k in [k for k in _VIEW_LAST_ERROR if k[1] == lane]:
+                _VIEW_LAST_ERROR.pop(k, None)
             for rk in [k for k in _ROLE_MIX_LAST_GOOD if k[2] == lane]:
                 _ROLE_MIX_LAST_GOOD.pop(rk, None)
-
 

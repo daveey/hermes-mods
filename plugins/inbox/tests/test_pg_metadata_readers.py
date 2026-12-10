@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import json
 import sqlite3
+from sqlite_fixture import _SCHEMA
 import pytest
 
 spec = importlib.util.spec_from_file_location('_inbox_metadata_reader_test', Path(__file__).resolve().parents[1] / 'store.py')
@@ -23,12 +24,12 @@ def test_discussion_and_social_metadata_use_selected_reader(tmp_path, monkeypatc
     if legacy:
         inbox.path.parent.mkdir()
         with sqlite3.connect(inbox.path) as db:
-            db.executescript(store._SCHEMA)
+            db.executescript(_SCHEMA)
             db.execute("INSERT INTO discussions VALUES ('card', 'stale', 'old', 1, 1, NULL)")
     remote_path = tmp_path / 'remote-fixture.sqlite'
     pending = {'nonce': 'pending-test', 'action': 'send', 'text': 'hello'}
     with sqlite3.connect(remote_path) as db:
-        db.executescript(store._SCHEMA)
+        db.executescript(_SCHEMA)
         db.execute('INSERT INTO discussions VALUES (?, ?, ?, ?, ?, ?)', ('card', 'tracked-discussion', 'current', 1, 2, json.dumps(pending)))
         db.execute("INSERT INTO items(session_id, key, title, accept_prompt, created_at, updated_at) VALUES ('tracked-item', 'item', 'current', 'accept', 1, 1)")
     calls = []

@@ -1,0 +1,230 @@
+# Board invalidation and pass-local Aurora reads.
+# Loaded in plugin_api's generation-local namespace (see its compatibility contract).
+@dataclasses.dataclass
+class BoardChanges:
+    """Semantic invalidation, preserving each source's board coordinate."""
+    sources: dict[tuple[str, str], set[str]] = dataclasses.field(default_factory=dict)
+    sessions: set[str] = dataclasses.field(default_factory=set)
+    full: bool = False
+
+    def affects(self, held):
+        if self.full or held['lineage'] & self.sessions:
+            return True
+        bundle = held['bundle']
+        rows = list(bundle.get('tasks', [])) + list(bundle.get('done', []))
+        rows += [dict(rec.get('detail', {}).get('task', {}), board=rec.get('board', 'default'))
+                 for rec in bundle.get('cards', {}).values() if isinstance(rec, dict)]
+        rows += [dict(id=parent, board=rec.get('board', 'default'))
+                 for rec in bundle.get('cards', {}).values() if isinstance(rec, dict)
+                 for parent in _diagnostic_refs(rec.get('detail', {}))]
+        # Local and replica sources may share a board slug. Keep their cursors
+        # and changed IDs separate; conservatively match both against that board's
+        # held inputs (legacy chain records don't always retain gateway scope).
+        return any(str(row.get('id')) in ids and (row.get('board') or 'default') == board
+                   for row in rows for (_path, board), ids in self.sources.items())
+
+
+
+
+# Bound HTTP work across membership prefetch and foreground/detail reads together.
+# More concurrent sessions must not multiply the load on a single CP worker.
+_AURORA_READ_WORKERS = 8
+_AURORA_PASS_BUDGET_S = 0.85
+
+
+class _AuroraReadPool:
+    """Reader-lifetime I/O capacity: hung transports cannot grow subsequent passes."""
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
+                                       thread_name_prefix='panel-aurora-io')
+        self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
+        # Core enrichment has occasional hidden I/O. A separate single lane
+        # bounds it without occupying raw slots while following singleflight.
+        self.translators = ThreadPoolExecutor(max_workers=1,
+                                             thread_name_prefix='panel-aurora-translate')
+        self.translation_slot = threading.BoundedSemaphore(1)
+        # Resolve optional core integration once, not once per HTTP request.
+        # Failed imports are not cached by Python and can repeatedly scan slow
+        # import paths in standalone/no-core panel hosts.
+        try:
+            from hermes_cli.aurora_read_cache import poller_reads
+        except ImportError:
+            poller_reads = contextlib.nullcontext
+        self.poller_reads = poller_reads
+
+    def submit(self, fetch, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.slots.acquire(timeout=remaining):
+            raise TimeoutError('Aurora panel pass deadline exceeded')
+        def run():
+            try:
+                # No Feed/cache mutations here: a late response belongs only to
+                # its abandoned Future, never to a later pass.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Aurora panel pass deadline exceeded')
+                with self.poller_reads():
+                    return fetch()
+            finally:
+                self.slots.release()
+        try:
+            return self.pool.submit(run)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def translate(self, fetch, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.translation_slot.acquire(timeout=remaining):
+            raise TimeoutError('Aurora panel pass deadline exceeded')
+
+        def run():
+            try:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Aurora panel pass deadline exceeded')
+                with self.poller_reads():
+                    return fetch()
+            finally:
+                self.translation_slot.release()
+
+        try:
+            future = self.translators.submit(run)
+        except BaseException:
+            self.translation_slot.release()
+            raise
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+
+
+class _AuroraPassReads:
+    """One display pass's raw reads, shared by translators and prefetch workers.
+
+    Cache raw responses, not enriched rows: execution ages and per-lineage
+    selection remain owned by core. This pass adds no cross-pass TTL or version
+    assumption; reads opt into core's bounded display cache on their actual
+    executor thread (comments, parents and run heartbeats still revalidate).
+    """
+    def __init__(self, client, *, implicit_client=True, io_pool=None, deadline=None):
+        from concurrent.futures import ThreadPoolExecutor
+        self.client = client
+        self.deadline = deadline if deadline is not None else time.monotonic() + _AURORA_PASS_BUDGET_S
+        self._owns_io = io_pool is None
+        self._io = io_pool if io_pool is not None else _AuroraReadPool()
+        self._implicit_client = implicit_client
+        self._lock = threading.Lock()
+        self._reads = {}
+        self._warming = set()
+        self._stopped = threading.Event()
+        self._pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
+                                        thread_name_prefix='panel-aurora-read')
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    def _read(self, key, fetch, *, cacheable=lambda value: True):
+        from concurrent.futures import Future
+        with self._lock:
+            future = self._reads.get(key)
+            owner = future is None
+            if owner:
+                future = self._reads[key] = Future()
+        if owner:
+            try:
+                raw = self._io.submit(fetch, self.deadline)
+                value = raw.result(timeout=max(0.0, self.deadline - time.monotonic()))
+                keep = cacheable(value)
+                # Neither translators nor consumers can modify another read's snapshot.
+                future.set_result(copy.deepcopy(value))
+                if not keep:
+                    with self._lock:
+                        if self._reads.get(key) is future:
+                            del self._reads[key]
+            except BaseException as exc:
+                future.set_exception(exc)
+                with self._lock:
+                    if self._reads.get(key) is future:
+                        del self._reads[key]  # an outage/404 is never a successful empty read
+        return copy.deepcopy(future.result(timeout=max(0.0, self.deadline - time.monotonic())))
+
+    def translate(self, fn, *args, **kwargs):
+        # Core enrichment can do I/O outside the injected client (wait history).
+        return self._io.translate(lambda: fn(*args, **kwargs), self.deadline)
+
+    def list_cards(self, **kwargs):
+        key = ('list', tuple(sorted(kwargs.items())))
+        return self._read(key, lambda: self.client.list_cards(**kwargs))
+
+    def get_card(self, card_id):
+        return self._read(('card', card_id), lambda: self.client.get_card(card_id),
+                          cacheable=lambda value: isinstance(value, dict)
+                          and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
+
+    def session_tasks_client(self, ids):
+        # Core's implicit-client singleton path uses the complete open board
+        # (<500), whereas its explicit-client singleton path queries only 200.
+        # Preserve the implicit path's membership when injecting this client.
+        unique = list(dict.fromkeys(str(s).strip() for s in ids if str(s).strip()))
+        if len(unique) != 1 or not self._implicit_client:
+            return self
+        shared, sid = self, unique[0]
+
+        class SingletonClient:
+            def __getattr__(self, name):
+                return getattr(shared, name)
+
+            def list_cards(self, **kwargs):
+                if kwargs == {'owning_session_id': sid, 'include_terminal': False, 'limit': 200}:
+                    opened = shared.list_cards(include_terminal=False, limit=500)
+                    if len(opened) < 500:
+                        return [c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
+                return shared.list_cards(**kwargs)
+
+        return SingletonClient()
+
+    def prefetch(self, lineages, statuses, card_limit):
+        """Start only this chunk's reads; callers need not wait for other chats.
+
+        Mirror core's exact open-board fast path and per-owner terminal query.
+        Never use a truncated terminal list as authority for open membership.
+        """
+        for ids in lineages:
+            ids = tuple(ids)
+            if ids not in self._warming:
+                self._warming.add(ids)
+                self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
+
+    def _warm(self, ids, statuses, card_limit):
+        try:
+            opened = self.list_cards(include_terminal=False, limit=500)
+            seen = set()
+            for sid in ids:
+                if self._stopped.is_set():
+                    return
+                # Same terminal-inclusive query as done(); keep its independent limit.
+                self.list_cards(owning_session_id=sid, include_terminal=True, limit=200)
+                rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
+                        if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
+                        self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
+                for card in rows:
+                    if self._stopped.is_set():
+                        return
+                    cid = card.get('id')
+                    if not cid or cid in seen or card.get('status') not in statuses:
+                        continue
+                    seen.add(cid)
+                    if len(seen) > card_limit:
+                        return
+                    try:
+                        self.get_card(cid)
+                    except Exception:
+                        pass  # foreground read owns failure reporting and retry
+        except Exception:
+            pass  # do not turn a prefetch failure into cached deletion
+
+    def close(self):
+        self._stopped.set()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        if self._owns_io:
+            self._io.pool.shutdown(wait=False, cancel_futures=True)
+            self._io.translators.shutdown(wait=False, cancel_futures=True)
+
+

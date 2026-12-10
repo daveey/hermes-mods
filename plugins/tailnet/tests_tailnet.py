@@ -254,6 +254,62 @@ def test_auto_hosts_local_turn_runs_now_on_auto_scope(env, sess):
     assert a["ran"] and a["approval"] == "auto_hosts" and not a["owner_turn"]
 
 
+@pytest.mark.parametrize("chat", ["cron-example", "card-example", "agent-example"])
+@pytest.mark.parametrize("user", ["", "uid:1000", "sid:example_1-2", "uid:worker_1"])
+@pytest.mark.parametrize("operation", ["exec", "copy"])
+def test_auto_hosts_local_automation_runs_on_auto_scope(env, chat, user, operation):
+    env.auto_hosts(["mini"])
+    env.session(platform="local", ctype="dm", chat=chat, user=user)
+    if operation == "exec":
+        r = call(tn.tool_exec, host="mini", command="hostname", reason="local automation")
+    else:
+        r = call(tn.tool_copy, host="mini", direction="put", remote_path="/tmp/x",
+                 local_name="x", content="hi", reason="local automation")
+    assert r["ran"] and r["ok"]
+    (b,) = env.broker_log()
+    assert b[0] == "exec" and b[b.index("--scope") + 1] == "user/tailnet-ssh-key"
+    assert "--request-id" not in b
+    assert env.audit()[-1]["approval"] == "auto_hosts"
+
+
+@pytest.mark.parametrize("chat", ["cron-example", "card-example", "agent-example"])
+@pytest.mark.parametrize("user", ["U0OTHER", "uid:", "sid:bad.id", "uid:1000\n"])
+def test_auto_hosts_automation_rejects_untrusted_users(env, chat, user):
+    env.auto_hosts(["mini"])
+    env.session(platform="local", chat=chat, user=user)
+    r = call(tn.tool_exec, host="mini", command="hostname", reason="not a local peer")
+    assert r["status"] == "approval_requested" and not r["ran"]
+    assert [b[0] for b in env.broker_log()] == ["request"] and env.ssh_log() == []
+
+
+@pytest.mark.parametrize("chat", ["cron-example", "card-example", "agent-example"])
+@pytest.mark.parametrize("auto_hosts", [[], ["imac"]])
+def test_local_automation_still_requires_host_opt_in(env, chat, auto_hosts):
+    env.auto_hosts(auto_hosts)
+    env.session(platform="local", chat=chat, user="")
+    r = call(tn.tool_exec, host="mini", command="hostname", reason="no host opt-in")
+    assert r["status"] == "approval_requested" and not r["ran"] and env.ssh_log() == []
+
+
+@pytest.mark.parametrize("platform", ["slack", "SLACK", " slack "])
+@pytest.mark.parametrize("chat", ["", "local-example", "cron-example", "card-example", "agent-example"])
+@pytest.mark.parametrize("user", ["", "uid:1000", "sid:example"])
+def test_slack_cannot_use_local_auto_even_with_local_looking_identity(env, platform, chat, user):
+    env.auto_hosts(["*"])
+    env.session(platform=platform, chat=chat, user=user)
+    r = call(tn.tool_exec, host="mini", command="hostname", reason="remote turn")
+    assert r["status"] == "approval_requested" and not r["ran"]
+    assert [b[0] for b in env.broker_log()] == ["request"] and env.ssh_log() == []
+
+
+@pytest.mark.parametrize("chat", ["crontab-example", "cards-example", "agentic-example", "example-card-"])
+def test_auto_hosts_does_not_accept_arbitrary_chat_prefixes(env, chat):
+    env.auto_hosts(["*"])
+    env.session(platform="local", chat=chat, user="uid:1000")
+    r = call(tn.tool_exec, host="mini", command="hostname", reason="unknown local chat")
+    assert r["status"] == "approval_requested" and not r["ran"] and env.ssh_log() == []
+
+
 def test_auto_hosts_local_put_runs_the_pinned_content(env):
     env.auto_hosts(["mini"])
     r = call(tn.tool_copy, host="mini", direction="put", remote_path="/tmp/x", local_name="x", content="hi",

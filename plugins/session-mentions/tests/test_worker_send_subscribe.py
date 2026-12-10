@@ -71,6 +71,12 @@ def test_retired_auto_subscription_never_changes_existing_rows(worker, isolated_
     kb = pytest.importorskip("hermes_cli.kanban_db")
     kbc = pytest.importorskip("hermes_cli.kanban_db_connect")
     kbn = pytest.importorskip("hermes_cli.kanban_db_notify")
+    # Retired production doors must refuse. Conservation tests own an explicit
+    # historical oracle; never reinstall it into production module bindings.
+    if (Path(kb.__file__).parent.parent / 'tests/_fixtures/kanban_sqlite').is_dir():
+        import importlib
+        kb, kbc, kbn = (importlib.import_module('tests._fixtures.kanban_sqlite.' + name)
+                        for name in ('kanban_db', 'kanban_db_connect', 'kanban_db_notify'))
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="Already watched", assignee="default")
         kbn.add_notify_sub(conn, task_id=tid, platform="hub", notifier_profile="default",

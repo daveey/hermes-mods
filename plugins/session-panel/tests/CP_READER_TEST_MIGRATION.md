@@ -27,6 +27,14 @@ SQL LIMIT shape, local failed-run aggregation, and deleted `_with_run_stats`
 remapping. The duplicate-ID test had three parameter cases. No CP implementation
 of these local mechanisms is asserted or copied into fixtures.
 
+The unused `EmptyBoardTemplate` fixtures and their three schema-copy tests are
+also retired: current core explicitly refuses local board initialization/opening.
+`test_board_template.py` now checks all four retired path entrypoints against
+fresh and existing destinations, forbids SQLite opens, verifies no file creation
+or mutation, and ensures the panel fixture no longer exposes a schema factory.
+Reader isolation/translation remains covered by CP tests below; no local schema
+is recreated solely to keep obsolete fixture tests running.
+
 Also retired: all three `test_pass_stamps.py` file-stat/replacement tests;
 `test_wal_commit_hint.py::test_commit_visibility_invalidates_even_when_file_stat_is_unchanged`;
 `test_reader_batch.py::test_batch_card_memo_invalidates_on_file_replacement`.

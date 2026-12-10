@@ -43,8 +43,10 @@ def _schedule_view_refresh(
         try:
             with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
                 _compute_loop_view(home, repopt, lane_name, camp, cache_key)
-        except Exception:
-            log.debug("repopt_bridge: background view refresh failed for %s", lane_name, exc_info=True)
+        except Exception as exc:
+            with _CACHE_LOCK:
+                _VIEW_LAST_ERROR[cache_key] = str(exc) or exc.__class__.__name__
+            log.warning("repopt_bridge: background view refresh failed for %s: %s", lane_name, exc)
         finally:
             with _CACHE_LOCK:
                 _VIEW_REFRESHING.discard(cache_key)
@@ -75,6 +77,7 @@ def get_loop_view(
     allow_stale = _discovered is None and _raw_lane is None and _shared_responses is None
     now = time.monotonic()
     stale_hit: Optional[dict[str, Any]] = None
+    stale_err: Optional[str] = None
     with _CACHE_LOCK:
         hit = _VIEW_CACHE.get(cache_key)
         if hit is not None:
@@ -83,14 +86,19 @@ def get_loop_view(
                 return hit[1]
             if allow_stale and age < _STALE_TTL_S:
                 stale_hit = hit[1]
+                stale_err = _VIEW_LAST_ERROR.get(cache_key)
 
     if repopt is None:
         if stale_hit is not None:
+            if stale_err:
+                return {**stale_hit, "view_stale": True, "view_stale_error": stale_err}
             return stale_hit
         raise RuntimeError("repoptimizer is not available")
 
     if stale_hit is not None:
         _schedule_view_refresh(home, repopt, lane_name, camp, cache_key)
+        if stale_err:
+            return {**stale_hit, "view_stale": True, "view_stale_error": stale_err}
         return stale_hit
 
     with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
@@ -337,6 +345,7 @@ def _compute_loop_view(
         _enrich_pending_idea_approvals(view, matched_path)
         _lane_controls().enrich_view(view, captured_lane.get("lane") or {}, wm_entry=wm_entry)
     with _CACHE_LOCK:
+        _VIEW_LAST_ERROR.pop(cache_key, None)
         if _CACHE_GEN == start_gen:
             _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
@@ -455,5 +464,4 @@ def _enrich_pending_idea_approvals(view: dict[str, Any], repo_dir: Path | None) 
         for k, v in details.items():
             if v and not item.get(k):
                 item[k] = v
-
 

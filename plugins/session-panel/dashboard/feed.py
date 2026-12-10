@@ -155,7 +155,24 @@ def _model_code(source, filename):
     return compile(source, filename, 'exec')
 
 
+_MODEL_PASS = threading.local()
+
+
+@contextmanager
+def _model_pass():
+    """Reuse one reducer snapshot within a tick, never across ticks or threads."""
+    previous = getattr(_MODEL_PASS, 'held', None)
+    _MODEL_PASS.held = previous if previous is not None else {}
+    try:
+        yield
+    finally:
+        _MODEL_PASS.held = previous
+
+
 def _model():
+    held = getattr(_MODEL_PASS, 'held', None)
+    if held is not None and 'model' in held:
+        return held['model']
     with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
         spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
         assert spec is not None and spec.loader is not None
@@ -173,6 +190,8 @@ def _model():
             raise
         finally:
             mod.__dict__.pop('_hermes_loading', None)
+    if held is not None:
+        held['model'] = mod
     return mod
 
 
@@ -1836,6 +1855,13 @@ class Feed:
         return result
 
     def _tick(self) -> int:
+        # Admission/stamp reads can hydrate session lineage too. Their I/O must
+        # not happen before (or reset) the hydration deadline below.
+        pass_scope = getattr(self.readers, 'pass_scope', None)
+        with pass_scope() if callable(pass_scope) else nullcontext():
+            return self._tick_inner()
+
+    def _tick_inner(self) -> int:
         """One pass: recompute what changed and push it, else a heartbeat when due. Returns bundles pushed.
         Stored and pushed in chunks, the chats a reader is waiting for first: a click on a chat with no bundle is
         answered after its own compute, not after a whole sweep (requests arriving mid-pass are taken in between
@@ -1982,7 +2008,10 @@ class Feed:
         with self.lock:
             self._active_refresh = set(refresh_due)
         try:
-            with pass_scope() if callable(pass_scope) else nullcontext():
+            with _model_pass(), pass_scope() if callable(pass_scope) else nullcontext():
+                prepare = getattr(self.readers, 'prepare_pass', None)
+                if callable(prepare):
+                    prepare(sorted(pending))
                 pushed = self._sweep(pending, tried, priority=sorted(refresh_due | visible_due))
         finally:
             with self.lock:

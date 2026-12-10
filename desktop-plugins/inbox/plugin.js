@@ -1857,6 +1857,7 @@ export function createStore(ctx) {
   const $loopViewByLane = atom({})
   const $loopViewLoading = atom(false)
   const $loopViewError = atom('')
+  const $loopViewErrorByLane = atom({})
   const $loopActionBusy = atom('')
   const $decidedSpecFiles = atom({})
   const $expandedIdeaDetails = atom({})
@@ -2472,6 +2473,61 @@ export function createStore(ctx) {
     return { ...base, ...extra }
   }
 
+  // Keep acknowledged controls while slower projections catch up. Read snapshots
+  // also fence responses that started before a newer acknowledgement.
+  let throttleOvSeq = 0
+  const laneWriteTokens = new Map()
+  const laneControlAcks = new Map()
+  const beginLaneControl = lane => {
+    const token = ++throttleOvSeq
+    laneWriteTokens.set(lane, token)
+    return token
+  }
+  const mergeLaneControls = (lane, row, snapshot, surface) => {
+    const ack = laneControlAcks.get(lane)
+    if (!ack) return row
+    row = row || {}
+    // Detail summaries project cap metadata + paused, but not portfolio share.
+    // Other surfaces have narrower shapes: compare their projected keys, including
+    // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
+    const keys = Object.keys(ack.patch).filter(key => surface === 'viewPending'
+      ? ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'paused'].includes(key)
+      : key in row)
+    const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
+    if (snapshot.get(lane) === ack && matches) ack[surface] = false
+    return snapshot.get(lane) !== ack || ack[surface] ? { ...row, ...ack.patch } : row
+  }
+  const mergeControlList = (rows, snapshot, surface = 'listPending') => Array.isArray(rows)
+    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, surface)) : []
+  const acknowledgeLaneControl = (lane, res, token) => {
+    if (laneWriteTokens.get(lane) !== token) return
+    const row = res?.lane
+    if (!row || typeof row !== 'object') return
+    const patch = {}
+    for (const [key, value] of Object.entries(row)) {
+      if (key.startsWith('max_concurrent_runs') || ['paused', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
+    }
+    if (!Object.keys(patch).length) return
+    laneControlAcks.set(lane, { token, patch, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
+    const data = $loopsData.get() || {}
+    // Only the written lane changes here; other lanes may already have accepted
+    // newer authoritative values after their own acknowledgements converged.
+    const patchRows = rows => Array.isArray(rows) ? rows.map(row =>
+      str(row?.lane || row?.name) === lane ? { ...row, ...patch } : row) : []
+    $loopsData.set({ ...data,
+      loops: patchRows(data.loops),
+      project_role_mixes: patchRows(data.project_role_mixes),
+      lanes_without_loop: patchRows(data.lanes_without_loop),
+      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? { ...value, ...patch } : value]))
+    })
+    const views = $loopViewByLane.get() || {}
+    const view = views[lane] || { lane }
+    $loopViewByLane.set({ ...views, [lane]: { ...view,
+      lane_summary: { ...(view.lane_summary || {}), ...patch },
+      governor: { ...(view.governor || {}), ...patch }
+    } })
+  }
+
   let loopsFetchSeq = 0
   let loopsInflight = null
   let loopsInflightWin = ''
@@ -2487,6 +2543,7 @@ export function createStore(ctx) {
       }
       return loopsInflight
     }
+    const controlSnapshot = new Map(laneControlAcks)
     const seq = ++loopsFetchSeq
     loopsInflightWin = win
     loopsInflightLoud = !silent || Boolean($loopsLoading.get())
@@ -2537,15 +2594,15 @@ export function createStore(ctx) {
           available: Boolean(chosen.available),
           cp_available: Boolean(chosen.cp_available),
           window: str(chosen.window || win),
-          loops: Array.isArray(chosen.loops) ? chosen.loops : [],
+          loops: mergeControlList(chosen.loops, controlSnapshot),
           workers: Array.isArray(chosen.workers) ? chosen.workers : [],
           role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
           factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
-          project_role_mixes: Array.isArray(chosen.project_role_mixes) ? chosen.project_role_mixes : [],
+          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot, 'mixPending'),
           role_policy_presets: rawPresets,
           rolePolicyPresets: rawPresets,
-          lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
-          aurora_lanes: chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object' && !Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : {},
+          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot, 'noLoopPending'),
+          aurora_lanes: Object.fromEntries(Object.entries(chosen.aurora_lanes || {}).map(([key, row]) => [key, mergeLaneControls(key, row, controlSnapshot, 'auroraPending')])),
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
           fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
@@ -2598,30 +2655,57 @@ export function createStore(ctx) {
     return fetchLoops({ window: next })
   }
 
-  const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
+  const loopViewFetchSeq = new Map()
+  const loopViewInFlight = new Map()
+  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const campKey = str(campaign).trim()
+    const inflightKey = `${laneKey}|${campKey}`
+    if (coalesce && loopViewInFlight.has(inflightKey)) {
+      return loopViewInFlight.get(inflightKey)
+    }
+    const controlSnapshot = new Map(laneControlAcks)
+    const seq = (loopViewFetchSeq.get(laneKey) || 0) + 1
+    loopViewFetchSeq.set(laneKey, seq)
     if (!silent) $loopViewLoading.set(true)
     $loopViewError.set('')
-    try {
-      const qs = new URLSearchParams({ lane: laneKey })
-      if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
-      const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
-      if (res && typeof res === 'object') {
-        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: res })
+    const run = (async () => {
+      try {
+        const qs = new URLSearchParams({ lane: laneKey })
+        if (campKey) qs.set('campaign', campKey)
+        const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 25_000 }))
+        if (seq !== loopViewFetchSeq.get(laneKey)) return null
+        if (res && typeof res === 'object') {
+          $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
+        }
+        const prevErrs = $loopViewErrorByLane.get() || {}
+        if (prevErrs[laneKey]) {
+          const nextErrs = { ...prevErrs }
+          delete nextErrs[laneKey]
+          $loopViewErrorByLane.set(nextErrs)
+        }
+        return res
+      } catch (e) {
+        const msg = str(e?.message || e)
+        $loopViewError.set(msg)
+        if (seq === loopViewFetchSeq.get(laneKey)) {
+          $loopViewErrorByLane.set({ ...($loopViewErrorByLane.get() || {}), [laneKey]: msg })
+        }
+        return null
+      } finally {
+        if (loopViewInFlight.get(inflightKey) === run) loopViewInFlight.delete(inflightKey)
+        if (!silent) $loopViewLoading.set(false)
       }
-      return res
-    } catch (e) {
-      $loopViewError.set(str(e?.message || e))
-      return null
-    } finally {
-      if (!silent) $loopViewLoading.set(false)
-    }
+    })()
+    loopViewInFlight.set(inflightKey, run)
+    return run
   }
 
-  const updateLoopGovernor = async (lane, payload = {}) => {
+  const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const token = writeToken ?? beginLaneControl(laneKey)
     $loopActionBusy.set(`governor:${laneKey}`)
     try {
       const res = await ctx.rest(`/loops/${encodeURIComponent(laneKey)}/governor`, loopsRestOpts({
@@ -2629,7 +2713,8 @@ export function createStore(ctx) {
         timeoutMs: 12_000,
         body: payload
       }))
-      await Promise.allSettled([
+      acknowledgeLaneControl(laneKey, res, token)
+      void Promise.allSettled([
         fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
         fetchLoops({ silent: true })
       ])
@@ -2638,7 +2723,7 @@ export function createStore(ctx) {
       host.notifyError?.(e, 'Could not update loop governor')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (laneWriteTokens.get(laneKey) === token && $loopActionBusy.get() === `governor:${laneKey}`) $loopActionBusy.set('')
     }
   }
 
@@ -3844,10 +3929,10 @@ export function createStore(ctx) {
     }
   }
 
-  let throttleOvSeq = 0
-  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, targetSharePct = null, restoreCap = null } = {}) => {
+  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, restoreCap = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    cancelThrottleSlider(laneKey)
     const prevOv = $localThrottleOverrides.get() || {}
     let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : undefined
     let nextPaused = Boolean(paused)
@@ -3879,10 +3964,10 @@ export function createStore(ctx) {
       nextTtl = nextTtl || 7200
       reason = 'operator_override_ci_guard'
     }
-    const myToken = ++throttleOvSeq
+    const myToken = beginLaneControl(laneKey)
     $localThrottleOverrides.set({
       ...prevOv,
-      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
+      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl }
     })
     const payload = {
       mode,
@@ -3891,7 +3976,6 @@ export function createStore(ctx) {
       ...(mode === 'auto' ? { clear_max_concurrent_runs: true } : {}),
       paused: nextPaused,
       ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
-      ...(targetSharePct != null ? { target_share_pct: Number(targetSharePct) } : {}),
       reason
     }
     const clearInflightThrottleOverride = () => {
@@ -3924,40 +4008,52 @@ export function createStore(ctx) {
           ? null
           : apiMode === 'paused'
             ? 0
-            : Math.max(0, Math.min(32, Math.round(Number(nextCap ?? 8))))
-        const shareInt = targetSharePct != null && Number.isFinite(Number(targetSharePct))
-          ? Math.max(5, Math.min(60, Math.round(Number(targetSharePct))))
-          : null
+            : Math.max(0, Math.round(Number(nextCap ?? 8)))
         const apiPayload = {
           mode: apiMode,
           max_concurrent_runs: normCap,
-          ttl_seconds: normTtl,
-          ...(shareInt !== null ? { target_share_pct: shareInt } : {})
+          ttl_seconds: normTtl
         }
         const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
           method: 'PUT',
           timeoutMs: 12_000,
           body: apiPayload
         }))
-        await Promise.allSettled([
+        acknowledgeLaneControl(laneKey, res, myToken)
+        void Promise.allSettled([
           fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true, force: true })
+          fetchLoops({ silent: true })
         ])
         clearInflightThrottleOverride()
         return res
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
-      const res = await updateLoopGovernor(laneKey, payload)
+      const res = await updateLoopGovernor(laneKey, payload, myToken)
       clearInflightThrottleOverride()
       return res
     } catch (e) {
-      $localThrottleOverrides.set(prevOv)
+      clearInflightThrottleOverride()
       host.notifyError?.(e, 'Could not update lane throttle')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (laneWriteTokens.get(laneKey) === myToken && [`throttle:${laneKey}`, `governor:${laneKey}`].includes($loopActionBusy.get())) $loopActionBusy.set('')
     }
+  }
+
+  const pendingThrottleSliders = new Map()
+  const cancelThrottleSlider = lane => {
+    const pending = pendingThrottleSliders.get(lane)
+    if (pending) clearTimeout(pending.timer)
+    pendingThrottleSliders.delete(lane)
+  }
+  const scheduleThrottleSlider = (lane, payload) => {
+    cancelThrottleSlider(lane)
+    const commit = () => {
+      pendingThrottleSliders.delete(lane)
+      void setLaneThrottle(lane, payload)
+    }
+    pendingThrottleSliders.set(lane, { timer: setTimeout(commit, 250) })
   }
 
   const toApiLogRole = roleKey => {
@@ -4620,6 +4716,8 @@ export function createStore(ctx) {
       const ok = await fn({ profileQ, prevAsks })
       if (ok) {
         pendingAskDismissals.set(dedupe, { minPass: readGen + 1, gateway: entryGw })
+        const selLane = str($selectedLoopLane.get() || '').trim()
+        if ($laneDeckOpen.get() && selLane) void fetchLoopView(selLane, { silent: true })
       } else {
         pendingAskDismissals.delete(dedupe)
       }
@@ -5664,6 +5762,7 @@ export function createStore(ctx) {
 
   const dispose = () => {
     storeDisposed = true
+    for (const lane of pendingThrottleSliders.keys()) cancelThrottleSlider(lane)
     if (flushTimer) {
       clearTimeout(flushTimer)
       flushTimer = null
@@ -5742,6 +5841,7 @@ export function createStore(ctx) {
     $loopViewByLane,
     $loopViewLoading,
     $loopViewError,
+    $loopViewErrorByLane,
     $loopActionBusy,
     $decidedSpecFiles,
     $setupPreview,
@@ -5797,6 +5897,8 @@ export function createStore(ctx) {
     toggleLaneDeck,
     setLaneRoleFrequency,
     setLaneThrottle,
+    scheduleThrottleSlider,
+    cancelThrottleSlider,
     triggerLaneRole,
     openRoleSessionLogs,
     selectRoleSessionRun,
@@ -10358,6 +10460,15 @@ export function saturationTierMeta(tier) {
     color: spec ? spec[0] : C.muted,
     description: spec ? spec[1] : `Saturation tier: ${key}`
   }
+}
+
+// Parse a typed lane concurrency limit. Returns a positive integer, or null when
+// the text is empty/invalid (no limit is applied; lanes default to unlimited).
+export function parseLaneCapInput(value) {
+  const t = str(value).trim()
+  if (!/^\d+$/.test(t)) return null
+  const n = Number(t)
+  return Number.isSafeInteger(n) && n >= 1 ? n : null
 }
 
 export function isLaneMainCiRed({ watchMain = null, saturation = null, concAttr = null, mainState = '' } = {}) {
@@ -15437,6 +15548,8 @@ export function LaneDeckRightPane({ store }) {
   const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
+  const loopViewErrorByLane = useValue(store.$loopViewErrorByLane || FALLBACK_BOOL_ATOM) || {}
+  const loopViewLoading = Boolean(useValue(store.$loopViewLoading || FALLBACK_BOOL_ATOM))
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
@@ -15444,9 +15557,8 @@ export function LaneDeckRightPane({ store }) {
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
-  const [sliderCap, setSliderCap] = useState(null)
-  const [pinTtl, setPinTtl] = useState('7200')
-  const [sharePct, setSharePct] = useState(25)
+  const [capDraft, setCapDraft] = useState(null)
+  const [pinTtl, setPinTtl] = useState('')
   const [policyTtl, setPolicyTtl] = useState('')
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
@@ -15466,11 +15578,12 @@ export function LaneDeckRightPane({ store }) {
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
-    setSliderCap(null)
+    setCapDraft(null)
     setQuickIdeaOpen(false)
-    if (laneKey && !viewsByLane?.[laneKey]) {
+    if (laneKey) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
+    return () => store.cancelThrottleSlider?.(laneKey)
   }, [laneKey])
 
   // Portfolio ("All Lanes") mode inside the Right Column
@@ -15779,16 +15892,28 @@ export function LaneDeckRightPane({ store }) {
     : Math.max(cbTrippedCards.length, row.cbTripped || 0)
 
   // Health / Error / Throttle messages
+  const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
+  const serverViewStaleError = view?.view_stale ? str(view?.view_stale_error || '').trim() : ''
   const healthAlerts = []
   const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
   if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (effectiveCbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
+  if (laneViewError) healthAlerts.push({ tone: '#f59e0b', text: `View refresh failed (showing cached): ${firstLine(laneViewError).slice(0, 80)}` })
+  else if (serverViewStaleError) healthAlerts.push({ tone: '#f59e0b', text: `View stale (server refresh failed): ${firstLine(serverViewStaleError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 
-  const curSliderVal = sliderCap !== null ? sliderCap : (effectiveCap != null ? effectiveCap : Math.max(8, row.running || 8))
+  // Lanes are unlimited (no CP cap) by default; a numeric limit is an explicit, secondary operation.
+  const isUnlimited = effectiveCap == null && !effectivePaused
+  const limitEditorOpen = capDraft !== null
+  const parsedCapDraft = parseLaneCapInput(capDraft)
+  const applyCapDraft = () => {
+    if (parsedCapDraft == null) return
+    setCapDraft(null)
+    void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: parsedCapDraft, ttlSeconds: pinTtl ? Number(pinTtl) : null })
+  }
 
   return jsxs('div', {
     'data-slot': 'lane-deck-pane',
@@ -15877,6 +16002,18 @@ export function LaneDeckRightPane({ store }) {
                     onClick: () => setQuickIdeaOpen(v => !v),
                     style: { height: 22, padding: '0 7px', fontSize: '0.67rem' },
                     children: '+ Idea'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'lane-deck-refresh',
+                    title: 'Refresh lane view',
+                    onClick: () => {
+                      void store.fetchLoopView?.(laneKey)
+                      void store.fetchLoops?.({ silent: true })
+                    },
+                    style: { height: 22, padding: '0 6px', fontSize: '0.67rem' },
+                    children: loopViewLoading ? '…' : '↻'
                   }),
                   jsx('button', {
                     type: 'button',
@@ -16056,50 +16193,46 @@ export function LaneDeckRightPane({ store }) {
               jsxs('div', {
                 style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
                 children: [
-                  jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Throttle & Concurrency Governor' }),
-                  jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: concAttr.badgeLabel || (effectiveCap != null ? `Cap: ${effectiveCap}` : 'Auto Elastic') })
+                  jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Concurrency' }),
+                  jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: effectiveCap != null ? (concAttr.badgeLabel || `Limit ${effectiveCap}`) : 'Unlimited' })
                 ]
               }),
               concAttr.tooltip
                 ? jsx('div', { style: { fontSize: '0.66rem', color: C.muted, lineHeight: 1.35 }, children: concAttr.tooltip })
                 : null,
               jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
+                'data-slot': 'lane-throttle-state',
+                style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
                 children: [
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-auto',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => {
-                      setSliderCap(null)
-                      void store.setLaneThrottle?.(laneKey, { mode: 'auto', restoreCap: concAttr.restoreCap, targetSharePct: sharePct })
-                    },
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(effectiveCap == null && !effectivePaused ? ACCENT : {}) },
-                    children: 'Auto Elastic'
+                  jsx('span', {
+                    style: { fontWeight: 600, marginRight: 'auto', fontVariantNumeric: 'tabular-nums' },
+                    children: effectivePaused ? 'Paused · no new runs' : (isUnlimited ? 'Unlimited concurrency' : `Limited to ${effectiveCap} concurrent`)
                   }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-pin',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...(concAttr.kind === 'human' && !effectivePaused ? ACCENT : {}) },
-                    children: `Pin Ceiling (${curSliderVal})`
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'throttle-mode-burst',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => {
-                      const burstVal = Math.max(16, curSliderVal)
-                      setSliderCap(burstVal)
-                      void store.setLaneThrottle?.(laneKey, { mode: 'burst', maxConcurrentRuns: burstVal, ttlSeconds: 7200, targetSharePct: sharePct })
-                    },
-                    style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#06b6d4', borderColor: 'color-mix(in srgb, #06b6d4 50%, var(--border))' },
-                    children: '🚀 Burst (2h)'
-                  }),
+                  !isUnlimited && !effectivePaused
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-mode-auto',
+                        disabled: Boolean(actionBusy),
+                        onClick: () => {
+                          setCapDraft(null)
+                          void store.setLaneThrottle?.(laneKey, { mode: 'auto' })
+                        },
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
+                        children: 'Remove limit'
+                      })
+                    : null,
+                  !limitEditorOpen && !effectivePaused
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-limit-open',
+                        disabled: Boolean(actionBusy),
+                        onClick: () => setCapDraft(effectiveCap != null ? String(effectiveCap) : ''),
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: C.muted },
+                        children: isUnlimited ? 'Limit lane…' : 'Change limit…'
+                      })
+                    : null,
                   jsx('button', {
                     type: 'button',
                     className: BTN,
@@ -16112,7 +16245,7 @@ export function LaneDeckRightPane({ store }) {
                     style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#f59e0b' },
                     children: effectivePaused ? '▶ Resume' : '⏸ Pause'
                   }),
-                  isCiRed
+                  isCiRed && !isUnlimited
                     ? jsx('button', {
                         type: 'button',
                         className: BTN,
@@ -16125,71 +16258,63 @@ export function LaneDeckRightPane({ store }) {
                     : null
                 ]
               }),
-              jsxs('div', {
-                style: { display: 'flex', flexDirection: 'column', gap: 4 },
-                children: [
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.67rem' },
+              limitEditorOpen
+                ? jsxs('form', {
+                    'data-slot': 'lane-throttle-limit-editor',
+                    onSubmit: e => { e?.preventDefault?.(); applyCapDraft() },
+                    style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
                     children: [
-                      jsx('span', { children: `Max Concurrent Slots: ${curSliderVal}` }),
-                      jsxs('div', {
-                        style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
-                        children: [
-                          jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'TTL:' }),
-                          ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
-                            jsx('button', {
-                              type: 'button',
-                              onClick: () => setPinTtl(sec),
-                              style: {
-                                padding: '1px 5px',
-                                borderRadius: 4,
-                                border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
-                                background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
-                                color: pinTtl === sec ? 'var(--foreground)' : C.muted,
-                                fontSize: '0.61rem',
-                                cursor: 'pointer'
-                              },
-                              children: lbl
-                            }, sec || 'always')
-                          )
-                        ]
+                      jsx('label', { htmlFor: `lane-cap-${laneKey}`, children: 'Max concurrent runs' }),
+                      jsx('input', {
+                        id: `lane-cap-${laneKey}`,
+                        type: 'number',
+                        inputMode: 'numeric',
+                        'data-slot': 'lane-throttle-cap-input',
+                        min: 1,
+                        step: 1,
+                        autoFocus: true,
+                        placeholder: 'e.g. 8',
+                        value: capDraft,
+                        onChange: e => setCapDraft(str(e?.target?.value)),
+                        onKeyDown: e => { if (e?.key === 'Escape') setCapDraft(null) },
+                        style: { width: 64, height: 22, padding: '0 6px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' }
+                      }),
+                      jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'for' }),
+                      ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
+                        jsx('button', {
+                          type: 'button',
+                          onClick: () => setPinTtl(sec),
+                          style: {
+                            padding: '1px 5px',
+                            borderRadius: 4,
+                            border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
+                            background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
+                            color: pinTtl === sec ? 'var(--foreground)' : C.muted,
+                            fontSize: '0.61rem',
+                            cursor: 'pointer'
+                          },
+                          children: lbl
+                        }, sec || 'always')
+                      ),
+                      jsx('button', {
+                        type: 'submit',
+                        className: BTN,
+                        'data-action': 'throttle-mode-pin',
+                        disabled: Boolean(actionBusy) || parsedCapDraft == null,
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...ACCENT },
+                        children: 'Apply limit'
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-action': 'throttle-limit-cancel',
+                        onClick: () => setCapDraft(null),
+                        style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
+                        children: 'Cancel'
                       })
                     ]
-                  }),
-                  jsx('input', {
-                    type: 'range',
-                    'data-slot': 'lane-throttle-cap-slider',
-                    min: 0,
-                    max: 32,
-                    value: curSliderVal,
-                    onChange: e => setSliderCap(Number(e.target.value)),
-                    onMouseUp: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
-                    style: { width: '100%' }
                   })
-                ]
-              }),
-              jsxs('div', {
-                style: { display: 'flex', flexDirection: 'column', gap: 3 },
-                children: [
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.66rem', color: C.muted },
-                    children: [
-                      jsx('span', { children: 'Target Fleet Pool Share' }),
-                      jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${sharePct}%` })
-                    ]
-                  }),
-                  jsx('input', {
-                    type: 'range',
-                    'data-slot': 'lane-throttle-share-slider',
-                    min: 5,
-                    max: 60,
-                    step: 5,
-                    value: sharePct,
-                    onChange: e => setSharePct(Number(e.target.value)),
-                    style: { width: '100%' }
-                  })
-                ]
-              })
+                : null
             ]
           })
         : null,
@@ -17729,7 +17854,7 @@ export default {
           loopsOffRouteTicks = 0
           void store.fetchLoops({ silent: true })
           const selLane = str(store.$selectedLoopLane.get() || '').trim()
-          if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true })
+          if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true, coalesce: true })
           return
         }
         loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3

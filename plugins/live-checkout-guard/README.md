@@ -439,10 +439,27 @@ terminal/execute-code guard checks. Existing
 
 ## Decision-module updates in running workers
 
+`guard.py` is a compatibility facade over cohesive decision sources:
+
+- `_guard_paths.py`: roots, path resolution, messages and file-tool checks.
+- `_guard_heredocs.py`: the byte-identical shared heredoc classification block.
+- `_guard_lex.py`: substitutions, quoting, tokenization and updater heredoc projection.
+- `_guard_git.py`: Git mutations and clean fast-forward checks.
+- `_guard_shell.py`: command wrappers, writes and working-directory flow.
+- `_guard_update.py`: updater commands, SSH scripts and pipelines.
+- `_guard_python.py`: persistent terminal environment and Python tool checks.
+
+The sources execute in the facade's namespace, preserving all existing public and
+private imports, function globals and monkeypatch behavior without import-cache
+coupling. They are internal source modules, not standalone import entrypoints.
+Hook orchestration remains in `__init__.py`; stash retirement already lives in
+`stash_retirement.py` and its existing helper modules and is unchanged here.
+
 Once this reload boundary has been activated, running workers pick up changes to
-`guard.py` on their next tool call, without exiting. The hook stats its nanosecond
-mtime and size before computing a verdict; unchanged code is not re-read. A changed
-file is executed into a fresh module, then swapped only after successful loading.
+`guard.py` or any `_guard_*.py` source on their next tool call, without exiting.
+The hook stats each source's nanosecond mtime and size before computing a verdict;
+unchanged code is not re-read. All sources execute into a fresh decision module,
+then swap only after successful loading and a stable whole-generation fingerprint.
 A syntax/load error retains the last good decisions and logs one warning per changed
 fingerprint. Successful reloads log `live-checkout-guard: reloaded guard.py`.
 `__init__.py`, hook registration and tool schemas are **not** hot-reloaded by this

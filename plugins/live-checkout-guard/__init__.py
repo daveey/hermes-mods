@@ -15,7 +15,7 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 # Keep this boundary in the activation module, not in the code it reloads.
-# Each guard currently has exactly one sibling decision module: guard.py.
+# guard.py and its _guard_* sources form one reloadable decision generation.
 from functools import wraps as _wraps
 import importlib.machinery as _machinery
 import importlib.util as _import_util
@@ -35,11 +35,18 @@ _decision_lock = _RLock()
 
 
 def _decision_stamp():
-    try:
-        st = _decision_path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError as exc:
-        return ("unavailable", exc.errno)
+    # Include helpers even when the facade itself has not changed. Keep this
+    # inventory in the activation boundary so a broken decision source cannot
+    # disable detection of its later repair.
+    paths = [_decision_path, *sorted(_decision_path.parent.glob("_guard_*.py"))]
+    stamps = []
+    for path in paths:
+        try:
+            st = path.stat()
+            stamps.append((path.name, st.st_mtime_ns, st.st_size))
+        except OSError as exc:
+            stamps.append((path.name, "unavailable", exc.errno))
+    return tuple(stamps)
 
 
 def _load_decision():
