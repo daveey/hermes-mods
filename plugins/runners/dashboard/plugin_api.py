@@ -953,7 +953,14 @@ def fleet_view():
 
 
 def _build_fleet(profile):
-    sections = dict(gateways=_shared_gateway_section(), ci=_section(_ci_section))
+    # Independent cached sections must not queue behind each other's network reads.
+    # Copy the profile context into the worker: CI ownership is context-local.
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='runners-sections') as pool:
+        gateway = pool.submit(contextvars.copy_context().run, _shared_gateway_section)
+        ci = pool.submit(contextvars.copy_context().run, _section, _ci_section)
+        sections = dict(gateways=gateway.result(), ci=ci.result())
     from datetime import datetime, timezone
     return dict(contract_version=1, profile=profile,
                 generated_at=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'), **sections)

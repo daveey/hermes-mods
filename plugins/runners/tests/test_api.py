@@ -210,6 +210,26 @@ def test_enrollment_discovery_fences_wrong_profile(disk_api, monkeypatch):
     assert client.get(PREFIX + '/enrollment', headers=TOKEN).status_code == 403
 
 
+def test_fleet_sections_overlap_and_preserve_profile_context(api, monkeypatch):
+    import contextvars
+    import threading
+    module, client, _ = api
+    profile = contextvars.ContextVar('fleet_contract_profile', default='missing')
+    barrier = threading.Barrier(2, timeout=2)
+    def section():
+        barrier.wait()
+        return dict(state='ready', machines=[], context=profile.get())
+    monkeypatch.setattr(module, '_shared_gateway_section', section)
+    monkeypatch.setattr(module, '_ci_section', section)
+    token = profile.set('contract-profile')
+    try:
+        body = module._build_fleet('contract-profile')
+    finally:
+        profile.reset(token)
+    assert body['gateways']['context'] == 'contract-profile'
+    assert body['ci']['context'] == 'contract-profile'
+
+
 def test_auth_and_cached_inventory(api):
     _, client, _ = api
     assert client.get(PREFIX + '/inventory').status_code == 401
