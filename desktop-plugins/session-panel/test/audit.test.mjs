@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { createRequire, register } from 'node:module'
 import { resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const require = createRequire(resolve(process.env.HERMES_DESKTOP_DIR || `${homedir()}/.hermes/hermes-agent/apps/desktop`, 'package.json'))
@@ -13,7 +12,7 @@ globalThis.window = dom.window; globalThis.document = dom.window.document; globa
 Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
 let current = { connectionId: 'conn', profile: 'default', session: 'chat' }
 const atom = get => ({ get })
-const drafts = [], requests = []
+const drafts = []
 const host = {
   state: { focusedStoredSessionId: atom(() => current.session), focusedSessionId: atom(() => current.session),
     focusedSessionOwner: atom(() => ({ connectionId: current.connectionId, profile: current.profile })), connectionId: atom(() => current.connectionId), profile: atom(() => current.profile) },

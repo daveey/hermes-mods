@@ -3466,7 +3466,7 @@ export function createStore(ctx) {
         if (!rowId) return ''
         const classified = classifyLaneSessionRow(row)
         if (classified && classified.matchedLane) {
-          const { matchedLane, isRepoptPrimary, threadRow } = classified
+          const { matchedLane, threadRow } = classified
           const prevByLane = $laneSessionsByLane.get() || {}
           const prevBucket = prevByLane[matchedLane] || { primarySessionId: '', primaryTitle: '', threads: [] }
           probedLaneThreads.set(rowId, { lane: matchedLane, threadRow })

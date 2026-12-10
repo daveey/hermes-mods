@@ -1,0 +1,9 @@
+{
+  "name": "hermes-mods-hygiene",
+  "private": true,
+  "scripts": {
+    "lint:js": "npm exec --yes --package=eslint@10.16.0 -- eslint .",
+    "lint:exports": "npm exec --yes --package=knip@6.55.0 -- knip --include exports,nsExports",
+    "lint": "npm run lint:js && npm run lint:exports"
+  }
+}
