@@ -1,29 +1,10 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {
-  "fix/instant-lane-throttle-t35b7f": {
-   "enqueued_at": "2026-12-10T03:57:05Z",
-   "files": [
-    "desktop-plugins/inbox/plugin.js",
-    "desktop-plugins/inbox/test/three-column-lane-deck.test.mjs"
-   ],
-   "head": "6a615bca79032896d4d14b99807de8b0347da0ae",
-   "host": "hermes-worker-a3",
-   "owner_board": null,
-   "pr": 1024,
-   "renewed_at": "2026-12-10T03:57:05Z",
-   "task": null,
-   "ticket": 2,
-   "turn_at": "2026-12-10T03:57:05Z",
-   "turn_head": null,
-   "yielded_at": null,
-   "yielded_why": null
-  }
- },
+ "entries": {},
  "last": {
-  "action": "turn",
-  "at": "2026-12-10T03:57:05Z",
+  "action": "leave",
+  "at": "2026-12-10T03:57:10Z",
   "branch": "fix/instant-lane-throttle-t35b7f",
   "host": "hermes-worker-a3"
  },
