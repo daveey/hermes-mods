@@ -657,6 +657,7 @@ def test_fleet_route_reports_each_section_and_isolates_failures(disk_api, monkey
 
 def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
     import time
+    from datetime import datetime, timezone
     cp = dict(module._aurora_cp())
     cp['config'] = lambda *a, **kw: ('http://cp.invalid', 'fixture')
     def get(_url, _token, path, **kw):
@@ -665,7 +666,7 @@ def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
                 last_seen_at=time.time(), capabilities=['profile:default'])]}
         assert path == '/v1/views/fleet'
         return dict(schema_version='fleet-capacity/v1', complete=True,
-                    snapshot_at=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(), snapshot_age_seconds=0,
+                    snapshot_at=datetime.now(timezone.utc).isoformat(), snapshot_age_seconds=0,
                     unmatched_ready_cards=0, unmatched_ready_by_reason={},
                     workers=[dict(worker_id='hub', waiting_ready_cards=len(ready),
                                   schedulable_slots=4, busy_slots=len(running),
@@ -816,7 +817,8 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
         ready=[dict(id='cp_ready', lane='default', assignee='hub')])
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     hub = next(m for m in gateways['machines'] if m['name'] == 'hub')
-    assert gateways['waiting'] == 0 and hub['waiting'] == 1
+    assert gateways['waiting'] is None and hub['waiting'] == 1
+    assert gateways['unmatched_ready_cards'] == 0
     assert [(r['board'], r['task']) for r in hub['running']] == [('default', 'cp_run')]
     assert seen == []  # no local replica classifier is reached
 
