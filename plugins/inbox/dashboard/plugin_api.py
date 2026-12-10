@@ -604,10 +604,28 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False) -> Di
     return _refresh_items_cache(key)
 
 
+def _items_snapshot() -> Dict[str, Any]:
+    """Bounded UI read: return last good data while a single refresh runs."""
+    key = _items_cache_key()
+    with _ITEMS_CACHE_LOCK:
+        hit = _ITEMS_CACHE.get(key)
+    if hit is not None and time.monotonic() - hit[0] < _ITEMS_TTL_S:
+        return {**hit[1], "cache_state": "fresh"}
+    _schedule_items_refresh(key, prev_payload=hit[1] if hit else None)
+    if hit is not None:
+        return {**hit[1], "cache_state": "stale"}
+    return {"items": [], "asks": [], "asks_ok": False,
+            "social_sessions": [], "discussions": {}, "profile": _profile(),
+            "feed": FEED_ID, "cache_state": "warming"}
+
+
 @router.get("/items")
-async def items(include_asks: int = 1, refresh: int = 0) -> Dict[str, Any]:
+async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dict[str, Any]:
     want_asks = bool(include_asks)
-    payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks, refresh=bool(refresh))
+    if cached and want_asks and not refresh:
+        payload = await asyncio.to_thread(_items_snapshot)
+    else:
+        payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks, refresh=bool(refresh))
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)
