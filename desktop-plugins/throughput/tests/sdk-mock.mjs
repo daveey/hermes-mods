@@ -1,8 +1,9 @@
 // Loads plugin.js against React + jsdom + react-query + radix (the Desktop SDK's own building blocks).
 // Dependencies: HERMES_DESKTOP_PACKAGE (CI installs them), else ./package.json (npm ci here).
 import { createRequire } from 'node:module'
-import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readModuleGraph } from './module-graph.mjs'
 const require = createRequire(process.env.HERMES_DESKTOP_PACKAGE || new URL('./package.json', import.meta.url))
 export const React = require('react')
 const { JSDOM } = require('jsdom')
@@ -62,11 +63,32 @@ globalThis.__throughputSdk = sdk
 const sdkURL = `data:text/javascript;base64,${Buffer.from(
   Object.keys(sdk).map((k) => `export const ${k}=globalThis.__throughputSdk.${k}`).join(';')
 ).toString('base64')}`
-export async function loadPlugin(file = new URL('../plugin.js', import.meta.url)) {
-  let source = await readFile(file, 'utf8')
-  source = source.replace(/from ['"](@hermes\/plugin-sdk|react|react\/jsx-runtime)['"]/g,
-    (_, s) => `from '${s === '@hermes/plugin-sdk' ? sdkURL : pathToFileURL(require.resolve(s)).href}'`)
-  return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+// Cache by canonical file identity, not source text: diamond imports and later
+// loadPlugin calls must observe the same atoms, module state and component types.
+const moduleURLs = new Map()
+const pluginLoads = new Map()
+export function loadPlugin(file = new URL('../plugin.js', import.meta.url)) {
+  const key = file instanceof URL ? file.href : pathToFileURL(resolve(file)).href
+  if (!pluginLoads.has(key)) pluginLoads.set(key, (async () => {
+    const graph = await readModuleGraph(file)
+    for (const module of graph.values()) {
+      if (moduleURLs.has(module.file)) continue
+      let source = module.source
+      // Rewrite back-to-front so offsets still refer to the original source.
+      for (const dependency of [...module.imports].sort((a, b) => b.start - a.start)) {
+        const url = dependency.file ? moduleURLs.get(dependency.file)
+          : dependency.specifier === '@hermes/plugin-sdk' ? sdkURL
+          : pathToFileURL(require.resolve(dependency.specifier)).href
+        if (!url) throw Error(`Missing module URL for ${dependency.specifier}`)
+        source = source.slice(0, dependency.start) + JSON.stringify(url) + source.slice(dependency.end)
+      }
+      source += `\n//# sourceURL=${module.url.href}\n`
+      moduleURLs.set(module.file, `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+    }
+    const entry = [...graph.values()].at(-1)
+    return import(moduleURLs.get(entry.file))
+  })())
+  return pluginLoads.get(key)
 }
 export async function mount(component, { gcTime = 0 } = {}) {
   const container = document.createElement('div')

@@ -1,7 +1,7 @@
 // Fleet HUD hub-connection pinning + fallback + cross-plugin parity tests.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readModuleGraph } from './module-graph.mjs'
 import { loadPlugin, mount, React } from './sdk-mock.mjs'
 
 const P = await loadPlugin()
@@ -130,20 +130,17 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
   }
 })
 
-test('Fleet desktop plugins remain self-contained (SDK/React imports only) and share aligned hub resolution', async () => {
+test('Fleet desktop plugins remain self-contained (acyclic sibling modules plus SDK/React only) and share aligned hub resolution', async () => {
   const fleetNames = ['throughput', 'runners', 'merge-queues', 'hub-status', 'session-panel']
-  const allowedImports = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
+
   const modules = {}
 
   for (const name of fleetNames) {
     const fileUrl = new URL(`../../${name}/plugin.js`, import.meta.url)
-    const src = await readFile(fileUrl, 'utf8')
-    for (const m of src.matchAll(/(?:from|import)\s+['"]([^'"]+)['"]/g)) {
-      assert.ok(
-        allowedImports.has(m[1]),
-        `${name}/plugin.js imports ${m[1]!='' ? m[1] : '(empty)'} which Desktop runtime-loader / Webapp desktop_plugins.py reject`
-      )
-    }
+    // Inspect every reachable module, including re-exports and side-effect
+    // imports; readModuleGraph rejects cycles, escapes and arbitrary packages.
+    const graph = await readModuleGraph(fileUrl)
+    assert.ok(graph.size > 0, `${name} must have a confined static module graph`)
     modules[name] = await loadPlugin(fileUrl)
   }
 
