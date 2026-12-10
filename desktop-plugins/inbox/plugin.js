@@ -4716,6 +4716,8 @@ export function createStore(ctx) {
       const ok = await fn({ profileQ, prevAsks })
       if (ok) {
         pendingAskDismissals.set(dedupe, { minPass: readGen + 1, gateway: entryGw })
+        const selLane = str($selectedLoopLane.get() || '').trim()
+        if ($laneDeckOpen.get() && selLane) void fetchLoopView(selLane, { silent: true })
       } else {
         pendingAskDismissals.delete(dedupe)
       }
@@ -15891,6 +15893,7 @@ export function LaneDeckRightPane({ store }) {
 
   // Health / Error / Throttle messages
   const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
+  const serverViewStaleError = view?.view_stale ? str(view?.view_stale_error || '').trim() : ''
   const healthAlerts = []
   const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
@@ -15898,6 +15901,7 @@ export function LaneDeckRightPane({ store }) {
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (effectiveCbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
   if (laneViewError) healthAlerts.push({ tone: '#f59e0b', text: `View refresh failed (showing cached): ${firstLine(laneViewError).slice(0, 80)}` })
+  else if (serverViewStaleError) healthAlerts.push({ tone: '#f59e0b', text: `View stale (server refresh failed): ${firstLine(serverViewStaleError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 

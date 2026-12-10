@@ -1482,9 +1482,12 @@ test('fetchLoopView coalesces overlapping silent polls, uses 25s timeout, and su
     // Successful retry clears per-lane error
     failNext = false
     const p3 = store.fetchLoopView('craftmax')
-    resolveFirst({ lane: 'craftmax', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
+    resolveFirst({ lane: 'craftmax', view_stale: true, view_stale_error: 'CP 503', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
     await p3
     assert.equal(store.$loopViewErrorByLane.get().craftmax, undefined)
+    // Server-side SWR stale error is surfaced in Lane Deck health strip
+    const staleDeck = render(m.LaneDeckRightPane({ store }))
+    assert.match(text(slot(staleDeck, 'lane-deck-health-strip')[0]), /View stale \(server refresh failed\): CP 503/)
   } finally {
     store.dispose?.()
     globalThis.window = prevWin

@@ -867,6 +867,17 @@ async def decide(payload: Dict[str, Any] = Body(...), profile: Optional[str] = N
     except Exception:
         log.debug("inbox: proposal decompose trigger failed on /decide", exc_info=True)
 
+    try:
+        repopt_mod = _repopt_bridge()
+        if repopt_mod is not None and hasattr(repopt_mod, "invalidate_cache"):
+            lane_hint = None
+            if isinstance(dec_res, dict):
+                card_obj = dec_res.get("card") or (dec_res.get("result") or {}).get("card") if isinstance(dec_res.get("result"), dict) else dec_res.get("card")
+                lane_hint = (card_obj.get("lane") if isinstance(card_obj, dict) else None) or dec_res.get("lane")
+            repopt_mod.invalidate_cache(str(lane_hint).strip() or None if lane_hint else None)
+    except Exception:
+        log.debug("inbox: repopt_bridge.invalidate_cache failed on /decide", exc_info=True)
+
     return dec_res
 
 
@@ -912,7 +923,18 @@ async def card_action(payload: Dict[str, Any] = Body(...), profile: Optional[str
             raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     try:
-        return await asyncio.to_thread(_submit)
+        res = await asyncio.to_thread(_submit)
+        try:
+            repopt_mod = _repopt_bridge()
+            if repopt_mod is not None and hasattr(repopt_mod, "invalidate_cache"):
+                lane_hint = None
+                if isinstance(res, dict):
+                    card_obj = res.get("card") if isinstance(res.get("card"), dict) else None
+                    lane_hint = (card_obj.get("lane") if card_obj else None) or res.get("lane")
+                repopt_mod.invalidate_cache(str(lane_hint).strip() or None if lane_hint else None)
+        except Exception:
+            log.debug("inbox: repopt_bridge.invalidate_cache failed on /card-action", exc_info=True)
+        return res
     finally:
         await _changed()
 

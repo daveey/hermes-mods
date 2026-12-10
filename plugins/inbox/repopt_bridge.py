@@ -50,6 +50,7 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_GEN = 0
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+_VIEW_LAST_ERROR: dict[tuple[str, str, Optional[str]], str] = {}
 _LIST_REFRESHING: set[str] = set()
 _VIEW_REFRESHING: set[tuple[str, str, Optional[str]]] = set()
 _ROLE_MIX_STALE_TTL_S = 300.0
@@ -366,11 +367,14 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
         _UNCONF_SCAN_CACHE.clear()
         if lane is None:
             _VIEW_CACHE.clear()
+            _VIEW_LAST_ERROR.clear()
             _ROLE_MIX_LAST_GOOD.clear()
             _GATEWAY_HEALTH_CACHE = None
         else:
             for k in [k for k in _VIEW_CACHE if k[1] == lane]:
                 _VIEW_CACHE.pop(k, None)
+            for k in [k for k in _VIEW_LAST_ERROR if k[1] == lane]:
+                _VIEW_LAST_ERROR.pop(k, None)
             for rk in [k for k in _ROLE_MIX_LAST_GOOD if k[2] == lane]:
                 _ROLE_MIX_LAST_GOOD.pop(rk, None)
 
@@ -2460,8 +2464,10 @@ def _schedule_view_refresh(
         try:
             with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
                 _compute_loop_view(home, repopt, lane_name, camp, cache_key)
-        except Exception:
-            log.debug("repopt_bridge: background view refresh failed for %s", lane_name, exc_info=True)
+        except Exception as exc:
+            with _CACHE_LOCK:
+                _VIEW_LAST_ERROR[cache_key] = str(exc) or exc.__class__.__name__
+            log.warning("repopt_bridge: background view refresh failed for %s: %s", lane_name, exc)
         finally:
             with _CACHE_LOCK:
                 _VIEW_REFRESHING.discard(cache_key)
@@ -2492,6 +2498,7 @@ def get_loop_view(
     allow_stale = _discovered is None and _raw_lane is None and _shared_responses is None
     now = time.monotonic()
     stale_hit: Optional[dict[str, Any]] = None
+    stale_err: Optional[str] = None
     with _CACHE_LOCK:
         hit = _VIEW_CACHE.get(cache_key)
         if hit is not None:
@@ -2500,14 +2507,19 @@ def get_loop_view(
                 return hit[1]
             if allow_stale and age < _STALE_TTL_S:
                 stale_hit = hit[1]
+                stale_err = _VIEW_LAST_ERROR.get(cache_key)
 
     if repopt is None:
         if stale_hit is not None:
+            if stale_err:
+                return {**stale_hit, "view_stale": True, "view_stale_error": stale_err}
             return stale_hit
         raise RuntimeError("repoptimizer is not available")
 
     if stale_hit is not None:
         _schedule_view_refresh(home, repopt, lane_name, camp, cache_key)
+        if stale_err:
+            return {**stale_hit, "view_stale": True, "view_stale_error": stale_err}
         return stale_hit
 
     with _key_lock(_VIEW_INFLIGHT_LOCKS, cache_key):
@@ -2754,6 +2766,7 @@ def _compute_loop_view(
         _enrich_pending_idea_approvals(view, matched_path)
         _lane_controls().enrich_view(view, captured_lane.get("lane") or {}, wm_entry=wm_entry)
     with _CACHE_LOCK:
+        _VIEW_LAST_ERROR.pop(cache_key, None)
         if _CACHE_GEN == start_gen:
             _VIEW_CACHE[cache_key] = (time.monotonic(), view)
     return view
