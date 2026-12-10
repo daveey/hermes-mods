@@ -162,3 +162,25 @@ def test_push_event_name_matches_desktop():
     js = (ROOT.parents[1] / 'desktop-plugins/merge-queues/plugin.js')
     if js.is_file():
         assert "'plugin.merge_queues.snapshot'" in js.read_text()
+
+
+def test_real_merge_queues_sort_before_manual_pr_queues(api):
+    api.home.mkdir(parents=True, exist_ok=True)
+    (api.home / 'merge-queues.yaml').write_text(
+        'repos:\n'
+        '  - repo: acme/manual-heavy\n    mode: pr_queue\n'
+        '  - repo: acme/real-train\n    mode: merge_train\n'
+    )
+    svc = api.mod.service()
+    svc.store().record(dict(
+        generated_at=svc.clock(),
+        repos=[
+            dict(repo='acme/manual-heavy', branch='main', mode='pr_queue', depth=20,
+                 entries=[dict(number=1, state='UNMERGEABLE', wait_s=100, alarm=False)]),
+            dict(repo='acme/real-train', branch='main', mode='merge_train', depth=2,
+                 entries=[dict(number=2, state='AWAITING_CHECKS', wait_s=100, alarm=True)]),
+        ],
+        bottlenecks=[], merged=[], jobs_done=[], rate_limit={}, calls={},
+    ))
+    st = svc.status('24h')
+    assert [r['repo'] for r in st['repos']] == ['acme/real-train', 'acme/manual-heavy']

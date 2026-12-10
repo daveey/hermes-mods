@@ -6,13 +6,15 @@ from throughput_under_test.store import Store
 from test_models import M, make_db, local_sampler, step, metric_rows
 
 
-def test_wire_other_survives_sampling_and_top8_overflow(store):
+def test_wire_other_survives_sampling_and_top8_overflow(store, monkeypatch):
     models = {f"m{i}": 100.0 for i in range(10)} | {"other": 1000.0}
     store.observe_token_counter("worker", "tokens_io", M, 2000, 1, models)
     models = {m: v + 10 for m, v in models.items()}
     store.observe_token_counter("worker", "tokens_io", M + 60, 2110, 2, models)
+    monkeypatch.setattr(store, 'pool_minutes', lambda *_: {
+        ('provider-a', name, 'io'): {M: 10.0} for name in models})
     p = SE.build(store, {}, ["worker"], "hub", "1h", now=M + 60, by="model")
-    assert p["models"] == [f"m{i}" for i in range(8)] + ["other", "unreported"]
+    assert p["models"] == [f"m{i}" for i in range(8)] + ["other"]
     assert p["series"]["tokens_io"]["other"][-1] == 30  # wire overflow + two ranked-out names
     assert sum(a[-1] for a in p["series"]["tokens_io"].values()) == 110
 

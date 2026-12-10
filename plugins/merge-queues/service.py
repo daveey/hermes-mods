@@ -310,7 +310,12 @@ class Service:
             r['history'] = peaks.get(rc.repo)
             r['severity'] = _repo_severity(r, bottlenecks)
             repos.append(r)
-        repos.sort(key=lambda r: (SEVERITY_ORDER.get(r['severity'], 9), -(r.get('depth') or 0), r['repo'].lower()))
+        repos.sort(key=lambda r: (
+            1 if r.get('mode') == 'pr_queue' else 0,
+            SEVERITY_ORDER.get(r['severity'], 9),
+            -(r.get('depth') or 0),
+            r['repo'].lower(),
+        ))
         summary = _summary(repos, tp.get('*') or {}, bottlenecks, stale_reason, generated, now)
         return dict(base, generated_at=generated, stale=bool(stale_reason), stale_reason=stale_reason,
                     rate_limit=(latest or {}).get('rate_limit'), poll_interval_s=(latest or {}).get('poll_interval_s'),

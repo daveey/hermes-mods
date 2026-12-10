@@ -507,15 +507,12 @@ def _fleet_minutes(series_db: Path, since: int, until: int) -> dict[int, float]:
     """Fleet in+out tokens per sampled minute in ``[since, until)`` (read-only; a missing db has no minutes)."""
     from . import store as _store_mod
     try:
-        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
+        rows = _store_mod.Store(Path(series_db)).pool_minutes(int(since), int(until))
         out: dict[int, float] = {}
-        for (_, metric), arr in sums.items():
-            if metric != "tokens_io":
-                continue
-            for i, val in enumerate(arr):
-                if val is not None:
-                    m = int(since) + i * 60
-                    out[m] = out.get(m, 0.0) + float(val)
+        for (_, _, kind), per in rows.items():
+            if kind == "io":
+                for minute, value in per.items():
+                    out[minute] = out.get(minute, 0.0) + float(value)
         return out
     except Exception:
         return {}
@@ -612,25 +609,14 @@ def provider_of_model(model) -> str:
 
 
 def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:
-    """Fleet in+out tokens/s per provider now: the series' per-model rows (``tokens_io:<model>``, every gateway)
-    over the sampled minutes among the last ``RATE_MINUTES``, attributed by ``provider_of_model``. ``unreported``
-    and ``other`` tokens belong to no provider. None when no minute in the window was sampled by model."""
+    """Pool in+out tokens/s over sampled minutes, using the resolved provider, never model prefixes."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
     try:
-        io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
+        rows = _store_mod.Store(Path(series_db)).pool_minutes(until - RATE_MINUTES * 60, until)
     except Exception:
         return None
-    minutes = {int(m) for per_m in io.values() for m in per_m}
-    if not minutes:
-        return None
-    totals: dict[str, float] = {}
-    for model, per_m in io.items():
-        if model in ("unreported", "other"):
-            continue
-        provider = provider_of_model(model)
-        totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
-    return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
+    return _store_mod.pool_provider_rates(rows)
 
 
 def governed_load(level: dict, series_db: Path, now: float) -> tuple[Optional[float], Optional[float]]:
@@ -642,8 +628,8 @@ def governed_load(level: dict, series_db: Path, now: float) -> tuple[Optional[fl
     if not caps:
         return None, None
     rates = provider_rates(series_db, now)
-    rate = None if rates is None else sum(rates.get(p, 0.0) for p in caps)
-    return rate, sum(caps.values())
+    observed = {} if rates is None else {p: v for p, v in caps.items() if p in rates}
+    return (sum(rates[p] for p in observed), sum(observed.values())) if observed else (None, None)
 
 
 def pacing_status(root: Path, level: dict, records: dict, now: float, me: Optional[str] = None) -> dict:
@@ -754,32 +740,32 @@ def local_name(series_db: Path) -> Optional[str]:
         return None
 
 
-def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
-    """In+out tokens each gateway used in the last ``SHARE_WINDOW_S`` (gateways with a sampled minute only)."""
-    from . import store as _store_mod
-    until = int(now) // 60 * 60
-    try:
-        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
-        return {
-            str(gw): float(arr[0] or 0.0)
-            for (gw, metric), arr in sums.items()
-            if metric == "tokens_io" and arr and arr[0] is not None
-        }
-    except Exception:
-        return {}
+def usage_by_gateway(series_db: Path, now: float) -> Optional[dict[str, Optional[float]]]:
+    """CP occupancy weights; unknown observations never become zero."""
+    from .store import gateway_usage
+    return gateway_usage(series_db, now, SHARE_WINDOW_S)
 
 
-def local_share(usage: dict[str, float], me: Optional[str]) -> float:
-    """This gateway's share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
+def local_share(usage: Optional[dict[str, Optional[float]]], me: Optional[str]) -> float:
+    """This gateway's occupancy-weighted share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
     (and this one), the rest in proportion to use (an even half left the fleet at half its cap on 2026-11-17: idle
     gateways held shares they did not use). Every gateway computes the same shares from the same series, so they sum to 1; a
-    gateway that used nothing keeps its even half, so it can start."""
+    gateway that used nothing keeps its even part, so it can start. If any known
+    gateway's occupancy is unknown, split evenly across the known fleet instead
+    of silently dropping that gateway or treating its missing observation as zero."""
+    # Invalid membership must not look like an empty fleet granting a whole cap.
+    if usage is None:
+        return 0.0
     names = set(usage) | ({me} if me else set())
     if not names:
         return 1.0
     even = 1.0 / len(names)
-    total = sum(usage.values())
-    mine = usage.get(me, 0.0) if me else 0.0
+    weights = {name: _number(value) for name, value in usage.items()}
+    if any(value is None or value < 0 for value in weights.values()):
+        return even
+    measured = {name: value for name, value in weights.items() if value is not None}
+    total = sum(measured.values())
+    mine = measured.get(me, 0.0) if me else 0.0
     return even if total <= 0 else EVEN_SHARE * even + (1 - EVEN_SHARE) * mine / total
 
 
@@ -946,7 +932,10 @@ class Gate:
         me = local_name(self.series_db)
         usage = usage_by_gateway(self.series_db, now)
         share = local_share(usage, me)
-        tokens = call_tokens(usage.get(me, 0.0) if me else 0.0, self._pacer.passes(now))
+        # Fleet pool counters cannot measure tokens per local pacer pass. Keep
+        # the established conservative default instead of mixing occupancy units
+        # or another gateway's tokens into this process's call estimate.
+        tokens = float(DEFAULT_CALL_TOKENS)
         with self._lock:
             self._rate = (now, share, tokens)
         return share, tokens
@@ -974,10 +963,14 @@ class Gate:
                     if pool <= 0:
                         return ("hold",)  # that pool is at reserve
                     share, tokens = self._share_and_tokens(now)
+                    if share <= 0:
+                        return ("hold",)
                     return ("pace", min(MAX_INTERVAL_S, tokens / (share * pool)), level["set_at"], provider)
                 if limit is None:
                     return ("pass",)  # a person removed their cap and no budget host folds it: no throttle
                 share, tokens = self._share_and_tokens(now)
+                if share <= 0:
+                    return ("hold",)
                 return ("pace", min(MAX_INTERVAL_S, tokens / (share * limit)), level["set_at"])
             if percent <= 0:
                 return ("pass",)

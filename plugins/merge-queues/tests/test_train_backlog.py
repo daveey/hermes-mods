@@ -149,9 +149,35 @@ def test_incomplete_or_over_budget_is_explicit_not_candidate_depth():
     with pytest.raises(github.GitHubError, match='pagination budget'):
         train.read_prs(gh, settings().repos[0])
     assert len(gh.queries) == train.MAX_QUERIES
+    gh.rate.remaining = 50
+    gh.rate.graphql_remaining = 4000
+    gh.pages = iter([{'repository': {'pullRequests': conn([], False)}}])
+    assert train.read_prs(gh, settings().repos[0]) == []
     gh.rate.graphql_remaining = 299
     with pytest.raises(github.GitHubError, match='low API budget'):
         train.read_prs(gh, settings().repos[0])
+
+
+def test_held_train_entries_do_not_alarm_or_hijack_long_wait():
+    held_pr = queued(2, state='held', hold_kind='ci', reason='exact-head CI failed', created=NOW - 10 * 3600)
+    active_pr = queued(3, position='position 1 in lane priority', created=NOW - 2 * 3600)
+    entries = collector.backlog_entries(settings().repos[0], [held_pr, active_pr], NOW)
+    by_num = {e['number']: e for e in entries}
+    assert by_num[2]['alarm'] is False
+    assert by_num[3]['alarm'] is True
+    from merge_queues_under_test.bottlenecks import detect
+    bs = detect([dict(repo='acme/widgets', branch='main', mode='merge_train', entries=entries)],
+                warn_wait_s=1800, crit_wait_s=3600)
+    assert len(bs) == 1 and bs[0]['number'] == 3
+
+
+def test_rate_limit_lowest_ignores_expired_reset_window():
+    rl = github.RateLimit()
+    rl.remaining, rl.reset_at = 50, 1000.0
+    rl.graphql_remaining, rl.graphql_reset_at = 4500, 2000.0
+    assert rl.lowest(now=900.0) == 50
+    assert rl.lowest(now=1001.0) == 4500
+    assert rl.lowest(now=2001.0) is None
 
 
 @pytest.mark.parametrize('values', [dict(train_comment_marker='status'), dict(train_bot_login='bot'),

@@ -1,7 +1,7 @@
 {
   "desktop-plugins/account-usage/plugin.js": 1667,
   "desktop-plugins/compute-rentals/plugin.js": 1472,
-  "desktop-plugins/runners/plugin.js": 1907,
+  "desktop-plugins/runners/plugin.js": 1906,
   "desktop-plugins/session-mentions/plugin.js": 2163,
   "desktop-plugins/session-panel/plugin.js": 2692,
   "desktop-plugins/vetter/plugin.js": 1265,
@@ -19,7 +19,7 @@
   "plugins/slack-workspace/__init__.py": 1133,
   "plugins/tailnet/heavy_classifier.py": 1638,
   "plugins/throughput/dashboard/plugin_api.py": 1336,
-  "plugins/throughput/throttle.py": 1379,
+  "plugins/throughput/throttle.py": 1372,
   "plugins/throughput/value_scorer.py": 1942,
   "scripts/test-all": 1124,
   "skills/apple/invisible-chrome-agent/scripts/hermes-chrome-agent": 1987

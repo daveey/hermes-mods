@@ -12,6 +12,15 @@ from throughput_under_test.store import Store
 NOW = 1_800_000_030
 END = NOW // 60 * 60
 CARD = dict(task_id="t_1", lane="ready", assignee="default", board=None)
+_CP_WORKERS = {}
+
+
+@pytest.fixture(autouse=True)
+def _no_live_worker_usage(monkeypatch, sqlite_stores):
+    from throughput_under_test import store
+    _CP_WORKERS.clear()
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": list(_CP_WORKERS.values())
+                        or [{"worker_id": "hub", "busy_s_window": 0.0}]})
 
 
 def _store(root, me="w1"):
@@ -21,10 +30,18 @@ def _store(root, me="w1"):
     return st
 
 
-def _fill(st, me, *, tokens_per_min, busy, held_per_min, minutes=15, end=END):
+def _tokens(pool_minutes, st, me, rows):
+    _CP_WORKERS.setdefault(me, {"worker_id": me, "busy_s_window": 0.0})
+    pools = pool_minutes.setdefault(st.path.resolve(), {})
+    pools.setdefault(("anthropic", "fixture-" + me, "io"), {}).update(rows)
+    st.put(me, "tokens_io", rows)
+
+
+def _fill(pool_minutes, st, me, *, tokens_per_min, busy, held_per_min, minutes=15, end=END):
+    _CP_WORKERS[me] = {"worker_id": me, "busy_s_window": busy * minutes * 60}
     for k in range(1, minutes + 1):
         m = end - 60 * k
-        st.put(me, "tokens_io", [(m, tokens_per_min)])
+        _tokens(pool_minutes, st, me, [(m, tokens_per_min)])
         st.put(me, S.BUSY_METRIC, [(m, busy)])
         st.put(me, S.WAIT_METRIC, [(m, held_per_min)])
 
@@ -42,14 +59,139 @@ class Clock:
 
 # --- the estimate ---------------------------------------------------------------------------------------------
 
-def test_held_time_is_left_out_of_the_tokens_per_slot_estimate(tmp_path):
+def test_held_time_is_left_out_of_the_tokens_per_slot_estimate(pool_minutes, tmp_path):
     """10 busy slots, 6 of them held all minute: 4 unheld slots burned 120k tokens/min, so one slot costs
     30k tokens/min = 500 tokens/s (not 200, the cost a busy-only estimate would claim)."""
     st = _store(tmp_path)
-    _fill(st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
     tokens, busy_s, held_s = S.window_totals(st.path, "w1", NOW)
     assert (tokens, busy_s, held_s) == (15 * 120_000, 15 * 600, 15 * 360)
     assert S.raw_estimate(tokens, busy_s, held_s) == pytest.approx(500.0)
+
+
+@pytest.mark.parametrize("missing", ["wait"])
+def test_fleet_estimate_rejects_partial_gateway_coverage(pool_minutes, tmp_path, missing):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _fill(pool_minutes, st, "w2", tokens_per_min=120_000, busy=10, held_per_min=0)
+    metric = S.WAIT_METRIC if missing == "wait" else S.BUSY_METRIC
+    rows = [(END - 60 * k, None) for k in (range(1, 16) if missing == "busy_all" else [1])]
+    st.put("w2", metric, rows)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_includes_explicit_zero_busy(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _fill(pool_minutes, st, "w2", tokens_per_min=0, busy=0, held_per_min=0)
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 9_000.0, 0.0)
+
+
+def test_fleet_estimate_ignores_retired_busy_samples(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    st.put("w1", S.BUSY_METRIC, [(END - 60 * k, None) for k in range(1, 16)])
+    _CP_WORKERS["w1"]["busy_s_window"] = 4500
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 4500.0, 0.0)
+
+
+def test_fleet_estimate_rejects_sparse_pool_window(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0, minutes=14)
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("busy", [None, -1, True, float("nan"), float("inf")])
+def test_fleet_estimate_rejects_unknown_cp_occupancy(pool_minutes, tmp_path, busy):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    _CP_WORKERS["w1"]["busy_s_window"] = busy
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("per_slot", [None, 100.0])
+def test_invalid_membership_never_opens_minimum_slots(per_slot):
+    assert S.allowance(1000.0, 0.0, per_slot) == 0
+
+
+@pytest.mark.parametrize("live_busy", [0.0, 900.0, None])
+def test_fleet_estimate_rejects_cp_worker_without_any_slot_rows(pool_minutes, tmp_path, monkeypatch, live_busy):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "w1"}, {"worker_id": "w2", "busy_s_window": live_busy}]})
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_rejects_sampled_reporter_without_slot_rows(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    st.put("w2", "tokens_io", [(END - 60, 1.0)])
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("body", [
+    None, [], {}, {"workers": None}, {"workers": {}}, {"workers": "unknown"},
+    {"workers": [None]}, {"workers": ["w2"]}, {"workers": [{}]},
+    {"workers": [{"worker_id": None}]}, {"workers": [{"worker_id": 2}]},
+    {"workers": [{"worker_id": ""}]}, {"workers": [{"worker_id": "  "}]},
+    {"workers": [{"worker_id": "w1"}, {}]},
+])
+def test_fleet_estimate_rejects_malformed_membership(pool_minutes, tmp_path, monkeypatch, body):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: body)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("failure", ["no_config", "config_error", "outage"])
+def test_fleet_estimate_requires_authoritative_membership(pool_minutes, tmp_path, monkeypatch, failure):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+
+    def unavailable(*a, **k):
+        raise RuntimeError("membership unavailable")
+
+    if failure == "no_config":
+        monkeypatch.setattr(store, "_aurora_throughput_config", lambda *a: None)
+    elif failure == "config_error":
+        monkeypatch.setattr(store, "_aurora_throughput_config", unavailable)
+    else:
+        monkeypatch.setattr(store, "_cp_request", unavailable)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_unions_cp_membership_with_sampled_reporters(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
+    _fill(pool_minutes, st, "w2", tokens_per_min=0, busy=2, held_per_min=60)
+    _fill(pool_minutes, st, "w3", tokens_per_min=0, busy=0, held_per_min=0)
+    calls = []
+
+    def membership(url, token, method, path, **kwargs):
+        calls.append((url, token, method, path, kwargs))
+        # CP occupancy deliberately disagrees with the retired busy samples.
+        return {"workers": [{"worker_id": "w1", "busy_s_window": 9000},
+                            {"worker_id": "w2", "busy_s_window": 2700},
+                            {"worker_id": "w3", "busy_s_window": 0}]}
+
+    monkeypatch.setattr(store, "_cp_request", membership)
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 11_700.0, 6_300.0)
+    assert calls == [("http://fixture.invalid", "fixture", "GET", "/v1/workers/usage",
+                      {"params": {"window_s": S.WINDOW_S}})]
+    assert S.update(tmp_path, st.path, "w1", NOW)["per_s"] == pytest.approx(1_800_000 / 5400)
 
 
 def test_no_measurement_under_five_unheld_slot_minutes(tmp_path):
@@ -65,15 +207,15 @@ def test_the_running_estimate_is_an_exponential_average_with_a_one_hour_half_lif
     assert S.blend(100.0, NOW, 300.0, NOW) == pytest.approx(100.0)
 
 
-def test_update_stores_and_blends_and_an_old_estimate_expires(tmp_path):
+def test_update_stores_and_blends_and_an_old_estimate_expires(pool_minutes, tmp_path):
     st = _store(tmp_path)
-    _fill(st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
     first = S.update(tmp_path, st.path, "w1", NOW)
     assert first["per_s"] == pytest.approx(500.0) and S.read_estimate(tmp_path, NOW)["per_s"] == pytest.approx(500.0)
     # an hour later the slots cost 100 tokens/s: halfway there
     st2 = _store(tmp_path / "b")
     later = NOW + 3600
-    _fill(st2, "w1", tokens_per_min=60_000, busy=10, held_per_min=0, end=later // 60 * 60)
+    _fill(pool_minutes, st2, "w1", tokens_per_min=60_000, busy=10, held_per_min=0, end=later // 60 * 60)
     out = S.update(tmp_path, st2.path, "w1", later)
     assert out["per_s"] == pytest.approx(300.0)
     # no fresh measurement: the stored estimate stands, and expires after EXPIRE_S
@@ -141,11 +283,16 @@ def test_allowance_is_the_share_of_the_cap_over_the_cost_of_a_slot():
     assert S.allowance(1000.0, 0.5, None) == S.UNMEASURED_SLOTS
 
 
-def test_local_limit_uses_this_gateways_share_and_stored_estimate(tmp_path):
+def test_local_limit_uses_this_gateways_share_and_stored_estimate(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "w1", "busy_s_window": 900.0}, {"worker_id": "w2", "busy_s_window": 300.0}]})
     st = _store(tmp_path, me="w1")
     for k in range(1, 16):  # w1 used 3x what w2 used: share = 0.25/2 + 0.75 * 3/4 = 0.6875
-        st.put("w1", "tokens_io", [(END - 60 * k, 3000.0)])
-        st.put("w2", "tokens_io", [(END - 60 * k, 1000.0)])
+        _tokens(pool_minutes, st, "w1", [(END - 60 * k, 3000.0)])
+        _tokens(pool_minutes, st, "w2", [(END - 60 * k, 1000.0)])
+    st.put("w1", S.BUSY_METRIC, [(END - 60, 3.0)])
+    st.put("w2", S.BUSY_METRIC, [(END - 60, 1.0)])
     T._write_json(S.estimate_path(tmp_path), {"per_s": 50.0, "at": NOW - 60})
     out = S.local(tmp_path, st.path, 400.0, NOW)
     assert out["share"] == pytest.approx(0.6875) and out["source"] == "measured"
@@ -159,9 +306,9 @@ def _gate(root, running):
     return T.Gate(root, root / "series.sqlite", sleep=clock.sleep, clock=clock.now, running=lambda: running), clock
 
 
-def test_start_gate_opens_only_the_allowed_slots(tmp_path):
+def test_start_gate_opens_only_the_allowed_slots(pool_minutes, tmp_path):
     st = _store(tmp_path, me="w1")
-    st.put("w1", "tokens_io", [(END - 60, 1.0)])  # the only gateway: share 1
+    _tokens(pool_minutes, st, "w1", [(END - 60, 1.0)])  # the only gateway: share 1
     T.write_cap(tmp_path, 300.0, NOW - 10)  # 300 tokens/s
     T._write_json(S.estimate_path(tmp_path), {"per_s": 100.0, "at": NOW - 60})  # 3 slots
     gate, _ = _gate(tmp_path, 1)
@@ -170,9 +317,9 @@ def test_start_gate_opens_only_the_allowed_slots(tmp_path):
     assert answers[2:] == [{"hold": True, "reason": "token_slots"}] * 2
 
 
-def test_start_gate_holds_when_more_cards_run_than_the_cap_pays_for_and_never_stops_them(tmp_path):
+def test_start_gate_holds_when_more_cards_run_than_the_cap_pays_for_and_never_stops_them(pool_minutes, tmp_path):
     st = _store(tmp_path, me="w1")
-    st.put("w1", "tokens_io", [(END - 60, 1.0)])
+    _tokens(pool_minutes, st, "w1", [(END - 60, 1.0)])
     T.write_cap(tmp_path, 300.0, NOW - 10)
     T._write_json(S.estimate_path(tmp_path), {"per_s": 100.0, "at": NOW - 60})
     gate, clock = _gate(tmp_path, 15)
@@ -190,9 +337,9 @@ def test_start_gate_at_a_cap_of_zero_holds_and_without_a_cap_falls_back(tmp_path
     assert _gate(tmp_path, 40)[0].start_gate(**CARD) is None
 
 
-def test_start_gate_without_a_card_count_uses_the_rate_rule(tmp_path):
+def test_start_gate_without_a_card_count_uses_the_rate_rule(pool_minutes, tmp_path):
     st = _store(tmp_path, me="w1")
-    st.put("w1", "tokens_io", [(END - 60, 60_000.0)])  # 1000 tokens/s against a 300 cap: over
+    _tokens(pool_minutes, st, "w1", [(END - 60, 60_000.0)])  # 1000 tokens/s against a 300 cap: over
     T.write_cap(tmp_path, 300.0, NOW - 10)
     assert _gate(tmp_path, None)[0].start_gate(**CARD) == {"hold": True, "reason": "token_throttle"}
 
@@ -205,9 +352,9 @@ def test_start_gate_fails_open_on_a_broken_read(tmp_path, monkeypatch):
 
 # --- the person's cap -----------------------------------------------------------------------------------------
 
-def test_a_manual_cap_paces_calls_at_that_cap(tmp_path):
+def test_a_manual_cap_paces_calls_at_that_cap(pool_minutes, tmp_path):
     st = _store(tmp_path, me="w1")
-    st.put("w1", "tokens_io", [(END - 60, 1.0)])
+    _tokens(pool_minutes, st, "w1", [(END - 60, 1.0)])
     T.write_cap(tmp_path, 200.0, NOW - 10)
     gate = T.Gate(tmp_path, st.path, clock=lambda: float(NOW))
     plan = gate.plan(NOW)
@@ -307,10 +454,10 @@ def test_percent_for():
 
 # --- review fixes: per-card grants, rollout compatibility, reserve holds, batched wait writes ------------------
 
-def test_asking_twice_about_the_same_card_takes_one_slot(tmp_path):
+def test_asking_twice_about_the_same_card_takes_one_slot(pool_minutes, tmp_path):
     """Core's pickup asks whether a card would start, then the claim asks again: one slot, not two."""
     st = _store(tmp_path, me="w1")
-    st.put("w1", "tokens_io", [(END - 60, 1.0)])
+    _tokens(pool_minutes, st, "w1", [(END - 60, 1.0)])
     T.write_cap(tmp_path, 300.0, NOW - 10)
     T._write_json(S.estimate_path(tmp_path), {"per_s": 100.0, "at": NOW - 60})  # 3 slots
     gate, _ = _gate(tmp_path, 1)
@@ -397,10 +544,10 @@ def test_a_burst_set_and_ended_never_moves_the_persons_cap(tmp_path, cap):
 
 # --- the fleet limit file (read by the hub's worker autoscaler) -----------------------------------------------
 
-def test_fleet_limit_file_carries_the_cap_rate_and_hold(tmp_path):
+def test_fleet_limit_file_carries_the_cap_rate_and_hold(pool_minutes, tmp_path):
     """A person's 300 tokens/s cap with the fleet burning 600 tokens/s: the file says cap 300, rate 600, holding."""
     st = _store(tmp_path / "s")
-    _fill(st, "w1", tokens_per_min=36_000, busy=2, held_per_min=0)
+    _fill(pool_minutes, st, "w1", tokens_per_min=36_000, busy=2, held_per_min=0)
     T.write_cap(tmp_path, 300.0, NOW - 10)
     out = S.write_fleet_limit(tmp_path, st.path, None, NOW)
     saved = json.loads(S.fleet_limit_path(tmp_path).read_text())
@@ -411,9 +558,9 @@ def test_fleet_limit_file_carries_the_cap_rate_and_hold(tmp_path):
     assert out["holding"] is True
 
 
-def test_fleet_limit_file_without_a_cap_says_none(tmp_path):
+def test_fleet_limit_file_without_a_cap_says_none(pool_minutes, tmp_path):
     st = _store(tmp_path / "s")
-    _fill(st, "w1", tokens_per_min=36_000, busy=2, held_per_min=0)
+    _fill(pool_minutes, st, "w1", tokens_per_min=36_000, busy=2, held_per_min=0)
     out = S.write_fleet_limit(tmp_path, st.path, None, NOW)
     assert out["cap_per_s"] is None and out["holding"] is False
     assert json.loads(S.fleet_limit_path(tmp_path).read_text())["cap_per_s"] is None

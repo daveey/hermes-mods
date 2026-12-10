@@ -17,10 +17,13 @@ def _fresh_reference_cache():
     T._reference_cache.clear()
 
 
-def _series(tmp_path, rows):
+def _series(pool_minutes, tmp_path, rows):
     st = Store(tmp_path / "series.sqlite")
+    pools = pool_minutes.setdefault(st.path.resolve(), {})
     for gateway, minute, value in rows:
         st.put(gateway, "tokens_io", [(minute, value)])
+        if value is not None:
+            pools.setdefault(("anthropic", "fixture-" + gateway, "io"), {})[minute] = value
     return tmp_path / "series.sqlite"
 
 
@@ -54,9 +57,9 @@ def test_should_hold():
     assert not T.should_hold(50, 5000.0, None)  # no reference: fail open
 
 
-def test_reference_is_the_24h_peak_15_minute_bucket_across_gateways(tmp_path):
+def test_reference_is_the_24h_peak_15_minute_bucket_across_gateways(pool_minutes, tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [
+    db = _series(pool_minutes, tmp_path, [
         ("hub", bucket, 600_000.0), ("worker-1", bucket + 60, 300_000.0),  # one bucket: 900k over 900 s = 1000/s
         ("hub", bucket + 900, 450_000.0),  # the next bucket: 500/s
         ("hub", END - 25 * 3600, 9e9),  # older than 24 hours: ignored
@@ -66,11 +69,11 @@ def test_reference_is_the_24h_peak_15_minute_bucket_across_gateways(tmp_path):
     assert T.reference_rate(tmp_path / "missing.sqlite", NOW) is None
 
 
-def test_reference_is_cached_per_db(tmp_path):
+def test_reference_is_cached_per_db(pool_minutes, tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [("hub", bucket, 900_000.0)])
+    db = _series(pool_minutes, tmp_path, [("hub", bucket, 900_000.0)])
     assert T.reference_rate(db, NOW) == pytest.approx(1000.0)
-    Store(db).put("hub", "tokens_io", [(bucket + 900, 1_800_000.0)])  # a new peak of 2000/s
+    pool_minutes[db.resolve()][("anthropic", "fixture-hub", "io")][bucket + 900] = 1_800_000.0  # a new peak of 2000/s
     assert T.reference_rate(db, NOW + T.REFERENCE_TTL_S - 1) == pytest.approx(1000.0)  # still the cached scan
     assert T.reference_rate(db, NOW + T.REFERENCE_TTL_S) == pytest.approx(2000.0)
 
@@ -91,8 +94,8 @@ def test_concurrent_writes_do_not_collide(tmp_path):
     assert errors == [] and T.read_level(tmp_path) in (10.0, 20.0, 30.0, 40.0)
 
 
-def test_fleet_rate_is_the_mean_of_the_sampled_recent_minutes(tmp_path):
-    db = _series(tmp_path, [
+def test_fleet_rate_is_the_mean_of_the_sampled_recent_minutes(pool_minutes, tmp_path):
+    db = _series(pool_minutes, tmp_path, [
         ("hub", END - 60, 60_000.0), ("worker-1", END - 60, 30_000.0),  # 90k in that minute
         ("hub", END - 120, 30_000.0),  # 30k
         ("hub", END - 180, None),  # sampled as missing: not a zero
@@ -102,9 +105,9 @@ def test_fleet_rate_is_the_mean_of_the_sampled_recent_minutes(tmp_path):
     assert T.fleet_rate(tmp_path / "missing.sqlite", NOW) is None
 
 
-def test_status(tmp_path):
+def test_status(pool_minutes, tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])  # peak 1000/s, now 800/s
+    db = _series(pool_minutes, tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])  # peak 1000/s, now 800/s
     assert T.status(tmp_path, db, NOW) == {"percent": 0.0, "reference_per_s": pytest.approx(1000.0),
                                            "cap_per_s": None, "rate_per_s": pytest.approx(800.0), "holding": False,
                                            "set_at": None, "set_by": None, "mode": "manual",
@@ -137,9 +140,9 @@ def _gate(tmp_path, db):
     return T.Gate(tmp_path, db, sleep=clock.sleep, clock=clock.now), clock
 
 
-def test_gate_passes_at_zero_and_under_the_cap(tmp_path):
+def test_gate_passes_at_zero_and_under_the_cap(pool_minutes, tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])
+    db = _series(pool_minutes, tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])
     gate, clock = _gate(tmp_path, db)
     assert gate.wait() == 0.0 and clock.sleeps == []
     T.write_level(tmp_path, 10)  # cap 900/s, rate 800/s
@@ -147,16 +150,16 @@ def test_gate_passes_at_zero_and_under_the_cap(tmp_path):
     assert gate.wait() == 0.0 and clock.sleeps == []
 
 
-def test_gate_holds_at_100_until_the_level_is_lowered(tmp_path):
-    db = _series(tmp_path, [])
+def test_gate_holds_at_100_until_the_level_is_lowered(pool_minutes, tmp_path):
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0) if n == 3 else None
     assert gate.wait() == pytest.approx(3 * T.POLL_S) and len(clock.sleeps) == 3
 
 
-def test_gate_reads_no_series_when_off_or_fully_on(tmp_path, monkeypatch):
-    db = _series(tmp_path, [])
+def test_gate_reads_no_series_when_off_or_fully_on(pool_minutes, tmp_path, monkeypatch):
+    db = _series(pool_minutes, tmp_path, [])
     monkeypatch.setattr(T, "status", lambda *a: (_ for _ in ()).throw(AssertionError("series read")))
     gate, clock = _gate(tmp_path, db)
     assert gate.wait() == 0.0  # 0 %: the level file alone decides
@@ -166,8 +169,8 @@ def test_gate_reads_no_series_when_off_or_fully_on(tmp_path, monkeypatch):
     assert gate.wait() == pytest.approx(T.POLL_S)
 
 
-def test_middleware_waits_then_calls_through(tmp_path):
-    db = _series(tmp_path, [])
+def test_middleware_waits_then_calls_through(pool_minutes, tmp_path):
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0)
@@ -241,12 +244,12 @@ def _hub_db(tmp_path, records, now=NOW, own=None):
     return path
 
 
-def test_write_level_stores_the_cap_and_status_keeps_it_when_the_peak_moves(tmp_path):
+def test_write_level_stores_the_cap_and_status_keeps_it_when_the_peak_moves(pool_minutes, tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])  # peak 1000/s, now 800/s
+    db = _series(pool_minutes, tmp_path, [("hub", bucket, 900_000.0), ("hub", END - 60, 48_000.0)])  # peak 1000/s, now 800/s
     T.write_level(tmp_path, 30, now=NOW - 5, reference=T.reference_rate(db, NOW))
     assert T.read_record(tmp_path) == {"percent": 30.0, "cap_per_s": pytest.approx(700.0), "set_at": NOW - 5}
-    Store(db).put("hub", "tokens_io", [(bucket + 900, 3_600_000.0)])  # a new peak of 4000/s
+    pool_minutes[db.resolve()][("anthropic", "fixture-hub", "io")][bucket + 900] = 3_600_000.0  # a new peak of 4000/s
     T._reference_cache.clear()
     out = T.status(tmp_path, db, NOW)
     assert out["reference_per_s"] == pytest.approx(4000.0) and out["cap_per_s"] == pytest.approx(700.0)
@@ -274,8 +277,8 @@ def test_write_level_stores_the_cap_and_status_keeps_it_when_the_peak_moves(tmp_
 
 
 
-def test_an_unusable_call_object_still_holds(tmp_path, monkeypatch):
-    db = _series(tmp_path, [])
+def test_an_unusable_call_object_still_holds(pool_minutes, tmp_path, monkeypatch):
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0) if n == 2 else None
@@ -320,15 +323,100 @@ def test_shares_are_a_quarter_even_the_rest_by_use_and_sum_to_one():
     assert T.local_share({"hub": 10.0}, None) == pytest.approx(0.25)  # an unnamed gateway: the even part only
 
 
-def test_usage_and_local_name_come_from_the_series(tmp_path):
-    db = _series(tmp_path, [("hub", END - 60, 30_000.0), ("hub", END - 120, 6_000.0), ("worker-1", END - 300, 4_000.0),
-                            ("mini", END - 600, None),  # sampled as missing: no usage, not listed
+def test_usage_membership_is_current_and_local_name_comes_from_series(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": name} for name in ("hub", "worker-1", "mini")]})
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 30_000.0), ("hub", END - 120, 6_000.0), ("worker-1", END - 300, 4_000.0),
+                            ("mini", END - 600, None),  # known reporter, but occupancy remains unknown
                             ("hub", END - T.SHARE_WINDOW_S - 60, 9e9), ("hub", END, 9e9)])  # outside the window
-    assert T.usage_by_gateway(db, NOW) == {"hub": 36_000.0, "worker-1": 4_000.0}
+    # Current CP membership is authoritative; retired series counters cannot
+    # supply occupancy when those current workers have no observations.
+    st = Store(db)
+    st.put("hub", "slot_busy", [(END - 60, 9.0)])
+    st.put("worker-1", "slot_busy", [(END - 60, 1.0)])
+    assert T.usage_by_gateway(db, NOW) == {"hub": None, "worker-1": None, "mini": None}
     assert T.local_name(db) is None
     Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     assert T.local_name(db) == "hub"
-    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {} and T.local_name(tmp_path / "missing.sqlite") is None
+    # A new series file has no local name, but current CP membership still exists.
+    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {"hub": None, "worker-1": None, "mini": None}
+    assert T.local_name(tmp_path / "missing.sqlite") is None
+
+
+@pytest.fixture(autouse=True)
+def _no_live_worker_usage(monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": []})
+
+
+def test_worker_occupancy_reads_cp_not_retired_busy_or_token_counters(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    Store(db).put("hub", "slot_busy", [(END - 60, 999.0)])
+    calls = []
+    def get(url, token, method, endpoint, **kwargs):
+        calls.append((url, token, method, endpoint, kwargs))
+        return {"workers": [{"worker_id": "hub", "busy_s_window": 90.0},
+                            {"worker_id": "worker-1", "busy_s_window": 10.0},
+                            {"worker_id": "idle", "busy_s_window": 0.0}]}
+    monkeypatch.setattr(store, "_cp_request", get)
+    assert T.usage_by_gateway(db, NOW) == {"hub": 90.0, "worker-1": 10.0, "idle": 0.0}
+    assert calls == [("http://fixture.invalid", "fixture", "GET", "/v1/workers/usage",
+                      {"params": {"window_s": T.SHARE_WINDOW_S}})]
+
+
+def test_worker_occupancy_without_any_busy_producer(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "hub", "busy_s_window": 900.0},
+        {"worker_id": "worker-1", "busy_s_window": 300.0}]})
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage == {"hub": 900.0, "worker-1": 300.0}
+    assert T.local_share(usage, "hub") == pytest.approx(0.6875)
+    assert sum(T.local_share(usage, name) for name in usage) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("body", [{"workers": [{"worker_id": "hub", "busy_s_window": 900.0}]}])
+def test_absent_worker_occupancy_is_not_zero_or_dropped(pool_minutes, tmp_path, monkeypatch, body):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 1.0), ("worker-1", END - 60, 9e9)])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: body)
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage["worker-1"] is None
+    assert set(usage) == {"hub", "worker-1"}
+    assert [T.local_share(usage, name) for name in usage] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("bad", [None, True, -1.0, float("nan"), float("inf"), "1"])
+def test_unknown_worker_occupancy_keeps_fleet_membership(pool_minutes, tmp_path, monkeypatch, bad):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "hub", "busy_s_window": 90.0}, {"worker_id": "worker-1", "busy_s_window": bad}]})
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage == {"hub": 90.0, "worker-1": None}
+    assert [T.local_share(usage, name) for name in usage] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("body", [{}, {"workers": None}, {"workers": []}, "exception"])
+def test_worker_membership_failure_holds_instead_of_using_historical_fleet(pool_minutes, tmp_path, monkeypatch, body):
+    from throughput_under_test import store
+    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
+    def fail(*a, **k):
+        if body == "exception":
+            raise OSError("CP unavailable")
+        return body
+    monkeypatch.setattr(store, "_cp_request", fail)
+    usage = T.usage_by_gateway(db, NOW)
+    assert usage is None
+    assert T.local_share(usage, "hub") == T.local_share(usage, "worker-1") == 0
+    monkeypatch.setattr(T, "effective", lambda *a: {
+        "mode": T.MANUAL, "percent": 50, "cap_per_s": 100, "set_at": NOW - 100})
+    gate = T.Gate(tmp_path, db)
+    assert gate.plan(NOW) == ("hold",)
+    assert gate.plan(NOW, "anthropic") == ("hold",)
 
 
 def test_call_tokens_is_measured_use_per_paced_call():
@@ -352,10 +440,10 @@ def test_pacer_hands_out_slots_one_interval_apart_across_processes(tmp_path):
     assert a.try_take(NOW + 600, 10.0) == 0.0  # an unreadable state file starts over
 
 
-def _paced(tmp_path, percent=50, cap=1000.0, rows=(), me="hub"):
+def _paced(pool_minutes, tmp_path, percent=50, cap=1000.0, rows=(), me="hub"):
     """A gateway at ``percent`` with a stored cap; its series holds ``rows`` and names itself ``me``."""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    db = _series(tmp_path, list(rows))
+    db = _series(pool_minutes, tmp_path, list(rows))
     if me:
         Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], me)
     T.level_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
@@ -363,9 +451,13 @@ def _paced(tmp_path, percent=50, cap=1000.0, rows=(), me="hub"):
     return db
 
 
-def test_gate_spaces_calls_so_a_queue_drains_at_the_gateways_share_of_the_cap(tmp_path):
-    # worker-1 used all of the window's tokens and this gateway none: share = its even part of two = 0.125 of 1000/s
-    db = _paced(tmp_path, cap=1000.0, rows=[("worker-1", END - 60, 60_000.0)])
+def test_gate_spaces_calls_so_a_queue_drains_at_the_gateways_share_of_the_cap(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "worker-1", "busy_s_window": 900.0}, {"worker_id": "hub", "busy_s_window": 0.0}]})
+    # worker-1 occupied the window, this gateway was explicitly idle: its even part of two is 0.125.
+    db = _paced(pool_minutes, tmp_path, cap=1000.0, rows=[("worker-1", END - 60, 60_000.0)])
+    Store(db).put("worker-1", "slot_busy", [(END - 60, 1.0)])
     gate, clock = _gate(tmp_path, db)
     interval = T.DEFAULT_CALL_TOKENS / (0.125 * 1000.0)  # no use measured here yet: 20k tokens a call -> 160 s
     assert gate.plan(NOW) == ("pace", pytest.approx(interval), NOW - 100)
@@ -383,36 +475,36 @@ def test_gate_spaces_calls_so_a_queue_drains_at_the_gateways_share_of_the_cap(tm
     assert sum(1 for x in starts if x == 0.0) == 1  # exactly one starts at once: no burst
 
 
-def test_gate_interval_follows_the_measured_tokens_per_call(tmp_path):
-    db = _paced(tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])  # alone in the series: share 1.0
+def test_gate_does_not_divide_fleet_tokens_by_local_passes(pool_minutes, tmp_path):
+    db = _paced(pool_minutes, tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])  # alone in the series: share 1.0
     pacer = T.Pacer(tmp_path)
     for i in range(30):
         pacer.try_take(NOW - 600 + i, 0.0)  # 30 paced calls in the window: 3000 tokens a call
     gate, _ = _gate(tmp_path, db)
-    assert gate.plan(NOW) == ("pace", pytest.approx(3.0), NOW - 100)
-    tiny = _paced(tmp_path / "t", cap=0.5, rows=[("hub", END - 60, 90_000.0)])
+    assert gate.plan(NOW) == ("pace", pytest.approx(T.DEFAULT_CALL_TOKENS / 1000.0), NOW - 100)
+    tiny = _paced(pool_minutes, tmp_path / "t", cap=0.5, rows=[("hub", END - 60, 90_000.0)])
     gate, _ = _gate(tmp_path / "t", tiny)
     assert gate.plan(NOW)[1] == T.MAX_INTERVAL_S  # a sliver of a cap still lets a call through every ten minutes
-    zero = _paced(tmp_path / "z", cap=0.0, rows=[("hub", END - 60, 90_000.0)])
+    zero = _paced(pool_minutes, tmp_path / "z", cap=0.0, rows=[("hub", END - 60, 90_000.0)])
     gate, _ = _gate(tmp_path / "z", zero)
     assert gate.plan(NOW) == ("hold",)
 
 
-def test_calls_are_counted_while_the_throttle_is_off_so_the_first_paced_interval_is_measured(tmp_path):
-    db = _paced(tmp_path, percent=0, cap=None, rows=[("hub", END - 60, 90_000.0)])
+def test_calls_are_counted_while_off_but_not_mixed_with_unattributed_tokens(pool_minutes, tmp_path):
+    db = _paced(pool_minutes, tmp_path, percent=0, cap=None, rows=[("hub", END - 60, 90_000.0)])
     gate, clock = _gate(tmp_path, db)
     for _ in range(30):
         assert gate.wait() == 0.0  # off: no wait, but each call is counted
     assert T.Pacer(tmp_path).passes(NOW) == 30
     T.level_path(tmp_path).write_text(json.dumps({"percent": 50, "cap_per_s": 1000.0, "set_at": NOW - 1}))
     gate, _ = _gate(tmp_path, db)
-    assert gate.plan(NOW) == ("pace", pytest.approx(3.0), NOW - 1)  # 90k tokens / 30 calls at 1000/s: 3 s, at once
+    assert gate.plan(NOW) == ("pace", pytest.approx(T.DEFAULT_CALL_TOKENS / 1000.0), NOW - 1)  # fleet tokens cannot measure a local call; retain the default
 
 
-def test_start_gate_holds_card_starts_while_the_fleet_is_over_the_cap(tmp_path, monkeypatch):
+def test_start_gate_holds_card_starts_while_the_fleet_is_over_the_cap(pool_minutes, tmp_path, monkeypatch):
     card = dict(task_id="t_1", lane="ready", assignee="default", board=None)
     # fleet rate 800/s in the last minute against a cap of 500/s: over
-    db = _paced(tmp_path, cap=500.0, rows=[("hub", END - 60, 30_000.0), ("worker-1", END - 60, 18_000.0)])
+    db = _paced(pool_minutes, tmp_path, cap=500.0, rows=[("hub", END - 60, 30_000.0), ("worker-1", END - 60, 18_000.0)])
     gate, clock = _gate(tmp_path, db)
     assert gate.start_gate(**card) == {"hold": True, "reason": "token_throttle"}
     reads = []
@@ -421,24 +513,24 @@ def test_start_gate_holds_card_starts_while_the_fleet_is_over_the_cap(tmp_path, 
     for _ in range(50):  # the dispatcher asks for every candidate card: one read per START_GATE_TTL_S
         gate.start_gate(**card)
     assert reads == []
-    Store(db).put("hub", "tokens_io", [(END - 60, 6_000.0)])  # the fleet drops to 400/s: under the cap
+    pool_minutes[db.resolve()][("anthropic", "fixture-hub", "io")][END - 60] = 6_000.0  # the fleet drops to 400/s: under the cap
     assert gate.start_gate(**card) == {"hold": True, "reason": "token_throttle"}  # still the cached answer
     clock.t += T.START_GATE_TTL_S
     assert gate.start_gate(**card) is None and len(reads) == 1  # re-read: cards start again
-    under = _paced(tmp_path / "u", cap=5000.0, rows=[("hub", END - 60, 30_000.0)])
+    under = _paced(pool_minutes, tmp_path / "u", cap=5000.0, rows=[("hub", END - 60, 30_000.0)])
     assert _gate(tmp_path / "u", under)[0].start_gate(**card) is None  # under the cap: cards start
-    off = _paced(tmp_path / "o", percent=0, cap=None, rows=[("hub", END - 60, 9e9)])
+    off = _paced(pool_minutes, tmp_path / "o", percent=0, cap=None, rows=[("hub", END - 60, 9e9)])
     assert _gate(tmp_path / "o", off)[0].start_gate(**card) is None  # off: never holds a start
-    full = _paced(tmp_path / "f", percent=100, cap=0.0, rows=[])
+    full = _paced(pool_minutes, tmp_path / "f", percent=100, cap=0.0, rows=[])
     assert _gate(tmp_path / "f", full)[0].start_gate(**card) == {"hold": True, "reason": "token_throttle"}
-    quiet = _paced(tmp_path / "q", cap=500.0, rows=[])
+    quiet = _paced(pool_minutes, tmp_path / "q", cap=500.0, rows=[])
     assert _gate(tmp_path / "q", quiet)[0].start_gate(**card) is None  # no measured rate: fail open
     monkeypatch.setattr(T, "status", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     assert _gate(tmp_path, db)[0].start_gate(**card) is None  # a broken read starts the card
 
 
-def test_a_waiting_call_follows_a_changed_level(tmp_path):
-    db = _paced(tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])
+def test_a_waiting_call_follows_a_changed_level(pool_minutes, tmp_path):
+    db = _paced(pool_minutes, tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])
     T.Pacer(tmp_path).try_take(NOW, 300.0)  # a call just started: the next start is one interval (90 s) away
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0, now=NOW + 1) if n == 2 else None
@@ -450,8 +542,8 @@ def test_a_waiting_call_follows_a_changed_level(tmp_path):
     assert gate.wait() == pytest.approx(4 * T.POLL_S)  # raised to 100 % while waiting: held until it is lowered
 
 
-def test_gate_caches_its_share_and_fails_open(tmp_path, monkeypatch):
-    db = _paced(tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])
+def test_gate_caches_its_share_and_fails_open(pool_minutes, tmp_path, monkeypatch):
+    db = _paced(pool_minutes, tmp_path, cap=1000.0, rows=[("hub", END - 60, 90_000.0)])
     gate, clock = _gate(tmp_path, db)
     reads = []
     real = T.usage_by_gateway
@@ -460,9 +552,11 @@ def test_gate_caches_its_share_and_fails_open(tmp_path, monkeypatch):
     assert len(reads) == 1  # one series read per PLAN_TTL_S
     gate.plan(NOW + T.PLAN_TTL_S)
     assert len(reads) == 2
-    monkeypatch.setattr(T, "effective", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert gate.plan(NOW) == ("pass",) and gate.wait() == 0.0  # a broken read never stalls a model call
-    monkeypatch.undo()
+    with monkeypatch.context() as broken_read:
+        broken_read.setattr(T, "effective", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert gate.plan(NOW) == ("pass",) and gate.wait() == 0.0  # a broken read never stalls a model call
+    # Keep the isolated CP/membership fixtures; undoing all patches would query
+    # the real fleet and turn this disk-error control into a membership hold.
     monkeypatch.setattr(T.Pacer, "try_take", lambda *a: (_ for _ in ()).throw(OSError("read-only disk")))
     gate, clock = _gate(tmp_path, db)
     assert gate.wait() == 0.0 and clock.sleeps == []  # no slot can be written: the call goes ahead
@@ -503,8 +597,8 @@ def test_agent_of_finds_the_agent_behind_a_wrapped_call():
     assert T.agent_of(deep) is None  # the search is bounded
 
 
-def test_a_held_turn_reports_activity_every_poll_and_a_stop_request_ends_the_wait(tmp_path):
-    db = _series(tmp_path, [])
+def test_a_held_turn_reports_activity_every_poll_and_a_stop_request_ends_the_wait(pool_minutes, tmp_path):
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     agent, sent = FakeAgent(), []
@@ -529,12 +623,12 @@ def test_a_held_turn_reports_activity_every_poll_and_a_stop_request_ends_the_wai
                            platform="cron") == "response"  # a failing report is ignored
 
 
-def test_core_execution_chain_hands_the_gate_a_call_that_leads_to_the_agent(tmp_path, monkeypatch):
+def test_core_execution_chain_hands_the_gate_a_call_that_leads_to_the_agent(pool_minutes, tmp_path, monkeypatch):
     """Through core's real ``run_llm_execution_middleware`` (two middlewares registered, ours first): the
     ``next_call`` core builds still leads to the agent, so the held turn reports activity."""
     middleware = pytest.importorskip("hermes_cli.middleware")
     plugins = pytest.importorskip("hermes_cli.plugins")
-    db = _series(tmp_path, [])
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0) if n == 2 else None
@@ -555,7 +649,7 @@ def test_core_execution_chain_hands_the_gate_a_call_that_leads_to_the_agent(tmp_
     assert agent.touched == ["token throttle: waiting (0s)", "token throttle: waiting (5s)"]
 
 
-def test_a_held_card_without_an_agent_renews_its_claim(tmp_path, monkeypatch):
+def test_a_held_card_without_an_agent_renews_its_claim(pool_minutes, tmp_path, monkeypatch):
     import sys
     import types
     beats = []
@@ -565,7 +659,7 @@ def test_a_held_card_without_an_agent_renews_its_claim(tmp_path, monkeypatch):
     tools.kanban_tools = kanban_tools
     monkeypatch.setitem(sys.modules, "tools", tools)
     monkeypatch.setitem(sys.modules, "tools.kanban_tools", kanban_tools)
-    db = _series(tmp_path, [])
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: T.write_level(tmp_path, 0) if n == 2 else None
@@ -580,8 +674,8 @@ def test_a_held_card_without_an_agent_renews_its_claim(tmp_path, monkeypatch):
     assert beats == [1, 1]
 
 
-def test_auxiliary_calls_wait_up_to_the_hook_budget_and_the_admission_judge_never_waits(tmp_path):
-    db = _series(tmp_path, [])
+def test_auxiliary_calls_wait_up_to_the_hook_budget_and_the_admission_judge_never_waits(pool_minutes, tmp_path):
+    db = _series(pool_minutes, tmp_path, [])
     T.write_level(tmp_path, 100)
     gate, clock = _gate(tmp_path, db)
     assert gate.aux_hold(aux_task="title_generation", provider="p", model="m", platform="cron") is None

@@ -26,7 +26,7 @@ def read_prs(gh, r):
         nonlocal calls
         if calls >= MAX_QUERIES:
             raise GitHubError('train backlog pagination budget exceeded')
-        if gh.rate.lowest() is not None and gh.rate.lowest() < 300:
+        if gh.rate.graphql_remaining is not None and gh.rate.graphql_remaining < 300:
             raise GitHubError('train backlog deferred: low API budget')
         calls += 1
         data, errors = gh.graphql('query TrainBacklog { ' + q + ' }')

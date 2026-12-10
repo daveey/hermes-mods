@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -80,6 +82,63 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
         body=payload,
         timeout=timeout,
     )
+
+def pool_provider_rates(rows: dict) -> Optional[dict[str, float]]:
+    """Resolved-provider IO rates over each provider's observed wall minutes.
+
+    Other pools' observations are not evidence of zero usage in this pool.
+    Models within a pool share its denominator so their parallel rates add.
+    """
+    totals: dict[str, float] = {}
+    minutes: dict[str, set] = {}
+    for (provider, _model, kind), per in rows.items():
+        if kind == "io" and per:
+            totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per.values())
+            minutes.setdefault(provider, set()).update(per)
+    return {p: total / (len(minutes[p]) * 60.0) for p, total in totals.items()} or None
+
+
+def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[str, Optional[float]]]:
+    """CP worker busy-seconds used only as cap-allocation weights, never tokens.
+
+    Require current CP membership; historical reporters cannot prove the fleet.
+    Keep known series reporters and workers with missing occupancy as unknown
+    (None) only after a successful membership read.
+    The retired slot_busy producer is not an occupancy source.
+    """
+    until = int(now) // 60 * 60
+    usage: dict[str, Optional[float]] = {}
+    try:
+        sums, _ = Store(Path(series_db)).bucketed_sampled(until - window_s, until, window_s)
+        usage = {str(gw): None for gw, _ in sums}
+    except Exception:
+        pass
+    try:
+        cfg = _aurora_throughput_config(Path(series_db))
+        if cfg is None:
+            return None
+        url, token, _namespace = cfg
+        body = _cp_request(url, token, "GET", "/v1/workers/usage",
+                                     params={"window_s": window_s})
+        workers = body.get("workers") if isinstance(body, dict) else None
+        if not isinstance(workers, list) or not workers:
+            return None
+        seen = set()
+        for worker in workers:
+            if not isinstance(worker, dict):
+                return None
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                return None
+            seen.add(name)
+            raw = worker.get("busy_s_window")
+            value = (float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float))
+                     and math.isfinite(raw) else None)
+            usage[name] = value if value is not None and value >= 0 else None
+    except Exception:
+        return None
+    return usage or None
+
 
 RETENTION_S = 8 * 24 * 3600
 SPREAD_MAX_MIN = 5  # a gap of up to this many minutes is spread evenly; longer gaps are stored as missing
@@ -241,6 +300,38 @@ class Store:
         return
 
     # --- reads --------------------------------------------------------------------------------------
+    def pool_minutes(self, since: int, until: int) -> dict:
+        """Provider-resolved pool counts, keyed by (provider, model, kind), then UTC minute.
+
+        Reset-aware increases are computed per counter before summing replicas/source classes.
+        No legacy token fallback: an empty result is missing telemetry, not measured zero.
+        Scraper host labels are deliberately not caller/gateway attribution.
+        """
+        if _aurora_guard()["pytest_live_aurora_blocked"]():
+            return {}
+        url = os.environ.get("HERMES_VICTORIA_URL", "http://127.0.0.1:8428").rstrip("/")
+        query = "sum by (provider, model, kind) (increase(hermes_llm_pool_tokens_total[60s]))"
+        qs = urllib.parse.urlencode({"query": query, "start": since + 60, "end": until, "step": 60})
+        request = urllib.request.Request(url + "/api/v1/query_range?" + qs,
+                                         headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=4.0) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        if body.get("status") != "success" or body.get("data", {}).get("resultType") != "matrix":
+            raise ValueError("invalid pool token query response")
+        out = {}
+        for row in body["data"]["result"]:
+            labels = row["metric"]
+            kind = labels.get("kind")
+            if kind not in ("io", "cache"):
+                continue
+            key = (labels.get("provider") or "unknown", labels.get("model") or "unknown", kind)
+            per = out.setdefault(key, {})
+            for timestamp, raw in row.get("values", []):
+                minute, value = int(float(timestamp)) - 60, float(raw)
+                if since <= minute < until and minute % 60 == 0 and math.isfinite(value) and value >= 0:
+                    per[minute] = per.get(minute, 0.0) + value
+        return out
+
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
         res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
