@@ -1,11 +1,10 @@
 {
   "desktop-plugins/account-usage/plugin.js": 1667,
   "desktop-plugins/compute-rentals/plugin.js": 1472,
-  "desktop-plugins/inbox/plugin.js": 18109,
+  "desktop-plugins/inbox/plugin.js": 18104,
   "desktop-plugins/runners/plugin.js": 1991,
   "desktop-plugins/session-mentions/plugin.js": 2163,
   "desktop-plugins/session-panel/plugin.js": 2692,
-  "desktop-plugins/throughput/plugin.js": 3469,
   "desktop-plugins/vetter/plugin.js": 1265,
   "plugins/account-usage/selection.py": 1730,
   "plugins/browser-focus/live_cdp.py": 1095,

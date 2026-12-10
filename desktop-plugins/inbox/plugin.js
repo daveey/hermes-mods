@@ -10951,7 +10951,6 @@ export function LaneGuardianPanel({
           })
         ]
       }),
-
       // Active Anomalies (Bottlenecks)
       s.anomalies.length > 0
         ? jsxs('div', {
@@ -10991,7 +10990,6 @@ export function LaneGuardianPanel({
             ]
           })
         : null,
-
       // Pending Suggestions
       s.suggestions.length > 0
         ? jsxs('div', {
@@ -11049,7 +11047,6 @@ export function LaneGuardianPanel({
             ]
           })
         : null,
-
       // Recent Guardian Actions (last 5)
       recentList.length > 0
         ? jsxs('div', {
@@ -11088,7 +11085,6 @@ export function LaneGuardianPanel({
     ]
   })
 }
-
 function fmtShortPinExpiry(expiresAt) {
   const raw = str(expiresAt).trim()
   if (!raw) return ''
@@ -11100,7 +11096,6 @@ function fmtShortPinExpiry(expiresAt) {
   if (remMin >= 48 * 60) return `in ${Math.round(remMin / 1440)}d`
   return new Date(ms).toISOString().slice(11, 16) + 'Z'
 }
-
 export function RolePolicyControlBar({
   lane,
   policy = null,
@@ -11120,7 +11115,6 @@ export function RolePolicyControlBar({
   const [optimistic, setOptimistic] = useState(null)
   const [saving, setSaving] = useState(false)
   const [errMsg, setErrMsg] = useState('')
-
   const presetList = normalizeRolePolicyPresets(presets ?? rolePolicyPresets)
   const defaultDials = presetList.find(p => p.id === 'balanced')?.dials || DEFAULT_ROLE_POLICY_DIALS
   const baseState = resolveRolePolicyState(policy, effectivePolicy, presetList)
@@ -11129,12 +11123,10 @@ export function RolePolicyControlBar({
   const isCustom = optimistic ? optimistic.isCustom : baseState.isCustom
   const hasExplicit = optimistic ? !optimistic.cleared : baseState.hasExplicit
   const expiryTxt = optimistic?.cleared ? '' : fmtPolicyExpiry(expiresAt)
-
   const currentTtlSeconds = () => {
     const found = ROLE_POLICY_TTLS.find(t => t.id === ttlId)
     return found ? found.seconds : null
   }
-
   const commitPolicy = async (nextOptimistic, payload) => {
     if (!laneKey || typeof onSave !== 'function' || saving) return
     setOptimistic(nextOptimistic)
@@ -11150,7 +11142,6 @@ export function RolePolicyControlBar({
       setSaving(false)
     }
   }
-
   const handlePresetClick = presetObj => {
     const nextDials = { ...presetObj.dials }
     const ttlSeconds = currentTtlSeconds()
@@ -11163,7 +11154,6 @@ export function RolePolicyControlBar({
       payload
     )
   }
-
   const handleDialClick = (dialKey, levelId) => {
     const nextDials = { ...activeDials, [dialKey]: levelId }
     const matched = matchRolePolicyPreset(nextDials, presetList)
@@ -11179,14 +11169,12 @@ export function RolePolicyControlBar({
       payload
     )
   }
-
   const handleResetClick = () => {
     void commitPolicy(
       { activePreset: 'balanced', dials: { ...defaultDials }, isCustom: false, cleared: true },
       { clear: true }
     )
   }
-
   return jsxs('div', {
     'data-slot': 'role-policy-control-bar',
     'data-lane': laneKey,
@@ -11337,7 +11325,6 @@ export function RolePolicyControlBar({
             : null
         ]
       }),
-
       expanded
         ? jsxs('div', {
             'data-slot': 'role-policy-dials-panel',
@@ -11441,18 +11428,15 @@ export function RolePolicyControlBar({
     ]
   })
 }
-
 function fmtRoiPct(val) {
   const n = Number(val)
   if (!Number.isFinite(n)) return '0'
   const rounded = Math.round(n * 10) / 10
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
 }
-
 function buildRoleRoiItems(roleRoi) {
   if (!roleRoi || typeof roleRoi !== 'object') return []
   const items = []
-
   // 1. Judge catch rate (only when reviews_total > 0)
   const judge = roleRoi.judge && typeof roleRoi.judge === 'object' ? roleRoi.judge : null
   if (judge) {
@@ -11472,7 +11456,6 @@ function buildRoleRoiItems(roleRoi) {
       })
     }
   }
-
   // 2. Retro net LOC delta & cards done
   const retro = roleRoi.retro && typeof roleRoi.retro === 'object' ? roleRoi.retro : null
   if (retro) {
@@ -11498,7 +11481,6 @@ function buildRoleRoiItems(roleRoi) {
       })
     }
   }
-
   // 3. Scout / Proposals and/or 24h Friction delta
   const scout = (roleRoi.scout && typeof roleRoi.scout === 'object')
     ? roleRoi.scout
@@ -11520,7 +11502,6 @@ function buildRoleRoiItems(roleRoi) {
       }
     }
   }
-
   const friction = (roleRoi.friction && typeof roleRoi.friction === 'object')
     ? roleRoi.friction
     : ((roleRoi.accelerate && typeof roleRoi.accelerate === 'object')
@@ -11552,7 +11533,6 @@ function buildRoleRoiItems(roleRoi) {
       }
     }
   }
-
   if (proposalPart && frictionPart) {
     items.push({
       kind: 'scout-friction',
@@ -11579,10 +11559,8 @@ function buildRoleRoiItems(roleRoi) {
       content: frictionPart.text
     })
   }
-
   return items
 }
-
 export function RoleRoiStrip({ roleRoi = null, compact = false }) {
   const items = buildRoleRoiItems(roleRoi)
   if (!items.length) return null
@@ -11621,7 +11599,6 @@ export function RoleRoiStrip({ roleRoi = null, compact = false }) {
     })
   })
 }
-
 function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
   const pts = Array.isArray(series) ? series : []
   const W = 900
@@ -11632,7 +11609,6 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
   const padB = 10
   const innerW = W - padL - padR
   const innerH = H - padT - padB
-
   if (!pts.length) {
     return jsx('div', {
       'data-slot': 'loops-burn-chart-empty',
@@ -11640,7 +11616,6 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
       children: 'No burnup / velocity series yet for this loop.'
     })
   }
-
   if (mode === 'velocity') {
     const maxV = Math.max(1, ...pts.map(p => Number(p.closedWindow ?? p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0))
     const barW = Math.max(6, Math.floor(innerW / pts.length) - 4)
@@ -11668,7 +11643,6 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
       ]
     })
   }
-
   const ptScope = p => Number(p.scope ?? p.total ?? 0) || 0
   const ptDone = p => Number(p.done ?? p.settled ?? 0) || 0
   const ptRem = p => Number(p.rem ?? p.remaining ?? Math.max(0, ptScope(p) - ptDone(p))) || 0
@@ -11677,7 +11651,6 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
   const toY = v => padT + innerH - (Math.max(0, Number(v) || 0) / maxY) * innerH
   const settledLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptDone(p)).toFixed(1)}`).join(' ')
   const remainingLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptRem(p)).toFixed(1)}`).join(' ')
-
   const areaPts = `${toX(0).toFixed(1)},${H - padB} ${settledLine} ${toX(pts.length - 1).toFixed(1)},${H - padB}`
   return jsxs('svg', {
     'data-slot': 'loops-burn-svg',
@@ -11693,21 +11666,18 @@ function LoopsBurnChart({ series = [], mode = 'burn', height = 76 }) {
     ]
   })
 }
-
 const extractPrNum = obj => {
   const p = obj?.pr ?? obj?.pr_number ?? null
   if (p == null) return null
   if (typeof p === 'object') return p.number ?? p.pr_number ?? p.id ?? null
   return p
 }
-
 const LOOP_WINDOW_MS = {
   '1h': 3_600_000,
   '1d': 86_400_000,
   '7d': 7 * 86_400_000,
   '30d': 30 * 86_400_000
 }
-
 export function filterBurnSeriesByWindow(series, win = '7d') {
   const pts = Array.isArray(series) ? series : []
   if (pts.length < 2) return pts
@@ -11726,7 +11696,6 @@ export function filterBurnSeriesByWindow(series, win = '7d') {
   if (inWin.length === 1 && before.length >= 1) return [before[before.length - 1], inWin[0]]
   return stamped.slice(-2)
 }
-
 function LoopsMiniSparkline({ series = [], windowLabel = '' }) {
   const pts = Array.isArray(series) ? series : []
   if (pts.length < 2) return null
@@ -11757,7 +11726,44 @@ function LoopsMiniSparkline({ series = [], windowLabel = '' }) {
     ]
   })
 }
-
+// Display-only waiting evidence: never turn a blocked status into a stuck graph.
+export function waitingGraphBadge(card, view = {}) {
+  if (card?.panel_bucket ? card.panel_bucket !== 'waiting' : !['blocked', 'waiting', 'scheduled', 'todo', 'ready'].includes(str(card?.st ?? card?.status))) return null
+  if (card?.effectively_deferred === true || card?.is_deferred === true) return null
+  if (card?.transitively_stuck === false) return { state: 'active', label: 'Waiting · active graph' }
+  if (card?.transitively_stuck !== true) return null
+  const id = str(card.id || card.card_id)
+  const nodes = Array.isArray(view.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+  const byKey = new Map(nodes.map(n => [str(n.key || n.id || n.card_id), n]))
+  const roots = Array.isArray(view.telemetry?.rootBlockers) ? view.telemetry.rootBlockers : []
+  const rootKeys = new Map(roots.map(r => [str(r.nodeKey ?? r.cardId ?? r.id ?? r.key ?? r.card_id), r]))
+  const start = nodes.find(n => str(n.card_id || n.id || n.key) === id || n.cardIds?.includes(id))
+  const pending = start ? [...(start.deps || start.depends_on || [])] : []
+  const seen = new Set(), labels = []
+  for (let i = 0; pending.length && i < 80; i++) {
+    const k = str(pending.shift())
+    if (seen.has(k)) continue
+    seen.add(k)
+    if (rootKeys.has(k)) {
+      const root = rootKeys.get(k)
+      const rootId = str(root.cardId ?? root.card_id ?? root.id ?? k)
+      const count = root.transitiveUnblocks ?? root.fanout ?? root.downstreamCount ?? root.unblocks
+      labels.push(`${rootId}${Number.isInteger(count) && count >= 0 ? ` · blast radius ${count}` : ''}`)
+    } else {
+      const node = byKey.get(k)
+      pending.push(...(node?.deps || node?.depends_on || []))
+    }
+  }
+  return { state: 'stuck', label: `Waiting · behind stuck root${labels.length ? ': ' + labels.join('; ') : ' (root unavailable)'}` }
+}
+export function WaitingGraphBadge({ card, view }) {
+  const badge = waitingGraphBadge(card, view)
+  return badge ? jsx('span', {
+    'data-slot': 'waiting-graph-badge', 'data-waiting-state': badge.state,
+    style: { color: badge.state === 'stuck' ? '#f59e0b' : C.muted, fontSize: '0.7rem', whiteSpace: 'normal' },
+    children: badge.label
+  }) : null
+}
 function buildDagCardMap(view) {
   const map = new Map()
   const cards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
@@ -11767,7 +11773,6 @@ function buildDagCardMap(view) {
   }
   return map
 }
-
 function resolveDagNodeCard(node, cardById) {
   if (!node || !cardById) return null
   const candidates = [
@@ -11782,7 +11787,6 @@ function resolveDagNodeCard(node, cardById) {
   }
   return null
 }
-
 function resolveDagNodeStatus(node, cardById, fallback = 'queued') {
   const direct = str(node?.status || node?.st).trim()
   if (direct) return direct
@@ -11790,13 +11794,11 @@ function resolveDagNodeStatus(node, cardById, fallback = 'queued') {
   const fromCard = str(card?.st || card?.status).trim()
   return fromCard || fallback
 }
-
 function LoopsDagView({ store, view, lane }) {
   const selectedKey = useValue(store.$selectedDagKey)
   const attention = useValue(store.$attention)
   const nodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
   const cardById = buildDagCardMap(view)
-
   if (!nodes.length) {
     return jsx('div', {
       'data-slot': 'loops-tab-dag',
@@ -11804,7 +11806,6 @@ function LoopsDagView({ store, view, lane }) {
       children: 'No DAG dependency nodes reported for this loop yet.'
     })
   }
-
   const byKey = new Map(nodes.map(n => [str(n.key || n.id || n.card_id), n]))
   const colMap = new Map()
   for (const n of nodes) {
@@ -11829,7 +11830,6 @@ function LoopsDagView({ store, view, lane }) {
   })
   const svgW = Math.max(540, cols.length * colGap + 40)
   const svgH = Math.max(200, maxRows * rowGap + 40)
-
   const edges = []
   const parentsOf = new Map()
   const childrenOf = new Map()
@@ -11846,7 +11846,6 @@ function LoopsDagView({ store, view, lane }) {
       childrenOf.get(dk).add(k)
     }
   }
-
   const upstream = new Set()
   const downstream = new Set()
   if (selectedKey && byKey.has(selectedKey)) {
@@ -11862,14 +11861,12 @@ function LoopsDagView({ store, view, lane }) {
     walk(selectedKey, parentsOf, upstream)
     walk(selectedKey, childrenOf, downstream)
   }
-
   const selectedNode = selectedKey ? byKey.get(selectedKey) || null : null
   const selectedCard = resolveDagNodeCard(selectedNode, cardById)
   const selectedStatus = selectedNode ? resolveDagNodeStatus(selectedNode, cardById, 'unknown') : 'unknown'
   const matchingAsk = selectedNode
     ? attention.find(e => e.card_id && str(e.card_id) === str(selectedNode.card_id || selectedNode.cardIds?.[0] || selectedNode.id || selectedNode.key))
     : null
-
   return jsxs('div', {
     'data-slot': 'loops-tab-dag',
     style: { display: 'flex', flexDirection: 'column', gap: 12 },
@@ -12021,7 +12018,6 @@ function LoopsDagView({ store, view, lane }) {
     ]
   })
 }
-
 export function LoopsPage({ store }) {
   const loopsData = useValue(store.$loopsData)
   const loopsWindow = useValue(store.$loopsWindow || EMPTY_LOOPS_ATOM)
@@ -12041,7 +12037,6 @@ export function LoopsPage({ store }) {
   const setupPreviewLoading = useValue(store.$setupPreviewLoading)
   const setupPreviewError = useValue(store.$setupPreviewError)
   const attention = useValue(store.$attention)
-
   const [etaMode, setEtaMode] = useState('rolling') // 'burst' | 'rolling'
   const [addSoak, setAddSoak] = useState(false)
   const [chartMode, setChartMode] = useState('burn') // 'burn' | 'velocity'
@@ -12059,13 +12054,11 @@ export function LoopsPage({ store }) {
   const [roleMixMinimized, setRoleMixMinimized] = useState(true)
   const [healthBannerMinimized, setHealthBannerMinimized] = useState(true)
   const [expandedProjects, setExpandedProjects] = useState({})
-
   useEffect(() => {
     store.setOnLoopsRoute?.(true)
     if (!loopsData?.loops?.length && !loopsLoading) void store.fetchLoops?.({ silent: true })
     return () => store.setOnLoopsRoute?.(false)
   }, [store])
-
   const loops = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const portfolioWorkers = Array.isArray(loopsData?.workers) ? loopsData.workers : []
   const portfolioRoleMix = loopsData?.role_mix && typeof loopsData.role_mix === 'object' ? loopsData.role_mix : null
@@ -13167,6 +13160,7 @@ export function LoopsPage({ store }) {
                             children: [
                               jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: loopToneColor(st), flexShrink: 0 } }),
                               jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(c.title || cid) }),
+                              jsx(WaitingGraphBadge, { card: c, view }),
                               wk ? jsx('span', { style: { fontSize: '0.66rem', color: C.muted }, children: wk }) : null,
                               jsx('span', {
                                 'data-slot': 'run-heat-squares',
@@ -13392,6 +13386,7 @@ export function LoopsPage({ store }) {
                           children: [
                             jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(st) } }),
                             jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 550 }, children: str(c.title || cid) }),
+                            jsx(WaitingGraphBadge, { card: c, view }),
                             grp ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: grp }) : null,
                             jsxs('div', {
                               'data-slot': 'card-runs-bar',
