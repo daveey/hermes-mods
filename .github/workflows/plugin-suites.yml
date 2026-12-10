@@ -39,7 +39,36 @@ concurrency:
   group: ${{ github.event_name == 'pull_request' && format('plugin-suites-pr-{0}', github.event.pull_request.number) || format('plugin-suites-{0}-{1}', github.event_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Resolve once, before any external dependency or test code executes. Job
+  # outputs live in Actions, outside the suite runners' writable filesystems.
+  source-resolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.resolve.outputs.source }}
+      core_sha: ${{ steps.resolve.outputs.core_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: resolve
+        uses: actions/github-script@v7
+        env:
+          CORE_REF: ${{ inputs.core_ref || 'main' }}
+        with:
+          script: |
+            const {resolve} = require('./scripts/ci-source-attestation.cjs');
+            const source = resolve({context});
+            core.setOutput('source', JSON.stringify(source));
+            core.setOutput('core_sha', source.core_sha);
   suites:
+    needs: source-resolution
+    name: suites (${{ matrix.python }}, ${{ matrix.shard }})
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -129,15 +158,16 @@ jobs:
       - name: Check out public core (3.14 leg)
         if: matrix.python == '3.14'
         env:
-          CORE_REF: ${{ inputs.core_ref || 'main' }}
+          CORE_REF: ${{ needs.source-resolution.outputs.core_sha }}
         run: |
           set -euo pipefail
-          [ -s suites.txt ] || exit 0
           core="${RUNNER_TEMP}/hermes-agent"
           git init -q "$core"
           git -C "$core" fetch -q --depth 1 -- https://github.com/daveey/hermes-agent.git "$CORE_REF"
           git -C "$core" checkout -q --detach FETCH_HEAD
           echo "core: daveey/hermes-agent $(git -C "$core" rev-parse HEAD) (ref $CORE_REF)"
+          test "$(git -C "$core" rev-parse HEAD)" = "$CORE_REF"
+          [ -s suites.txt ] || exit 0
           # Core's own venv, synced as the hub syncs it (hub-agent-venv-sync): suites and the child processes they
           # spawn import core's dependencies from it, exactly as on a host. test-all picks <core>/.venv/bin/python.
           uv sync --project "$core" --python '${{ matrix.python }}' --locked --group dev --group test --quiet
@@ -194,3 +224,27 @@ jobs:
           path: ${{ runner.temp }}/suite-logs
           retention-days: 14
           if-no-files-found: warn
+  # No tests, external core setup, or artifact code runs with check-write authority.
+  # Source inputs come only from the isolated resolver's Actions job output.
+  source-attestation:
+    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    needs: [source-resolution, suites]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Attest existing job checks
+        uses: actions/github-script@v7
+        env:
+          SOURCE_RESOLUTION: ${{ needs.source-resolution.outputs.source }}
+        with:
+          script: |
+            const {publish} = require('./scripts/ci-source-attestation.cjs');
+            await publish({github, context, core});

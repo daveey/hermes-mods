@@ -146,7 +146,8 @@ class PluginSuitesWorkflow(unittest.TestCase):
         self.assertNotIn("${{ inputs", step.split("run: |", 1)[1])  # inputs reach the shell only through env
         self.assertIn("--locked --group dev --group test", step)  # core's own venv, as the hub syncs it
         self.assertIn('echo "HERMES_MODS_PYTHON=${core}/.venv/bin/python" >> "$GITHUB_ENV"', step)
-        self.assertIn("CORE_REF: ${{ inputs.core_ref || 'main' }}", step)
+        self.assertIn("CORE_REF: ${{ needs.source-resolution.outputs.core_sha }}", step)
+        self.assertIn("CORE_REF: ${{ inputs.core_ref || 'main' }}", self.text)
         self.assertIn('echo "HERMES_CORE_CHECKOUT=${core}" >> "$GITHUB_ENV"', step)
         self.assertNotIn("secrets.", step)  # public mirror: no credential reaches this public repo's CI
         self.assertLess(self.text.index("      - name: Check out public core"),
