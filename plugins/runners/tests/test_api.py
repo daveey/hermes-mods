@@ -210,6 +210,26 @@ def test_enrollment_discovery_fences_wrong_profile(disk_api, monkeypatch):
     assert client.get(PREFIX + '/enrollment', headers=TOKEN).status_code == 403
 
 
+def test_fleet_sections_overlap_and_preserve_profile_context(api, monkeypatch):
+    import contextvars
+    import threading
+    module, client, _ = api
+    profile = contextvars.ContextVar('fleet_contract_profile', default='missing')
+    barrier = threading.Barrier(2, timeout=2)
+    def section():
+        barrier.wait()
+        return dict(state='ready', machines=[], context=profile.get())
+    monkeypatch.setattr(module, '_shared_gateway_section', section)
+    monkeypatch.setattr(module, '_ci_section', section)
+    token = profile.set('contract-profile')
+    try:
+        body = module._build_fleet('contract-profile')
+    finally:
+        profile.reset(token)
+    assert body['gateways']['context'] == 'contract-profile'
+    assert body['ci']['context'] == 'contract-profile'
+
+
 def test_auth_and_cached_inventory(api):
     _, client, _ = api
     assert client.get(PREFIX + '/inventory').status_code == 401
@@ -637,11 +657,27 @@ def test_fleet_route_reports_each_section_and_isolates_failures(disk_api, monkey
 
 def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
     import time
+    from datetime import datetime, timezone
     cp = dict(module._aurora_cp())
     cp['config'] = lambda *a, **kw: ('http://cp.invalid', 'fixture')
-    cp['get'] = lambda *a, **kw: {'workers': [dict(worker_id='hub', max_slots=4,
-        last_seen_at=time.time(), capabilities=['profile:default'])]}
-    cp['list_cards'] = lambda *a, status, **kw: list(running if status == 'running' else ready)
+    def get(_url, _token, path, **kw):
+        if path == '/v1/workers':
+            return {'workers': [dict(worker_id='hub', max_slots=4,
+                last_seen_at=time.time(), capabilities=['profile:default'])]}
+        assert path == '/v1/views/fleet'
+        return dict(schema_version='fleet-capacity/v1', complete=True,
+                    snapshot_at=datetime.now(timezone.utc).isoformat(), snapshot_age_seconds=0,
+                    unmatched_ready_cards=0, unmatched_ready_by_reason={},
+                    online_worker_slots=4, total_busy_slots=len(running),
+                    total_schedulable_slots=4, total_free_schedulable_slots=4-len(running),
+                    workers=[dict(worker_id='hub', status='online', max_slots=4, waiting_ready_cards=len(ready),
+                                  schedulable_slots=4, busy_slots=len(running),
+                                  free_schedulable_slots=4-len(running), trouble_reason=None)])
+    cp['get'] = get
+    def cards(*a, status, **kw):
+        assert status == 'running', 'canonical placement must not scan ready cards'
+        return list(running)
+    cp['list_cards'] = cards
     monkeypatch.setattr(module, '_aurora_cp', lambda: cp)
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
 
@@ -783,7 +819,8 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
         ready=[dict(id='cp_ready', lane='default', assignee='hub')])
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     hub = next(m for m in gateways['machines'] if m['name'] == 'hub')
-    assert gateways['waiting'] == 1 and hub['waiting'] == 1
+    assert gateways['waiting'] is None and hub['waiting'] == 1
+    assert gateways['unmatched_ready_cards'] == 0
     assert [(r['board'], r['task']) for r in hub['running']] == [('default', 'cp_run')]
     assert seen == []  # no local replica classifier is reached
 
@@ -1248,42 +1285,33 @@ def test_retired_synced_boards_never_scans_local_files(api, monkeypatch, tmp_pat
         module._synced_boards()
 
 
-def test_aurora_cp_gateway_section_populates_per_worker_waiting_and_ineligible(api, monkeypatch):
+def test_aurora_cp_gateway_section_uses_canonical_counts_without_ready_scan(api, monkeypatch):
     module, _, _ = api
     now_ms = 1_700_000_000_000
-    workers = [
-        {
-            'worker_id': 'worker-a1', 'status': 'online', 'max_slots': 24,
-            'last_seen_at': '2023-11-14T22:13:15+00:00',
-            'capabilities': ['linux', 'pool:worker', 'profile:default'],
-        },
-        {
-            'worker_id': 'mini', 'status': 'online', 'max_slots': 2,
-            'last_seen_at': '2023-11-14T22:13:15+00:00',
-            'capabilities': ['macos', 'machine:mini', 'profile:default'],
-        },
-    ]
-    ready = [
-        {'id': 't_1', 'lane': 'hermes', 'title': 'portable', 'required_capabilities': []},
-        {'id': 't_2', 'lane': 'hermes', 'title': 'pool only', 'required_capabilities': ['pool:worker']},
-        {'id': 't_3', 'lane': 'babybear', 'title': 'mini only', 'required_capabilities': ['machine:mini']},
-        {'id': 't_4', 'lane': 'babybear', 'title': 'retired alpha', 'assignee': 'alpha'},
-        {'id': 't_5', 'lane': 'hermes', 'title': 'implicit machine pin', 'required_capabilities': ['machine:worker-a1']},
-        {'id': 't_6', 'lane': 'hermes', 'title': 'prefixed assignee', 'assignee': 'profile:default', 'runs_on': '["capability:linux"]'},
-    ]
-    fake_cp = {
-        'DEFAULT_ENABLE_KEYS': (),
-        'config': lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok'),
-        'get': lambda _u, _t, path, **_kw: {'workers': workers} if path == '/v1/workers' else {},
-        'list_cards': lambda _u, _t, status=None, **_kw: ready if status == 'ready' else [],
-        'parse_ts': lambda _v: now_ms / 1000.0 - 5.0,
-        'normalize_gateway': lambda h: h,
-    }
+    workers = [dict(worker_id='worker-a1', status='online', max_slots=24,
+                    last_seen_at='2023-11-14T22:13:15+00:00', capabilities=['linux'])]
+    capacity = dict(schema_version='fleet-capacity/v1', complete=True, snapshot_age_seconds=0,
+                    snapshot_at='2023-11-14T22:13:20+00:00',
+                    unmatched_ready_cards=2, unmatched_ready_by_reason={'resource': 2},
+                    online_worker_slots=24, total_busy_slots=3,
+                    total_schedulable_slots=8, total_free_schedulable_slots=5,
+                    workers=[dict(worker_id='worker-a1', status='online', max_slots=24, waiting_ready_cards=19,
+                                  busy_slots=3, free_schedulable_slots=5, schedulable_slots=8, trouble_reason=None)])
+    paths = []
+    def get(_u, _t, path, **_kw):
+        paths.append(path)
+        return {'workers': workers} if path == '/v1/workers' else capacity
+    def cards(_u, _t, status=None, **_kw):
+        assert status == 'running'
+        return []
+    fake_cp = dict(DEFAULT_ENABLE_KEYS=(), config=lambda *_a, **_kw: ('fixture', 'tok'),
+                   get=get, list_cards=cards, parse_ts=lambda _v: now_ms / 1000.0 - 5.0,
+                   normalize_gateway=lambda h: h)
     monkeypatch.setattr(module, '_aurora_cp', lambda: fake_cp)
     monkeypatch.setattr(module, '_local_cap', lambda: None)
     section = module._aurora_cp_gateway_section(module._fleet(), now_ms)
-    by_name = {m['name']: m for m in section['machines']}
-    assert (by_name['worker-a1']['waiting'], by_name['worker-a1']['ineligible']) == (4, 2)
-    assert (by_name['mini']['waiting'], by_name['mini']['ineligible']) == (2, 4)
-    assert by_name['mini']['ineligible_pool_worker'] == 1
+    assert section['machines'][0]['waiting'] == 19
+    assert section['machines'][0]['schedulable_slots'] == 8
+    assert section['unmatched_ready_by_reason'] == {'resource': 2}
+    assert set(paths) == {'/v1/workers', '/v1/views/fleet'}
 

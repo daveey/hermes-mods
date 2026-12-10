@@ -57,6 +57,24 @@ def test_transient_missing_card_is_not_memoized_for_the_pass(graph, monkeypatch)
     assert len(calls) == 2
 
 
+def test_summary_reads_are_singleflight_detached_and_bounded(api):
+    from concurrent.futures import ThreadPoolExecutor
+    cp = CountingCP(0)
+    cp.delay = 0.02
+    reads = api._AuroraPassReads(cp)
+    try:
+        assert reads.get_cards_summary([]) == {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            rows = list(pool.map(lambda _: reads.get_cards_summary(['parent', 'parent']), range(6)))
+        assert cp.calls == {('summary', ('parent',)): 1}
+        assert cp.peak == 1
+        rows[0]['parent']['title'] = 'mutated'
+        assert reads.get_cards_summary(['parent'])['parent']['title'] == 'Shared parent'
+        assert cp.cards['parent']['card']['title'] == 'Shared parent'
+    finally:
+        reads.close()
+
+
 def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypatch):
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     f = api._load_feed().Feed(r, emit=lambda _: None)

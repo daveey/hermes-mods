@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { React, loadPlugin, mount } from './sdk-mock.mjs'
+import { React, loadPlugin, hubHost, mount } from './sdk-mock.mjs'
 const P = await loadPlugin()
 const route = { connectionId: 'scaler', targetProfile: 'default' }
 const wait = () => React.act(async () => { await new Promise(r => setTimeout(r, P.SCALER_COMMIT_MS + 30)) })
@@ -44,7 +44,7 @@ for (const delivery of ['pending', 'delivered', 'failed', 'not_live']) {
         return current
       } }
       const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(),
-        capsClient: P.createCapsClient(ctx, { profileRoutes: async () => [route] }) }))
+        capsClient: P.createCapsClient(ctx, hubHost(route.connectionId)) }))
       try {
         await saveRow(ui, 12)
         assert.equal(reads, 1, 'POST receipt supplies readback, no extra GET')
@@ -71,7 +71,7 @@ test('real save failure is an error without retry; controls remain enabled', asy
   let writes=0
   const ctx = { rest: async (_, opts) => { if (opts.method==='POST') { writes++; throw Error('save refused') }; return body() } }
   const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(),
-    capsClient: P.createCapsClient(ctx, { profileRoutes: async () => [route] }) }))
+    capsClient: P.createCapsClient(ctx, hubHost(route.connectionId)) }))
   try {
     await saveRow(ui, 12)
     assert.match(ui.container.querySelector('[role="alert"]').textContent, /save refused/)
@@ -83,7 +83,7 @@ test('slider coalesces release and teardown cancels unsent save', async () => {
   const posts=[]
   const ctx = { rest: async (_, opts) => { if (opts.method==='POST') posts.push(opts.body); return body(opts.body?.all || 16) } }
   const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(),
-    capsClient: P.createCapsClient(ctx, { profileRoutes: async () => [route] }) }))
+    capsClient: P.createCapsClient(ctx, hubHost(route.connectionId)) }))
   try {
     await input(slider(ui), 12)
     await React.act(async () => { for (const t of ['pointerup','keyup','focusout']) slider(ui).dispatchEvent(new window.Event(t,{bubbles:true})) })
@@ -161,19 +161,14 @@ test('configured membership, input validation, override and reset; unknown capac
   }finally{await ui.close()}
 })
 
-test('caps discovery validates response and refuses ambiguous owners', async () => {
-  assert.equal(typeof P.createCapsClient, 'function')
-  const client = P.createCapsClient({ rest: async () => ({}) }, { profileRoutes: async () => [route] })
-  await assert.rejects(client.read(), /Invalid scaler response/)
-  const f = P.createCapsClient({ rest: async () => body() }, { profileRoutes: async () => [route] })
-  const supported = await f.read()
-  assert.equal(supported.route.connectionId, 'scaler')
-  const response = supported.limits
-  const multiple = P.createCapsClient({ rest: async () => response }, {
-    profileRoutes: async () => [route, { connectionId: 'other', targetProfile: 'default' }] })
-  await assert.rejects(multiple.read(), /Multiple autoscalers/)
-  const unsupported = P.createCapsClient({ rest: async () => { throw Error('404: unsupported') } }, {
-    profileRoutes: async () => [route] })
+test('caps validates primary response and never probes other owners', async () => {
+  const host = { ...hubHost(route.connectionId), profileRoutes: () => { throw Error('peer scan') } }
+  await assert.rejects(P.createCapsClient({ rest: async () => ({}) }, host).read(), /Invalid scaler response/)
+  const calls = []
+  const client = P.createCapsClient({ rest: async (_, opts) => { calls.push(opts); return body() } }, host)
+  assert.equal((await client.read()).route.connectionId, route.connectionId)
+  assert.equal(calls.length, 1)
+  const unsupported = P.createCapsClient({ rest: async () => { throw Error('404: unsupported') } }, host)
   assert.equal(await unsupported.read(), null)
 })
 
@@ -206,14 +201,13 @@ test('a second save is accepted while HTTP save pending; old completion cannot o
 
 test('caps client bounds GET reads separately from POST writes and tolerates a hanging peer', async () => {
   const calls = []
-  const hung = { connectionId: 'local', targetProfile: 'default' }
   const client = P.createCapsClient({
     rest: async (path, opts) => {
       calls.push({ path, ...opts })
       if (opts.connectionId === 'local') return new Promise(() => {})
       return body(opts.body?.all || 16)
     }
-  }, { profileRoutes: async () => [hung, route] }, { readTimeoutMs: 400, peerWaitMs: 30 })
+  }, hubHost(route.connectionId), { readTimeoutMs: 400, peerWaitMs: 30 })
   const got = await client.read()
   assert.equal(got.route.connectionId, route.connectionId)
   assert.equal(calls.find((c) => c.connectionId === route.connectionId).timeoutMs, 400)

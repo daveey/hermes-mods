@@ -70,30 +70,21 @@ export const SNAPSHOT_EVENT = 'plugin.throughput.snapshot'
 export const PUSH_TRUST_MS = 120000
 export const SAFETY_MS = 240000
 export const BACKOFF_MAX_MS = 300000
-export const REQUEST_TIMEOUT_MS = 5000
+export const REQUEST_TIMEOUT_MS = 2500
 export const SNAPSHOT_STALE_MS = PUSH_TRUST_MS
 const text = (v) => String(v ?? '').slice(0, 300)
 const RANK = { ready: 0, stale: 1, unknown: 2, unavailable: 3, not_configured: 4 }
 
-function validRoute(r) {
-  return r && ['connectionId', 'targetProfile'].every((k) => typeof r[k] === 'string' && r[k].trim())
-}
 const routeKey = (r) => JSON.stringify([r.connectionId, r.targetProfile])
 
-// Re-fetch every profile of a connection at most this often once its CI owner is known.
-export const DISCOVERY_MS = 300000
+// Fleet data is primary-hub-only. Never discover owners by polling peer profiles.
+function deadline(promise, ms) {
+  let timer
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error('Runners request timed out')), ms)
+  })]).finally(() => clearTimeout(timer))
+}
 
-// Per-route last-known data and backoff. A failing route is skipped until its next
-// allowed time (15s, 30s, 60s ... 5 min), so a dead network or gateway costs at most one
-// request per backoff step, and its last data stays on screen marked stale.
-//
-// One request per connection per poll: the gateway section is machine-wide and only the
-// owner profile serves CI (the others answer ci.state 'unavailable'), so asking every
-// profile of a gateway returns the same data N times, and on a slow link the N requests
-// time out together. Each connection polls one lead route: the CI owner, else `default`,
-// else the first. All its routes are fetched (a discovery sweep) until a sweep has had an
-// answer and the owner is known, every DISCOVERY_MS, and on the poll after the lead fails.
-// While the lead is backing off, one healthy route keeps the gateway section fresh.
 export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   const routes = new Map()
   const connections = new Map()
@@ -103,10 +94,10 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     routes.set(key, { ...s, route })
     if (!force && clock() < s.nextAt) return
     try {
-      const body = await ctx.rest(
+      const body = await deadline(ctx.rest(
         `/v1/fleet?profile=${encodeURIComponent(route.targetProfile)}`,
         { connectionId: route.connectionId, timeoutMs: REQUEST_TIMEOUT_MS }
-      )
+      ), REQUEST_TIMEOUT_MS)
       if (body?.contract_version !== 1 || !body.gateways || !body.ci) throw Error('Invalid fleet response')
       const cur = routes.get(key) || {}
       routes.set(key, { route, body, at: clock(), fetchedAt: clock(), failures: 0, nextAt: 0, liveAt: cur.liveAt, pushHash: typeof body.hash === 'string' ? body.hash : undefined, dirty: false })
@@ -121,49 +112,27 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     }
   }
   async function pollConnection(id, list, force = false) {
-    const now = clock()
-    const c = connections.get(id) || { owner: null, sweptAt: -Infinity, answered: false, afterFailure: false }
-    connections.set(id, c)
-    const state = (r) => routes.get(routeKey(r))
-    if (c.owner && !list.some((r) => routeKey(r) === c.owner)) c.owner = null
-    const owner = c.owner && list.find((r) => routeKey(r) === c.owner)
-    const byDefault = list.find((r) => r.targetProfile === 'default')
-    const lead = owner || byDefault || list[0]
-    // The lead's gateway is pushing this route's fleet: no request until the safety read (or a push says "changed").
-    const ls = state(lead)
-    if (!force && ls?.body && !ls.dirty && now - (ls.liveAt ?? -Infinity) < PUSH_TRUST_MS && now - (ls.fetchedAt ?? -Infinity) < SAFETY_MS) return
-    // Until the owner is known, sweep every poll; if a sweep got answers but no profile
-    // serves CI, settle on the lead and keep re-sweeping only every DISCOVERY_MS.
-    const sweep = (!owner && !c.answered) || c.afterFailure || now - c.sweptAt >= DISCOVERY_MS
-    const targets = [lead]
-    if (sweep) {
-      targets.splice(0, 1, ...list)
-      c.sweptAt = now
-      c.afterFailure = false
-    } else if (state(lead)?.failures) {
-      const healthy = [byDefault, ...list].find((r) => r && r !== lead && state(r)?.body && !state(r).failures)
-      if (healthy) targets.push(healthy)
-    }
-    const before = new Map(targets.map((r) => [routeKey(r), state(r)]))
-    await Promise.all(targets.map((r) => fetchRoute(r, force)))
-    for (const r of targets) {
-      const s = state(r)
-      if (!s?.body || s.failures || s.at < now) continue // skipped (backoff), failed or old
-      c.answered = true
-      if (s.body.ci.state !== 'unavailable') c.owner ||= routeKey(r)
-      else if (c.owner === routeKey(r) && s.body.ci.reason === 'owner_profile_mismatch') c.owner = null
-    }
-    // A new lead failure (not a backoff skip): the next poll asks the other profiles.
-    if (!sweep && (state(lead)?.failures || 0) > (before.get(routeKey(lead))?.failures || 0)) c.afterFailure = true
+    const s = routes.get(routeKey(list[0]))
+    if (!force && s?.body && !s.dirty && clock() - (s.liveAt ?? -Infinity) < PUSH_TRUST_MS &&
+        clock() - (s.fetchedAt ?? -Infinity) < SAFETY_MS) return
+    await fetchRoute(list[0], force)
   }
   async function poll({ force = false } = {}) {
-    const list = (await hostRef.profileRoutes()).filter(validRoute)
+    const connectionId = await resolveFleetConnectionId(hostRef)
+    const list = connectionId ? [{ connectionId, targetProfile: 'default' }] : []
     const keys = new Set(list.map(routeKey))
-    for (const k of routes.keys()) if (!keys.has(k)) routes.delete(k)
-    const groups = new Map()
-    for (const r of list) groups.set(r.connectionId, [...(groups.get(r.connectionId) || []), r])
-    for (const id of connections.keys()) if (!groups.has(id)) connections.delete(id)
-    await Promise.all([...groups].map(([id, g]) => pollConnection(id, g, force)))
+    for (const [k, s] of routes) if (!keys.has(k) && (!s.route.ciOnly || s.route.connectionId !== connectionId)) routes.delete(k)
+    for (const id of connections.keys()) if (id !== connectionId) connections.delete(id)
+    if (connectionId) {
+      await pollConnection(connectionId, list, force)
+      const ci = routes.get(routeKey(list[0]))?.body?.ci
+      const profile = ci?.reason === 'owner_profile_mismatch' ? ci.owner_profile : null
+      const owner = typeof profile === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(profile) && profile !== 'default'
+        ? { connectionId, targetProfile: profile, ciOnly: true } : null
+      for (const [key, s] of routes) if (s.route.ciOnly && (!owner || key !== routeKey(owner))) routes.delete(key)
+      // One server-declared CI owner on the same hub, never discovery or scaler peer fan-out.
+      if (owner) await pollConnection(connectionId, [owner], force)
+    }
     return merge([...routes.values()], clock())
   }
   // One `plugin.runners.fleet` push: apply it to every route whose last answer came from that gateway process and
@@ -291,7 +260,7 @@ const effectiveRank = (s) => (s.error ? Math.max(RANK[s.state] ?? 9, RANK.stale)
 export function merge(sources, now = Date.now()) {
   const pick = (name) => {
     const options = sources
-      .filter((s) => s.body?.[name])
+      .filter((s) => s.body?.[name] && (name !== 'gateways' || !s.route.ciOnly))
       .map((s) => ({ ...s.body[name], connectionId: s.route.connectionId, route: { ...s.route }, at: s.at, error: s.error }))
       .sort((a, b) =>
         (name === 'gateways' ? gatewayAuthority(a) - gatewayAuthority(b) : 0) ||
@@ -445,7 +414,7 @@ export function workerTroubles(m, now = Date.now()) {
   if (errs) troubles.push({ kind: 'claim_errors', severity: 'bad', badge: `CLAIM ERR ×${errs.count}`, detail: text(errs.reason) })
   if (m.state === 'draining' && typeof m.hold_at === 'number' && Number.isFinite(m.hold_at)) {
     const drainAgeS = Math.max(0, (now - m.hold_at) / 1000)
-    const busyCount = Array.isArray(m.running) ? m.running.length : 0
+    const busyCount = canonicalMachine(m) ? m.busy_slots : Array.isArray(m.running) ? m.running.length : 0
     const reasonSuffix = m.hold_reason ? `: ${text(m.hold_reason)}` : ''
     if (busyCount === 0 && drainAgeS >= STUCK_DRAIN_IDLE_WARN_S) {
       const dur = shortDuration(drainAgeS)
@@ -517,11 +486,16 @@ export function gatewaySnapshotNow(view, now = Date.now()) {
   return now
 }
 
+// Canonical counts are independent of the separately fetched clickable card details.
+const canonicalMachine = m => m.slots_source === 'fleet-capacity/v1'
+const busySlots = m => canonicalMachine(m) ? m.busy_slots : m.running.length
+
 export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // A stopped machine (held and off) has no capacity: it is left out of every slot total.
   const g = (view.gateways.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m)), c = view.ci.machines || []
-  const gBusy = g.reduce((n, m) => n + m.running.length, 0)
-  const gSlots = g.reduce((n, m) => n + (m.slots ?? m.running.length), 0)
+  const canonical = view.gateways.capacity_schema === 'fleet-capacity/v1'
+  const gBusy = canonical ? view.gateways.total_busy_slots : g.reduce((n, m) => n + busySlots(m), 0)
+  const gSlots = canonical ? view.gateways.online_worker_slots : g.reduce((n, m) => n + (m.slots ?? m.running.length), 0)
   const slots = c.flatMap((m) => m.slots)
   const cBusy = slots.filter((s) => s.state === 'busy').length
   const cOffline = slots.filter((s) => s.state === 'offline').length
@@ -538,9 +512,10 @@ export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // `usable`: slots a token or pacing limit leaves startable (all of them when no limit is known).
   // Present only with throttle data, so a view without the throughput plugin keeps its old shape.
   const meter = (ms) => ({
-    busy: ms.reduce((n, m) => n + m.running.length, 0),
+    busy: ms.reduce((n, m) => n + busySlots(m), 0),
     slots: ms.reduce((n, m) => n + m.slots, 0),
-    ...(throttle ? { usable: ms.reduce((n, m) => n + (slotLimit(m, limitRow(throttle, m.name))?.allowed ?? m.slots), 0) } : {})
+    ...(canonical ? { usable: ms.reduce((n, m) => n + m.schedulable_slots, 0) }
+      : throttle ? { usable: ms.reduce((n, m) => n + (slotLimit(m, limitRow(throttle, m.name))?.allowed ?? m.slots), 0) } : {})
   })
   return {
     gBusy, gSlots, gWaiting, cBusy, cSlots: slots.length, cOffline, lost,
@@ -583,17 +558,18 @@ export async function resolveFleetConnectionId(hostRef = host, win = globalThis.
       const hit = pickHubConnectionId(conns.list)
       if (hit) return hit
     } else if (typeof conns?.list === 'function') {
-      const listed = await conns.list()
+      const listed = await deadline(Promise.resolve(conns.list()), 250)
       const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
       if (hit) return hit
     }
   } catch {}
+  // Legacy SDKs expose the local connection inventory only through routes.
+  // Select a named hub from that inventory; never poll any peer/profile.
   try {
     if (typeof hostRef?.profileRoutes === 'function') {
-      const routes = await hostRef.profileRoutes()
-      const hit = pickHubConnectionId(
-        Array.isArray(routes) ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : []
-      )
+      const routes = await deadline(Promise.resolve(hostRef.profileRoutes()), 250)
+      const hit = pickHubConnectionId(Array.isArray(routes)
+        ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : [])
       if (hit) return hit
     }
   } catch {}
@@ -632,7 +608,7 @@ export function fmtTokens(n) {
 // How many of a machine's slots its share of the token cap pays for. null = the throttle limits nothing here.
 // The pacing governor is not turned into slots: its per-machine limits are not published (plugins/throughput/slots.py).
 export function slotLimit(m, row) {
-  if (!row || typeof row.allowed !== 'number' || typeof m.slots !== 'number') return null
+  if (canonicalMachine(m) || !row || typeof row.allowed !== 'number' || typeof m.slots !== 'number') return null
   const allowed = Math.max(0, Math.min(m.slots, Math.floor(row.allowed)))
   const why = `token throttle allows ${allowed} of ${m.slots} slots here: ${fmtTokens((row.cap_per_s || 0) * 60)} tok/min share ÷ ${fmtTokens((row.tokens_per_slot_per_s || 0) * 60)} per slot${row.enforced === false ? ' (estimate; that gateway enforces its own count)' : ''}`
   return { allowed, throttled: Math.max(0, m.slots - allowed), why }
@@ -782,7 +758,9 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
   const capRow = caps?.source?.limits.slots.find(row => row.slot === m.name)
   const lim = slotLimit(m, limit)
   const over = (i) => !!lim && i >= lim.allowed
-  const free = m.slots == null ? 0 : Math.max(0, m.slots - m.running.length)
+  const busy = busySlots(m)
+  const runs = canonicalMachine(m) ? m.running.slice(0, busy) : m.running
+  const free = canonicalMachine(m) ? m.free_schedulable_slots : m.slots == null ? 0 : Math.max(0, m.slots - busy)
   const freeState = m.state === 'active' ? 'idle' : m.state === 'draining' ? 'draining' : 'unknown'
   const v = loadParts(m.load, snapshotNow)
   const trouble = workerTroubleSummary(m, snapshotNow)
@@ -822,15 +800,22 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
       }, trouble.badge) : null,
       drainNote ? h('span', { className: 'hermes-fleet-drain-label', title: drainNote }, word) : null),
     h('span', { className: 'hermes-fleet-slots' },
-      ...m.running.map((r, i) => h(Slot, {
+      ...runs.map((r, i) => h(Slot, {
         key: `${r.board}/${r.task}`, state: m.state === 'lost' ? 'lost' : 'busy', throttled: over(i),
         title: `${r.task} · ${text(r.title)}\nboard ${r.board}${r.started_at ? ` · running ${ago(now - r.started_at * 1000)}` : ''}${over(i) ? `\nover the limit: ${lim.why}` : ''}`,
         onClick: () => openCard(r)
       })),
+      ...Array.from({ length: Math.max(0, busy - runs.length) }, (_, i) => h(Slot, {
+        key: `busy-${i}`, state: m.state === 'lost' ? 'lost' : 'busy', title: 'Busy slot (card details unavailable)'
+      })),
       ...Array.from({ length: free }, (_, i) => {
         const x = over(m.running.length + i)
         return h(Slot, { key: `free-${i}`, state: freeState, throttled: x, title: drainNote || (x ? `cannot start: ${lim.why}` : SLOT_TITLE[freeState]) })
-      })),
+      }),
+      ...Array.from({ length: canonicalMachine(m) ? Math.max(0, m.slots - busy - free) : 0 }, (_, i) => h(Slot, {
+        key: `unavailable-${i}`, state: 'unknown', throttled: true,
+        title: 'Slot unavailable according to canonical fleet capacity'
+      }))),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-waiting', title: m.waiting != null ? `${m.waiting} unleased ready card(s) for gateway-dispatched profiles match placement labels (including skill labels) on ${m.name}. Need a slot here; portable cards can also fit other machines. Does not include transient admission limits or machine availability.` : undefined }, m.waiting != null ? `${m.waiting}` : ''),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-ineligible', title: m.ineligible != null ? `${m.ineligible} unleased ready card(s) for gateway-dispatched profiles cannot run here: placement labels, skill labels, machine pins or pinned-only policy do not match ${m.name}, or the card is another gateway's default-placement card that ${m.name} never picks up.` : undefined }, m.ineligible != null ? `${m.ineligible}` : ''),
     h(MeterCell, { k: 'cpu', v, staleMetrics }),
@@ -843,7 +828,7 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
         : 'not measured'
     }, typeof limit?.tokens_per_slot_per_s === 'number' ? fmtTokens(limit.tokens_per_slot_per_s * 60) : '–'),
     h('span', { className: 'hermes-fleet-count' },
-      capRow ? h(CapEditor, { m, caps, row: capRow }) : m.slots == null ? `${m.running.length}` : `${m.running.length}/${m.slots}`),
+      capRow ? h(CapEditor, { m, caps, row: capRow }) : m.slots == null ? `${busy}` : `${busy}/${m.slots}`),
     meta ? h('span', { className: 'hermes-fleet-info', role: 'img', tabIndex: 0, 'data-tip': meta, 'aria-label': `${text(m.name)}: ${meta}` }, 'i')
       : h('span', { className: 'hermes-fleet-info is-empty', 'aria-hidden': 'true' })
   )
@@ -1225,101 +1210,26 @@ function validLimits(body) {
   return body
 }
 
-// Discover once per connection (limits are machine-wide), then pin every write to the answering route.
-// Never retry a POST on another host: a failed response may still have applied the change.
-// Bound GET reads client-side and back off failing peer routes so a wedged non-scaler gateway (e.g.
-// local) never hides the hub's worker/slot sliders behind a 20-60s IPC deadline.
+// Only the primary hub owns scaler controls. A POST is never retried or sent to a peer.
 export function createScalerClient(ctx, hostRef = host, path = SCALER_PATH, validate = validLimits, options = {}) {
-  const {
-    readTimeoutMs = SCALER_READ_TIMEOUT_MS,
-    writeTimeoutMs = 60000,
-    peerWaitMs = SCALER_PEER_WAIT_MS,
-    clock = () => Date.now()
-  } = options
-  const backoff = new Map()
-  const recordFailure = (connectionId, error) => {
-    const failures = (backoff.get(connectionId)?.failures || 0) + 1
-    backoff.set(connectionId, {
-      failures,
-      lastError: error,
-      nextAt: clock() + Math.min(POLL_OPEN_MS * 2 ** (failures - 1), BACKOFF_MAX_MS)
-    })
-  }
-  const request = async (route, opts = {}) => validate(await ctx.rest(
+  const { readTimeoutMs = SCALER_READ_TIMEOUT_MS, writeTimeoutMs = 60000 } = options
+  const request = async (route, opts, ms) => validate(await deadline(ctx.rest(
     `${path}?profile=${encodeURIComponent(route.targetProfile)}`,
-    { connectionId: route.connectionId, timeoutMs: writeTimeoutMs, ...opts }))
+    { connectionId: route.connectionId, timeoutMs: ms, ...opts }), ms))
   return {
     async read() {
-      const routes = new Map()
-      for (const route of (await hostRef.profileRoutes()).filter(validRoute)) {
-        const prev = routes.get(route.connectionId)
-        if (!prev || route.targetProfile === 'default') routes.set(route.connectionId, route)
+      const connectionId = await resolveFleetConnectionId(hostRef)
+      if (!connectionId) throw Error('Primary hub unavailable')
+      const route = { connectionId, targetProfile: 'default' }
+      try { return { route, limits: await request(route, {}, readTimeoutMs) } }
+      catch (e) {
+        if ((e?.status ?? e?.statusCode) === 404 || /^404:/.test(e?.message || '')) return null
+        throw e
       }
-      const allRoutes = [...routes.values()]
-      const now = clock()
-      const eligible = allRoutes.filter((r) => (backoff.get(r.connectionId)?.nextAt || 0) <= now)
-      const skipped = eligible.length ? allRoutes.filter((r) => (backoff.get(r.connectionId)?.nextAt || 0) > now) : []
-      const targets = eligible.length ? eligible : allRoutes
-      let peerTimer = null
-      const peerWaiters = new Set()
-      const armPeerDeadline = () => {
-        if (peerTimer !== null || !peerWaiters.size) return
-        peerTimer = setTimeout(() => {
-          peerTimer = null
-          for (const abort of [...peerWaiters]) abort()
-        }, peerWaitMs)
-      }
-      let results
-      try {
-        results = await Promise.all(targets.map((route) => new Promise((resolve) => {
-          let done = false
-          const finish = (outcome) => {
-            if (done) return
-            done = true
-            clearTimeout(readTimer)
-            peerWaiters.delete(onTimeout)
-            resolve(outcome)
-          }
-          const onTimeout = () => {
-            const err = Error(`Scaler read timed out for ${route.connectionId}`)
-            recordFailure(route.connectionId, err)
-            finish({ error: err })
-          }
-          const readTimer = setTimeout(onTimeout, readTimeoutMs)
-          peerWaiters.add(onTimeout)
-          request(route, { timeoutMs: readTimeoutMs }).then(
-            (limits) => {
-              if (done) return
-              backoff.delete(route.connectionId)
-              finish({ route, limits })
-              armPeerDeadline()
-            },
-            (e) => {
-              if (done) return
-              // Desktop's expected-404 bridge preserves only the message, not status.
-              if ((e?.status ?? e?.statusCode) === 404 || /^404:/.test(e?.message || '')) {
-                backoff.delete(route.connectionId)
-                finish(null)
-              } else {
-                recordFailure(route.connectionId, e)
-                finish({ error: e })
-              }
-            }
-          )
-        })))
-      } finally {
-        clearTimeout(peerTimer)
-      }
-      const supported = results.filter((r) => r?.limits)
-      if (supported.length > 1) throw Error('Multiple autoscalers connected; limits not changed')
-      if (!supported.length) {
-        const err = results.find((r) => r?.error)?.error || skipped.map((r) => backoff.get(r.connectionId)?.lastError).find(Boolean)
-        if (err) throw err
-      }
-      return supported[0] || null
     },
     async write(source, limits) {
-      return { route: source.route, limits: await request(source.route, { method: 'POST', body: limits }) }
+      if (source.route.connectionId !== await resolveFleetConnectionId(hostRef)) throw Error('Primary hub changed; reload controls')
+      return { route: source.route, limits: await request(source.route, { method: 'POST', body: limits }, writeTimeoutMs) }
     }
   }
 }
@@ -1442,7 +1352,7 @@ function CapEditor({ m, caps, row }) {
   return h('span', { className: 'hermes-fleet-cap' },
     h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title, 'data-tip': title,
       onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
-      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`,
+      `${m.slots == null ? busySlots(m) : `${busySlots(m)}/${m.slots}`}${row.override ? ' ·' : ''}`,
       pending ? h('span', { 'data-cap-pending': true, 'aria-label': 'Saved, pending worker adoption',
         style: { opacity: .6, marginLeft: '3px' } }, '◌') : null),
     open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },
@@ -1545,8 +1455,9 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
   const updatedAt = typeof view.gateways?.at === 'number' && Number.isFinite(view.gateways.at) ? view.gateways.at : view.at
   const snapshotAgeMs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? Math.max(0, now - updatedAt) : 0
-  const snapshotStale = view.gateways.state === 'stale' || snapshotAgeMs > SNAPSHOT_STALE_MS
-  const staleAgeText = ago(snapshotAgeMs).replace(/ ago$/, '')
+  const producerAgeMs = view.gateways.snapshot_at ? now - Date.parse(view.gateways.snapshot_at) : 0
+  const snapshotStale = view.gateways.state === 'stale' || snapshotAgeMs > SNAPSHOT_STALE_MS || producerAgeMs > 30000
+  const staleAgeText = ago(Math.max(snapshotAgeMs, Number.isFinite(producerAgeMs) ? producerAgeMs : 0)).replace(/ ago$/, '')
   return h('div', { className: 'hermes-fleet', 'data-runners-version': RUNNERS_VERSION, 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers',
@@ -1563,6 +1474,10 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
             onClick: onRefresh
           }, refreshing ? 'Refreshing…' : 'Retry') : null)
       : h(SectionNote, { section: view.gateways }),
+    h('div', { className: 'hermes-fleet-unmatched', 'data-slot': 'runners-unmatched' },
+      ...Object.entries(view.gateways.unmatched_ready_by_reason || {}).filter(([, n]) => Number.isInteger(n) && n > 0)
+        .map(([reason, n]) => h('span', { key: reason, 'data-reason': reason, className: 'hermes-fleet-trouble',
+          title: 'Canonical scheduler observation; not launch authorization' }, `${text(reason)}: ${n}`))),
     h(ThrottleBar, { throttle, onThrottle, error: throttleError }),
     h('div', { className: 'hermes-fleet-scaler-group' },
       scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
@@ -1613,7 +1528,7 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
     .filter((m) => m.state !== 'stopped' && Number.isInteger(m.slots) && m.slots > 0)
     .sort((a, b) => Number(isHub(b)) - Number(isHub(a)) || a.name.localeCompare(b.name))
     .map((m) => {
-      const hub = isHub(m), busy = m.running.length, launching = isLaunching(m)
+      const hub = isHub(m), busy = busySlots(m), launching = isLaunching(m)
       const limit = slotLimit(m, limitRow(throttle, m.name))
       const throttled = limit?.throttled || 0
       const launchEvent = (view.gateways.events || []).filter((e) => e.worker === m.name && e.kind === 'launched').sort((a, b) => b.at - a.at)[0]
@@ -1625,6 +1540,7 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
         if (launching) return i < lit ? 'booted' : 'boot'
         if (i < busy) return m.state === 'draining' ? 'drain' : m.state === 'lost' || full ? 'lost' : 'busy'
         if (m.state === 'draining') return 'gone'
+        if (canonicalMachine(m)) return i < busy + m.free_schedulable_slots ? 'free' : 'thr'
         return i >= m.slots - throttled ? 'thr' : 'free'
       })
       const baseTitle = launching
@@ -1724,7 +1640,7 @@ export function Runners({ ctx }) {
     return () => { offFleet?.(); offThrottle?.() }
   }, [ctx, transport, client])
   const now = useNow(visible)
-  const view = query.data
+  const view = query.data || transport.view()
   // The token throttle and per-gateway slot limits (throughput plugin). Absent or failing: nothing is crossed out.
   const tq = useQuery({
     queryKey: ['runners', 'throttle'],
