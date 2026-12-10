@@ -257,6 +257,9 @@ def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
     assembly = pytest.importorskip("persistence_assembly")
     usage = pytest.importorskip("persistence.conversation.usage")
     sessions = pytest.importorskip("persistence.conversation.sessions")
+    if hasattr(assembly, '_test_backend_loader'):
+        from tests._fixtures.persistence_backend import load_sqlite_test_module
+        monkeypatch.setattr(assembly, '_test_backend_loader', load_sqlite_test_module)
     for flag in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"):  # the local SQLite store, never a host's Aurora
         monkeypatch.delenv(flag, raising=False)
     root, smp, clock = local_sampler(tmp_path)

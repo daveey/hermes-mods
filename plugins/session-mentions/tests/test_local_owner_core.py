@@ -17,6 +17,10 @@ spec.loader.exec_module(lo)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("post_commit_failure", [False, True])
 async def test_real_owner_admits_once_without_desktop_and_reads_its_stored_rows(tmp_path, monkeypatch, post_commit_failure):
+    import persistence_assembly
+    if hasattr(persistence_assembly, '_test_backend_loader'):
+        from tests._fixtures.persistence_backend import load_sqlite_test_module
+        monkeypatch.setattr(persistence_assembly, '_test_backend_loader', load_sqlite_test_module)
     from tests.gateway.test_session_end_delegations import _owner
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session

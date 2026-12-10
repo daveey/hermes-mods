@@ -8,6 +8,17 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def install_core_backend(monkeypatch):
+    """Opt legacy unit tests into core's explicit, test-only parity backend."""
+    try:
+        import persistence_assembly
+    except ImportError:
+        return
+    if hasattr(persistence_assembly, '_test_backend_loader'):
+        from tests._fixtures.persistence_backend import load_sqlite_test_module
+        monkeypatch.setattr(persistence_assembly, '_test_backend_loader', load_sqlite_test_module)
+
+
 def local_allowed(bridge, home):
     try:
         return bridge.config(home) is None
@@ -280,6 +291,7 @@ def install_in_child(module):
     from pytest import MonkeyPatch
 
     with MonkeyPatch.context() as patch:
+        install_core_backend(patch)
         install(module, patch)
         for loaded in list(sys.modules.values()):
             install(loaded, patch)

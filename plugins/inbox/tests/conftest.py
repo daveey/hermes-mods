@@ -128,12 +128,13 @@ def sqlite_unit_fixtures(request, monkeypatch):
     import importlib.machinery
     import sys
     import types
-    from sqlite_fixture import install
+    from sqlite_fixture import install, install_core_backend
     if request.module.__name__.rsplit('.', 1)[-1] in {
         'test_pg_sidecar', 'test_pg_routing', 'test_observation_routes',
         'test_runtime_store', 'test_aurora_only',
     }:
         return
+    install_core_backend(monkeypatch)
     # Some test loaders don't register their store modules in sys.modules.
     modules = list(sys.modules.values()) + list(vars(request.module).values())
     # Collection helpers may keep an unregistered store in another test module.
