@@ -3,6 +3,8 @@ import threading
 import time
 from contextlib import contextmanager
 
+import pytest
+
 from test_feed import Readers, feedmod
 
 
@@ -87,6 +89,51 @@ def test_a_batch_is_capped_and_the_rest_follow(monkeypatch):
         assert len(lane.active) == lane.batch_max == 16
         settle(lane)
         assert [len(r.scopes[0]) for r in BatchReaders.made if r.scopes] == [16, 4]
+    finally:
+        lane.close()
+
+
+@pytest.mark.parametrize('fail_first', [False, True])
+def test_each_board_batch_executes_one_fresh_reducer_snapshot(monkeypatch, fail_first):
+    chats = [f'C{i:02}' for i in range(20)]
+    f, lane = setup(monkeypatch, chats=chats)
+    lane.cooldown = 0.0
+    f._backoff = lambda count: float('inf')  # exercise failure without admitting its retry
+    loads = []
+    code = feedmod._model_code
+    def counted(source, filename):
+        loads.append(threading.current_thread().name)
+        return code(source, filename)
+    monkeypatch.setattr(feedmod, '_model_code', counted)
+    scope = f.model_pass
+    released = []
+    @contextmanager
+    def tracked_scope():
+        assert getattr(feedmod._MODEL_PASS, 'held', None) is None
+        try:
+            with scope():
+                yield
+        finally:
+            released.append(getattr(feedmod._MODEL_PASS, 'held', None) is None)
+    monkeypatch.setattr(f, 'model_pass', tracked_scope)
+    compute = f.compute
+    def sometimes_failing(session, **kw):
+        bundle = compute(session, **kw)
+        if fail_first and session == chats[0]:
+            raise RuntimeError('one chat fails after loading its reducer')
+        return bundle
+    f.compute = sometimes_failing
+    try:
+        lane.pending.update({s: at for at, s in enumerate(chats)})
+        lane.service()
+        settle(lane)
+        # Compute AND publication reuse one worker-local snapshot. The next
+        # batch executes fresh globals rather than retaining a module globally.
+        assert loads == ['session-panel-card-C00', 'session-panel-card-C16']
+        assert released == [True, True]  # no mutable snapshot retained after either worker
+        assert len(f.timing['board_recent']) == len(chats) - int(fail_first)
+        assert not lane.active and not lane.pending
+        assert (chats[0] in lane.retries) is fail_first
     finally:
         lane.close()
 

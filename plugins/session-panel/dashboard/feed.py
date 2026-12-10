@@ -304,6 +304,7 @@ def _close_replaced_memo(readers) -> None:
 
 class Feed:
     """One feed per gateway process (one profile: the process's own)."""
+    model_pass = staticmethod(_model_pass)
     decision_projection = staticmethod(decision_projection)
 
     def __init__(self, readers: Any, *, emit: Callable[[dict], None], clock: Callable[[], float] = time.time,
