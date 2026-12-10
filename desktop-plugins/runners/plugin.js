@@ -477,11 +477,16 @@ export function gatewaySnapshotNow(view, now = Date.now()) {
   return now
 }
 
+// Canonical counts are independent of the separately fetched clickable card details.
+const canonicalMachine = m => m.slots_source === 'fleet-capacity/v1'
+const busySlots = m => canonicalMachine(m) ? m.busy_slots : m.running.length
+
 export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // A stopped machine (held and off) has no capacity: it is left out of every slot total.
   const g = (view.gateways.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m)), c = view.ci.machines || []
-  const gBusy = g.reduce((n, m) => n + m.running.length, 0)
-  const gSlots = g.reduce((n, m) => n + (m.slots ?? m.running.length), 0)
+  const canonical = view.gateways.capacity_schema === 'fleet-capacity/v1'
+  const gBusy = canonical ? view.gateways.total_busy_slots : g.reduce((n, m) => n + busySlots(m), 0)
+  const gSlots = canonical ? view.gateways.online_worker_slots : g.reduce((n, m) => n + (m.slots ?? m.running.length), 0)
   const slots = c.flatMap((m) => m.slots)
   const cBusy = slots.filter((s) => s.state === 'busy').length
   const cOffline = slots.filter((s) => s.state === 'offline').length
@@ -498,9 +503,10 @@ export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // `usable`: slots a token or pacing limit leaves startable (all of them when no limit is known).
   // Present only with throttle data, so a view without the throughput plugin keeps its old shape.
   const meter = (ms) => ({
-    busy: ms.reduce((n, m) => n + m.running.length, 0),
+    busy: ms.reduce((n, m) => n + busySlots(m), 0),
     slots: ms.reduce((n, m) => n + m.slots, 0),
-    ...(throttle ? { usable: ms.reduce((n, m) => n + (slotLimit(m, limitRow(throttle, m.name))?.allowed ?? m.slots), 0) } : {})
+    ...(canonical ? { usable: ms.reduce((n, m) => n + m.schedulable_slots, 0) }
+      : throttle ? { usable: ms.reduce((n, m) => n + (slotLimit(m, limitRow(throttle, m.name))?.allowed ?? m.slots), 0) } : {})
   })
   return {
     gBusy, gSlots, gWaiting, cBusy, cSlots: slots.length, cOffline, lost,
@@ -593,7 +599,7 @@ export function fmtTokens(n) {
 // How many of a machine's slots its share of the token cap pays for. null = the throttle limits nothing here.
 // The pacing governor is not turned into slots: its per-machine limits are not published (plugins/throughput/slots.py).
 export function slotLimit(m, row) {
-  if (!row || typeof row.allowed !== 'number' || typeof m.slots !== 'number') return null
+  if (canonicalMachine(m) || !row || typeof row.allowed !== 'number' || typeof m.slots !== 'number') return null
   const allowed = Math.max(0, Math.min(m.slots, Math.floor(row.allowed)))
   const why = `token throttle allows ${allowed} of ${m.slots} slots here: ${fmtTokens((row.cap_per_s || 0) * 60)} tok/min share ÷ ${fmtTokens((row.tokens_per_slot_per_s || 0) * 60)} per slot${row.enforced === false ? ' (estimate; that gateway enforces its own count)' : ''}`
   return { allowed, throttled: Math.max(0, m.slots - allowed), why }
@@ -743,7 +749,9 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
   const capRow = caps?.source?.limits.slots.find(row => row.slot === m.name)
   const lim = slotLimit(m, limit)
   const over = (i) => !!lim && i >= lim.allowed
-  const free = m.slots == null ? 0 : Math.max(0, m.slots - m.running.length)
+  const busy = busySlots(m)
+  const runs = canonicalMachine(m) ? m.running.slice(0, busy) : m.running
+  const free = canonicalMachine(m) ? m.free_schedulable_slots : m.slots == null ? 0 : Math.max(0, m.slots - busy)
   const freeState = m.state === 'active' ? 'idle' : m.state === 'draining' ? 'draining' : 'unknown'
   const v = loadParts(m.load, snapshotNow)
   const trouble = workerTroubleSummary(m, snapshotNow)
@@ -783,10 +791,13 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
       }, trouble.badge) : null,
       drainNote ? h('span', { className: 'hermes-fleet-drain-label', title: drainNote }, word) : null),
     h('span', { className: 'hermes-fleet-slots' },
-      ...m.running.map((r, i) => h(Slot, {
+      ...runs.map((r, i) => h(Slot, {
         key: `${r.board}/${r.task}`, state: m.state === 'lost' ? 'lost' : 'busy', throttled: over(i),
         title: `${r.task} · ${text(r.title)}\nboard ${r.board}${r.started_at ? ` · running ${ago(now - r.started_at * 1000)}` : ''}${over(i) ? `\nover the limit: ${lim.why}` : ''}`,
         onClick: () => openCard(r)
+      })),
+      ...Array.from({ length: Math.max(0, busy - runs.length) }, (_, i) => h(Slot, {
+        key: `busy-${i}`, state: 'busy', title: 'Busy slot (card details unavailable)'
       })),
       ...Array.from({ length: free }, (_, i) => {
         const x = over(m.running.length + i)
@@ -804,7 +815,7 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
         : 'not measured'
     }, typeof limit?.tokens_per_slot_per_s === 'number' ? fmtTokens(limit.tokens_per_slot_per_s * 60) : '–'),
     h('span', { className: 'hermes-fleet-count' },
-      capRow ? h(CapEditor, { m, caps, row: capRow }) : m.slots == null ? `${m.running.length}` : `${m.running.length}/${m.slots}`),
+      capRow ? h(CapEditor, { m, caps, row: capRow }) : m.slots == null ? `${busy}` : `${busy}/${m.slots}`),
     meta ? h('span', { className: 'hermes-fleet-info', role: 'img', tabIndex: 0, 'data-tip': meta, 'aria-label': `${text(m.name)}: ${meta}` }, 'i')
       : h('span', { className: 'hermes-fleet-info is-empty', 'aria-hidden': 'true' })
   )
@@ -1504,7 +1515,7 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
     .filter((m) => m.state !== 'stopped' && Number.isInteger(m.slots) && m.slots > 0)
     .sort((a, b) => Number(isHub(b)) - Number(isHub(a)) || a.name.localeCompare(b.name))
     .map((m) => {
-      const hub = isHub(m), busy = m.running.length, launching = isLaunching(m)
+      const hub = isHub(m), busy = busySlots(m), launching = isLaunching(m)
       const limit = slotLimit(m, limitRow(throttle, m.name))
       const throttled = limit?.throttled || 0
       const launchEvent = (view.gateways.events || []).filter((e) => e.worker === m.name && e.kind === 'launched').sort((a, b) => b.at - a.at)[0]
@@ -1516,6 +1527,7 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
         if (launching) return i < lit ? 'booted' : 'boot'
         if (i < busy) return m.state === 'draining' ? 'drain' : m.state === 'lost' || full ? 'lost' : 'busy'
         if (m.state === 'draining') return 'gone'
+        if (canonicalMachine(m)) return i < busy + m.free_schedulable_slots ? 'free' : 'thr'
         return i >= m.slots - throttled ? 'thr' : 'free'
       })
       const baseTitle = launching

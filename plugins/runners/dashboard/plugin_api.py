@@ -318,10 +318,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     counts = {w['worker_id']: w for w in capacity['workers']}
     parse_ts = cp['parse_ts']
     machines = {}
-    for w in workers if isinstance(workers, list) else []:
-        if not isinstance(w, dict) or not w.get('worker_id'):
-            continue
-        wid = str(w['worker_id'])
+    metadata = {str(w['worker_id']): w for w in workers if isinstance(w, dict) and w.get('worker_id')} if isinstance(workers, list) else {}
+    for wid, canonical in counts.items():
+        w = metadata.get(wid, {})
         seen_s = parse_ts(w.get('last_seen_at'))
         drain_at_s = parse_ts(w.get('drain_requested_at'))
         meta = w.get('metadata') if isinstance(w.get('metadata'), dict) else {}
@@ -338,14 +337,14 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'last_seen': seen_s * 1000.0 if seen_s is not None else None,
             'host_type': w.get('host_type'),
             'labels': list(w.get('capabilities') or []),
-            'hold': bool(w.get('draining')),
+            'hold': canonical.get('trouble_reason') == 'draining',
             'hold_reason': w.get('drain_reason'),
             'hold_owner': w.get('drain_owner'),
             'hold_at': drain_at_s * 1000.0 if drain_at_s is not None else None,
             'metrics': raw_metrics,
             # CP presence is authoritative. The fleet builder omits inactive
             # workers without leases, but retains lost workers holding cards.
-            'state': 'inactive' if w.get('status') == 'offline' else 'active',
+            'state': 'inactive' if canonical['status'] == 'offline' else 'active',
         }
         for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
             v = w.get(k) if w.get(k) is not None else meta.get(k)

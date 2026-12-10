@@ -39,7 +39,9 @@ def cp_get(_url, _token, path, **kwargs):
     return dict(schema_version='fleet-capacity/v1', complete=True, snapshot_age_seconds=0,
                 snapshot_at='2020-01-01T00:00:00Z' if state['mode'] == 'frozen' else datetime.now(timezone.utc).isoformat(),
                 unmatched_ready_cards=3, unmatched_ready_by_reason={'capability': 2, 'lane_policy': 1},
-                workers=[dict(worker_id='worker-a1', waiting_ready_cards=7, schedulable_slots=4,
+                online_worker_slots=4, total_busy_slots=0, total_schedulable_slots=4,
+                total_free_schedulable_slots=4,
+                workers=[dict(worker_id='worker-a1', status='online', max_slots=4, waiting_ready_cards=7, schedulable_slots=4,
                               busy_slots=0, free_schedulable_slots=4, trouble_reason=None)])
 
 
