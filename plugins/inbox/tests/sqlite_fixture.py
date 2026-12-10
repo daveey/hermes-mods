@@ -8,6 +8,68 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+# Retired sidecar DDL belongs only to the explicitly injected test backend.
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+  session_id    TEXT PRIMARY KEY,
+  key           TEXT,
+  title         TEXT NOT NULL,
+  poster        TEXT,
+  accept_prompt TEXT NOT NULL,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'open'
+);
+CREATE INDEX IF NOT EXISTS items_key ON items(key);
+CREATE TABLE IF NOT EXISTS unmutes (
+  poster     TEXT PRIMARY KEY,
+  unmuted_at REAL NOT NULL,
+  fix_commit TEXT
+);
+CREATE TABLE IF NOT EXISTS junk_mutes (
+  family TEXT NOT NULL,
+  key_prefix TEXT NOT NULL,
+  muted_at REAL NOT NULL,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY(family, key_prefix)
+);
+CREATE TABLE IF NOT EXISTS key_releases (
+  key         TEXT PRIMARY KEY,
+  released_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handled_archives (
+  session_id TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
+  poster TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK(outcome='vetoed'),
+  handled_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS discussions (
+  target_key          TEXT PRIMARY KEY,
+  session_id          TEXT NOT NULL,
+  title               TEXT,
+  created_at          REAL NOT NULL,
+  updated_at          REAL NOT NULL,
+  pending_action_json TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+# Added with card types; ALTERed into older sidecars on open (idempotent).
+_COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"), ("outcome", "TEXT"),
+            ("outcome_value", "TEXT"), ("resolved_at", "REAL"), ("resolved_by", "TEXT"), ("outcome_task", "TEXT"),
+            ("cwd_explicit", "INTEGER"), ("ask_json", "TEXT"),
+            # The chat that posted the card (tool call session or the terminal's HERMES_SESSION_ID). Consumers
+            # use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
+            ("origin_session", "TEXT"),  # NULL = legacy/unknown
+            ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_riff_prompt", "TEXT"),
+            ("last_riff_at", "REAL"),
+            ("pending_riff", "INTEGER NOT NULL DEFAULT 0"))
+
+
 def install_core_backend(monkeypatch):
     """Opt legacy unit tests into core's explicit, test-only parity backend."""
     try:
@@ -120,9 +182,9 @@ def legacy_methods(module):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
-        conn.executescript(module._SCHEMA)
+        conn.executescript(_SCHEMA)
         have = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
-        for col, decl in module._COLUMNS:
+        for col, decl in _COLUMNS:
             if col not in have:
                 try:
                     conn.execute(f"ALTER TABLE items ADD COLUMN {col} {decl}")

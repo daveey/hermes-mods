@@ -16,6 +16,32 @@ The card ends with the full **Proposed:** prompt, or, when the poster passes `pr
 
 Re-posting with the same `key` updates the open message (new assistant note, title, prompt; marked unread again) instead of adding a duplicate. Once you replied to it (accepted, not archived), a re-post with that key lands in that chat as an unread update instead of opening a second card; after Archive the next post is a new card. At most 20 open messages are kept. Past that, the oldest read ones are archived.
 
+## Store implementation layout
+
+`store.py` remains the public, path-loadable facade, including existing private/test
+helpers and mutable configuration. Its implementation is divided by responsibility:
+
+- `store_tasks.py`: Aurora Kanban client selection and refusal-task routing.
+- `store_posting.py`: ordinary and conditional posts.
+- `store_policy.py`: refusal recording, mute history, Junk and archive-key release.
+- `store_queries.py`: snapshots, list/get, social discovery/backfill and capacity.
+- `store_actions.py`: acceptance, archive, typed actions, riff and settlement.
+- `store_discussions.py`: discussion sessions, pending actions and seed construction.
+- `store_projection.py`: public item projections and transcript formatting.
+
+These are private source components, explicitly compiled into the facade namespace,
+not independently imported entry points. This preserves the existing arbitrary-name,
+unregistered `importlib` loading contract, per-load locks/caches/sentinels, patched
+facade globals, exception identity and facade-relative sibling paths. Tracebacks name
+the owning component file. Mixins only organize methods; their bodies are unchanged.
+Keep the small admission/mute guards and storage plumbing in the facade.
+
+When changing a component, also update `store.py` (or reload the plugin process):
+existing plugin/dashboard loaders use the facade's mtime as their cache key.
+`tests/test_store_facade.py` covers unregistered loads, independent state, live global
+lookups, source ownership and the 800-line file-size limit; the existing Inbox suite
+continues covering behavior through the facade.
+
 ## Three-Column lane controls
 
 All paths below are relative to `/api/plugins/inbox`; the existing dashboard
