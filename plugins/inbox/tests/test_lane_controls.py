@@ -134,14 +134,25 @@ def test_log_normalization_and_session_scope(env):
 def test_enrich_preserves_measured_signals_and_unknowns(env):
     bridge, _ = env
     mod = bridge._lane_controls()
-    view = {"role_timeline": [{"role": "accelerate", "tok_per_min": 15}], "active": [{"card_id": "c", "group": "running"}], "waiting_on_you": [{"card_id": "a"}], "pending_idea_approvals": [{"proposal_id": "p"}]}
+    view = {
+        "role_timeline": [{"role": "accelerate", "tok_per_min": 15}],
+        "active": [
+            {"card_id": "c", "group": "running", "status": "running"},
+            {"card_id": "m", "group": "manager", "status": "blocked"},
+            {"card_id": "ci", "group": "pr_ci", "status": "scheduled"},
+            {"card_id": "mq", "group": "merge_queue", "status": "scheduled"},
+            {"card_id": "ny", "group": "needs_you", "status": "blocked"},
+        ],
+        "waiting_on_you": [{"card_id": "a"}],
+        "pending_idea_approvals": [{"proposal_id": "p"}],
+    }
     summary = {"unblocked": 1, "priorities_changed": 2, "cards_created": 0, "caps_changed": 1}
     lane = {"asks": [{"card_id": "a"}, {"card_id": "b"}], "guardian_state": {"active_meta_ops": [{"role": "accelerate", "numerical_summary": summary}]}, "max_concurrent_runs_set_by": "operator:desktop"}
     result = mod.enrich_view(view, lane)
     assert len(result["waiting_on_you"]) == 3
     assert result["live_tokens_per_min"] == 15
     assert result["active_meta_ops"][0]["numerical_summary"] == summary
-    assert result["working_now"][0]["card_id"] == "c"
+    assert [r["card_id"] for r in result["working_now"]] == ["c"]
     assert result["throttle_attribution"]["set_by"] == "operator:desktop"
     assert mod.enrich_view({}, {})["live_tokens_per_min"] is None
 
