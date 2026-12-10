@@ -17,7 +17,7 @@ def _install_components(namespace):
     # Load fresh component instances, not process-wide import singletons. The
     # dashboard loads this facade by arbitrary names and without a package.
     for component in (
-        "runtime", "telemetry", "repositories", "health", "saturation",
+        "runtime", "telemetry", "repositories", "health",
         "portfolio", "views", "controls", "specs", "proposals",
     ):
         path = Path(__file__).with_name(f"repopt_bridge_{component}.py")

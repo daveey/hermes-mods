@@ -78,7 +78,7 @@ authentication and optional `profile` routing apply. Work runs off the event loo
   Modes: elastic (null cap/TTL), pinned, burst (requires TTL), paused (cap zero),
   override_ci_guard. Caps are strict integers 0..32; TTL is null/7200/21600/86400;
   share is 5..60. Non-elastic selections use CP's existing human `no-throttle`
-  and `pin-red` markers: both watch-main and saturate honor these pins. This
+  and `pin-red` markers: watch-main honors these pins. This
   means pinned/burst also bypass automated red-main throttling under the current
   shared marker contract. TTL expiry returns to elastic, not an earlier cap.
   Target share is persistent. Cap-zero pause is distinct from the CP pause-epoch

@@ -268,14 +268,13 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     lane_controls = bridge._lane_controls()
 
     # 1. Healthy lane -> main_incident is None
-    healthy_view = {"header": {"main": {"state": "green"}}, "saturation": {"main_state": "green"}, "active": []}
+    healthy_view = {"header": {"main": {"state": "green"}}, "active": []}
     lane_controls.enrich_view(healthy_view, {"max_concurrent_runs": 12}, wm_entry={"main_state": "green", "sha": "abcdef123456"})
     assert healthy_view["main_incident"] is None
 
     # 2. Red main with active fixer on worker-a1 + queued secondary fix card
     red_view = {
         "header": {"main": {"state": "unknown"}, "concurrency": {"running": 2, "max": 3}},
-        "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12},
         "active": [
             {
                 "card_id": "t_fix_1",
@@ -337,7 +336,6 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     # and dependency-blocked card in queue.waiting -> status == "blocked"
     waiting_view = {
         "header": {"main": {"state": "red"}},
-        "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12},
         "active": [],
         "queue": {
             "parked": {
@@ -369,7 +367,7 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     assert dep_fixer["status"] == "blocked"
 
     # 4. Red main with no fix card -> unassigned
-    unassigned_view = {"header": {"main": {"state": "red"}}, "saturation": {"main_state": "red", "cap": 3, "restore_cap": 12}, "active": []}
+    unassigned_view = {"header": {"main": {"state": "red"}}, "active": []}
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
     assert unassigned_view["main_incident"]["primary_fixer"] is None

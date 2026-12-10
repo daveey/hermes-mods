@@ -165,7 +165,6 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
             consec = 0
         if (not ok or err_str) and consec == 0:
             consec = 1
-        raw_sat = entry.get("saturation")
         lanes_out[lname] = {
             "ok": ok,
             "action": str(entry["action"]).strip() if entry.get("action") else None,
@@ -178,7 +177,6 @@ def _collect_watch_main_health(hermes_home: Path, now_ts: float) -> dict[str, An
             "last_ok_at": last_ok_at,
             "age_s": lane_age_s,
             "stale": lane_stale,
-            "saturation": dict(raw_sat) if isinstance(raw_sat, dict) else None,
         }
 
     return {

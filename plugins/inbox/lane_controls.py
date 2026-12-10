@@ -143,7 +143,7 @@ def throttle(bridge, home, lane, payload):
     if mode == "elastic":
         body.update(clear_max_concurrent_runs=True, reason="desktop elastic")
     else:
-        # watch-main and saturate share the existing human pin marker. CP TTL
+        # watch-main honors the existing human pin marker. CP TTL
         # expires the cap to elastic; it does not restore a previous ceiling.
         body.update(max_concurrent_runs=cap,
                     reason=f"no-throttle pin-red: desktop {mode}",
@@ -258,7 +258,7 @@ _FIX_MAIN_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _RED_MAIN_REASON_PREFIX_RE = re.compile(r"^red_main_cap\s*[:=]?\s*", re.IGNORECASE)
-_RESTORE_CAP_TAG_RE = re.compile(r"\s*\[restore_cap=\d+\]\s*", re.IGNORECASE)
+_RESTORE_CAP_TAG_RE = re.compile(r"\s*\[restore_cap=(\d+)\]\s*", re.IGNORECASE)
 
 
 def _is_fix_main_card(card: dict[str, Any]) -> bool:
@@ -340,19 +340,18 @@ def build_main_incident(
         if isinstance(view.get("loop"), dict) else None
     )
     wm = wm if isinstance(wm, dict) else {}
-    sat = view.get("saturation") if isinstance(view.get("saturation"), dict) else {}
     header = view.get("header") if isinstance(view.get("header"), dict) else {}
     conc = header.get("concurrency") if isinstance(header.get("concurrency"), dict) else {}
     header_main = header.get("main") if isinstance(header.get("main"), dict) else {}
 
     main_state = str(
-        wm.get("main_state") or sat.get("main_state") or header_main.get("state") or ""
+        wm.get("main_state") or header_main.get("state") or ""
     ).strip().lower()
     reason = str(
-        lane.get("max_concurrent_runs_reason") or conc.get("reason") or sat.get("set_reason") or ""
+        lane.get("max_concurrent_runs_reason") or conc.get("reason") or ""
     ).strip()
     set_by = str(
-        lane.get("max_concurrent_runs_set_by") or conc.get("set_by") or sat.get("set_by") or ""
+        lane.get("max_concurrent_runs_set_by") or conc.get("set_by") or ""
     ).strip()
     is_red = main_state == "red" or "red_main_cap" in reason.lower()
     if not is_red:
@@ -411,14 +410,16 @@ def build_main_incident(
     if not broken_since and primary:
         broken_since = primary.get("started_at")
 
+    restore_match = _RESTORE_CAP_TAG_RE.search(reason)
+    restore_cap = int(restore_match.group(1)) if restore_match else conc.get("restore_cap")
     return {
         "broken": True,
         "main_state": "red",
         "broken_since": broken_since,
         "trigger_reason": trigger_reason,
         "sha": short_sha,
-        "cap": lane.get("max_concurrent_runs") if lane.get("max_concurrent_runs") is not None else sat.get("cap"),
-        "restore_cap": sat.get("restore_cap"),
+        "cap": lane.get("max_concurrent_runs") if lane.get("max_concurrent_runs") is not None else conc.get("max"),
+        "restore_cap": restore_cap,
         "fix_state": fix_state,
         "primary_fixer": primary,
         "fixers": candidates,
