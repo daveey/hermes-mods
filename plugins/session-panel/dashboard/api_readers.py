@@ -506,7 +506,16 @@ class CoreReaders(_CardDetailReaders):
         unique_ids = list(dict.fromkeys(session_ids))
         rows = {}
         missing_ids = []
-        with self._aurora_sessions_lock:
+        held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+        if held is None:
+            self._aurora_sessions_lock.acquire()
+        else:
+            remaining = held['deadline'] - time.monotonic()
+            if remaining <= 0 or not self._aurora_sessions_lock.acquire(timeout=remaining):
+                raise TimeoutError('Aurora panel pass deadline exceeded')
+        try:
+            if held is not None and time.monotonic() >= held['deadline']:
+                raise TimeoutError('Aurora panel pass deadline exceeded')
             if getattr(self, '_aurora_sessions_identity', None) != identity:
                 self._aurora_sessions_cache.clear()
                 self._aurora_sessions_identity = identity
@@ -562,6 +571,8 @@ class CoreReaders(_CardDetailReaders):
                         self._aurora_sessions_cache.popitem(last=False)
                     if row is not None:
                         rows[sid] = copy.deepcopy(row)
+        finally:
+            self._aurora_sessions_lock.release()
         return rows
 
     def _aurora_session_outcomes(self, session_ids):

@@ -407,6 +407,41 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay
         assert not f.bundles
 
 
+def test_session_cache_lock_respects_pass_deadline(monkeypatch, tmp_path):
+    import types
+    api = _load_api()
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    fake = types.SimpleNamespace(is_aurora_primary_enabled=lambda: True,
+                                 aurora_cp_url=lambda: 'http://127.0.0.1:9')
+    entered, release = threading.Event(), threading.Event()
+    def fetch(ids, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return {s: {'id': s, 'profile_name': 'default'} for s in ids}
+    fake.get_sessions_batch = fetch
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setattr(parent, 'aurora_sessions', fake, raising=False)
+    monkeypatch.setattr(r, '_session_credential', lambda url: 'fixture')
+    monkeypatch.setattr(r, '_aurora_profile_gateway', lambda: ('default', ''))
+    # A catch-up outside pass_scope holds the cache lock during real transport.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        other = executor.submit(r._aurora_session_rows, ['S0'])
+        assert entered.wait(1)
+        try:
+            began = time.monotonic()
+            with r.pass_scope(), pytest.raises(TimeoutError):
+                r._aurora_session_rows(['S0'])
+            assert time.monotonic() - began < 1
+        finally:
+            release.set()
+        assert other.result(timeout=1)['S0']['id'] == 'S0'
+    # Deadline refusal must not consume/release another owner's lock.
+    assert r._aurora_sessions_lock.acquire(blocking=False)
+    r._aurora_sessions_lock.release()
+
+
 def test_model_snapshot_is_shared_only_inside_one_tick_pass():
     feed = _load_api()._load_feed()
     outside = feed._model()
