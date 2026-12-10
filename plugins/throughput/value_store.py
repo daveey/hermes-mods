@@ -721,6 +721,21 @@ class ValueStore:
                         tuple(v for row in changed for v in row),
                     )
 
+    def card_categories(self, item_ids: Iterable[str]) -> dict[str, str]:
+        """Bulk-read persisted ``card_category:<item_id>`` values."""
+        keys = sorted({f"card_category:{iid}" for iid in item_ids if iid})
+        if not keys:
+            return {}
+        out: dict[str, str] = {}
+        with self._conn(read_only=True) as c:
+            for start in range(0, len(keys), 200):
+                part = keys[start:start + 200]
+                marks = ",".join("?" for _ in part)
+                for key, val in c.execute(f"SELECT key, value FROM value_meta WHERE key IN ({marks})", tuple(part)).fetchall():
+                    if val in ("product", "platform", "ceremony"):
+                        out[key[len("card_category:"):]] = val
+        return out
+
     def card_breakdown(self, since: float, until: Optional[float] = None) -> dict[str, Any]:
         """Count settled product, platform, and ceremony cards in ``[since, until)``."""
         with self._conn(read_only=True) as c:

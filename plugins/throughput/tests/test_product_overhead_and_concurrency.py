@@ -130,6 +130,11 @@ def test_classify_overhead_preserves_real_product_cards(kwargs):
     ({"title": "Ship furnace batching", "lane": "craftmax"}, "product"),
     ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["hermes", "hermes:runtime"]}, "platform"),
     ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["pr-review"]}, "ceremony"),
+    # Regression: builder cards mentioning hermes-sync / heartbeat / Vetter: / Retro: are platform/product, not ceremony
+    ({"title": "hermes-sync: unlink paired desktop-plugins symlinks when disabled", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "[relay-v1 #R3] View-model projections: floor (slots, phase, heartbeat age)", "lane": "relay", "role": "builder"}, "product"),
+    ({"title": "Vetter: decompose builder mega-cards on 422 run cap", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "Retro: Fix e2e_canary.py desktop_cold_boot 404", "lane": "hermes", "role": "builder"}, "platform"),
 ] + [
     ({"title": "Routine pass", "lane": "hermes", "role": role}, "ceremony")
     for role in OV.OVERHEAD_META_ROLES
@@ -158,6 +163,56 @@ def test_nullable_top_level_non_blocking_does_not_mask_source_ceremony(tmp_path)
     vs = VST.ValueStore(tmp_path / "value.sqlite")
     vs.set_card_categories([row])
     assert vs.get_meta("card_category:card:t_nb") == "ceremony"
+
+
+def test_builder_meta_prefix_card_keeps_value_in_value_series_and_chip(tmp_path):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    card_row = {
+        "id": "t_vetter_fix",
+        "title": "Vetter: decompose builder mega-cards on 422 run cap",
+        "lane": "hermes",
+        "role": "builder",
+    }
+    vs.set_card_categories([card_row])
+    assert vs.get_meta("card_category:card:t_vetter_fix") == "platform"
+    vs.upsert_item(
+        "card:t_vetter_fix",
+        kind="card",
+        title=card_row["title"],
+        gateway="hub",
+        created_at=NOW - 600,
+        completed_at=NOW - 120,
+        est_value=5.0,
+        settled_value=5.0,
+        delivery_factor=1.0,
+        status="settled",
+        scorer_model="test",
+        now=NOW,
+    )
+    vs.record_event(
+        "settled:card:t_vetter_fix",
+        item_id="card:t_vetter_fix",
+        item_kind="card",
+        event_kind="settled",
+        delta=5.0,
+        raw_score=5.0,
+        gateway="hub",
+        title=card_row["title"],
+        rationale="Fixed mega-card decomposition",
+        created_at=NOW - 120,
+    )
+    payload = VSER.build(vs, "1h", now=NOW)
+    assert payload["summary"]["gross"] == 5.0
+    assert payload["summary"]["platform_cards"] == 1
+    assert payload["summary"]["ceremony_cards"] == 0
+    chip = VSER.chip_summary(vs, now=NOW)
+    assert chip["gross"] == 5.0
+    assert chip["platform_cards"] == 1
+    assert chip["ceremony_cards"] == 0
+    # Top-level role="builder" also records platform reason (not overhead/ceremony) in cards._parse_aurora_row
+    ev, _ = C._parse_aurora_row({**card_row, "t": END - 60, "gw": "hub"}, END - 3600)
+    assert ev.category == "platform"
+    assert ev.overhead_reason == "Platform engineering lane (hermes)"
 
 
 def test_legacy_presplit_overhead_reason_is_not_source_taxonomy():

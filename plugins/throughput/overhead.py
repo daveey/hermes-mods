@@ -169,7 +169,14 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
-    ("heartbeat", re.compile(r"\bheartbeat(?:\s+check)?\b", re.I)),
+    (
+        "heartbeat",
+        re.compile(
+            r"(?:^(?:\[[^\]]+\]\s*)?heartbeat(?:\s+check)?\b"
+            r"|\bheartbeat\s+(?:check|probe|ping|watch)\b)",
+            re.I,
+        ),
+    ),
     (
         "ship-ceremony/merge-gate",
         re.compile(r"\b(?:ship[-_\s]?ceremony|merge[-_\s]?gate|reviewed-merge|ship-only-guard)\b", re.I),
@@ -177,7 +184,7 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("reconcile retained/skill", re.compile(r"\breconcile\s+(?:retained|.*\bskill)\b", re.I)),
     ("uncommitted hermes-mods edits", re.compile(r"\buncommitted\s+hermes-mods\s+edits\b", re.I)),
     ("skills sync", re.compile(r"\bskills\s+sync\s+needs\s+attention\b", re.I)),
-    ("sync/stash recovery", re.compile(r"\b(?:stash|sync)\s+recovery\b|\bhermes-sync\b", re.I)),
+    ("sync/stash recovery", re.compile(r"\b(?:stash|sync)\s+recovery\b", re.I)),
     (
         "housekeeping/triage",
         re.compile(
@@ -255,10 +262,12 @@ def parse_tags(raw: Any) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=16384)
-def _classify_text(title: str, body: str) -> tuple[bool, str]:
+def _classify_text(title: str, body: str, *, is_builder: bool = False) -> tuple[bool, str]:
     t = title.strip()
     if t and _OVERHEAD_TITLE_ANY.search(t):
         for label, pat in OVERHEAD_TITLE_PATTERNS:
+            if is_builder and label == "repopt meta-role" and "[repopt:saturate:" not in t.lower():
+                continue
             if pat.search(t):
                 return True, f"Overhead/housekeeping card ({label})"
 
@@ -284,10 +293,9 @@ def classify_card_category(
     if non_blocking is True:
         return "ceremony", "Overhead/meta non-blocking card"
 
-    if isinstance(role, str):
-        norm_role = role.strip().lower()
-        if norm_role in OVERHEAD_META_ROLES:
-            return "ceremony", f"Overhead/meta role ({norm_role})"
+    norm_role = role.strip().lower() if isinstance(role, str) else ""
+    if norm_role in OVERHEAD_META_ROLES:
+        return "ceremony", f"Overhead/meta role ({norm_role})"
 
     norm_lane = normalize_lane(lane)
     if norm_lane in OVERHEAD_LANES - PLATFORM_LANES:
@@ -298,7 +306,7 @@ def classify_card_category(
             if tag in OVERHEAD_TAGS or tag.startswith(OVERHEAD_TAG_PREFIXES):
                 return "ceremony", f"Overhead/meta tag ({tag})"
 
-    is_ceremony, reason = _classify_text(title or "", body or "")
+    is_ceremony, reason = _classify_text(title or "", body or "", is_builder=(norm_role == "builder"))
     if is_ceremony:
         return "ceremony", reason
     if norm_lane in PLATFORM_LANES:
