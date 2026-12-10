@@ -30,7 +30,9 @@ def _install_components(namespace):
         # retaining duplicate component caches or clobbering concurrent loads.
         sys.modules[spec.name] = module
         try:
-            spec.loader.exec_module(module)
+            # The dashboard watches nanosecond mtimes. Timestamp-based pyc
+            # validation only sees whole seconds and size, so execute source.
+            exec(compile(path.read_bytes(), str(path), "exec"), vars(module))
         finally:
             sys.modules.pop(spec.name, None)
         namespace.setdefault("__annotations__", {}).update(

@@ -87,6 +87,12 @@ def test_dashboard_reloads_when_only_component_changes(tmp_path):
     assert api._repopt() is first
     component = tmp_path / "repopt_bridge_runtime.py"
     stamp = component.stat().st_mtime_ns
+    # Same-size edits within a second must not reuse timestamp-based bytecode.
+    component.write_text(component.read_text().replace("_TTL_S = 35.0", "_TTL_S = 36.0"))
+    os.utime(component, ns=(stamp + 1, stamp + 1))
+    edited = api._repopt()
+    assert edited is not first
+    assert edited._TTL_S == 36.0
     component.write_text(component.read_text() + '\n_BOUNDARY_RELOAD = True\n')
     os.utime(component, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
     second = api._repopt()
