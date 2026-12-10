@@ -296,80 +296,6 @@ def _aurora_cp():
     return _AURORA_CP_CACHE
 
 
-_AURORA_CAP_ALIASES = {
-    'ssh:mini': 'capability:ssh-mini',
-    'capability:ssh-mini': 'ssh:mini',
-    'core:ship': 'capability:core-ship',
-    'capability:core-ship': 'core:ship',
-}
-
-
-def _expand_aurora_labels(name, raw_labels):
-    """Expand worker capabilities to match Aurora CP claim-time placement rules."""
-    labels = {str(lbl).strip() for lbl in (raw_labels or ()) if str(lbl).strip()}
-    if name == 'vetter-hub':
-        labels.add('machine:vetter-hub')
-        labels.add('machine:hermes-hub')
-    else:
-        labels.discard('machine:hub')
-        labels.discard('machine:hermes-hub')
-        if name:
-            labels.add(f'machine:{name}')
-    expanded = set(labels)
-    for cap in labels:
-        alias = _AURORA_CAP_ALIASES.get(cap)
-        if alias:
-            expanded.add(alias)
-        if cap.startswith('capability:'):
-            expanded.add(cap[len('capability:'):])
-        elif ':' not in cap:
-            expanded.add(f'capability:{cap}')
-    return expanded
-
-
-def _parse_aurora_runs_on(raw_req):
-    if raw_req is None:
-        return []
-    if isinstance(raw_req, str):
-        s = raw_req.strip()
-        if not s:
-            return []
-        if s.startswith('['):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if str(x).strip()]
-            except ValueError:
-                pass
-        return [part.strip() for part in s.split(',') if part.strip()]
-    if isinstance(raw_req, (list, tuple, set)):
-        return [str(x).strip() for x in raw_req if str(x).strip()]
-    return []
-
-
-def _aurora_eligible(card, name, machines):
-    """Placement matcher for Aurora CP workers (returns None when card fits, reason otherwise)."""
-    entry = machines.get(name) if isinstance(machines, dict) else None
-    if entry is None:
-        return 'unknown_machine'
-    labels = _expand_aurora_labels(name, entry.get('labels'))
-    req = _parse_aurora_runs_on(card.get('runs_on'))
-    if any(cap not in labels for cap in req):
-        return 'missing_capability'
-    assignee = str(card.get('assignee') or '').strip()
-    if assignee:
-        if assignee == name or (assignee == 'hermes-hub' and name == 'vetter-hub'):
-            return None
-        if assignee in ('vetter-hub', 'hermes-hub') or (isinstance(machines, dict) and assignee in machines):
-            return 'assignee_mismatch'
-        if assignee.startswith(('profile:', 'machine:', 'pool:')):
-            if assignee not in labels:
-                return 'assignee_mismatch'
-        elif f'profile:{assignee}' not in labels:
-            return 'assignee_mismatch'
-    return None
-
-
 def _aurora_cp_gateway_section(fleet, now_ms):
     """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
     import socket
@@ -379,8 +305,18 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     if cfg is None:
         return None
     base_url, token = cfg
-    resp = cp['get'](base_url, token, '/v1/workers', timeout=5.0)
+    # CP owns placement/admission. Fetch independent views concurrently; never scan ready cards.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        registry_job = pool.submit(cp['get'], base_url, token, '/v1/workers', timeout=2.0)
+        capacity_job = pool.submit(cp['get'], base_url, token, '/v1/views/fleet', timeout=2.0)
+        runs_job = pool.submit(cp['list_cards'], base_url, token, status='running', limit=500, timeout=2.0)
+        resp, capacity, running = registry_job.result(), capacity_job.result(), runs_job.result()
     workers = resp.get('workers') if isinstance(resp, dict) else []
+    if (not isinstance(capacity, dict) or capacity.get('schema_version') != 'fleet-capacity/v1'
+            or capacity.get('complete') is not True or not isinstance(capacity.get('workers'), list)):
+        raise RuntimeError('fleet_capacity_unavailable')
+    counts = {w['worker_id']: w for w in capacity['workers']}
     parse_ts = cp['parse_ts']
     machines = {}
     for w in workers if isinstance(workers, list) else []:
@@ -421,7 +357,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     me = cp['normalize_gateway'](host)
     leases = []
     try:
-        for card in cp['list_cards'](base_url, token, status='running', limit=500, timeout=5.0):
+        for card in running:
             holder = (
                 card.get('lease_owner')
                 or card.get('worker_id')
@@ -445,37 +381,20 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             })
     except Exception as exc:
         logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
-    waiting = None
-    parked = []
-    held = []
-    try:
-        ready_cards = cp['list_cards'](base_url, token, status='ready', limit=500, timeout=5.0)
-        waiting = []
-        for c in ready_cards:
-            entry = {
-                'id': str(c.get('id') or ''),
-                'task': str(c.get('id') or ''),
-                'board': str(c.get('lane') or c.get('board') or 'default'),
-                'title': str(c.get('title') or ''),
-                'status': 'ready',
-                'runs_on': c.get('required_capabilities') or c.get('runs_on'),
-                'assignee': c.get('assignee'),
-            }
-            if (c.get('unmet_dependencies') or 0) > 0:
-                parked.append({**entry, 'label': 'parked', 'wait': 'dependency_wait'})
-            elif c.get('effectively_deferred') or c.get('is_deferred'):
-                parked.append({**entry, 'label': 'parked', 'wait': 'deferred'})
-            elif c.get('block_kind'):
-                held.append({**entry, 'hold_reason': str(c['block_kind'])})
-            else:
-                waiting.append(entry)
-    except Exception as exc:
-        logging.getLogger(__name__).warning('runners fleet: aurora_cp ready cards fetch failed: %s', exc)
-        waiting = None
-    registry = {'me': me, 'machines': machines}
-    return fleet.gateway_workers(registry, leases, now_ms, registry_age_s=0.0,
-                                 local_cap=_local_cap(), eligible=_aurora_eligible,
-                                 waiting=waiting, parked=parked or None, held=held or None)
+    section = fleet.gateway_workers({'me': me, 'machines': machines}, leases, now_ms,
+                                    registry_age_s=0.0, local_cap=_local_cap())
+    for machine in section['machines']:
+        row = counts.get(machine['name'])
+        machine['waiting'] = row.get('waiting_ready_cards') if row else None
+        machine['schedulable_slots'] = row.get('schedulable_slots') if row else None
+        machine['trouble_reason'] = row.get('trouble_reason') if row else 'capacity_unknown'
+    section.update(source='aurora_cp', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
+                   unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
+                   snapshot_at=capacity.get('snapshot_at'))
+    age = capacity.get('snapshot_age_seconds')
+    if not isinstance(age, (int, float)) or age > 30:
+        section.update(state='stale', reason='fleet_capacity_stale')
+    return section
 
 
 def _gateway_section(*, queue_classifier=None):
