@@ -160,6 +160,32 @@ def test_join_non_admin_creates_one_bulk_request(env):
     assert [p["channel"] for m, p in fake.calls if m == "conversations.join"] == ["C2"]
 
 
+@pytest.mark.parametrize("reason,quoted", [
+    (None, ">(no reason given)"),
+    ("", ">(no reason given)"),
+    ('Use "quotes" & <@UOTHER> <!channel> <https://example.com|approve>',
+     '>Use "quotes" &amp; &lt;@UOTHER&gt; &lt;!channel&gt; &lt;https://example.com|approve&gt;'),
+    ("first\n\nsecond\n", ">first\n>\n>second\n>"),
+    ("first\r\nsecond\rthird", ">first\n>second\n>third"),
+    ("&" * 499 + "<" + "do not display", ">" + "&amp;" * 499 + "&lt;"),
+])
+def test_approval_reason_is_truncated_then_escaped_and_every_line_quoted(env, reason, quoted):
+    st, fake, _ = env
+    out = json.loads(sw.tool_join(st, {"channels": ["proj-x"], "reason": reason}))
+    (post,) = [p for m, p in fake.calls if m == "chat.postMessage"]
+    text = post["blocks"][0]["text"]["text"]
+    header, rendered = text.split("\n", 1)
+    assert header == "*<@UBOB>* asked me in <#C1> to do 1 thing(s) that need your OK."
+    assert rendered == quoted
+    assert len(text) <= 3000
+    assert all(line.startswith(">") for line in rendered.split("\n"))
+    # Escaping is presentation-only; the stored request and actionable buttons retain their identity.
+    rid = out["approval"]["request_id"]
+    assert st.store.request(rid)["reason"] == (reason or "")
+    buttons = next(b for b in post["blocks"] if b.get("block_id") == "sw_buttons")
+    assert all(button["value"] == rid for button in buttons["elements"])
+
+
 def test_join_always_sets_auto_join(env):
     st, fake, _ = env
     rid = json.loads(sw.tool_join(st, {"channels": ["proj-x"]}))["approval"]["request_id"]

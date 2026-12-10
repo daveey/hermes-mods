@@ -17,7 +17,7 @@ approval-tier broker request (grant=once) that DMs the owner host + command + re
 when the model calls the tool again with that request_id after the owner approved, and it runs the command
 stored with the request, not new model text. Only the same Slack user + channel (or the owner's DM) can collect
 it. MAC_OPS_* identity is honoured only outside a gateway process. This plugin never approves anything. The one
-exception to the request is a profile's own ``auto_hosts`` opt-in: its local turns (no chat user) run on the auto
+exception to the request is a profile's own ``auto_hosts`` opt-in: its local turns (no remote chat user) run on the auto
 scope on those hosts, audited with ``approval: auto_hosts``.
 
 Approval text (shown in full, never cut; refused if over the broker's 1000-char limit): gateway-bound requester,
@@ -30,7 +30,7 @@ Config (profile config.yaml)::
       enabled: true
       hosts_file: ~/.hermes/tailnet/hosts.yaml     # default: <hermes home>/tailnet/hosts.yaml
       broker: ~/.local/bin/token-broker
-      auto_hosts: [mini]     # this profile's local turns (CLI, Desktop, cron; never a chat user) skip approval here
+      auto_hosts: [mini]     # local CLI, Desktop and automation turns; never Slack
 
 hosts.yaml::
 
@@ -207,12 +207,18 @@ def requester(inv: Inventory, extra_owners: frozenset = frozenset()) -> dict:
 
 def local_auto(req: dict, host: str) -> bool:
     """True when this profile's ``tailnet.auto_hosts`` lists the host (or ``*`` for all inventory hosts) and the turn
-    has no chat user behind it: no identity at all (CLI, cron) or the gateway's local peer in a local chat (Desktop).
-    Read per profile, so it never reaches a profile that faces Slack, and a Slack id or channel never matches."""
+    has no remote chat user behind it: no identity at all (CLI), the gateway's local peer in a Desktop chat,
+    or a local automation chat with no user or a local peer id. Slack turns never qualify, even with missing
+    or local-looking identity. The host opt-in is read per profile."""
+    if (req.get("platform") or "").strip().lower() == "slack":
+        return False
     hosts = {str(h).strip().lower() for h in settings().get("auto_hosts") or []}
     user, chat = req.get("user") or "", req.get("channel") or ""
+    local_peer = bool(LOCAL_USER_RE.fullmatch(user))
     return (host in hosts or "*" in hosts) and (
-        (not user and not chat) or bool(LOCAL_USER_RE.match(user) and chat.startswith("local-")))
+        (not user and not chat)
+        or (local_peer and chat.startswith("local-"))
+        or ((not user or local_peer) and chat.startswith(("cron-", "card-", "agent-"))))
 
 
 def _kanban_card_id() -> str:
