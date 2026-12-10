@@ -192,11 +192,14 @@ def _cp_scope(home):
         # Core's reader treats an explicit file (including state.db) as SQLite
         # regardless of the configured provider.
         if target.name != 'state.db' and not target.is_file() and store_location(scope) is None:
-            # Core has no public rollback predicate. Reuse the actual pure
-            # selector, including profile/root env-file precedence.
-            from persistence.aurora._backend import _physical_owner_disabled
-            if not _physical_owner_disabled(scope):
-                return scope
+            # Use core's public scope-aware selector, including CP home policy.
+            from persistence.aurora import AuroraBackend
+            backend = AuroraBackend(read_only=True)
+            try:
+                if backend.physical_owner_enabled(scope):
+                    return scope
+            finally:
+                backend.close()
     except ImportError as exc:
         raise Unavailable('producer_ingress_unavailable') from exc
     raise Blocked('producer_ingress_unavailable', 'physical-owner CP persistence is required')
