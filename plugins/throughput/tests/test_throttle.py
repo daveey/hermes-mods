@@ -336,7 +336,7 @@ def test_usage_and_local_name_come_from_the_series(pool_minutes, tmp_path):
     assert T.local_name(db) is None
     Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     assert T.local_name(db) == "hub"
-    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {} and T.local_name(tmp_path / "missing.sqlite") is None
+    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) is None and T.local_name(tmp_path / "missing.sqlite") is None
 
 
 @pytest.fixture(autouse=True)

@@ -27,6 +27,41 @@ def test_incomplete_membership_cannot_allocate_a_whole_cap(tmp_path, monkeypatch
     assert gate.plan(6180, 'gemini') == ('hold',)
 
 
+@pytest.mark.parametrize('body', [None, {}, {'workers': None}, {'workers': []}])
+def test_occupancy_without_any_known_membership_holds(tmp_path, monkeypatch, body):
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    def fail(*a, **k):
+        raise OSError('CP unavailable')
+    monkeypatch.setattr(store.Store, 'bucketed_sampled', fail)
+    monkeypatch.setattr(store, '_cp_request', fail if body is None else lambda *a, **k: body)
+    usage = throttle.usage_by_gateway(tmp_path / 'series.sqlite', 6180)
+    assert usage is None
+    assert throttle.local_share(usage, 'a') == throttle.local_share(usage, 'b') == 0
+    monkeypatch.setattr(throttle, 'effective', lambda *a: {
+        'mode': throttle.MANUAL, 'percent': 50, 'cap_per_s': 100,
+        'set_at': 6000, 'budget_at': 6000, 'pool_caps': {'gemini': 100}})
+    for name in ('a', 'b'):
+        monkeypatch.setattr(throttle, 'local_name', lambda *a, name=name: name)
+        gate = throttle.Gate(tmp_path / name, tmp_path / 'series.sqlite')
+        assert gate.plan(6180) == ('hold',)
+        assert gate.plan(6180, 'gemini') == ('hold',)
+
+
+def test_missing_pool_does_not_dilute_observed_pool_or_add_its_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    rows = {('anthropic', 'opaque', 'io'): {6120: 60000},
+            ('gemini', 'opaque', 'io'): {6060: 0}}
+    monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: rows)
+    db = tmp_path / 'series.sqlite'
+    assert throttle.provider_rates(db, 6180) == {'anthropic': 1000, 'gemini': 0}
+    level = {'mode': throttle.AUTO, 'percent': 0, 'budget_at': 6000,
+             'pool_caps': {'anthropic': 250, 'openai-codex': 1000}}
+    assert throttle.governed_load(level, db, 6180) == (1000, 250)
+    rows.clear()
+    rows[('gemini', 'opaque', 'io')] = {6060: 0}
+    assert throttle.governed_load(level, db, 6180) == (None, None)
+
+
 def test_pool_query_and_resolved_provider(tmp_path, monkeypatch):
     monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
     monkeypatch.setattr(store, '_aurora_guard', lambda: {'pytest_live_aurora_blocked': lambda: False})
@@ -53,7 +88,7 @@ def test_pool_query_and_resolved_provider(tmp_path, monkeypatch):
 
     monkeypatch.setattr(store.urllib.request, 'urlopen', fetch)
     result = throttle.provider_rates(tmp_path / 'series.sqlite', 6180)
-    assert result == {'gemini': 5.0, 'openai-codex': 10.0}
+    assert result == {'gemini': 5.0, 'openai-codex': 20.0}
     assert queries[0]['end'] == ['6180']
     assert queries[0]['step'] == ['60']
     assert queries[0]['query'] == [

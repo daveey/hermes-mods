@@ -160,6 +160,13 @@ def sqlite_stores(monkeypatch, tmp_path):
         cards = importlib.import_module(package.__name__ + '.cards')
         monkeypatch.setattr(cards, '_aurora_throughput_config', config)
         monkeypatch.setattr(store, '_aurora_throughput_config', config)
+        def worker_usage(_url, _token, method, endpoint, **kwargs):
+            assert method == 'GET' and endpoint == '/v1/workers/usage'
+            # Consumer fixtures have one known idle worker even before any
+            # minute was sampled. Outage/membership tests override this explicitly.
+            return {'workers': [{'worker_id': 'hub', 'busy_s_window': 0.0}]}
+
+        monkeypatch.setattr(store, '_cp_request', worker_usage)
         monkeypatch.setattr(store.Store, '_cp', request)
         monkeypatch.setitem(values._PG, 'open_store', open_value)
         scorer = importlib.import_module(package.__name__ + '.value_scorer')

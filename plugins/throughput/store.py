@@ -84,15 +84,18 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
     )
 
 def pool_provider_rates(rows: dict) -> Optional[dict[str, float]]:
-    """Resolved-provider IO rates over the union of observed wall minutes."""
-    minutes = {m for (_, _, kind), per in rows.items() if kind == "io" for m in per}
-    if not minutes:
-        return None
+    """Resolved-provider IO rates over each provider's observed wall minutes.
+
+    Other pools' observations are not evidence of zero usage in this pool.
+    Models within a pool share its denominator so their parallel rates add.
+    """
     totals: dict[str, float] = {}
+    minutes: dict[str, set] = {}
     for (provider, _model, kind), per in rows.items():
-        if kind == "io":
+        if kind == "io" and per:
             totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per.values())
-    return {provider: total / (len(minutes) * 60.0) for provider, total in totals.items()}
+            minutes.setdefault(provider, set()).update(per)
+    return {p: total / (len(minutes[p]) * 60.0) for p, total in totals.items()} or None
 
 
 def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[str, Optional[float]]]:
@@ -112,13 +115,13 @@ def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[s
     try:
         cfg = _aurora_throughput_config(Path(series_db))
         if cfg is None:
-            return usage
+            return usage or None
         url, token, _namespace = cfg
         body = _cp_request(url, token, "GET", "/v1/workers/usage",
                                      params={"window_s": window_s})
         workers = body.get("workers") if isinstance(body, dict) else None
         if not isinstance(workers, list):
-            return usage
+            return usage or None
         seen = set()
         for worker in workers:
             if not isinstance(worker, dict):
@@ -133,7 +136,7 @@ def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[s
             usage[name] = value if value is not None and value >= 0 else None
     except Exception:
         pass
-    return usage
+    return usage or None
 
 
 RETENTION_S = 8 * 24 * 3600

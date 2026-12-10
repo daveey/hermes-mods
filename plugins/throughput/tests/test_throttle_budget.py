@@ -215,10 +215,10 @@ def test_provider_rates_use_explicit_provider_labels(pool_minutes, tmp_path):
     db = _models(pool_minutes, tmp_path, rows)
     pool_minutes[db.resolve()][("anthropic", "cached", "cache")] = {END - 60: 9e9}
     rates = T.provider_rates(db, NOW)
-    # Two sampled minutes (120 s). Explicit unknown-provider io is counted too;
-    # a model named unreported is not the retired legacy attribution marker here.
-    assert rates == {"anthropic": pytest.approx(100.0), "openai-codex": pytest.approx(10.0),
-                     "xai-oauth": pytest.approx(5.0), "unknown": pytest.approx(75_000_000.0)}
+    # Anthropic has two sampled minutes; other providers have one. Missing
+    # provider observations are unknown, not zero. Explicit unknown-provider IO counts.
+    assert rates == {"anthropic": pytest.approx(100.0), "openai-codex": pytest.approx(20.0),
+                     "xai-oauth": pytest.approx(10.0), "unknown": pytest.approx(150_000_000.0)}
     assert T.provider_rates(tmp_path / "missing.sqlite", NOW) is None
     assert T.provider_rates(_series(pool_minutes, tmp_path / "e"), NOW) is None
 

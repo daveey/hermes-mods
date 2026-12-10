@@ -628,8 +628,8 @@ def governed_load(level: dict, series_db: Path, now: float) -> tuple[Optional[fl
     if not caps:
         return None, None
     rates = provider_rates(series_db, now)
-    rate = None if rates is None else sum(rates.get(p, 0.0) for p in caps)
-    return rate, sum(caps.values())
+    observed = {} if rates is None else {p: v for p, v in caps.items() if p in rates}
+    return (sum(rates[p] for p in observed), sum(observed.values())) if observed else (None, None)
 
 
 def pacing_status(root: Path, level: dict, records: dict, now: float, me: Optional[str] = None) -> dict:
