@@ -685,5 +685,3 @@ def _compute_factory_share(
         "product_pct": round((p_num / denom) * 100.0, 1) if denom > 0 else 0.0,
         "default_pct": round((d_num / denom) * 100.0, 1) if denom > 0 else 0.0,
     }
-
-

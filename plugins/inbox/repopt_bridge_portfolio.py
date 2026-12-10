@@ -557,5 +557,3 @@ def _compute_loops_and_repos(
         if _CACHE_GEN == start_gen:
             _LIST_CACHE[cache_key] = (time.monotonic(), result)
     return result
-
-

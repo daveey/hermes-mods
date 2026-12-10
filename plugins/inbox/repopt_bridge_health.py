@@ -558,5 +558,3 @@ def _collect_loop_heartbeats(
             },
             "per_lane": {},
         }
-
-

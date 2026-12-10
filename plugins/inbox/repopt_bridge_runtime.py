@@ -370,4 +370,3 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
                 _VIEW_LAST_ERROR.pop(k, None)
             for rk in [k for k in _ROLE_MIX_LAST_GOOD if k[2] == lane]:
                 _ROLE_MIX_LAST_GOOD.pop(rk, None)
-

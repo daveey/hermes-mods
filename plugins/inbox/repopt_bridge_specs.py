@@ -329,5 +329,3 @@ Originally proposed as `docs/specs/proposed/{spec_file}`.
         "slug": eff_slug,
         "idea_path": f"docs/ideas/{eff_slug}.md",
     }
-
-

@@ -464,4 +464,3 @@ def _enrich_pending_idea_approvals(view: dict[str, Any], repo_dir: Path | None) 
         for k, v in details.items():
             if v and not item.get(k):
                 item[k] = v
-

@@ -384,5 +384,3 @@ def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
     )
     invalidate_cache(res.get("lane") or lane)
     return res
-
-

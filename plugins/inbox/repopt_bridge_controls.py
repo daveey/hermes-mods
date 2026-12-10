@@ -364,5 +364,3 @@ def dismiss_lane_guardian_suggestion(
     if isinstance(res, dict):
         return {"ok": True, **res} if "lane" in res else {"ok": True, "lane": lane_name, **res}
     return {"ok": True, "lane": lane_name, "result": res}
-
-
