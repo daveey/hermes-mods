@@ -83,6 +83,45 @@ def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=N
         timeout=timeout,
     )
 
+def gateway_usage(series_db: Path, now: float, window_s: int) -> dict[str, Optional[float]]:
+    """CP worker busy-seconds used only as cap-allocation weights, never tokens.
+
+    Keep known series reporters and workers with missing occupancy as unknown
+    (None), so a failed/partial read cannot give each gateway the whole cap.
+    The retired slot_busy producer is not an occupancy source.
+    """
+    until = int(now) // 60 * 60
+    usage: dict[str, Optional[float]] = {}
+    try:
+        sums, _ = Store(Path(series_db)).bucketed_sampled(until - window_s, until, window_s)
+        usage = {str(gw): None for gw, _ in sums}
+    except Exception:
+        pass
+    try:
+        cfg = _aurora_throughput_config(Path(series_db))
+        if cfg is None:
+            return usage
+        url, token, _namespace = cfg
+        body = _cp_request(url, token, "GET", "/v1/workers/usage",
+                                     params={"window_s": window_s})
+        workers = body.get("workers") if isinstance(body, dict) else None
+        if not isinstance(workers, list):
+            return usage
+        for worker in workers:
+            if not isinstance(worker, dict):
+                continue
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            raw = worker.get("busy_s_window")
+            value = (float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float))
+                     and math.isfinite(raw) else None)
+            usage[name] = value if value is not None and value >= 0 else None
+    except Exception:
+        pass
+    return usage
+
+
 RETENTION_S = 8 * 24 * 3600
 SPREAD_MAX_MIN = 5  # a gap of up to this many minutes is spread evenly; longer gaps are stored as missing
 

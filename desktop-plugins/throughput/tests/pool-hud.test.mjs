@@ -4,6 +4,22 @@ import assert from 'node:assert/strict'
 import { loadPlugin, mount, React } from './sdk-mock.mjs'
 
 const P = await loadPlugin()
+const { computeWindowScorecard } = await import('../efficiency.js')
+
+test('window scorecard preserves unknown peak and refuses legacy value/token fallback', () => {
+  for (const tok of [null, 0, 600]) {
+    const p = payload()
+    p.series.tokens_io.pool = values(tok)
+    const eff = {
+      len: 5, bs: 60, tokIo: values(tok), tokShown: values(tok),
+      tokRateTotal: values(tok), prodOut: [0, 0, 0, 0, 1], overOut: [0, 0, 0, 0, 0],
+      hasValue: true, valPos: [0, 0, 0, 0, 6], valNeg: [0, 0, 0, 0, 0], valNet: [0, 0, 0, 0, 6]
+    }
+    const score = computeWindowScorecard(p, { summary: { val_per_mtok: 999 } }, p.gateways, view, eff)
+    assert.equal(score.peakTokRate, tok)
+    assert.equal(score.valPerMtok, tok > 0 ? 10000 : null)
+  }
+})
 const view = { unit: 'm', range: '1h', cache: false, by: 'gateway' }
 const values = (last) => [null, null, null, null, last]
 function payload() {

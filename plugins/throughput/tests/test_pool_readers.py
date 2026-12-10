@@ -73,4 +73,3 @@ def test_pool_missing_and_observed_zero_are_distinct(tmp_path, monkeypatch):
     assert budget_view.history(db, 7200, span_s=3600)['providers'] == {}
     monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: {('gemini', 'model', 'io'): {3600: 0}})
     assert throttle.provider_rates(db, 7200) == {'gemini': 0}
-

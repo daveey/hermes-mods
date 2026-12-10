@@ -156,7 +156,8 @@ export function computeWindowScorecard(payload, valuePayload, gws, view, eff = c
     if (eff.tokIo[i] != null) { totalTokIo += eff.tokIo[i]; hasTokIo = true }
     if (eff.tokShown[i] != null) { totalTokShown += eff.tokShown[i]; hasTokShown = true; sampledTokS += bs }
   }
-  const peakTokRate = Math.max(0, ...eff.tokRateTotal.map((v) => v || 0))
+  const observedTokRates = eff.tokRateTotal.filter((v) => v != null && Number.isFinite(v))
+  const peakTokRate = observedTokRates.length ? Math.max(...observedTokRates) : null
   const avgTokRate = hasTokShown && sampledTokS > 0 ? (totalTokShown / sampledTokS) * UNIT_S[view.unit] : null
 
   const totalProdCards = eff.prodOut.reduce((a, b) => a + b, 0)
@@ -180,9 +181,10 @@ export function computeWindowScorecard(payload, valuePayload, gws, view, eff = c
     ? valueRateInUnit(vs.rate_per_min, view.unit)
     : (eff.hasValue ? (totalValNet / spanS) * UNIT_S[view.unit] : null)
 
+  // Missing canonical pool telemetry must not resurrect the legacy gateway denominator.
   const valPerMtok = eff.hasValue && hasTokIo && totalTokIo > 0
     ? totalValNet / (totalTokIo / 1e6)
-    : (unfiltered && typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : null)
+    : null
   const cardsPerMtok = hasTokIo && totalTokIo > 0 ? totalProdCards / (totalTokIo / 1e6) : null
 
   // Half-over-half comparison across [0..mid) vs [mid..len).

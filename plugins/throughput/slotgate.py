@@ -72,11 +72,30 @@ def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float,
         # divide fleet tokens by one gateway's occupancy or infer caller identity
         # from the scraper. Include only identically covered occupancy minutes.
         sums, cover = store.bucketed_sampled(since, until, 60)
-        # Fix the fleet for the whole window. Recomputing membership per minute
-        # silently drops missing workers while retaining all their pool tokens.
-        gateways = {g for g, metric in sums if metric in (BUSY_METRIC, WAIT_METRIC)}
+        # Fix the fleet for the whole window, including CP workers with no
+        # series rows at all. Unknown membership must not silently drop their
+        # occupancy while retaining their pool tokens.
+        cfg = _store_mod._aurora_throughput_config(Path(series_db))
+        if cfg is None:
+            return None
+        url, token, _namespace = cfg
+        body = _store_mod._cp_request(url, token, "GET", "/v1/workers/usage",
+                                     params={"window_s": WINDOW_S})
+        workers = body.get("workers") if isinstance(body, dict) else None
+        if not isinstance(workers, list):
+            return None
+        gateways = {g for g, _metric in sums}
+        for worker in workers:
+            if not isinstance(worker, dict):
+                return None
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name.strip():
+                return None
+            gateways.add(name)
         if not gateways:
             return None
+        # CP supplies membership only: live busy_s_window is not historical
+        # occupancy. Every member still needs both sampled metrics per minute.
         busy = wait = tokens = 0.0
         for minute in sorted(minutes):
             i = (minute - since) // 60

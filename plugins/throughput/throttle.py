@@ -749,41 +749,9 @@ def local_name(series_db: Path) -> Optional[str]:
 
 
 def usage_by_gateway(series_db: Path, now: float) -> dict[str, Optional[float]]:
-    """CP worker busy-seconds used only as cap-allocation weights, never tokens.
-
-    Keep known series reporters and workers with missing occupancy as unknown
-    (None), so a failed/partial read cannot give each gateway the whole cap.
-    The retired slot_busy producer is not an occupancy source.
-    """
-    from . import store as _store_mod
-    until = int(now) // 60 * 60
-    usage: dict[str, Optional[float]] = {}
-    try:
-        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
-        usage = {str(gw): None for gw, _ in sums}
-    except Exception:
-        pass
-    try:
-        cfg = _store_mod._aurora_throughput_config(Path(series_db))
-        if cfg is None:
-            return usage
-        url, token, _namespace = cfg
-        body = _store_mod._cp_request(url, token, "GET", "/v1/workers/usage",
-                                     params={"window_s": SHARE_WINDOW_S})
-        workers = body.get("workers") if isinstance(body, dict) else None
-        if not isinstance(workers, list):
-            return usage
-        for worker in workers:
-            if not isinstance(worker, dict):
-                continue
-            name = worker.get("worker_id")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            value = _number(worker.get("busy_s_window"))
-            usage[name] = value if value is not None and value >= 0 else None
-    except Exception:
-        pass
-    return usage
+    """CP occupancy weights; unknown observations never become zero."""
+    from .store import gateway_usage
+    return gateway_usage(series_db, now, SHARE_WINDOW_S)
 
 
 def local_share(usage: dict[str, Optional[float]], me: Optional[str]) -> float:

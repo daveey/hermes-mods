@@ -84,6 +84,83 @@ def test_fleet_estimate_includes_explicit_zero_busy(pool_minutes, tmp_path):
     assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 9_000.0, 0.0)
 
 
+@pytest.mark.parametrize("live_busy", [0.0, 900.0, None])
+def test_fleet_estimate_rejects_cp_worker_without_any_slot_rows(pool_minutes, tmp_path, monkeypatch, live_busy):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": "w1"}, {"worker_id": "w2", "busy_s_window": live_busy}]})
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_rejects_sampled_reporter_without_slot_rows(pool_minutes, tmp_path):
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    st.put("w2", "tokens_io", [(END - 60, 1.0)])
+    assert S.window_totals(st.path, "w1", NOW) is None
+
+
+@pytest.mark.parametrize("body", [
+    None, [], {}, {"workers": None}, {"workers": {}}, {"workers": "unknown"},
+    {"workers": [None]}, {"workers": ["w2"]}, {"workers": [{}]},
+    {"workers": [{"worker_id": None}]}, {"workers": [{"worker_id": 2}]},
+    {"workers": [{"worker_id": ""}]}, {"workers": [{"worker_id": "  "}]},
+    {"workers": [{"worker_id": "w1"}, {}]},
+])
+def test_fleet_estimate_rejects_malformed_membership(pool_minutes, tmp_path, monkeypatch, body):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: body)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("failure", ["no_config", "config_error", "outage"])
+def test_fleet_estimate_requires_authoritative_membership(pool_minutes, tmp_path, monkeypatch, failure):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=0)
+
+    def unavailable(*a, **k):
+        raise RuntimeError("membership unavailable")
+
+    if failure == "no_config":
+        monkeypatch.setattr(store, "_aurora_throughput_config", lambda *a: None)
+    elif failure == "config_error":
+        monkeypatch.setattr(store, "_aurora_throughput_config", unavailable)
+    else:
+        monkeypatch.setattr(store, "_cp_request", unavailable)
+    assert S.window_totals(st.path, "w1", NOW) is None
+    assert S.update(tmp_path, st.path, "w1", NOW) is None
+    assert not S.estimate_path(tmp_path).exists()
+
+
+def test_fleet_estimate_unions_cp_membership_with_sampled_reporters(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    st = _store(tmp_path)
+    _fill(pool_minutes, st, "w1", tokens_per_min=120_000, busy=10, held_per_min=360)
+    _fill(pool_minutes, st, "w2", tokens_per_min=0, busy=2, held_per_min=60)
+    _fill(pool_minutes, st, "w3", tokens_per_min=0, busy=0, held_per_min=0)
+    calls = []
+
+    def membership(url, token, method, path, **kwargs):
+        calls.append((url, token, method, path, kwargs))
+        # Current busy seconds deliberately disagree with historical occupancy.
+        return {"workers": [{"worker_id": "w2", "busy_s_window": 0},
+                            {"worker_id": "w3", "busy_s_window": 900}]}
+
+    monkeypatch.setattr(store, "_cp_request", membership)
+    assert S.window_totals(st.path, "w1", NOW) == (1_800_000.0, 10_800.0, 6_300.0)
+    assert calls == [("http://fixture.invalid", "fixture", "GET", "/v1/workers/usage",
+                      {"params": {"window_s": S.WINDOW_S}})]
+    assert S.update(tmp_path, st.path, "w1", NOW)["per_s"] == pytest.approx(400.0)
+
+
 def test_no_measurement_under_five_unheld_slot_minutes(tmp_path):
     assert S.raw_estimate(1_000_000, 900, 700) is None  # 200 s unheld
     assert S.raw_estimate(0, 900, 0) is None
