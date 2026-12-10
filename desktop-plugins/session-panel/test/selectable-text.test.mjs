@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { pluginSource } from '../../throughput/tests/module-graph.mjs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { register } from 'node:module'
@@ -47,9 +47,9 @@ test('session-panel bodyFrame and renderModel opt into selectable text', () => {
   assert.equal(full.props.style.WebkitUserSelect, 'text')
 })
 
-test('desktop telemetry and inventory panels opt into data-selectable-text and userSelect text', () => {
+test('desktop telemetry and inventory panels opt into data-selectable-text and userSelect text', async () => {
   for (const name of ['throughput', 'runners', 'compute-rentals', 'merge-queues', 'account-usage', 'hub-status']) {
-    const src = readFileSync(resolve(DESKTOP_PLUGINS, name, 'plugin.js'), 'utf8')
+    const src = await pluginSource(resolve(DESKTOP_PLUGINS, name, 'plugin.js'))
     assert.match(src, /['"]data-selectable-text['"]\s*:\s*['"]true['"]/, `${name}/plugin.js missing data-selectable-text`)
     assert.match(src, /userSelect:\s*['"]text['"]/, `${name}/plugin.js missing userSelect: 'text'`)
     assert.match(src, /WebkitUserSelect:\s*['"]text['"]/, `${name}/plugin.js missing WebkitUserSelect: 'text'`)

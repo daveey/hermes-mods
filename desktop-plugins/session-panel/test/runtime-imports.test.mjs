@@ -1,17 +1,16 @@
-// Desktop's runtime loader (core apps/desktop/src/contrib/runtime-loader.ts `unsupportedImports`, map from
-// sdk/runtime.ts `sdkImportMap`) refuses any plugin.js importing anything except these specifiers, and the whole
-// plugin then fails to load ("runtime load failed (...) unsupported import"). Node tests resolve sibling files fine,
-// so without this check a split-out helper module passes every suite and silently removes the plugin on Desktop.
-//
-// Everything from `importSpecifierRe` to `unsupportedImports` below is core's code with only the TypeScript types
-// removed (rewriteSpecifiers dropped), so this test refuses exactly what Desktop refuses. When a core checkout is
-// reachable, the drift test runs core's own source on the same inputs and fails if the two ever disagree.
+// Disk plugins may import a confined, acyclic graph of static sibling JS modules
+// plus the SDK/React allowlist. Validate the reachable graph, not just plugin.js.
+// The lexical scanner below remains a legacy regression oracle: it collects
+// non-SDK specifiers, but is no longer the disk loader's graph admission policy.
+// Core parity checks normalize legacy string[] and newer ModuleImport[] results;
+// they compare lexical collection only, not the newer graph loader's decisions.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import * as nodeModule from 'node:module'
+import { readModuleGraph } from '../../throughput/tests/module-graph.mjs'
 
 const SDK_IMPORT_MAP = Object.fromEntries(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime', 'react/jsx-dev-runtime'].map(k => [k, k]))
 const ROOT = fileURLToPath(new URL('../../', import.meta.url))
@@ -320,25 +319,38 @@ const CASES = [
   ["import { useState } from 'react'\nimport { jsx } from 'react/jsx-runtime'", []],
 ]
 
-test('scanner refuses exactly what the Desktop loader refuses', () => {
+test('legacy lexical scanner collects non-SDK imports without matching quoted examples', () => {
   for (const [source, want] of CASES) assert.deepEqual(unsupportedImports(source), want, source)
 })
 
-test('every runtime-loaded desktop plugin.js imports only the SDK and react', () => {
-  const bad = plugins().flatMap(p => unsupportedImports(p.source).map(s => `${p.name}/plugin.js: ${s}`))
-  assert.deepEqual(bad, [], 'Desktop refuses these imports and drops the whole plugin; inline the module into plugin.js')
+test('every runtime-loaded desktop plugin has a confined static sibling graph plus SDK/React imports', async () => {
+  for (const p of plugins()) {
+    await assert.doesNotReject(() => readModuleGraph(p.file), `${p.name}: invalid runtime module graph`)
+  }
 })
 
-const CORE = [process.env.HERMES_CORE_DIR, join(process.env.HOME || '', '.hermes/hermes-agent')]
-  .filter(Boolean).map(d => join(d, 'apps/desktop/src/contrib/runtime-loader.ts')).find(f => existsSync(f))
+const CORES = [...new Set([
+  ...[process.env.HERMES_CORE_DIR, join(process.env.HOME || '', '.hermes/hermes-agent')]
+    .filter(Boolean).map(d => join(d, 'apps/desktop/src/contrib/runtime-loader.ts')),
+  process.env.HERMES_CORE_RUNTIME_LOADER,
+])].filter(Boolean).filter(f => existsSync(f))
 
-test('the ported scanner matches core runtime-loader.ts', { skip: !CORE || !nodeModule.stripTypeScriptTypes ? 'no core checkout or Node without stripTypeScriptTypes' : false }, async () => {
+for (const CORE of CORES.length ? CORES : [null]) {
+test(`legacy lexical collection matches core runtime-loader.ts (${CORE || 'unavailable'})`, { skip: !CORE || !nodeModule.stripTypeScriptTypes ? 'no core checkout or Node without stripTypeScriptTypes' : false }, async () => {
   const src = readFileSync(CORE, 'utf8')
   const start = src.indexOf('const importSpecifierRe'), end = src.indexOf('\nfunction unsupportedImports')
   assert.ok(start > 0 && end > start, 'core layout changed: update this port')
   const fn = src.slice(end, src.indexOf('\n}\n', end) + 3)
-  const ts = `const sdkImportMap = () => (${JSON.stringify(SDK_IMPORT_MAP)})\n${src.slice(start, end)}\nexport ${fn.trim()}\n`
+  const ts = `type ModuleImport = { specifier: string; dynamic: boolean }\nconst sdkImportMap = () => (${JSON.stringify(SDK_IMPORT_MAP)})\n${src.slice(start, end)}\nexport ${fn.trim()}\n`
   const core = await import('data:text/javascript,' + encodeURIComponent(nodeModule.stripTypeScriptTypes(ts)))
-  for (const [source] of CASES) assert.deepEqual(unsupportedImports(source), core.unsupportedImports(source), source)
-  for (const p of plugins()) assert.deepEqual(unsupportedImports(p.source), core.unsupportedImports(p.source), p.name)
+  // New core collects structured graph edges (including duplicate references),
+  // while installed legacy core returns unique specifier strings.
+  const collected = source => [...new Set(core.unsupportedImports(source).map(edge => typeof edge === 'string' ? edge : edge.specifier))]
+  for (const [source] of CASES) assert.deepEqual(unsupportedImports(source), collected(source), source)
+  for (const p of plugins()) {
+    for (const module of (await readModuleGraph(p.file)).values()) {
+      assert.deepEqual(unsupportedImports(module.source), collected(module.source), module.file)
+    }
+  }
 })
+}
