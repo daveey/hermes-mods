@@ -1,0 +1,347 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { m, host, render, all, text, slot, byAction, SAMPLE_LOOPS, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
+
+test('roleColor maps accelerate/retro colors and fetchLoops preserves aurora_lanes object dict', async () => {
+  assert.equal(m.ROLE_COLOR_MAP.accelerate, '#f97316')
+  assert.equal(m.ROLE_COLOR_MAP.retro, '#10b981')
+  assert.equal(m.roleColor('accelerate'), '#f97316')
+  assert.equal(m.roleColor('RETRO'), '#10b981')
+
+  const store = m.createStore({
+    rest: async () => ({
+      ...SAMPLE_LOOPS,
+      aurora_lanes: { babybear: { lane: 'babybear', running: 12 }, hermes: { lane: 'hermes', running: 2 } }
+    })
+  })
+  try {
+    const data = await store.fetchLoops()
+    assert.equal(data.aurora_lanes.babybear.running, 12)
+    assert.equal(data.aurora_lanes.hermes.running, 2)
+  } finally {
+    store.dispose()
+  }
+})
+
+test('fetchLoops does not short-circuit on non-repopt gateway that only has project_role_mixes when hub gateway has loops', async () => {
+  const prevState = host.state
+  const prevActive = host.activeConnectionId
+  host.activeConnectionId = () => 'local-mac'
+  host.state = {
+    gateways: { get: () => [{ id: 'local-mac' }, { id: 'hermes-hub' }] }
+  }
+  const store = m.createStore({
+    rest: async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local-mac'
+      if (gw === 'local-mac') {
+        return {
+          available: false,
+          cp_available: true,
+          loops: [],
+          project_role_mixes: [{ lane: 'babybear', has_loop: false, totals: { runs: 10, active_minutes: 30, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 10 }] }]
+        }
+      }
+      return SAMPLE_LOOPS
+    }
+  })
+  try {
+    const data = await store.fetchLoops()
+    assert.equal(data.available, true)
+    assert.equal(data.loops.length, SAMPLE_LOOPS.loops.length)
+    assert.equal(data.project_role_mixes[0].has_loop, true)
+    assert.equal(store.$loopsGateway.get(), 'hermes-hub')
+  } finally {
+    store.dispose()
+    host.state = prevState
+    host.activeConnectionId = prevActive
+  }
+})
+
+test('fetchLoops preserves primary gateway timeout/5xx error instead of overwriting with fallback 404', async () => {
+  const prevState = host.state
+  const prevActive = host.activeConnectionId
+  host.activeConnectionId = () => 'hermes-hub'
+  host.state = {
+    gateways: { get: () => [{ id: 'hermes-hub' }, { id: 'local-mac' }] }
+  }
+  const timeoutsSeen = []
+  const store = m.createStore({
+    rest: async (_path, opts = {}) => {
+      timeoutsSeen.push(opts.timeoutMs)
+      const gw = opts.connectionId || 'hermes-hub'
+      if (gw === 'hermes-hub') throw new Error('Request timed out')
+      throw new Error('404: {"detail":"Not Found"}')
+    }
+  })
+  try {
+    await store.fetchLoops()
+    assert.equal(store.$loopsError.get(), 'Request timed out')
+    assert.equal(timeoutsSeen.length, 2)
+    assert.ok(timeoutsSeen.every(t => t >= 20_000))
+  } finally {
+    store.dispose()
+    host.state = prevState
+    host.activeConnectionId = prevActive
+  }
+})
+
+test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and store.updateLaneRolePolicy saves via PUT', async () => {
+  assert.equal(m.ROLE_COLOR_MAP.manager, '#6366f1')
+  assert.equal(m.roleColor('manager'), '#6366f1')
+
+  // Exact parity with Aurora CP & repoptimizer preset dial tables
+  const presetMap = Object.fromEntries(m.ROLE_POLICY_PRESETS.map(p => [p.id, p.dials]))
+  assert.deepEqual(presetMap, {
+    blitz_build: { build: 'high', accelerate: 'high', retro_hygiene: 'med', judge: 'low', discover: 'off' },
+    balanced: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' },
+    harden_simplify: { build: 'med', accelerate: 'med', retro_hygiene: 'high', judge: 'high', discover: 'off' },
+    explore_ideate: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' }
+  })
+
+  // Aurora CP default balanced policy (discover: 'low') must resolve as Balanced, NOT Custom
+  const cpDefault = { preset: 'balanced', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' } }
+  const defaultResolved = m.resolveRolePolicyState(null, cpDefault)
+  assert.equal(defaultResolved.activePreset, 'balanced')
+  assert.equal(defaultResolved.isCustom, false)
+  const defaultBarTree = render(m.RolePolicyControlBar({ lane: 'babybear', policy: null, effectivePolicy: cpDefault }))
+  assert.equal(slot(defaultBarTree, 'role-policy-custom-badge').length, 0)
+  const defaultBalancedBtn = byAction(defaultBarTree, 'role-policy-preset').find(b => b.props['data-preset'] === 'balanced')
+  assert.equal(defaultBalancedBtn.props['aria-pressed'], 'true')
+
+  const savedCalls = []
+  const onSave = async (lane, payload) => {
+    savedCalls.push({ lane, payload })
+    return { ok: true, lane, role_policy: payload }
+  }
+
+  // Custom dials trigger Custom badge and render all 5 dials when expanded
+  const customPolicy = {
+    preset: 'custom',
+    dials: { build: 'high', accelerate: 'med', retro_hygiene: 'high', judge: 'low', discover: 'off' }
+  }
+  const barTree = render(m.RolePolicyControlBar({
+    lane: 'babybear',
+    policy: customPolicy,
+    effectivePolicy: customPolicy,
+    onSave,
+    defaultExpanded: true
+  }))
+
+  const presetBtns = byAction(barTree, 'role-policy-preset')
+  assert.deepEqual(presetBtns.map(b => b.props['data-preset']), ['blitz_build', 'balanced', 'harden_simplify', 'explore_ideate'])
+  assert.deepEqual(presetBtns.map(b => text(b)), ['Blitz', 'Balanced', 'Harden', 'Explore'])
+  assert.equal(slot(barTree, 'role-policy-custom-badge').length, 1)
+
+  const ttlSel = slot(barTree, 'role-policy-ttl')[0]
+  assert.deepEqual(ttlSel.props.children.map(o => text(o)), ['Always', '6h', '24h', '72h'])
+
+  const dials = slot(barTree, 'role-policy-dial')
+  assert.deepEqual(dials.map(d => d.props['data-dial']), ['build', 'accelerate', 'retro_hygiene', 'judge', 'discover'])
+  assert.match(text(dials[2]), /Retro & Hygiene.*Commit cadence \(Off\/15\/10\/5\)/)
+  assert.match(text(dials[4]), /Discover.*proposals cap \(0\/10\/20\/30%\)/)
+
+  // Clicking Blitz preset sends only preset (omits dials so Aurora CP is canonical expander)
+  presetBtns[0].props.onClick()
+  assert.equal(savedCalls[0].lane, 'babybear')
+  assert.deepEqual(savedCalls[0].payload, { preset: 'blitz_build' })
+
+  // Clicking a dial level saves updated dials
+  const discoverHigh = all(barTree, n => n.props && n.props['data-action'] === 'role-policy-dial-level' && n.props['data-dial'] === 'discover' && n.props['data-level'] === 'high')[0]
+  discoverHigh.props.onClick()
+  assert.equal(savedCalls[1].lane, 'babybear')
+  assert.equal(savedCalls[1].payload.dials.discover, 'high')
+
+  // Clicking Reset to Default sends clear: true
+  byAction(barTree, 'role-policy-reset')[0].props.onClick()
+  assert.deepEqual(savedCalls[2], { lane: 'babybear', payload: { clear: true } })
+
+  // Store updateLaneRolePolicy calls PUT /loops/lanes/{lane}/role-policy and patches state
+  const restCalls = []
+  const updatedPolicy = {
+    preset: 'harden_simplify',
+    dials: { ...presetMap.harden_simplify }
+  }
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
+      if (path === '/loops/lanes/babybear/role-policy') {
+        return {
+          ok: true,
+          lane: 'babybear',
+          role_policy: updatedPolicy,
+          effective_role_policy: updatedPolicy,
+          role_policy_set_by: 'david:inbox-ui',
+          role_policy_set_at: '2026-12-05T05:00:00Z',
+          role_policy_expires_at: null
+        }
+      }
+      if (path === '/loops') {
+        return {
+          ...SAMPLE_LOOPS,
+          project_role_mixes: SAMPLE_LOOPS.project_role_mixes.map(p =>
+            p.lane === 'babybear' ? { ...p, role_policy: updatedPolicy, effective_role_policy: updatedPolicy } : p
+          )
+        }
+      }
+      return SAMPLE_VIEW
+    }
+  })
+  try {
+    store.$loopsData.set({ ...SAMPLE_LOOPS })
+    store.$loopViewByLane.set({ babybear: structuredClone(SAMPLE_VIEW) })
+    await store.updateLaneRolePolicy('babybear', { preset: 'harden_simplify' })
+    const putCall = restCalls.find(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT')
+    assert.ok(putCall, 'expected PUT /loops/lanes/babybear/role-policy')
+    assert.deepEqual(putCall.body, { preset: 'harden_simplify' })
+    const patchedProj = store.$loopsData.get().project_role_mixes.find(p => p.lane === 'babybear')
+    assert.equal(patchedProj.effective_role_policy.preset, 'harden_simplify')
+    const patchedViewRr = store.$loopViewByLane.get().babybear.telemetry.rolesAndRoi
+    assert.equal(patchedViewRr.effective_role_policy.preset, 'harden_simplify')
+  } finally {
+    store.dispose()
+  }
+})
+
+test('RoleRoiStrip renders judge catch rate, signed retro LOC, proposals/friction deltas, integrates into ProjectWorkMixPanel, and hides when empty', () => {
+  // Empty / absent / all-zero role_roi renders nothing
+  assert.equal(render(m.RoleRoiStrip({ roleRoi: null })), null)
+  assert.equal(render(m.RoleRoiStrip({ roleRoi: {} })), null)
+  assert.equal(
+    render(m.RoleRoiStrip({
+      roleRoi: {
+        judge: { reviews_total: 0, revisions_requested: 0, catch_rate_pct: null },
+        retro: { cards_done: 0, net_loc_delta: null },
+        scout: { proposals_total: 0, proposals_shipped: 0, ship_rate_pct: null, friction_runs_24h: 0, friction_delta_pct: null }
+      }
+    })),
+    null
+  )
+
+  // Full Aurora CP role_roi payload: Judge catch, Retro negative LOC (emerald), Scout proposals + negative friction delta (green)
+  const fullRoi = {
+    judge: { reviews_total: 8, revisions_requested: 3, catch_rate_pct: 37.5 },
+    retro: { cards_done: 4, net_loc_delta: -42 },
+    scout: {
+      proposals_total: 5,
+      proposals_shipped: 3,
+      ship_rate_pct: 60.0,
+      friction_runs_24h: 4,
+      friction_runs_prev_24h: 8,
+      friction_delta_pct: -50.0
+    }
+  }
+  const fullTree = render(m.RoleRoiStrip({ roleRoi: fullRoi, compact: true }))
+  const pills = slot(fullTree, 'role-roi-pill')
+  assert.equal(pills.length, 3)
+  assert.equal(text(pills[0]), 'Judge catch: 37.5% (3/8)')
+  assert.equal(text(pills[1]), 'Retro: -42 LOC · 4 done')
+  assert.equal(pills[1].props.style.color, '#10b981')
+  assert.match(text(pills[2]), /Proposals: 3\/5 \(60%\)/)
+  assert.match(text(pills[2]), /24h friction: 4 \(-50%\)/)
+  const frictionSpan = all(pills[2], n => n.props && n.props['data-roi-part'] === 'friction')[0]
+  assert.equal(frictionSpan.props.style.color, '#10b981')
+
+  // Positive LOC (amber), null net_loc_delta fallback, and positive friction delta (amber/red)
+  const posTree = render(m.RoleRoiStrip({
+    roleRoi: {
+      retro: { cards_done: 2, net_loc_delta: 18 },
+      scout: { friction_runs_24h: 9, friction_delta_pct: 50.0 }
+    }
+  }))
+  const posPills = slot(posTree, 'role-roi-pill')
+  assert.equal(posPills.length, 2)
+  assert.equal(text(posPills[0]), 'Retro: +18 LOC · 2 done')
+  assert.equal(posPills[0].props.style.color, '#f59e0b')
+  assert.equal(text(posPills[1]), '24h friction: 9 (+50%)')
+  assert.equal(posPills[1].props.style.color, '#ef4444')
+
+  const nullLocTree = render(m.RoleRoiStrip({
+    roleRoi: { retro: { cards_done: 3, net_loc_delta: null } }
+  }))
+  assert.equal(text(slot(nullLocTree, 'role-roi-pill')[0]), 'Retro: 3 done')
+})
+
+test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBar uses them over built-in defaults', async () => {
+  const cpPresets = {
+    blitz_build: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'low', discover: 'off' },
+    balanced: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' },
+    turbo_ship: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'off', discover: 'off' }
+  }
+  const savedCalls = []
+  const store = m.createStore({
+    rest: async (path, opts) => {
+      if (path === '/loops') {
+        return {
+          ...SAMPLE_LOOPS,
+          role_policy_presets: cpPresets
+        }
+      }
+      if (path.startsWith('/loops/lanes/') && opts?.method === 'PUT') {
+        savedCalls.push({ path, body: opts.body })
+        return { ok: true, lane: 'babybear', role_policy: opts.body }
+      }
+      return {}
+    },
+    getConnectionId: () => 'gw-hub'
+  })
+
+  try {
+    const data = await store.fetchLoops()
+    assert.deepEqual(data.role_policy_presets, cpPresets)
+    assert.deepEqual(data.rolePolicyPresets, cpPresets)
+
+    // RolePolicyControlBar uses live CP presets (including custom 'turbo_ship' and updated 'blitz_build' dials)
+    const bar = render(m.RolePolicyControlBar({
+      lane: 'babybear',
+      rolePolicyPresets: data.rolePolicyPresets,
+      policy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
+      effectivePolicy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
+      onSave: (lane, payload) => store.updateLaneRolePolicy(lane, payload),
+      defaultExpanded: true
+    }))
+    const presetBtns = byAction(bar, 'role-policy-preset')
+    assert.deepEqual(presetBtns.map(b => b.props['data-preset']), ['blitz_build', 'balanced', 'turbo_ship'])
+    assert.equal(text(presetBtns[2]), 'Turbo Ship')
+    assert.equal(presetBtns[2].props['aria-pressed'], 'true')
+    // Not marked Custom because turbo_ship matches a live CP preset
+    assert.equal(slot(bar, 'role-policy-custom-badge').length, 0)
+
+    // Clicking live preset sends preset id to PUT /loops/lanes/babybear/role-policy
+    presetBtns[2].props.onClick()
+    await new Promise(r => setTimeout(r, 0))
+    assert.equal(savedCalls.length, 1)
+    assert.equal(savedCalls[0].body.preset, 'turbo_ship')
+
+    // Fallback: when role_policy_presets is omitted/null, built-in ROLE_POLICY_PRESETS are rendered
+    const fallbackBar = render(m.RolePolicyControlBar({
+      lane: 'babybear',
+      rolePolicyPresets: null,
+      policy: null,
+      effectivePolicy: null
+    }))
+    const fbBtns = byAction(fallbackBar, 'role-policy-preset')
+    assert.deepEqual(
+      fbBtns.map(b => b.props['data-preset']),
+      m.ROLE_POLICY_PRESETS.map(p => p.id)
+    )
+  } finally {
+    store.dispose()
+  }
+})
+
+test('fetchLoops passes refresh=1 when force is true', async () => {
+  const seen = []
+  const store = m.createStore({
+    rest: async path => {
+      seen.push(path)
+      return { available: true, cp_available: true, window: '7d', loops: [] }
+    }
+  })
+  try {
+    await store.fetchLoops({ force: true })
+    await store.fetchLoops({ window: '1d', force: true })
+    assert.deepEqual(seen, ['/loops?refresh=1', '/loops?window=1d&refresh=1'])
+  } finally {
+    store.dispose()
+  }
+})
