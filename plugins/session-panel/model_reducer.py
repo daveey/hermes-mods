@@ -18,6 +18,7 @@ from _panel_model_attention import (
     triage_overdue,
 )
 from _panel_model_blockers import (
+    stuck_waiting_roots,
     waiting_blocker,
 )
 from _panel_model_cards import (
@@ -667,6 +668,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     # Include non-card fallbacks and shared waiting groups; never alter their custody/palette.
     # Running rows carry the same facts for a later client-side last-known demotion.
     waiting_views = {id(v) for v in sections['waiting']}
+    stuck_roots = stuck_waiting_roots(list(rows_by_key.values()), bundle)
     for view in sections['waiting'] + sections['running'] + [g for g in groups if g.get('section') == 'waiting']:
         source_row = rows_by_key.get(view['key'])
         if source_row is None and view['key'] in runtime_rows_by_key:
@@ -680,6 +682,8 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                 view['effectively_deferred'] = source_row['effectively_deferred']
             if isinstance(source_row.get('transitively_stuck'), bool):
                 view['transitively_stuck'] = source_row['transitively_stuck']
+            if source_row.get('transitively_stuck') is True:
+                view['stuck_roots'] = stuck_roots.get(view['key'], [])
     sections['needs_you'].extend(_control_asks.project(
         status, bundle, requests, now=now,
         matches_status_identity=_ownership.matches_status_identity,
