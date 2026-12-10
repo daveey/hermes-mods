@@ -323,12 +323,15 @@ def test_shares_are_a_quarter_even_the_rest_by_use_and_sum_to_one():
     assert T.local_share({"hub": 10.0}, None) == pytest.approx(0.25)  # an unnamed gateway: the even part only
 
 
-def test_usage_and_local_name_come_from_the_series(pool_minutes, tmp_path):
+def test_usage_membership_is_current_and_local_name_comes_from_series(pool_minutes, tmp_path, monkeypatch):
+    from throughput_under_test import store
+    monkeypatch.setattr(store, "_cp_request", lambda *a, **k: {"workers": [
+        {"worker_id": name} for name in ("hub", "worker-1", "mini")]})
     db = _series(pool_minutes, tmp_path, [("hub", END - 60, 30_000.0), ("hub", END - 120, 6_000.0), ("worker-1", END - 300, 4_000.0),
                             ("mini", END - 600, None),  # known reporter, but occupancy remains unknown
                             ("hub", END - T.SHARE_WINDOW_S - 60, 9e9), ("hub", END, 9e9)])  # outside the window
-    # Series identifies the known fleet, but retired busy/token counters do not
-    # supply occupancy when CP has no worker observations.
+    # Current CP membership is authoritative; retired series counters cannot
+    # supply occupancy when those current workers have no observations.
     st = Store(db)
     st.put("hub", "slot_busy", [(END - 60, 9.0)])
     st.put("worker-1", "slot_busy", [(END - 60, 1.0)])
@@ -336,7 +339,9 @@ def test_usage_and_local_name_come_from_the_series(pool_minutes, tmp_path):
     assert T.local_name(db) is None
     Store(db).set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     assert T.local_name(db) == "hub"
-    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) is None and T.local_name(tmp_path / "missing.sqlite") is None
+    # A new series file has no local name, but current CP membership still exists.
+    assert T.usage_by_gateway(tmp_path / "missing.sqlite", NOW) == {"hub": None, "worker-1": None, "mini": None}
+    assert T.local_name(tmp_path / "missing.sqlite") is None
 
 
 @pytest.fixture(autouse=True)
@@ -373,8 +378,7 @@ def test_worker_occupancy_without_any_busy_producer(pool_minutes, tmp_path, monk
     assert sum(T.local_share(usage, name) for name in usage) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("body", [{}, {"workers": None}, {"workers": []},
-                                   {"workers": [{"worker_id": "hub", "busy_s_window": 900.0}]}])
+@pytest.mark.parametrize("body", [{"workers": [{"worker_id": "hub", "busy_s_window": 900.0}]}])
 def test_absent_worker_occupancy_is_not_zero_or_dropped(pool_minutes, tmp_path, monkeypatch, body):
     from throughput_under_test import store
     db = _series(pool_minutes, tmp_path, [("hub", END - 60, 1.0), ("worker-1", END - 60, 9e9)])
@@ -396,15 +400,23 @@ def test_unknown_worker_occupancy_keeps_fleet_membership(pool_minutes, tmp_path,
     assert [T.local_share(usage, name) for name in usage] == [0.5, 0.5]
 
 
-def test_worker_occupancy_failure_uses_known_fleet_not_each_gateways_full_cap(pool_minutes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("body", [{}, {"workers": None}, {"workers": []}, "exception"])
+def test_worker_membership_failure_holds_instead_of_using_historical_fleet(pool_minutes, tmp_path, monkeypatch, body):
     from throughput_under_test import store
     db = _series(pool_minutes, tmp_path, [("hub", END - 60, 9e9), ("worker-1", END - 60, 1.0)])
     def fail(*a, **k):
-        raise OSError("CP unavailable")
+        if body == "exception":
+            raise OSError("CP unavailable")
+        return body
     monkeypatch.setattr(store, "_cp_request", fail)
     usage = T.usage_by_gateway(db, NOW)
-    assert usage == {"hub": None, "worker-1": None}
-    assert sum(T.local_share(usage, name) for name in usage) == pytest.approx(1.0)
+    assert usage is None
+    assert T.local_share(usage, "hub") == T.local_share(usage, "worker-1") == 0
+    monkeypatch.setattr(T, "effective", lambda *a: {
+        "mode": T.MANUAL, "percent": 50, "cap_per_s": 100, "set_at": NOW - 100})
+    gate = T.Gate(tmp_path, db)
+    assert gate.plan(NOW) == ("hold",)
+    assert gate.plan(NOW, "anthropic") == ("hold",)
 
 
 def test_call_tokens_is_measured_use_per_paced_call():
