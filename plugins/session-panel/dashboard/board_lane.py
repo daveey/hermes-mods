@@ -347,6 +347,10 @@ class BoardLane:
             # Trust ages from before the first shared read, never from a later chat's turn in the batch.
             read_at = f.clock() if rd is not None else None
             with contextlib.ExitStack() as stack:
+                # This scope must live in the worker thread and include both
+                # compute and publication, as in Feed.tick's sweep. Otherwise
+                # each chat executes the reducer/dependency loaders twice.
+                stack.enter_context(f.model_pass())
                 scope = getattr(rd, 'batch', None)
                 if len(todo) > 1 and callable(scope):
                     try:
