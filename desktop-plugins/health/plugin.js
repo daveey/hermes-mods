@@ -305,14 +305,24 @@ export function syncHealthStyle(enabled) {
   return el
 }
 
-export function openHealthPane(hostRef = host) {
+export function openHealthPane(hostRef = host, paneCtrl = null) {
+  if (paneCtrl?.open) return paneCtrl.open()
   hostRef?.undismissPane?.(HEALTH_PANE_ID)
   hostRef?.revealPane?.(HEALTH_PANE_ID)
+  return true
 }
 
-export function toggleHealthPane(hostRef = host) {
+export function closeHealthPane(hostRef = host, paneCtrl = null) {
+  if (paneCtrl?.close) return paneCtrl.close()
+  if (typeof hostRef?.hidePane === 'function') { hostRef.hidePane(HEALTH_PANE_ID); return true }
+  return false
+}
+
+export function toggleHealthPane(hostRef = host, paneCtrl = null) {
+  if (paneCtrl?.toggle) return paneCtrl.toggle()
   try {
-    if (hostRef?.state?.paneVisibility?.get?.()?.[HEALTH_PANE_ID] && typeof hostRef?.hidePane === 'function') {
+    const vis = typeof hostRef?.paneVisibility === 'function' ? hostRef.paneVisibility(HEALTH_PANE_ID)?.get?.() : hostRef?.state?.paneVisibility?.get?.()?.[HEALTH_PANE_ID]
+    if (vis && typeof hostRef?.hidePane === 'function') {
       hostRef.hidePane(HEALTH_PANE_ID)
       return false
     }
@@ -600,7 +610,7 @@ function DetailDrawer({ store, snapshot, win }) {
   })
 }
 
-function HealthDashboardPane({ store }) {
+function HealthDashboardPane({ store, onClose }) {
   const snapshot = useValue(store.$snapshot)
   const error = useValue(store.$error)
   const consecutiveFailures = useValue(store.$consecutiveFailures)
@@ -666,7 +676,8 @@ function HealthDashboardPane({ store }) {
                 ) }),
                 jsx('button', { type: 'button', className: 'hh-btn', 'aria-pressed': unhealthyOnly, onClick: () => store.$unhealthyOnly.set(!unhealthyOnly), children: unhealthyOnly ? 'Unhealthy Only: ON' : 'Unhealthy Only' }),
                 jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.refresh(win), disabled: loading, children: loading ? 'Refreshing…' : '↻ Refresh' }),
-                jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.$drawer.set({ mode: 'api', compact: true }), children: '{ } Agent JSON' })
+                jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.$drawer.set({ mode: 'api', compact: true }), children: '{ } Agent JSON' }),
+                onClose ? jsx('button', { type: 'button', className: 'hh-btn hh-mono', 'data-slot': 'health-close-btn', title: 'Collapse Fleet Health (or click the Health titlebar pill again)', onClick: onClose, children: '✕ Close' }) : null
               ] })
             ]
           }),
@@ -827,11 +838,11 @@ function HealthDashboardPane({ store }) {
   })
 }
 
-export function titlebarTool(store) {
+export function titlebarTool(store, paneCtrl = null) {
   return {
-    id: ID, label: 'Hermes Fleet Health', title: 'Hermes Fleet Health — click to open dashboard',
+    id: ID, label: 'Hermes Fleet Health', title: 'Hermes Fleet Health — click to toggle dashboard',
     span: TITLEBAR_SPAN, className: 'hh-tool', icon: jsx(TitlebarChip, { store }),
-    onSelect: () => { toggleHealthPane(host); store.refresh() }
+    onSelect: () => { if (toggleHealthPane(host, paneCtrl)) store.refresh() }
   }
 }
 
@@ -849,24 +860,54 @@ export default {
       document.addEventListener('visibilitychange', onVis)
       ctx.onDispose?.(() => document.removeEventListener('visibilitychange', onVis))
     }
-    ctx.register({ id: 'health-titlebar-chip', area: TITLEBAR_AREA, order: TITLEBAR_ORDER, data: titlebarTool(store) })
-    ctx.register({
-      id: 'health-dashboard', area: PANES_AREA, title: 'Hermes Fleet Health',
-      data: {
-        id: HEALTH_PANE_ID, title: 'Hermes Fleet Health', tabTitle: () => 'Fleet Health',
-        tabTitleText: () => 'Fleet Health', icon: 'activity', placement: 'main',
-        defaultVisible: false, collapsible: true, hideOnly: true
-      },
-      render: () => jsx(HealthDashboardPane, { store })
-    })
-    const showHealth = () => { openHealthPane(host); store.refresh() }
+    let disposePane = null
+    const isPaneOpen = () => {
+      if (!disposePane) return false
+      try {
+        const vis = typeof host?.paneVisibility === 'function' ? host.paneVisibility(HEALTH_PANE_ID)?.get?.() : undefined
+        if (vis === false) return false
+      } catch {}
+      return true
+    }
+    const closePane = () => {
+      if (!disposePane) return false
+      const d = disposePane
+      disposePane = null
+      try { d() } catch {}
+      return true
+    }
+    const openPane = () => {
+      if (!disposePane) {
+        disposePane = ctx.register({
+          id: 'health-dashboard', area: PANES_AREA, title: 'Hermes Fleet Health',
+          data: {
+            id: HEALTH_PANE_ID, title: 'Hermes Fleet Health', tabTitle: () => 'Fleet Health',
+            tabTitleText: () => 'Fleet Health', icon: 'activity', placement: 'main',
+            defaultVisible: false, collapsible: true, hideOnly: true
+          },
+          render: () => jsx(HealthDashboardPane, { store, onClose: closePane })
+        }) || (() => {})
+      }
+      host?.undismissPane?.(HEALTH_PANE_ID)
+      host?.revealPane?.(HEALTH_PANE_ID)
+      return true
+    }
+    const paneCtrl = {
+      isOpen: isPaneOpen,
+      open: openPane,
+      close: closePane,
+      toggle: () => (isPaneOpen() ? (closePane(), false) : openPane())
+    }
+    ctx.onDispose?.(() => closePane())
+    ctx.register({ id: 'health-titlebar-chip', area: TITLEBAR_AREA, order: TITLEBAR_ORDER, data: titlebarTool(store, paneCtrl) })
+    const toggleHealth = () => { if (paneCtrl.toggle()) store.refresh() }
     ctx.register({
       id: 'show-health-dashboard', area: PALETTE_AREA,
       data: {
         id: 'health.showDashboard', action: 'health.showDashboard',
-        title: 'Show Hermes Fleet Health', label: 'Show Hermes Fleet Health',
+        title: 'Toggle Hermes Fleet Health', label: 'Toggle Hermes Fleet Health',
         keywords: ['health', 'fleet', 'telemetry', 'incidents', 'status', 'sparkline'],
-        handler: showHealth, onSelect: showHealth, run: showHealth
+        handler: toggleHealth, onSelect: toggleHealth, run: toggleHealth
       }
     })
   }
