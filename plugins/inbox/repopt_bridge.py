@@ -33,6 +33,8 @@ def _install_components(namespace):
             spec.loader.exec_module(module)
         finally:
             sys.modules.pop(spec.name, None)
+        namespace.setdefault("__annotations__", {}).update(
+            getattr(module, "__annotations__", {}))
         for name, value in vars(module).items():
             if name.startswith("__"):
                 continue

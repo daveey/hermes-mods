@@ -34,6 +34,9 @@ def test_component_functions_keep_facade_globals_and_metadata():
         assert function.__module__ == bridge.__name__
         assert function.__qualname__ == name
     assert bridge._AURORA_CP_PATH == HERE.parent / "aurora_cp.py"
+    assert bridge.__annotations__["_REPOPT_STAMP"] == "Optional[tuple[str, int]]"
+    assert "_LIST_CACHE" in bridge.__annotations__
+    assert "_VIEW_CACHE" in bridge.__annotations__
     # A real cross-component path must observe a reassigned facade dependency.
     fake = object()
     with mock.patch.object(bridge, "_aurora_cp", return_value=fake):
