@@ -130,6 +130,11 @@ def test_classify_overhead_preserves_real_product_cards(kwargs):
     ({"title": "Ship furnace batching", "lane": "craftmax"}, "product"),
     ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["hermes", "hermes:runtime"]}, "platform"),
     ({"title": "Fix worker restart race", "lane": "hermes", "tags": ["pr-review"]}, "ceremony"),
+    # Regression: builder cards mentioning hermes-sync / heartbeat / Vetter: / Retro: are platform/product, not ceremony
+    ({"title": "hermes-sync: unlink paired desktop-plugins symlinks when disabled", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "[relay-v1 #R3] View-model projections: floor (slots, phase, heartbeat age)", "lane": "relay", "role": "builder"}, "product"),
+    ({"title": "Vetter: decompose builder mega-cards on 422 run cap", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "Retro: Fix e2e_canary.py desktop_cold_boot 404", "lane": "hermes", "role": "builder"}, "platform"),
 ] + [
     ({"title": "Routine pass", "lane": "hermes", "role": role}, "ceremony")
     for role in OV.OVERHEAD_META_ROLES
