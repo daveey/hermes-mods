@@ -594,8 +594,14 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const deckWithMilestonesInflight = render(m.LaneDeckRightPane({ store }))
     const msRows = slot(deckWithMilestonesInflight, 'lane-deck-milestone-row')
     assert.equal(msRows.length, 2, 'renders both milestone rows when expanded')
-    assert.match(text(msRows[0]), /SQLITE.*2\/2 done.*100%/)
-    assert.match(text(msRows[1]), /WORKERS.*0\/2 done.*1 running.*1 CI\/Q.*0%/)
+    assert.match(text(msRows[0]), /SQLITE.*2\/2.*100%/)
+    assert.match(text(msRows[1]), /WORKERS.*0\/2.*▶1.*◆1.*0%/)
+    // Compact layout: each milestone is a single flex row (no stacked column / card box), details live in the tooltip
+    for (const row of msRows) {
+      assert.notEqual(row.props.style.flexDirection, 'column', 'milestone row is one line, not a stacked card')
+      assert.equal(row.props.style.border, 'none', 'milestone row has no boxed border')
+    }
+    assert.match(msRows[1].props.title, /0\/2 done \(0%\)\n1 running\n1 in CI \/ queue/)
     const infRows = slot(deckWithMilestonesInflight, 'lane-deck-inflight-row')
     assert.equal(infRows.length, 1, 'renders active in-flight row by default')
     assert.match(text(infRows[0]), /WORKERS.*Fixguarded quota authority on pool workers.*worker-a1.*26m.*50m.*#3/)
