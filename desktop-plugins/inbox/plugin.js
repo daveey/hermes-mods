@@ -15716,9 +15716,6 @@ export function LaneDeckRightPane({ store }) {
         const raw = e.raw || {}
         return str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase() === laneKey.toLowerCase()
       })
-  const viewWaitingFallback = (waitingScope === 'lane' && laneAttentionAsks.length === 0 && Array.isArray(view?.waiting_on_you))
-    ? view.waiting_on_you.filter(w => w && w.ask && w.kind !== 'idea_approval')
-    : []
   const rawPendingIdeas = (
     Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
       ? view.pending_idea_approvals
@@ -15728,7 +15725,7 @@ export function LaneDeckRightPane({ store }) {
     const base = ref.split('/').pop()
     return !decidedSpecs[`${laneKey}:${ref}`] && !decidedSpecs[`${laneKey}:${base}`]
   })
-  const waitingTotal = laneAttentionAsks.length + viewWaitingFallback.length
+  const waitingTotal = laneAttentionAsks.length
 
   // Guardian & Active Meta-Operations (Accelerate Graph & Retro)
   const guardianSummary = summarizeLaneGuardian(view || loop || {})
@@ -15856,7 +15853,6 @@ export function LaneDeckRightPane({ store }) {
   const activePresetLabel = presets.find(p => p.id === policyState.activePreset)?.label || ''
   const soonCount = workingSoonCards.length || row.ready || 0
   const opsSummary = renderDeckSummaryParts([
-    { key: 'running', text: `${activeNowCards.length} running`, color: activeNowCards.length > 0 ? '#3b82f6' : null, bold: activeNowCards.length > 0 },
     { key: 'soon', text: `${soonCount} soon`, color: soonCount > 0 ? '#06b6d4' : null },
     { key: 'roles', text: `${activeRoleCount}/${CANONICAL_DECK_ROLES.length} roles active`, color: activeRoleCount > 0 ? '#22c55e' : null, bold: activeRoleCount > 0 },
     activePresetLabel ? { key: 'preset', text: activePresetLabel } : null
@@ -17042,37 +17038,7 @@ export function LaneDeckRightPane({ store }) {
                         })
                       ]
                     }, entry.uid)
-                  }),
-                  ...viewWaitingFallback.slice(0, 4).map(w =>
-                    jsxs('div', {
-                      'data-slot': 'lane-waiting-ask-card',
-                      style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '8px 9px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'var(--background)' },
-                      children: [
-                        jsx('strong', { style: { fontSize: '0.74rem' }, children: str(w.title || w.card_id) }),
-                        w.ask?.question
-                          ? jsx('div', { style: { fontSize: '0.69rem', color: C.muted, lineHeight: 1.35 }, children: firstLine(w.ask.question).slice(0, 140) })
-                          : null,
-                        jsxs('div', {
-                          style: { display: 'flex', alignItems: 'center', gap: 5 },
-                          children: [
-                            jsx('button', {
-                              type: 'button',
-                              className: BTN,
-                              onClick: () => void store.openCardWorkingSession?.({ cardId: w.card_id, workerSessionId: w.working_session_id || '' }),
-                              style: { ...ACCENT, height: 22, padding: '0 8px', fontSize: '0.66rem' },
-                              children: '← Open in Chat'
-                            }),
-                            jsx('button', {
-                              type: 'button', className: BTN,
-                              'data-action': 'lane-waiting-fallback-discuss',
-                              onClick: () => void store.discussInLaneChat?.({ ...w, lane: laneKey }),
-                              children: 'Discuss in Lane Chat'
-                            })
-                          ]
-                        })
-                      ]
-                    }, str(w.card_id))
-                  )
+                  })
                 ]
               }),
 
@@ -17241,23 +17207,7 @@ export function LaneDeckRightPane({ store }) {
                             onClick: () => store.toggleLaneMilestone?.(msKey),
                             onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
                             onMouseLeave: e => { e.currentTarget.style.background = isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent' },
-                            style: {
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: 6,
-                              padding: '2px 4px',
-                              borderRadius: 4,
-                              border: 'none',
-                              background: isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent',
-                              color: 'inherit',
-                              cursor: 'pointer',
-                              textAlign: 'left',
-                              minWidth: 0,
-                              width: '100%',
-                              fontSize: '0.64rem',
-                              lineHeight: 1.3,
-                              fontVariantNumeric: 'tabular-nums'
-                            },
+                            style: { display: 'flex', alignItems: 'center', gap: 6, padding: '2px 4px', borderRadius: 4, border: 'none', background: isExpanded ? 'color-mix(in srgb, var(--foreground) 4%, transparent)' : 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left', minWidth: 0, width: '100%', fontSize: '0.64rem', lineHeight: 1.3, fontVariantNumeric: 'tabular-nums' },
                             children: [
                               jsxs('span', {
                                 style: { flex: '0 1 34%', minWidth: 28, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 3 },
@@ -17291,18 +17241,7 @@ export function LaneDeckRightPane({ store }) {
                             ? jsx('div', {
                                 'data-slot': 'lane-deck-milestone-cards',
                                 'data-milestone': ms.id,
-                                style: {
-                                  display: 'flex',
-                                  flexDirection: 'column',
-                                  gap: 2,
-                                  marginLeft: 8,
-                                  paddingLeft: 8,
-                                  paddingTop: 2,
-                                  paddingBottom: 4,
-                                  borderLeft: `1px solid ${C.border}`,
-                                  maxHeight: 260,
-                                  overflowY: 'auto'
-                                },
+                                style: { display: 'flex', flexDirection: 'column', gap: 2, marginLeft: 8, paddingLeft: 8, paddingTop: 2, paddingBottom: 4, borderLeft: `1px solid ${C.border}`, maxHeight: 260, overflowY: 'auto' },
                                 children: sortedCards.length === 0
                                   ? jsx('div', { style: { fontSize: '0.62rem', color: C.muted, padding: '2px 4px' }, children: 'No individual cards loaded for this milestone.' })
                                   : sortedCards.map((c, idx) => {
@@ -17326,27 +17265,10 @@ export function LaneDeckRightPane({ store }) {
                                       'data-card-id': cid,
                                       'data-bucket': cls.bucket,
                                       title: cardTip,
-                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId }),
+                                      onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: workingSessionId }),
                                       onMouseEnter: e => { e.currentTarget.style.background = 'color-mix(in srgb, var(--foreground) 6%, transparent)' },
                                       onMouseLeave: e => { e.currentTarget.style.background = 'transparent' },
-                                      style: {
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        gap: 5,
-                                        padding: '2px 4px',
-                                        borderRadius: 4,
-                                        border: 'none',
-                                        background: 'transparent',
-                                        color: 'inherit',
-                                        cursor: 'pointer',
-                                        textAlign: 'left',
-                                        minWidth: 0,
-                                        width: '100%',
-                                        fontSize: '0.62rem',
-                                        lineHeight: 1.3,
-                                        fontVariantNumeric: 'tabular-nums',
-                                        opacity: cls.bucket === 'done' ? 0.65 : 1
-                                      },
+                                      style: { display: 'flex', alignItems: 'center', gap: 5, padding: '2px 4px', borderRadius: 4, border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left', minWidth: 0, width: '100%', fontSize: '0.62rem', lineHeight: 1.3, fontVariantNumeric: 'tabular-nums', opacity: cls.bucket === 'done' ? 0.65 : 1 },
                                       children: [
                                         jsx('span', { style: { width: 5, height: 5, borderRadius: 999, background: cls.color, flexShrink: 0 } }),
                                         jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: cls.bucket === 'running' ? 600 : 450 }, children: title }),
@@ -17387,17 +17309,7 @@ export function LaneDeckRightPane({ store }) {
                   : [
                       jsxs('div', {
                         'data-slot': 'lane-deck-inflight-header',
-                        style: {
-                          display: 'grid',
-                          gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
-                          gap: 6,
-                          padding: '2px 6px',
-                          fontSize: '0.58rem',
-                          fontWeight: 700,
-                          letterSpacing: '0.04em',
-                          color: C.muted,
-                          textTransform: 'uppercase'
-                        },
+                        style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px', gap: 6, padding: '2px 6px', fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.04em', color: C.muted, textTransform: 'uppercase' },
                         children: [
                           jsx('span', { children: 'Task' }),
                           jsx('span', { children: 'Resource' }),
@@ -17414,68 +17326,20 @@ export function LaneDeckRightPane({ store }) {
                           'data-card-id': item.cardId,
                           title: `${item.title}${item.worker ? ` · ${item.worker}` : ''}${item.runs ? ` · Run #${item.runs}` : ''}`,
                           onClick: () => void store.openCardWorkingSession?.({ cardId: item.cardId, workerSessionId: item.workingSessionId }),
-                          style: {
-                            display: 'grid',
-                            gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px',
-                            alignItems: 'center',
-                            gap: 6,
-                            padding: '5px 6px',
-                            borderRadius: 6,
-                            border: `1px solid ${C.border}`,
-                            background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
-                            color: 'inherit',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            fontSize: '0.67rem',
-                            minWidth: 0
-                          },
+                          style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 68px 38px 38px 28px', alignItems: 'center', gap: 6, padding: '5px 6px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)', color: 'inherit', cursor: 'pointer', textAlign: 'left', fontSize: '0.67rem', minWidth: 0 },
                           children: [
                             jsxs('span', {
                               style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
                               children: [
-                                item.track
-                                  ? jsx('span', {
-                                      style: {
-                                        padding: '0 4px',
-                                        borderRadius: 4,
-                                        border: `1px solid ${C.border}`,
-                                        fontSize: '0.56rem',
-                                        fontWeight: 700,
-                                        color: C.muted,
-                                        flexShrink: 0,
-                                        maxWidth: 68,
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap'
-                                      },
-                                      children: item.track
-                                    })
-                                  : null,
-                                jsx('span', {
-                                  style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 },
-                                  children: item.title
-                                }),
-                                item.prNum
-                                  ? jsx('span', { style: { fontSize: '0.6rem', color: C.accent, flexShrink: 0 }, children: `#${item.prNum}` })
-                                  : null
+                                item.track ? jsx('span', { style: { padding: '0 4px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.56rem', fontWeight: 700, color: C.muted, flexShrink: 0, maxWidth: 68, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: item.track }) : null,
+                                jsx('span', { style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }, children: item.title }),
+                                item.prNum ? jsx('span', { style: { fontSize: '0.6rem', color: C.accent, flexShrink: 0 }, children: `#${item.prNum}` }) : null
                               ]
                             }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: '#3b82f6', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-                              children: item.worker || '—'
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: 'var(--foreground)', fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.nowLabel
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.totalLabel
-                            }),
-                            jsx('span', {
-                              style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' },
-                              children: item.runs > 0 ? `#${item.runs}` : '—'
-                            })
+                            jsx('span', { style: { fontSize: '0.62rem', color: '#3b82f6', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: item.worker || '—' }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: 'var(--foreground)', fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.nowLabel }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.totalLabel }),
+                            jsx('span', { style: { fontSize: '0.62rem', color: C.muted, fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap' }, children: item.runs > 0 ? `#${item.runs}` : '—' })
                           ]
                         }, item.cardId))
                       }, 'rows')
