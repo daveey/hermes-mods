@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from _panel_model_attention import (
+    _cp_panel_bucket,
     agent_hold,
     human_owned,
     triage_entry,
@@ -48,8 +49,9 @@ def stuck_waiting_roots(rows, bundle):
     Counts are distinct waiting cards in this panel snapshot, not global totals.
     """
     roots_by_card, dependents = {}, {}
+    aliases = frozenset(g for g in [bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])] if g)
     for row in rows:
-        if (row.get('source') != 'aurora' or row.get('panel_bucket') != 'waiting'
+        if (row.get('source') != 'aurora' or _cp_panel_bucket(row) != 'waiting'
                 or row.get('transitively_stuck') is not True or row.get('effectively_deferred') is True):
             continue
         pending = list(wait_parents(row, bundle, primary=False))
@@ -59,7 +61,10 @@ def stuck_waiting_roots(rows, bundle):
                 break
             parent = pending.pop(0)
             identity = key(parent)
-            if any(parent.get(coord) != row.get(coord) for coord in ('gateway', 'profile', 'board')):
+            if (parent.get('stale') or parent.get('partial_source_unknown')
+                    or any(parent.get(coord) != row.get(coord) for coord in ('profile', 'board'))
+                    or (parent.get('gateway') != row.get('gateway')
+                        and not {parent.get('gateway'), row.get('gateway')} <= aliases)):
                 continue
             if identity in visited:
                 continue

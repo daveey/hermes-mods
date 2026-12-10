@@ -42,3 +42,42 @@ def test_stuck_root_cycle_missing_and_foreign_hydration_stay_unknown():
     assert model.stuck_waiting_roots([child], bundle)[model.key(child)] == []
     bundle['cards']['child']['detail']['links']['parents'] = ['child']
     assert model.stuck_waiting_roots([child], bundle)[model.key(child)] == []
+
+
+def test_unreadable_dependent_intermediate_and_root_do_not_publish_counts():
+    model = _load('_sp_stuck_readable', 'model.py')
+    owner = dict(gateway='example', profile='default', board='default', source='aurora')
+    for flag in ('stale', 'partial_source_unknown'):
+        for unreadable in ('child', 'middle', 'root'):
+            root = dict(owner, id='root', title='Root', status='blocked', panel_bucket='stuck')
+            middle = dict(owner, id='middle', title='Middle', status='blocked', panel_bucket='waiting', transitively_stuck=True)
+            child = dict(owner, id='child', title='Child', status='blocked', panel_bucket='waiting', transitively_stuck=True)
+            rows = {'child': child, 'middle': middle, 'root': root}
+            rows[unreadable][flag] = True
+            cards = {r['id']: dict(owner, detail=dict(task=r, links={'parents': [p['id'] for p in parents]}, link_tasks=parents))
+                     for r, parents in ((child, [middle]), (middle, [root]), (root, []))}
+            bundle = dict(gateway='example', profile='default', tasks=list(rows.values()), cards=cards, requests=[])
+            projected = model.stuck_waiting_roots(bundle['tasks'], bundle)
+            assert not projected.get(model.key(child)), (flag, unreadable, projected)
+            panel = model.reduce_panel(bundle, now=10000)
+            views = [v for section in panel['sections'].values() for v in section]
+            assert not any(v.get('id') == 'child' and v.get('stuck_roots') for v in views)
+
+
+def test_trusted_gateway_alias_preserves_root_but_not_foreign_profile_or_board():
+    model = _load('_sp_stuck_alias', 'model.py')
+    owner = dict(gateway='example', profile='default', board='default', source='aurora')
+    child = dict(owner, id='child', title='Child', status='blocked', panel_bucket='waiting', transitively_stuck=True)
+    root = dict(owner, id='root', gateway='install:example', title='Root', status='blocked', panel_bucket='stuck')
+    bundle = dict(gateway='example', gateway_aliases=['install:example'], profile='default', tasks=[child, root], cards={
+        'child': dict(owner, detail=dict(task=child, links={'parents': ['root']}, link_tasks=[root])),
+        'root': dict(owner, gateway='install:example', detail=dict(task=root))}, requests=[])
+    roots = model.stuck_waiting_roots([child], bundle)[model.key(child)]
+    assert len(roots) == 1 and roots[0]['id'] == 'root' and roots[0]['waiting_count'] == 1
+    panel = model.reduce_panel(bundle, now=10000)
+    assert any(v.get('stuck_roots') == roots for section in panel['sections'].values() for v in section)
+    for coord in ('gateway', 'profile', 'board'):
+        previous = root[coord]
+        root[coord] = 'foreign'
+        assert not model.stuck_waiting_roots([child], bundle)[model.key(child)]
+        root[coord] = previous
