@@ -261,13 +261,36 @@ def parse_tags(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+# Labels unambiguous enough to override an explicit `role="builder"` (machine-generated
+# review/probe/replan/merge-gate cards). Fuzzy prose patterns (housekeeping, alert/alarm,
+# heartbeat, self-heal, triage, repopt meta-role prefixes) never override `role="builder"`
+# unless the title carries an explicit machine prefix (`Telemetry alert:` or `[repopt:saturate:`).
+_BUILDER_OVERRIDE_LABELS = frozenset({
+    "exact-head review",
+    "delta re-review",
+    "PR review",
+    "auto_replan_prerequisite",
+    "replan nonconverging card",
+    "selfheal-probe",
+    "desktop-probe",
+    "ship-ceremony/merge-gate",
+    "uncommitted hermes-mods edits",
+    "skills sync",
+})
+
+
 @lru_cache(maxsize=16384)
 def _classify_text(title: str, body: str, *, is_builder: bool = False) -> tuple[bool, str]:
     t = title.strip()
     if t and _OVERHEAD_TITLE_ANY.search(t):
+        t_low = t.lower()
         for label, pat in OVERHEAD_TITLE_PATTERNS:
-            if is_builder and label == "repopt meta-role" and "[repopt:saturate:" not in t.lower():
-                continue
+            if is_builder and label not in _BUILDER_OVERRIDE_LABELS:
+                if not (
+                    (label == "repopt meta-role" and "[repopt:saturate:" in t_low)
+                    or (label == "alarm/alert" and t_low.startswith("telemetry alert:"))
+                ):
+                    continue
             if pat.search(t):
                 return True, f"Overhead/housekeeping card ({label})"
 

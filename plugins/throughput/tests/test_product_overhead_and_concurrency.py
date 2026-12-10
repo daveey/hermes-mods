@@ -135,6 +135,9 @@ def test_classify_overhead_preserves_real_product_cards(kwargs):
     ({"title": "[relay-v1 #R3] View-model projections: floor (slots, phase, heartbeat age)", "lane": "relay", "role": "builder"}, "product"),
     ({"title": "Vetter: decompose builder mega-cards on 422 run cap", "lane": "hermes", "role": "builder"}, "platform"),
     ({"title": "Retro: Fix e2e_canary.py desktop_cold_boot 404", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "BB-212: harden hub listening-service housekeeping/tap supervision", "lane": "babybear", "role": "builder"}, "product"),
+    ({"title": "Alert when hermes-hub stays >2h behind origin/main", "lane": "hermes", "role": "builder"}, "platform"),
+    ({"title": "Telemetry alert: Aurora CP GET /v1/metrics is slow", "lane": "hermes", "role": "builder"}, "ceremony"),
 ] + [
     ({"title": "Routine pass", "lane": "hermes", "role": role}, "ceremony")
     for role in OV.OVERHEAD_META_ROLES
