@@ -548,7 +548,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(text(slot(deckTree, 'lane-deck-title')[0]), 'babybear')
     assert.equal(text(slot(deckTree, 'lane-deck-status-badge')[0]), 'CI RED')
     assert.match(text(slot(deckTree, 'lane-kpi-running')[0]), /6\/4/)
-    assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /2/)
+    assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /Needs You1blocked · 1 ideas/)
     assert.match(text(slot(deckTree, 'lane-kpi-burn')[0]), /4\.9k|4\.8k/)
     assert.match(text(slot(deckTree, 'lane-kpi-ci')[0]), /MAIN RED/)
 
@@ -567,25 +567,45 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(slot(deckTree, 'lane-ci-incident-extra')[0]), /\+1 more fix card/)
     assert.ok(all(ciIncident, n => n?.props?.['data-action'] === 'open-ci-fixer-session').length === 1, 'renders Session button for active fixer')
 
-    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
-    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, bogus: true }), { meta: false, burndown: false, milestones: true, inflight: true, dag: false, ops: true })
-    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: false }), { meta: true, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections(null), { meta: false, ideas: true, burndown: true, milestones: false, inflight: true, dag: false, ops: false })
+    assert.deepEqual(m.normalizeLaneDeckSections({ ops: true, burndown: false, milestones: true, ideas: false, bogus: true }), { meta: false, ideas: false, burndown: false, milestones: true, inflight: true, dag: false, ops: true })
+    assert.deepEqual(m.normalizeLaneDeckSections({ dag: 'yes', meta: true, inflight: false }), { meta: true, ideas: true, burndown: true, milestones: false, inflight: false, dag: false, ops: false })
 
-    // Sections replace tabs: no tab strip; Burndown & In Flight Right Now open by default; Milestones + Blocker DAG + Ops & Roles collapsed to one summary line
+    // Sections replace tabs: no tab strip; Ideas, Burndown & In Flight Right Now open by default; Meta, Milestones, Blocker DAG & Ops & Roles collapsed to one colored summary line
     assert.equal(slot(deckTree, 'lane-deck-tabs').length, 0, 'no tab strip')
     const sections = slot(deckTree, 'lane-deck-section')
-    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
-    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'false', 'true', 'false', 'false'])
+    assert.deepEqual(sections.map(s => s.props['data-section']), ['meta', 'ideas', 'burndown', 'milestones', 'inflight', 'dag', 'ops'])
+    assert.deepEqual(sections.map(s => s.props['data-open']), ['false', 'true', 'true', 'false', 'true', 'false', 'false'])
+    assert.equal(slot(deckTree, 'lane-deck-ideas').length, 1, 'Ideas to Approve renders as its own separate section')
+    assert.equal(slot(slot(deckTree, 'lane-deck-waiting')[0], 'lane-waiting-idea-card').length, 0, 'Waiting on You never mixes pending ideas with blocking cards')
+    assert.equal(slot(slot(deckTree, 'lane-deck-ideas')[0], 'lane-waiting-idea-card').length, 1, 'pending ideas live exclusively in the Ideas to Approve section')
     assert.equal(slot(deckTree, 'lane-deck-burndown').length, 1, 'burndown chart body shown by default')
     assert.equal(slot(deckTree, 'lane-deck-milestones').length, 0, 'milestones body hidden while collapsed by default')
     assert.equal(slot(deckTree, 'lane-deck-inflight').length, 1, 'in-flight body shown by default')
     assert.equal(slot(deckTree, 'lane-role-row').length, 0, 'roles hidden while Ops & Roles is collapsed')
-    const summaries = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], text(s)]))
+    const summaryNodes = Object.fromEntries(slot(deckTree, 'lane-deck-section-summary').map(s => [s.props['data-section'], s]))
+    const summaries = Object.fromEntries(Object.entries(summaryNodes).map(([k, s]) => [k, text(s)]))
+    assert.match(summaries.ideas, /1 pending/)
     assert.match(summaries.burndown, /settled|no scope yet/)
-    assert.match(summaries.milestones, /2 tracks · 2\/4 done \(50%\) · 1 running/)
+    assert.match(summaries.milestones, /2 tracks · 2\/4 done \(50%\) · 1 running · 1 CI\/Q/)
     assert.match(summaries.inflight, /1 active · 1 worker · longest 26m/)
     assert.match(summaries.ops, /running · .* soon · \d+\/7 roles active/)
     assert.ok(summaries.dag.length > 0, 'dag summary line present')
+    // Collapsed section summaries preserve the same semantic colors as their expanded views (e.g. running tasks in blue)
+    const partColor = (sec, key) => all(summaryNodes[sec], n => n?.props?.['data-summary-part'] === key)[0]?.props?.style?.color
+    assert.equal(partColor('inflight', 'active'), '#3b82f6', 'In Flight active count uses blue')
+    assert.equal(partColor('inflight', 'workers'), '#3b82f6', 'In Flight workers count uses blue')
+    assert.equal(partColor('ops', 'running'), '#3b82f6', 'Ops & Roles running tasks use blue')
+    assert.equal(partColor('ops', 'soon'), '#06b6d4', 'Ops & Roles soon tasks use cyan')
+    assert.equal(partColor('ops', 'roles'), '#22c55e', 'Ops & Roles active roles use green')
+    assert.equal(partColor('milestones', 'done'), '#22c55e', 'Milestones done count uses green')
+    assert.equal(partColor('milestones', 'running'), '#3b82f6', 'Milestones running count uses blue')
+    assert.equal(partColor('milestones', 'ciq'), '#f59e0b', 'Milestones CI/Q count uses amber')
+    assert.equal(partColor('burndown', 'settled'), '#22c55e', 'Burndown settled count uses green')
+    assert.equal(partColor('burndown', 'left'), '#f59e0b', 'Burndown remaining count uses amber')
+    assert.equal(partColor('meta', 'accel'), '#3b82f6', 'Meta-Ops Accelerate RUNNING uses blue')
+    assert.equal(partColor('meta', 'drag'), '#f59e0b', 'Meta-Ops drag signals use amber')
+    assert.equal(partColor('ideas', 'ideas'), '#a855f7', 'Ideas to Approve count uses purple')
 
     // In Flight Right Now is already expanded by default; expanding Milestone Architecture Progress shows both panels
     slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'milestones').props.onClick()
@@ -792,6 +812,22 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && String(c.body?.spec_file || '').endsWith('.md')))
     assert.equal(slot(deckWithExpandedIdea, 'lane-deck-working-now').length, 0, 'redundant Working On Now block removed from Ops & Roles in favor of top-level In Flight Right Now')
     assert.equal(slot(deckWithExpandedIdea, 'lane-working-soon-row').length, 2)
+
+    // Lane with 0 blocking cards and pending ideas: Waiting on You stays green/clear while Ideas to Approve renders separately
+    const prevAttention = store.$attention.get()
+    const prevDecided = store.$decidedSpecFiles.get()
+    store.$attention.set([])
+    store.$decidedSpecFiles.set({})
+    const ideasOnlyTree = render(m.LaneDeckRightPane({ store }))
+    const waitingClear = slot(ideasOnlyTree, 'lane-deck-waiting')[0]
+    assert.equal(waitingClear.props['data-empty'], 'true', 'Waiting on You shows clear banner when only ideas are pending')
+    assert.match(text(waitingClear), /0 blocked cards waiting on you/)
+    const kpiWaiting = slot(ideasOnlyTree, 'lane-kpi-waiting')[0]
+    assert.match(text(kpiWaiting), /Needs You01 ideas/)
+    assert.equal(slot(ideasOnlyTree, 'lane-deck-ideas').length, 1, 'Ideas to Approve stays mounted independently when Waiting on You is empty')
+    assert.equal(slot(slot(ideasOnlyTree, 'lane-deck-ideas')[0], 'lane-waiting-idea-card').length, 1)
+    store.$attention.set(prevAttention)
+    store.$decidedSpecFiles.set(prevDecided)
   } finally {
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
