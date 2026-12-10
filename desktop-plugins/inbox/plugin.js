@@ -1857,6 +1857,7 @@ export function createStore(ctx) {
   const $loopViewByLane = atom({})
   const $loopViewLoading = atom(false)
   const $loopViewError = atom('')
+  const $loopViewErrorByLane = atom({})
   const $loopActionBusy = atom('')
   const $decidedSpecFiles = atom({})
   const $expandedIdeaDetails = atom({})
@@ -2655,29 +2656,50 @@ export function createStore(ctx) {
   }
 
   const loopViewFetchSeq = new Map()
-  const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
+  const loopViewInFlight = new Map()
+  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const campKey = str(campaign).trim()
+    const inflightKey = `${laneKey}|${campKey}`
+    if (coalesce && loopViewInFlight.has(inflightKey)) {
+      return loopViewInFlight.get(inflightKey)
+    }
     const controlSnapshot = new Map(laneControlAcks)
     const seq = (loopViewFetchSeq.get(laneKey) || 0) + 1
     loopViewFetchSeq.set(laneKey, seq)
     if (!silent) $loopViewLoading.set(true)
     $loopViewError.set('')
-    try {
-      const qs = new URLSearchParams({ lane: laneKey })
-      if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
-      const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
-      if (seq !== loopViewFetchSeq.get(laneKey)) return null
-      if (res && typeof res === 'object') {
-        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
+    const run = (async () => {
+      try {
+        const qs = new URLSearchParams({ lane: laneKey })
+        if (campKey) qs.set('campaign', campKey)
+        const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 25_000 }))
+        if (seq !== loopViewFetchSeq.get(laneKey)) return null
+        if (res && typeof res === 'object') {
+          $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
+        }
+        const prevErrs = $loopViewErrorByLane.get() || {}
+        if (prevErrs[laneKey]) {
+          const nextErrs = { ...prevErrs }
+          delete nextErrs[laneKey]
+          $loopViewErrorByLane.set(nextErrs)
+        }
+        return res
+      } catch (e) {
+        const msg = str(e?.message || e)
+        $loopViewError.set(msg)
+        if (seq === loopViewFetchSeq.get(laneKey)) {
+          $loopViewErrorByLane.set({ ...($loopViewErrorByLane.get() || {}), [laneKey]: msg })
+        }
+        return null
+      } finally {
+        if (loopViewInFlight.get(inflightKey) === run) loopViewInFlight.delete(inflightKey)
+        if (!silent) $loopViewLoading.set(false)
       }
-      return res
-    } catch (e) {
-      $loopViewError.set(str(e?.message || e))
-      return null
-    } finally {
-      if (!silent) $loopViewLoading.set(false)
-    }
+    })()
+    loopViewInFlight.set(inflightKey, run)
+    return run
   }
 
   const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
@@ -5817,6 +5839,7 @@ export function createStore(ctx) {
     $loopViewByLane,
     $loopViewLoading,
     $loopViewError,
+    $loopViewErrorByLane,
     $loopActionBusy,
     $decidedSpecFiles,
     $setupPreview,
@@ -15523,6 +15546,8 @@ export function LaneDeckRightPane({ store }) {
   const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
+  const loopViewErrorByLane = useValue(store.$loopViewErrorByLane || FALLBACK_BOOL_ATOM) || {}
+  const loopViewLoading = Boolean(useValue(store.$loopViewLoading || FALLBACK_BOOL_ATOM))
   const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM) || ''
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
@@ -15553,7 +15578,7 @@ export function LaneDeckRightPane({ store }) {
   useEffect(() => {
     setCapDraft(null)
     setQuickIdeaOpen(false)
-    if (laneKey && !viewsByLane?.[laneKey]) {
+    if (laneKey) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
     return () => store.cancelThrottleSlider?.(laneKey)
@@ -15865,12 +15890,14 @@ export function LaneDeckRightPane({ store }) {
     : Math.max(cbTrippedCards.length, row.cbTripped || 0)
 
   // Health / Error / Throttle messages
+  const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
   const healthAlerts = []
   const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
   if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
   if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (effectiveCbTripped > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
+  if (laneViewError) healthAlerts.push({ tone: '#f59e0b', text: `View refresh failed (showing cached): ${firstLine(laneViewError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
 
@@ -15971,6 +15998,18 @@ export function LaneDeckRightPane({ store }) {
                     onClick: () => setQuickIdeaOpen(v => !v),
                     style: { height: 22, padding: '0 7px', fontSize: '0.67rem' },
                     children: '+ Idea'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'lane-deck-refresh',
+                    title: 'Refresh lane view',
+                    onClick: () => {
+                      void store.fetchLoopView?.(laneKey)
+                      void store.fetchLoops?.({ silent: true })
+                    },
+                    style: { height: 22, padding: '0 6px', fontSize: '0.67rem' },
+                    children: loopViewLoading ? '…' : '↻'
                   }),
                   jsx('button', {
                     type: 'button',
@@ -17811,7 +17850,7 @@ export default {
           loopsOffRouteTicks = 0
           void store.fetchLoops({ silent: true })
           const selLane = str(store.$selectedLoopLane.get() || '').trim()
-          if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true })
+          if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true, coalesce: true })
           return
         }
         loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3

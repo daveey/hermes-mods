@@ -1427,3 +1427,67 @@ test('stale cached asks render amber stale badge and Retry banner across Lanes s
     globalThis.document = prevDoc
   }
 })
+
+test('fetchLoopView coalesces overlapping silent polls, uses 25s timeout, and surfaces per-lane refresh errors in Lane Deck', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = { location: { hash: '#/' } }
+  globalThis.document = { hidden: false }
+  const restCalls = []
+  let resolveFirst = null
+  let failNext = false
+  const ctx = {
+    rest: (path, opts) => {
+      restCalls.push({ path, opts })
+      if (path.startsWith('/loops/view')) {
+        if (failNext) return Promise.reject(new Error('Request timed out after 25000ms'))
+        return new Promise(resolve => { resolveFirst = resolve })
+      }
+      return Promise.resolve({})
+    },
+    storage: { get: () => null, set: () => {} },
+    onDispose: () => {}
+  }
+  const store = m.createStore(ctx, { state: {}, connections: { items: [] } })
+  try {
+    store.$loopsData.set({
+      available: true,
+      loops: [{ lane: 'craftmax', title: 'craftmax', running: 2, ready: 1, total: 10, cb_tripped: 0 }]
+    })
+    store.$selectedLoopLane.set('craftmax')
+
+    // Overlapping coalesced poll must share the in-flight request instead of superseding/discarding it
+    const p1 = store.fetchLoopView('craftmax', { silent: true, coalesce: true })
+    const p2 = store.fetchLoopView('craftmax', { silent: true, coalesce: true })
+    assert.equal(restCalls.filter(c => c.path.startsWith('/loops/view')).length, 1)
+    assert.equal(restCalls[0].opts.timeoutMs, 25_000)
+
+    resolveFirst({ lane: 'craftmax', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.lane, 'craftmax')
+    assert.equal(r2.lane, 'craftmax')
+    assert.equal(store.$loopViewByLane.get().craftmax.lane, 'craftmax')
+    assert.equal(store.$loopViewErrorByLane.get().craftmax, undefined)
+
+    // Subsequent failure keeps cached view but surfaces stale-view warning in Lane Deck health strip
+    failNext = true
+    await store.fetchLoopView('craftmax', { silent: true })
+    assert.match(store.$loopViewErrorByLane.get().craftmax, /timed out/i)
+    const deck = render(m.LaneDeckRightPane({ store }))
+    const healthStrip = slot(deck, 'lane-deck-health-strip')[0]
+    assert.match(text(healthStrip), /View refresh failed \(showing cached\): Request timed out/)
+    const refreshBtn = all(deck, n => n.props?.['data-action'] === 'lane-deck-refresh')[0]
+    assert.ok(refreshBtn, 'Lane Deck HUD exposes manual refresh button')
+
+    // Successful retry clears per-lane error
+    failNext = false
+    const p3 = store.fetchLoopView('craftmax')
+    resolveFirst({ lane: 'craftmax', telemetry: { metrics: { cbTrippedCount: 0 }, cards: [] } })
+    await p3
+    assert.equal(store.$loopViewErrorByLane.get().craftmax, undefined)
+  } finally {
+    store.dispose?.()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})
