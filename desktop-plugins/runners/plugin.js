@@ -178,11 +178,9 @@ const ownerQueryKey = (o) => ['runners', 'owner', o.gateway_id, o.profile]
 const ownerKey = (o) => JSON.stringify(ownerQueryKey(o))
 
 function repairValidRoute(r) {
-  return (
-    r &&
+  return r &&
     ['connectionId', 'profile', 'targetProfile'].every((k) => typeof r[k] === 'string' && r[k].trim()) &&
     ['local', 'remote'].includes(r.mode)
-  )
 }
 
 function verifyEnvelope(value, route, expected, discovery = false) {
@@ -245,9 +243,7 @@ export function createRepairClient(ctx, hostRef = host) {
   const reason = 'Repair sessions retired: safe session-start API unavailable'
   async function openRepair() { throw repairSafeError(reason) }
   async function repair() { throw repairSafeError(reason) }
-  async function prepare() {
-    return { enabled: false, label: 'Repair sessions unavailable', reason, row: null }
-  }
+  async function prepare() { return { enabled: false, label: 'Repair sessions unavailable', reason, row: null } }
   return { prepare, repair, openRepair, request }
 }
 
