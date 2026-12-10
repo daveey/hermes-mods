@@ -2490,7 +2490,7 @@ export function createStore(ctx) {
     // Other surfaces have narrower shapes: compare their projected keys, including
     // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
     const keys = Object.keys(ack.patch).filter(key => surface === 'viewPending'
-      ? key.startsWith('max_concurrent_runs') || key === 'paused'
+      ? ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'paused'].includes(key)
       : key in row)
     const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
@@ -2509,12 +2509,15 @@ export function createStore(ctx) {
     if (!Object.keys(patch).length) return
     laneControlAcks.set(lane, { token, patch, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
     const data = $loopsData.get() || {}
-    const snapshot = new Map()
+    // Only the written lane changes here; other lanes may already have accepted
+    // newer authoritative values after their own acknowledgements converged.
+    const patchRows = rows => Array.isArray(rows) ? rows.map(row =>
+      str(row?.lane || row?.name) === lane ? { ...row, ...patch } : row) : []
     $loopsData.set({ ...data,
-      loops: mergeControlList(data.loops, snapshot),
-      project_role_mixes: mergeControlList(data.project_role_mixes, snapshot),
-      lanes_without_loop: mergeControlList(data.lanes_without_loop, snapshot),
-      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, mergeLaneControls(key, value, snapshot, 'listPending')]))
+      loops: patchRows(data.loops),
+      project_role_mixes: patchRows(data.project_role_mixes),
+      lanes_without_loop: patchRows(data.lanes_without_loop),
+      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? { ...value, ...patch } : value]))
     })
     const views = $loopViewByLane.get() || {}
     const view = views[lane] || { lane }

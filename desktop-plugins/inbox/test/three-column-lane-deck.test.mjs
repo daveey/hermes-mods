@@ -69,7 +69,7 @@ for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgem
 
 for (const share of [undefined, 25]) test(`ack convergence respects projected fields and fences same-cap stale metadata (share=${share})`, async () => {
   const ack = { lane: 'sample', max_concurrent_runs: 12, max_concurrent_runs_set_by: 'human:operator',
-    max_concurrent_runs_reason: 'new-reason', max_concurrent_runs_expires_at: 'new-TTL', paused: false,
+    max_concurrent_runs_reason: 'new-reason', max_concurrent_runs_expires_at: 'new-TTL', max_concurrent_runs_set_at: 'new-time', paused: false,
     ...(share === undefined ? {} : { target_share_pct: share }) }
   const reads = []
   const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
@@ -81,7 +81,7 @@ for (const share of [undefined, 25]) test(`ack convergence respects projected fi
       reads.splice(detail, 1)[0].resolve({ lane: 'sample', lane_summary: row })
       await sleep(0)
     }
-    const { target_share_pct, ...projected } = ack
+    const { target_share_pct, max_concurrent_runs_set_at, ...projected } = ack
     await settle({ ...projected, max_concurrent_runs_reason: 'old-reason', max_concurrent_runs_expires_at: 'old-TTL' })
     assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_reason, 'new-reason')
     assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs_expires_at, 'new-TTL')
@@ -92,6 +92,40 @@ for (const share of [undefined, 25]) test(`ack convergence respects projected fi
     await settle({ ...projected, max_concurrent_runs: 20, max_concurrent_runs_set_by: 'another-operator' })
     await fresh
     assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 20, 'summary omits share, but must still converge and accept later authoritative caps')
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('saving another lane preserves a converged lane newer authoritative cap on every list surface', async () => {
+  const reads = []
+  const a = { lane: 'a', max_concurrent_runs: 12, paused: false }
+  const b = { lane: 'b', max_concurrent_runs: 8, paused: false }
+  const data = row => ({ available: true, loops: [row, b], project_role_mixes: [row, b], lanes_without_loop: [row, b], aurora_lanes: { a: row, b } })
+  const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
+    ? Promise.resolve({ ok: true, lane: path.includes('/a/') ? a : b })
+    : new Promise(resolve => reads.push({ path, resolve })) })
+  const settleList = async row => {
+    const idx = reads.findIndex(r => r.path === '/loops')
+    assert.ok(idx >= 0)
+    reads.splice(idx, 1)[0].resolve(data(row))
+    await sleep(0)
+  }
+  try {
+    store.$loopsData.set(data({ ...a, max_concurrent_runs: 4 }))
+    await store.setLaneThrottle('a', { maxConcurrentRuns: 12 })
+    await settleList(a)
+    const newer = store.fetchLoops({ silent: true })
+    await settleList({ ...a, max_concurrent_runs: 20 })
+    await newer
+    await store.setLaneThrottle('b', { maxConcurrentRuns: 8 })
+    const state = store.$loopsData.get()
+    for (const surface of ['loops', 'project_role_mixes', 'lanes_without_loop']) {
+      assert.equal(state[surface].find(row => row.lane === 'a').max_concurrent_runs, 20, surface)
+      assert.equal(state[surface].find(row => row.lane === 'b').max_concurrent_runs, 8, surface)
+    }
+    assert.equal(state.aurora_lanes.a.max_concurrent_runs, 20)
   } finally {
     for (const read of reads) read.resolve({})
     store.dispose?.()
