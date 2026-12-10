@@ -440,9 +440,10 @@ terminal/execute-code guard checks. Existing
 ## Decision-module updates in running workers
 
 Once this reload boundary has been activated, running workers pick up changes to
-`guard.py` on their next tool call, without exiting. The hook stats its nanosecond
-mtime and size before computing a verdict; unchanged code is not re-read. A changed
-file is executed into a fresh module, then swapped only after successful loading.
+`guard.py` or its `_guard_*.py` source parts on their next tool call, without exiting.
+The hook stats each file's nanosecond mtime and size before computing a verdict;
+unchanged code is not re-read. The complete graph is loaded into a fresh namespace,
+then swapped only after successful loading and a stable source fingerprint.
 A syntax/load error retains the last good decisions and logs one warning per changed
 fingerprint. Successful reloads log `live-checkout-guard: reloaded guard.py`.
 `__init__.py`, hook registration and tool schemas are **not** hot-reloaded by this
@@ -451,3 +452,23 @@ boundary; their existing activation paths still apply.
 Regression coverage: `tests/test_guard_decision_reload.py` at the repository root
 loads temporary plugin copies and exercises the registered pre-tool hook across
 allowed-to-refused edits, syntax errors, recovery and same-second/same-size edits.
+`tests/test_guard_modules.py` additionally covers helper-only edits, stale helper
+bytecode, missing helpers, racing edits and facade monkeypatch compatibility.
+
+### Decision source layout
+
+`guard.py` is the backwards-compatible entrypoint for all public and private names.
+Its fixed local source parts separate paths/file tools (`_guard_paths.py`), quoting
+and tokenization (`_guard_lex.py`), the standalone shared heredoc parser
+(`_guard_heredoc.py`), Git checks (`_guard_git.py`), shell orchestration
+(`_guard_shell.py`), update fencing (`_guard_update.py`) and terminal/Python checks
+(`_guard_tools.py`). Stash retirement remains in the existing `stash_retirement.py`;
+plugin hook registration remains in `__init__.py`.
+
+These internal source parts intentionally execute in the facade's namespace rather
+than becoming independently cached imports. This preserves arbitrary-name file
+loading, private exports, facade monkeypatches, recursive cross-check calls and a
+single shell ContextVar per generation. Do not import a source part directly.
+Keep the heredoc block byte-identical to the standalone tailnet copy; its existing
+source-identity test now reads `_guard_heredoc.py`.
+
