@@ -24,6 +24,27 @@ test('canonical capacity is not recomputed from card details or throttle estimat
   assert.equal(group.pips.filter(p => p === 'thr').length, 3)
 })
 
+test('canonical panel preserves unavailable capacity without throughput estimates', async () => {
+  const now = Date.now()
+  for (const state of ['active', 'draining', 'lost']) {
+    const machine = { name: 'worker-a1', state, slots: 8, running: [],
+      slots_source: 'fleet-capacity/v1', busy_slots: 3, schedulable_slots: 5,
+      free_schedulable_slots: 2 }
+    const view = { at: now, gateways: { at: now, state: 'ready', capacity_schema: 'fleet-capacity/v1',
+      machines: [machine], total_busy_slots: 3, online_worker_slots: 8 },
+      ci: { state: 'not_configured', machines: [] } }
+    const ui = await mount(React.createElement(P.Panel, { view, now }))
+    try {
+      const row = ui.container.querySelector('[data-machine="worker-a1"]')
+      assert.equal(row.querySelectorAll('.hermes-fleet-slot').length, 8)
+      assert.equal(row.querySelectorAll('.hermes-fleet-slot.is-throttled').length, 3)
+      assert.equal(row.querySelectorAll('.hermes-fleet-slot.is-unknown.is-throttled').length, 3)
+      assert.match(row.querySelector('.hermes-fleet-slot.is-throttled').title, /unavailable.*canonical fleet/i)
+      assert.equal(row.querySelector('.hermes-fleet-count').textContent, '3/8')
+    } finally { await ui.close() }
+  }
+})
+
 test('offline canonical occupancy stays lost when card details are unavailable', async () => {
   const now = Date.now()
   const machine = { name: 'worker-lost', state: 'lost', slots: 2, running: [],

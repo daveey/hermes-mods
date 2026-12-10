@@ -811,7 +811,11 @@ function GatewayRow({ m, now, snapshotNow = now, limit, caps }) {
       ...Array.from({ length: free }, (_, i) => {
         const x = over(m.running.length + i)
         return h(Slot, { key: `free-${i}`, state: freeState, throttled: x, title: drainNote || (x ? `cannot start: ${lim.why}` : SLOT_TITLE[freeState]) })
-      })),
+      }),
+      ...Array.from({ length: canonicalMachine(m) ? Math.max(0, m.slots - busy - free) : 0 }, (_, i) => h(Slot, {
+        key: `unavailable-${i}`, state: 'unknown', throttled: true,
+        title: 'Slot unavailable according to canonical fleet capacity'
+      }))),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-waiting', title: m.waiting != null ? `${m.waiting} unleased ready card(s) for gateway-dispatched profiles match placement labels (including skill labels) on ${m.name}. Need a slot here; portable cards can also fit other machines. Does not include transient admission limits or machine availability.` : undefined }, m.waiting != null ? `${m.waiting}` : ''),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-ineligible', title: m.ineligible != null ? `${m.ineligible} unleased ready card(s) for gateway-dispatched profiles cannot run here: placement labels, skill labels, machine pins or pinned-only policy do not match ${m.name}, or the card is another gateway's default-placement card that ${m.name} never picks up.` : undefined }, m.ineligible != null ? `${m.ineligible}` : ''),
     h(MeterCell, { k: 'cpu', v, staleMetrics }),
