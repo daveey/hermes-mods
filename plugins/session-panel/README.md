@@ -53,6 +53,27 @@ A bundle holds what the panel would otherwise fetch itself, in the same shapes:
 | `done` | `/api/plugins/user-steps/session-cards?ids=<lineage>` rows (finished cards and settled remote receipts) |
 | `cards` | `{id: {detail, board}}`: a slim `/api/plugins/kanban/tasks/<id>` for every card on a linked card's dependency chain (open parents and card ids named in waits, parks and asks; six hops, 80 cards, stopping at running or finished cards): the task row with `wake_check` and `ready_since`, parents with status, the newest 40 events, the last run, the queue note, and `owner` for a replica card. Left out because they move without changing anything the chain shows: heartbeat events, `last_heartbeat_at`, and the read-time-stamped `execution_observations` of the queue note (the card rows in `tasks` keep the evidence the panel judges). A full detail is ~48 KB and ~700 ms on the hub; this is a few KB and under 5 ms. |
 
+## Bounded Aurora hydration
+
+Feed ticks warm raw membership and details for all dirty watched sessions before
+serial reduction/publication, rather than warming only the first UI chunk.
+Current core panel translators share a reader-lifetime eight-request raw I/O cap,
+plus one separate translation lane for core enrichment's hidden I/O (at most nine
+concurrent requests total). Translation followers never consume raw I/O slots.
+A single 850 ms monotonic hydration budget covers admission and Future waits
+across all chunks, nested parent reads and CI/deploy history enrichment. Late responses never publish bundles;
+failed hydration stays stale and uses the existing finite retry lane. Hung
+transports retain their capacity slots, so later passes cannot grow more I/O
+threads or enqueue unbounded requests. Raw results are not retained across passes.
+This bounds the Aurora hydration phase, not unrelated source admission or reducer
+CPU; older core translators without client injection retain their compatibility
+path and do not receive this guarantee.
+
+Tests: `test_cards_batch.py` exercises a complete 30-session tick below one second
+with 40 ms per raw request (both offline and real-core translation), shared
+singleflight/concurrency, hung transport deadlines, and retry recovery without a
+new source write.
+
 ## Lane controls and mid-flight directives
 
 The session header exposes a Paused badge and Pause/Resume Lane control for the

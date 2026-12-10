@@ -5,6 +5,8 @@ class CoreReaders(_CardDetailReaders):
 
     def __init__(self, state_db: Optional[Path] = None):
         self._local = threading.local()
+        self._aurora_io_lock = threading.Lock()
+        self._aurora_io = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
         self._unavailable_lock = threading.Lock()
@@ -213,20 +215,27 @@ class CoreReaders(_CardDetailReaders):
             client = bound[0]
         else:
             client = ak.AuroraKanbanClient()
-        held['aurora_client'] = _AuroraPassReads(client, implicit_client=bound[0] is None)
+        # Keep I/O capacity across passes: timed-out calls still occupy their
+        # slots until transport completion, instead of spawning replacement pools.
+        with self._aurora_io_lock:
+            if self._aurora_io is None:
+                self._aurora_io = _AuroraReadPool()
+        held['aurora_client'] = _AuroraPassReads(
+            client, implicit_client=bound[0] is None, io_pool=self._aurora_io,
+            deadline=held.get('deadline'))
         return held['aurora_client']
 
     @contextmanager
     def pass_scope(self):
         """One feed pass on this thread: chunks share card records and Aurora raw reads, including nested parent
-        hydration and per-owner listings. Prefetch has three workers with a shared three-request HTTP budget;
+        hydration and per-owner listings. Prefetch has eight workers with a shared eight-request HTTP budget;
         the foreground can consume any completed read without joining other sessions.
         Created by the pass and dropped when it ends: never a cross-pass memo.
         """
         if getattr(self._local, 'pass_reads', None) is not None:
             yield
             return
-        self._local.pass_reads = {'cards': {}}
+        self._local.pass_reads = {'cards': {}, 'deadline': time.monotonic() + _AURORA_PASS_BUDGET_S}
         try:
             yield
         finally:
@@ -236,6 +245,12 @@ class CoreReaders(_CardDetailReaders):
                     client.close()
             finally:
                 self._local.pass_reads = None
+
+    def prepare_pass(self, sessions):
+        # Warm all watched membership/details, not just the first tiny UI chunk.
+        # Reduction and publication remain serial on the Feed owner thread.
+        with self.batch(sessions):
+            pass
 
     def _batch_scope(self):
         return getattr(self._local, 'batch', None)
@@ -306,7 +321,7 @@ class CoreReaders(_CardDetailReaders):
         scope = self._batch_scope()
         client = scope.get('aurora_client') if scope is not None else None
         if client is not None:
-            return panel_fn(list(ids), tuple(statuses), client=client.session_tasks_client(ids))
+            return client.translate(panel_fn, list(ids), tuple(statuses), client=client.session_tasks_client(ids))
         return panel_fn(list(ids), tuple(statuses))
 
     def _aurora_profile_gateway(self):
@@ -491,7 +506,16 @@ class CoreReaders(_CardDetailReaders):
         unique_ids = list(dict.fromkeys(session_ids))
         rows = {}
         missing_ids = []
-        with self._aurora_sessions_lock:
+        held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+        if held is None:
+            self._aurora_sessions_lock.acquire()
+        else:
+            remaining = held['deadline'] - time.monotonic()
+            if remaining <= 0 or not self._aurora_sessions_lock.acquire(timeout=remaining):
+                raise TimeoutError('Aurora panel pass deadline exceeded')
+        try:
+            if held is not None and time.monotonic() >= held['deadline']:
+                raise TimeoutError('Aurora panel pass deadline exceeded')
             if getattr(self, '_aurora_sessions_identity', None) != identity:
                 self._aurora_sessions_cache.clear()
                 self._aurora_sessions_identity = identity
@@ -511,8 +535,25 @@ class CoreReaders(_CardDetailReaders):
             if missing_ids:
                 # Current core owns protocol compatibility (including old-server
                 # fallback); the panel must never invent a per-session fallback.
-                fetched = _as.get_sessions_batch(
-                    missing_ids, profile_name=profile, include_lineage=include_lineage)
+                def fetch():
+                    return _as.get_sessions_batch(
+                        missing_ids, profile_name=profile, include_lineage=include_lineage)
+
+                held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+                if held is None:
+                    fetched = fetch()
+                else:
+                    # Session/lineage hydration is transport too: it must share
+                    # the card-read capacity and the same absolute pass deadline.
+                    # Only this foreground owner may publish into the TTL cache.
+                    with self._aurora_io_lock:
+                        if self._aurora_io is None:
+                            self._aurora_io = _AuroraReadPool()
+                    deadline = held['deadline']
+                    future = self._aurora_io.submit(fetch, deadline)
+                    fetched = future.result(timeout=max(0.0, deadline - time.monotonic()))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Aurora panel pass deadline exceeded')
                 if not isinstance(fetched, dict):
                     raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
                 fetched_at = time.monotonic()
@@ -530,6 +571,8 @@ class CoreReaders(_CardDetailReaders):
                         self._aurora_sessions_cache.popitem(last=False)
                     if row is not None:
                         rows[sid] = copy.deepcopy(row)
+        finally:
+            self._aurora_sessions_lock.release()
         return rows
 
     def _aurora_session_outcomes(self, session_ids):
