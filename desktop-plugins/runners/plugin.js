@@ -1780,6 +1780,9 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-head:first-child{margin-top:0}
 .hermes-fleet-refreshing{font-weight:400;text-transform:none;color:var(--ui-text-tertiary)}
 .hermes-fleet-stale-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0;padding:4px 8px;border:1px solid rgba(208,138,30,.45);border-radius:4px;background:rgba(208,138,30,.12);color:#e3b341;font-size:11px}
+.hermes-fleet-unmatched{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}
+.hermes-fleet-unmatched:empty{display:none}
+.hermes-fleet-trouble{font-size:11px;padding:1px 6px;border-radius:3px;background:rgba(127,127,127,.14);color:var(--ui-text-secondary);font-variant-numeric:tabular-nums;cursor:help}
 .hermes-fleet-retry{flex-shrink:0;padding:1px 7px;border:1px solid rgba(208,138,30,.6);border-radius:3px;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer}
 .hermes-fleet-retry:hover:not(:disabled){background:rgba(208,138,30,.2)}
 .hermes-fleet-retry:disabled{opacity:.55;cursor:default}
