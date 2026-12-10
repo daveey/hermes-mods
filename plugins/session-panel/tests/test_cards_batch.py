@@ -266,15 +266,56 @@ def test_ci_history_enrichment_cannot_escape_tick_deadline(monkeypatch, tmp_path
         r._aurora_io.pool.shutdown(wait=True)
 
 
-def test_nested_transport_does_not_acquire_another_pool_slot():
+def test_translation_waiting_does_not_consume_a_raw_pool_slot():
     api = _load_api()
     shared = api._AuroraPassReads(CountingCP(1))
     try:
-        # Hold all other slots: translation already owns the last one.
+        # Leave one raw slot free: a translation follower must not consume it.
         for _ in range(api._AURORA_READ_WORKERS - 1):
             assert shared._io.slots.acquire(timeout=1)
         assert shared.translate(lambda: shared.get_card('S0-a'))['card']['id'] == 'S0-a'
     finally:
+        for _ in range(api._AURORA_READ_WORKERS - 1):
+            shared._io.slots.release()
+        shared.close()
+
+
+def test_prefetch_owner_can_run_while_translation_follows_its_future(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    api = _load_api()
+    shared = api._AuroraPassReads(CountingCP(1))
+    owner_waiting, release_owner, following = (threading.Event() for _ in range(3))
+    original_submit = shared._io.submit
+    original_read = shared.get_card
+
+    def gated_submit(fetch, deadline):
+        if threading.current_thread().name.startswith('prefetch-probe'):
+            owner_waiting.set()
+            assert release_owner.wait(2)
+        return original_submit(fetch, deadline)
+
+    def follower():
+        following.set()
+        return original_read('S0-a')
+
+    monkeypatch.setattr(shared._io, 'submit', gated_submit)
+    for _ in range(api._AURORA_READ_WORKERS - 1):
+        assert shared._io.slots.acquire(timeout=1)
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='prefetch-probe') as owners, \
+                ThreadPoolExecutor(max_workers=1) as callers:
+            owner = owners.submit(shared.get_card, 'S0-a')
+            assert owner_waiting.wait(1)
+            translated = callers.submit(shared.translate, follower)
+            assert following.wait(1)
+            # Follower is waiting on the owner's pass-local Future. The last raw
+            # slot must remain available, or neither can make forward progress.
+            assert original_submit(lambda: 'free', shared.deadline).result(timeout=1) == 'free'
+            release_owner.set()
+            assert owner.result(timeout=1)['card']['id'] == 'S0-a'
+            assert translated.result(timeout=1)['card']['id'] == 'S0-a'
+    finally:
+        release_owner.set()
         for _ in range(api._AURORA_READ_WORKERS - 1):
             shared._io.slots.release()
         shared.close()

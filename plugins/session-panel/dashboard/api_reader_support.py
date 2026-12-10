@@ -29,7 +29,7 @@ class BoardChanges:
 # Bound HTTP work across membership prefetch and foreground/detail reads together.
 # More concurrent sessions must not multiply the load on a single CP worker.
 _AURORA_READ_WORKERS = 8
-_AURORA_PASS_BUDGET_S = 0.75
+_AURORA_PASS_BUDGET_S = 0.85
 
 
 class _AuroraReadPool:
@@ -39,7 +39,11 @@ class _AuroraReadPool:
         self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                        thread_name_prefix='panel-aurora-io')
         self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
-        self._local = threading.local()
+        # Core enrichment has occasional hidden I/O. A separate single lane
+        # bounds it without occupying raw slots while following singleflight.
+        self.translators = ThreadPoolExecutor(max_workers=1,
+                                             thread_name_prefix='panel-aurora-translate')
+        self.translation_slot = threading.BoundedSemaphore(1)
         # Resolve optional core integration once, not once per HTTP request.
         # Failed imports are not cached by Python and can repeatedly scan slow
         # import paths in standalone/no-core panel hosts.
@@ -50,18 +54,6 @@ class _AuroraReadPool:
         self.poller_reads = poller_reads
 
     def submit(self, fetch, deadline):
-        # A translator may call this same pool for a raw read. Run that nested
-        # transport in its already-accounted slot, never wait for a second slot.
-        if getattr(self._local, 'active', False):
-            from concurrent.futures import Future
-            future = Future()
-            try:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('Aurora panel pass deadline exceeded')
-                future.set_result(fetch())
-            except BaseException as exc:
-                future.set_exception(exc)
-            return future
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
@@ -71,17 +63,36 @@ class _AuroraReadPool:
                 # its abandoned Future, never to a later pass.
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Aurora panel pass deadline exceeded')
-                self._local.active = True
                 with self.poller_reads():
                     return fetch()
             finally:
-                self._local.active = False
                 self.slots.release()
         try:
             return self.pool.submit(run)
         except BaseException:
             self.slots.release()
             raise
+
+    def translate(self, fetch, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.translation_slot.acquire(timeout=remaining):
+            raise TimeoutError('Aurora panel pass deadline exceeded')
+
+        def run():
+            try:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Aurora panel pass deadline exceeded')
+                with self.poller_reads():
+                    return fetch()
+            finally:
+                self.translation_slot.release()
+
+        try:
+            future = self.translators.submit(run)
+        except BaseException:
+            self.translation_slot.release()
+            raise
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
 class _AuroraPassReads:
@@ -136,8 +147,7 @@ class _AuroraPassReads:
 
     def translate(self, fn, *args, **kwargs):
         # Core enrichment can do I/O outside the injected client (wait history).
-        future = self._io.submit(lambda: fn(*args, **kwargs), self.deadline)
-        return future.result(timeout=max(0.0, self.deadline - time.monotonic()))
+        return self._io.translate(lambda: fn(*args, **kwargs), self.deadline)
 
     def list_cards(self, **kwargs):
         key = ('list', tuple(sorted(kwargs.items())))
@@ -215,5 +225,6 @@ class _AuroraPassReads:
         self._pool.shutdown(wait=True, cancel_futures=True)
         if self._owns_io:
             self._io.pool.shutdown(wait=False, cancel_futures=True)
+            self._io.translators.shutdown(wait=False, cancel_futures=True)
 
 
