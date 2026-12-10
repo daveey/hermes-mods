@@ -845,7 +845,7 @@ export function expireNativeWaits(model, now, vouched) {
       sections[key].push(row.attention === 'triage_overdue' ? kept : row)
       continue
     }
-    const { attention: _overdue, last_wait_kind: _category, ...old } = clockRow(row, now)  // stale evidence never claims fresh operational red
+    const { attention: _overdue, last_wait_kind: _category, transitively_stuck: _stuck, stuck_roots: _roots, ...old } = clockRow(row, now)  // stale evidence never claims fresh operational red
     sections.waiting.push({ ...old, reason: 'source-stale', evidence_state: 'unknown',
       // A row the reducer already made historical keeps its one "status unknown · last known:" prefix.
       detail: old.retained_disposition?.text
@@ -1056,7 +1056,7 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
     }
     return { state: 'stuck', label: str(h.label) || (row?.attention === 'triage_overdue' ? 'Overdue triage' : 'Stuck'), severity: 'error', attempts, recentEvents }
   }
-  if (section === 'waiting' && !deferred && row?.transitively_stuck === true) {
+  if (section === 'waiting' && !deferred && row?.evidence_state !== 'unknown' && row?.transitively_stuck === true) {
     return { state: 'warn', label: 'Blocked on stuck prerequisite', severity: 'warning', attempts, recentEvents }
   }
   const b = row?.blocker

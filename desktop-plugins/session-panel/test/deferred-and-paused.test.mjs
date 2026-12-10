@@ -252,6 +252,24 @@ test('rowAnomaly and renderModel handle effectively_deferred and transitively_st
   assert.equal(healthyEl.querySelector('[data-health-badge]'), null)
 })
 
+test('stale and unknown waiting evidence loses stuck-root authority', async () => {
+  const now = 1_800_000_000
+  const row = { key: 'card:expired', id: 'expired', kind: 'card', source: 'card',
+    status: 'blocked', title: 'Expired dependent', wait_kind: 'card', actions: [], options: [],
+    transitively_stuck: true, stuck_roots: [{ id: 'root', waiting_count: 2 }] }
+  const { model } = makeModel([row], { freshness: { computed_at: now - 100, ttl_s: 60, trusted: true } })
+  const expired = P.expireNativeWaits(model, now).sections.waiting[0]
+  assert.notEqual(expired.transitively_stuck, true)
+  assert.equal(expired.stuck_roots, undefined)
+  for (const evidence of [expired, { ...row, evidence_state: 'unknown' }]) {
+    assert.equal(P.rowAnomaly(evidence, 'waiting', now).state, 'ok')
+  }
+  await paint(P.renderModel(model, { now }))
+  assert.match(document.body.textContent, /status unknown/)
+  assert.equal(document.querySelector('[data-stuck-root]'), null)
+  assert.doesNotMatch(document.body.textContent, /Blocked on stuck prerequisite|waiting behind root/)
+})
+
 test('transitively-deferred blocked card shows DEFERRED badge without Undefer button and keeps Release to ready in drawer', async () => {
   const now = 1_800_000_000
   const transitivelyDeferred = {
