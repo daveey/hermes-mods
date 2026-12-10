@@ -19,7 +19,7 @@ npm dependencies at the repository root.
 ## Required invariant
 
 Unused Python imports in the audited modules, unused JS bindings/imports, and
-unused non-entry JS helper exports must fail CI. Removing unused bindings must
+unused non-entry JS helper exports and orphan modules must fail CI. Removing unused bindings must
 not remove calls with initialization/validation side effects, runtime host
 entry points, compatibility probes, or pytest fixture exports.
 

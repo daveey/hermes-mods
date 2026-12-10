@@ -53,6 +53,11 @@ def main():
         check(['npm', 'run', 'lint:exports'], 1, 'dead')
         write('desktop-plugins/example/helper.mjs', 'export const used = 1\n')
         check(['npm', 'run', 'lint:exports'], 0)
+        # Unreachable modules are reported as files, not individual exports.
+        write('desktop-plugins/example/orphan.mjs', 'export const dead = 1\n')
+        check(['npm', 'run', 'lint:exports'], 1, 'orphan.mjs')
+        (fixture / 'desktop-plugins/example/orphan.mjs').unlink()
+        check(['npm', 'run', 'lint:exports'], 0)
     print('hygiene controls: Ruff, ESLint and Knip each reject dead code and accept live code')
 
 
