@@ -548,6 +548,16 @@ export async function resolveFleetConnectionId(hostRef = host, win = globalThis.
       if (hit) return hit
     }
   } catch {}
+  // Legacy SDKs expose the local connection inventory only through routes.
+  // Select a named hub from that inventory; never poll any peer/profile.
+  try {
+    if (typeof hostRef?.profileRoutes === 'function') {
+      const routes = await deadline(Promise.resolve(hostRef.profileRoutes()), 250)
+      const hit = pickHubConnectionId(Array.isArray(routes)
+        ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : [])
+      if (hit) return hit
+    }
+  } catch {}
   return null
 }
 

@@ -6,12 +6,12 @@ isolated loopback process. Existing test_api.py exercises real core auth separat
 import importlib.util
 import json
 from pathlib import Path
-import socket
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import time
 from datetime import datetime, timezone
 
-import uvicorn
 from fastapi import FastAPI
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -85,8 +85,43 @@ def inspect():
     return state
 
 
+class HTTPFixture(BaseHTTPRequestHandler):
+    """Minimal HTTP/ASGI adapter, test-only; routing remains the real FastAPI app.
+
+    Keep the contract runnable with CI's installed fastapi, without an optional
+    uvicorn/httpx dependency or a network package install inside a test.
+    """
+    def handle_request(self):
+        path, _, query = self.path.partition('?')
+        body = self.rfile.read(int(self.headers.get('content-length', '0')))
+        messages = []
+
+        async def receive():
+            return {'type': 'http.request', 'body': body, 'more_body': False}
+
+        async def send(message):
+            messages.append(message)
+
+        asyncio.run(app(dict(type='http', asgi={'version': '3.0'}, http_version='1.1',
+                             method=self.command, scheme='http', path=path,
+                             raw_path=path.encode(), query_string=query.encode(), root_path='',
+                             headers=[(k.lower().encode(), v.encode()) for k, v in self.headers.items()],
+                             client=self.client_address, server=self.server.server_address), receive, send))
+        start = next(m for m in messages if m['type'] == 'http.response.start')
+        content = b''.join(m.get('body', b'') for m in messages if m['type'] == 'http.response.body')
+        self.send_response(start['status'])
+        for key, value in start.get('headers', []):
+            self.send_header(key.decode(), value.decode())
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_GET = do_POST = handle_request
+
+    def log_message(self, *args):
+        pass
+
+
 if __name__ == '__main__':
-    sock = socket.socket()
-    sock.bind(('127.0.0.1', 0))
-    print(json.dumps(dict(url=f'http://127.0.0.1:{sock.getsockname()[1]}')), flush=True)
-    uvicorn.Server(uvicorn.Config(app, log_level='error')).run(sockets=[sock])
+    server = ThreadingHTTPServer(('127.0.0.1', 0), HTTPFixture)
+    print(json.dumps(dict(url=f'http://127.0.0.1:{server.server_port}')), flush=True)
+    server.serve_forever()
