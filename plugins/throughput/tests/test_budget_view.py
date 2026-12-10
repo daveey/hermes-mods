@@ -115,7 +115,7 @@ def test_history_hourly_rates_and_cumulative_per_provider(tmp_path, pool_minutes
             SINCE - 60: 99_999.0,  # before the window
             UNTIL: 99_999.0,  # the current minute
         },
-        ("openai-codex", "claude-via-codex", "io"): {UNTIL - 120: 7200.0},
+        ("openai-codex", "claude-via-codex", "io"): {SINCE + 7200: 0.0, UNTIL - 120: 7200.0},
         ("anthropic", "opaque-model-a", "cache"): {SINCE + 60: 9e9},
     }
     # Legacy scalar/model/unreported rows must not supplement canonical pool counts.
@@ -127,8 +127,9 @@ def test_history_hourly_rates_and_cumulative_per_provider(tmp_path, pool_minutes
     assert len(out["t"]) == 168 and out["t"][0] == SINCE and out["t"][-1] == UNTIL - 3600
     a, o = out["providers"]["anthropic"], out["providers"]["openai-codex"]
     assert set(out["providers"]) == {"anthropic", "openai-codex"}  # unreported belongs to no provider
-    assert a["rate"][0] == pytest.approx(0.5) and o["rate"][0] == 0.0  # bucket 0 was sampled: 0, not missing
+    assert a["rate"][0] == pytest.approx(0.5) and o["rate"][0] is None  # only anthropic sampled bucket 0
     assert a["rate"][1] is None and o["rate"][1] is None  # nobody sampled hour 1
+    assert a["rate"][2] is None and o["rate"][2] == 0.0  # a provider's explicit zero is not missing
     assert a["rate"][-1] == pytest.approx(1.0) and o["rate"][-1] == pytest.approx(2.0)
     assert a["cumulative"][0] == 1800.0 and a["cumulative"][1] == 1800.0 and a["cumulative"][-1] == 5400.0
     assert o["cumulative"][-1] == 7200.0 and o["cumulative"][-2] == 0.0
