@@ -1,4 +1,3 @@
-import React from 'react'
 import {createRoot} from 'react-dom/client'
 import plugin from '../../../desktop-plugins/account-usage/plugin.js'
 import {host} from './harness-sdk.js'

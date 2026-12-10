@@ -435,11 +435,7 @@ test('throttle scope: the fleet with an acknowledgement count, or this gateway a
 
 const withThrottle = (state) => (path) => (path === '/v1/throttle' ? state.value : forRange(path))
 const capLines = (chart) => [...document.querySelectorAll(`[data-chart="${chart}"] line[data-cap]`)]
-const setRange = async (ui, el, value) => {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, String(value))
-  await React.act(async () => el.dispatchEvent(new window.Event('input', { bubbles: true })))
-  await ui.flush()
-}
+
 
 test('no throttle endpoint (older backend): the panel renders without slider or line', async () => {
   P.saveView(V())

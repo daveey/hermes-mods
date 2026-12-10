@@ -1,0 +1,19 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "desktop-plugins/*/plugin.js",
+    "desktop-plugins/**/*.test.mjs",
+    "plugins/**/test_*.mjs",
+    "plugins/**/live-*.mjs",
+    "plugins/**/browser_panel.mjs",
+    "desktop-plugins/**/pointer-browser.mjs",
+    "desktop-plugins/llm-split/tests/pointer-fixture.mjs",
+    "plugins/account-usage/tests/harness-entry.js",
+    "plugins/account-usage/tests/harness-sdk.js"
+  ],
+  "project": [
+    "desktop-plugins/**/*.{js,mjs}",
+    "plugins/**/*.{js,mjs}"
+  ],
+  "ignoreExportsUsedInFile": true
+}

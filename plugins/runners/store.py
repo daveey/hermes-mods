@@ -12,15 +12,12 @@ reference reducer under tests/, not against a client-side SQLite backend.
 """
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
-import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import time
 import urllib.parse
-import uuid
 
 from .models import validate
 from .pg_client import CPHTTPError, RunnersCPClient, aurora_runners_config

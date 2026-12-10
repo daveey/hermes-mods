@@ -32,7 +32,7 @@
  */
 
 import { atom, cn, host, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, useValue } from '@hermes/plugin-sdk'
-import { createElement as grafanaElement, useEffect, useRef, useState } from 'react'
+import { createElement as grafanaElement, useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 // Desktop disk plugins are single-file modules (no relative imports). All six HUD

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, render, all, text, slot, SAMPLE_LOOPS, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
+import { m, render, text, slot, SAMPLE_LOOPS, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
 
 test('isHumanConcurrencyPin and LoopsPage render human pin badge for david and hide it for repopt: / repo-manager:', async () => {
   // Unit assertions on helper
