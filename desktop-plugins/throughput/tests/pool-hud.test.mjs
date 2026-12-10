@@ -20,6 +20,20 @@ test('window scorecard preserves unknown peak and refuses legacy value/token fal
     assert.equal(score.valPerMtok, tok > 0 ? 10000 : null)
   }
 })
+test('fleet chip never revives legacy value/token ratios, including outage, zero and positive tokens', () => {
+  for (const tok of [null, 0, 600]) {
+    const p = payload()
+    p.series.tokens_io.pool = values(tok)
+    p.recent.tokens_io.pool = values(tok)
+    p.value_summary = { has_data: true, rate_per_min: 6, val_per_mtok: 999 }
+    p.product_summary = { val_per_mtok: 888 }
+    assert.equal(P.chipNumbers(p, view).valPerMtok, null)
+    delete p.value_summary.val_per_mtok
+    assert.equal(P.chipNumbers(p, view).valPerMtok, null)
+    delete p.token_scope
+    assert.equal(P.chipNumbers(p, view).valPerMtok, 888)
+  }
+})
 const view = { unit: 'm', range: '1h', cache: false, by: 'gateway' }
 const values = (last) => [null, null, null, null, last]
 function payload() {

@@ -185,7 +185,8 @@ export function chipNumbers(payload, view) {
   const ps = payload.product_summary
   const val = vs?.has_data && typeof vs.rate_per_min === 'number' ? valueRateInUnit(vs.rate_per_min, view.unit) : null
   const valSpark = vs?.has_data && Array.isArray(vs.spark) ? vs.spark : null
-  const valPerMtok = typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : (typeof ps?.val_per_mtok === 'number' ? ps.val_per_mtok : null)
+  // Legacy summaries use a gateway/session denominator, never the canonical fleet pool.
+  const valPerMtok = payload.token_scope === 'fleet' ? null : (typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : (typeof ps?.val_per_mtok === 'number' ? ps.val_per_mtok : null))
   const overheadRatioPct = typeof ps?.overhead_ratio_pct === 'number'
     ? ps.overhead_ratio_pct
     : (typeof vs?.overhead_ratio_pct === 'number' ? vs.overhead_ratio_pct : null)
