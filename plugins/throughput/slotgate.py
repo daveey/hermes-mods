@@ -8,12 +8,13 @@ and 40 of them sat in "token throttle: waiting" for up to 70 minutes. This modul
   (core's ``machine_metrics.active_card_runs``) is stored as ``slot:busy`` for the minute, and the seconds its
   cards' model calls were held by the throttle (``Pacer.note_wait``, per card and minute, at most 60) as
   ``slot:wait``. Metric names with a colon stay out of the throughput charts.
-* **Tokens per slot** (``raw_estimate``): this gateway's in+out tokens over the last ``WINDOW_S`` divided by its
-  busy slot-seconds minus held ones. Held time is left out on purpose: a throttled slot burns few tokens, and
+* **Tokens per slot** (``raw_estimate``): fleet pool in+out tokens over the last ``WINDOW_S`` divided by
+  workers/usage busy seconds minus sampled held seconds, only with complete pool/wait coverage.
+  Held time is left out on purpose: a throttled slot burns few tokens, and
   counting it would make slots look cheap, which would let the gate open as many slots as are already running,
   so the count could never come down. Under ``MIN_ACTIVE_S`` of unheld slot time there is no new measurement.
 * **Running estimate** (``update``): an exponential average of those measurements with a ``HALF_LIFE_S``
-  half-life, stored in ``cache/throughput/slot-estimate.json``. An estimate older than ``EXPIRE_S`` is dropped.
+  half-life, stored in ``cache/throughput/pool-slot-estimate.json``. An estimate older than ``EXPIRE_S`` is dropped.
 * **Allowed slots** (``allowance``): ``floor(share x cap / tokens per slot)``, at least 1 while the cap is above
   0. ``share`` is the same share of the cap this gateway's model calls are paced at (``throttle.local_share``),
   so the slots it opens are the ones its share pays for, and the shares of all gateways sum to the fleet cap.
@@ -36,7 +37,7 @@ from typing import Optional
 
 from . import throttle
 
-ESTIMATE_FILE = "slot-estimate.json"
+ESTIMATE_FILE = "pool-slot-estimate.json"
 FLEET_FILE = "fleet-limit.json"
 BUSY_METRIC, WAIT_METRIC = "slot_busy", "slot_wait"
 WINDOW_S = 15 * 60  # the measurement window (the throttle's share window)
@@ -57,20 +58,68 @@ def active_runs() -> Optional[int]:
 
 
 def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float, float, float]]:
-    """``(tokens, busy slot-seconds, held slot-seconds)`` of gateway ``me`` over the last ``WINDOW_S`` complete
-    minutes; None when the series cannot be read."""
+    """``(pool tokens, fleet busy slot-seconds, fleet held slot-seconds)`` over complete minutes.
+    ``me`` is retained for callers, not token attribution; missing coverage returns None."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
     since = until - WINDOW_S
     try:
-        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(since, until, WINDOW_S)
-        if any(not sums.get((me, metric)) or sums[(me, metric)][0] is None
-               for metric in ("tokens_io", BUSY_METRIC, WAIT_METRIC)):
+        store = _store_mod.Store(Path(series_db))
+        pool = store.pool_minutes(since, until)
+        minutes = {m for (_, _, kind), rows in pool.items() if kind == "io" for m in rows}
+        if not minutes:
             return None
-        t_io = sums[(me, "tokens_io")][0]
-        busy = (sums.get((me, BUSY_METRIC)) or [0.0])[0] or 0.0
-        wait = (sums.get((me, WAIT_METRIC)) or [0.0])[0] or 0.0
-        return (float(t_io), float(busy) * 60.0, float(wait))
+        # Pool counters have no caller/gateway label. Estimate a fleet slot, never
+        # divide fleet tokens by one gateway's occupancy or infer caller identity
+        # from the scraper. Include only identically covered occupancy minutes.
+        sums, cover = store.bucketed_sampled(since, until, 60)
+        # Fix the fleet for the whole window, including CP workers with no
+        # series rows at all. Unknown membership must not silently drop their
+        # occupancy while retaining their pool tokens.
+        cfg = _store_mod._aurora_throughput_config(Path(series_db))
+        if cfg is None:
+            return None
+        url, token, _namespace = cfg
+        body = _store_mod._cp_request(url, token, "GET", "/v1/workers/usage",
+                                     params={"window_s": WINDOW_S})
+        workers = body.get("workers") if isinstance(body, dict) else None
+        if not isinstance(workers, list):
+            return None
+        gateways = {g for g, _metric in sums}
+        for worker in workers:
+            if not isinstance(worker, dict):
+                return None
+            name = worker.get("worker_id")
+            if not isinstance(name, str) or not name.strip():
+                return None
+            gateways.add(name)
+        if not gateways:
+            return None
+        # Occupancy belongs exclusively to workers/usage, never retired
+        # slot_busy samples. Its window aggregate cannot be apportioned over
+        # sparse token observations: require the complete pool window.
+        if minutes != set(range(since, until, 60)):
+            return None
+        occupancy = {}
+        for worker in workers:
+            name, raw = worker["worker_id"], worker.get("busy_s_window")
+            value = throttle._number(raw) if not isinstance(raw, bool) else None
+            if name in occupancy or value is None or value < 0:
+                return None
+            occupancy[name] = value
+        if not gateways <= occupancy.keys():
+            return None
+        busy, wait, tokens = sum(occupancy.values()), 0.0, 0.0
+        for minute in sorted(minutes):
+            i = (minute - since) // 60
+            for g in gateways:
+                arr, sampled = sums.get((g, WAIT_METRIC), []), cover.get((g, WAIT_METRIC), [])
+                if (i >= len(arr) or i >= len(sampled) or not sampled[i]
+                        or throttle._number(arr[i]) is None or arr[i] < 0):
+                    return None
+                wait += arr[i]
+            tokens += sum(rows.get(minute, 0.0) for (_, _, kind), rows in pool.items() if kind == "io")
+        return (float(tokens), float(busy), float(wait))
     except Exception:
         return None
 
@@ -107,7 +156,7 @@ def blend(old: Optional[float], old_at: Optional[float], new: float, now: float)
 
 
 def update(root: Path, series_db: Path, me: str, now: float) -> Optional[dict]:
-    """Fold this minute's measurement into the stored estimate; returns the estimate in force (None if none)."""
+    """Fold this minute's fleet measurement into the stored estimate; returns the estimate in force (None if none)."""
     totals = window_totals(series_db, me, now)
     current = read_estimate(root, now)
     raw = None if totals is None else raw_estimate(*totals)
@@ -137,11 +186,11 @@ def sample(root: Path, store, me: str, now: float, pacer: Optional["throttle.Pac
 
 
 def allowance(cap_per_s: Optional[float], share: float, per_slot: Optional[float]) -> Optional[int]:
-    """Card slots this gateway may run: None = no limit (no cap); 0 at a cap of 0; ``UNMEASURED_SLOTS`` without an
+    """Card slots this gateway may run: None = no limit (no cap); 0 at a cap/share of 0; ``UNMEASURED_SLOTS`` without an
     estimate; else ``floor(share x cap / per_slot)``, at least 1."""
     if cap_per_s is None:
         return None
-    if cap_per_s <= 0:
+    if cap_per_s <= 0 or not math.isfinite(share) or share <= 0:
         return 0
     if per_slot is None or per_slot <= 0:
         return UNMEASURED_SLOTS

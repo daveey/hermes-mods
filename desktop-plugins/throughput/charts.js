@@ -1,6 +1,6 @@
 // Shared chart primitives, stacked throughput and efficiency charts.
 import { createElement as h, useState } from 'react'
-import { fmt, fmtSigned, layers, notReporting, rateNow, timeLabel } from './series.js'
+import { fmt, fmtSigned, layers, notReporting, rateNow, timeLabel, tokenGroups } from './series.js'
 import { NOREP, VALUE_AMBER, VALUE_GREEN, VALUE_RED } from './constants.js'
 import { THROTTLE_RED } from './throttle-model.js'
 // ── components ────────────────────────────────────────────────────────────
@@ -26,6 +26,11 @@ function Seg({ value, options, onPick, onHover, label, render = (o) => o }) {
 const W = 620
 function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, colors, cap = null, overheadMetric = null, overheadSummary = null, syncIdx = null, onSyncIdx = null, headerRight = null, children = null }) {
   const [hover, setHover] = useState(null)
+  if (up === 'tokens' && payload?.token_scope === 'fleet' && payload?.by !== 'model') {
+    gws = tokenGroups(payload, gws)
+    colors = { ...colors, pool: '#7aa2ff' }
+    title = 'Fleet pool tokens'
+  }
   const U = layers(payload, up, gws, view)
   const D = down ? layers(payload, down, gws, view) : null
   const O = overheadMetric ? layers(payload, overheadMetric, gws, view) : null
@@ -51,7 +56,7 @@ function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, co
   }
   stack(U.layers, yu, 0.82, 'up')
   if (D) stack(D.layers, yd, 0.45, 'down')
-  const peak = (t) => fmt(Math.max(...t.map((v) => v || 0), 0))
+  const peak = (t) => t.some((v) => v != null) ? fmt(Math.max(...t.map((v) => v || 0), 0)) : fmt(null)
   const t0 = payload.since, bs = payload.bucket_s
   const ticks = [0, Math.floor(len / 2), len - 1]
   const nowUp = rateNow(payload, up, gws, view)
@@ -132,6 +137,11 @@ function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, co
         D ? tipRows(D, hover.i) : null,
         O && O.total[hover.i] != null ? h('div', { className: 'hermes-tp-tiphead is-down hermes-tp-tipov', 'data-tip-overhead': '' }, `meta overhead ${fmt(O.total[hover.i])}`) : null,
         O && O.total[hover.i] > 0 ? tipRows(O, hover.i) : null) : null),
+    up === 'tokens' && payload?.token_scope === 'fleet' && payload?.by !== 'model'
+      ? h('div', { className: 'hermes-tp-note', role: 'note' },
+          'Pool spend is fleet-wide; scraper hosts do not identify caller gateways.' +
+          (!gws.length ? ' Select All gateways to view fleet spend; no data means unknown, not zero.' : ''))
+      : null,
     children)
 }
 

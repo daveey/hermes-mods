@@ -11,11 +11,15 @@ API = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
 
 
 @pytest.fixture
-def api(local_api_stores):
+def api(local_api_stores, pool_minutes, monkeypatch):
     spec = importlib.util.spec_from_file_location("throughput_api_under_test", API)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     local_api_stores(mod.pkg())
+    # The API imports the same production reader under its own package identity.
+    from throughput_under_test.store import Store
+    api_store = importlib.import_module(mod.pkg().__name__ + '.store').Store
+    monkeypatch.setattr(api_store, 'pool_minutes', Store.pool_minutes)
     return mod
 
 
@@ -230,7 +234,7 @@ def test_throttle_routes_do_not_wait_for_stalled_cp_reader(api, tmp_path, monkey
             process.wait(timeout=5)
 
 
-def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
+def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch, pool_minutes):
     """GET/PUT /v1/throttle on an isolated root: level round trip, cap from the stored peak, runway, validation."""
     import importlib
     import json
@@ -249,7 +253,8 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
     now = time.time()
     end = int(now // 60 * 60)
     bucket = (end - 6 * 3600) // 900 * 900
-    store.put("hub", "tokens_io", [(bucket, 900_000.0), (end - 60, 48_000.0)])  # peak 1000/s, now 800/s
+    pool_rows = {bucket: 900_000.0, end - 60: 48_000.0}  # peak 1000/s, now 800/s
+    pool_minutes[store.path.resolve()] = {("resolved-provider", "resolved-model", "io"): pool_rows}
     pacing.write_text(json.dumps({"openai-codex": {"samples": [
         [now - 3000, "a@example.com", "seven_day", 70.0, now + 86400], [now, "a@example.com", "seven_day", 75.0, now + 86400]]}}))
     app = FastAPI()
@@ -284,7 +289,7 @@ def test_throttle_routes_end_to_end(api, tmp_path, monkeypatch):
     assert put["gateways"] == [{"name": "hub", "seen": True}]  # this gateway acknowledges at once
     seen = json.loads((root / "cache" / "throughput" / "throttle-seen.json").read_text())
     assert seen["set_at"] == stored["set_at"] and seen["percent"] == 30
-    store.put("hub", "tokens_io", [(bucket + 900, 1_800_000.0)])  # the peak doubles later: the stored cap stays
+    pool_rows[bucket + 900] = 1_800_000.0  # the peak doubles later: the stored cap stays
     importlib.import_module(api.pkg().__name__ + ".throttle")._reference_cache.clear()
     later = c.get("/p/v1/throttle").json()
     assert later["reference_per_s"] == pytest.approx(2000.0) and later["cap_per_s"] == pytest.approx(700.0)
@@ -433,7 +438,7 @@ def test_pacing_route_switches_budget_pacing_off_and_on(api, tmp_path, monkeypat
     assert on["pacing"] == {"state": "pending", "publisher": None, "budget_seen": True}  # the On just clicked here
 
 
-def test_budget_view_endpoint_shape(api, tmp_path, monkeypatch):
+def test_budget_view_endpoint_shape(api, tmp_path, monkeypatch, pool_minutes):
     """GET /v1/budget: this host's v2 for the chart (no account readings), 7 days of hourly spend per provider, the
     burst in force, and the burst projection when factor and hours are given."""
     import json
@@ -441,8 +446,8 @@ def test_budget_view_endpoint_shape(api, tmp_path, monkeypatch):
     now = time.time()
     until = int(now // 60 * 60)
     store = api._state["store"]
-    store.put("hub", "tokens_io:claude-opus-5-5", [(until - 120, 7200.0)])
-    store.put("hub", "tokens_io:unreported", [(until - 120, 0.0)])
+    pool_rows = {until - 120: 7200.0}
+    pool_minutes[store.path.resolve()] = {("anthropic", "resolved-model", "io"): pool_rows}
     v2 = {"computed_at": now - 30, "margin_s": 10800, "global_rate_tokens_per_s": 100.0,
           "pools": {"anthropic": {"rate_tokens_per_s": 100.0, "remaining_tokens": 1_000_000.0,
                                   "exhaust_plan_at": now + 10_000, "at_reserve": False,
@@ -469,7 +474,7 @@ def test_budget_view_endpoint_shape(api, tmp_path, monkeypatch):
     assert h["providers"]["anthropic"]["cumulative"][-1] == 7200.0
     assert got["burst"]["factor"] == 2.0 and got["burst"]["active"] is True
     # the history is read at most once a minute per process: a new series row shows only after the cache expires
-    store.put("hub", "tokens_io:claude-opus-5-5", [(until - 60, 3600.0)])
+    pool_rows[until - 60] = 3600.0
     assert c.get("/p/v1/budget").json()["history"]["providers"]["anthropic"]["cumulative"][-1] == 7200.0
     api._history_cache.clear()
     assert c.get("/p/v1/budget").json()["history"]["providers"]["anthropic"]["cumulative"][-1] == 10800.0

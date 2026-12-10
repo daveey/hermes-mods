@@ -11,20 +11,20 @@ END = NOW // 60 * 60
 def test_series_registry_allowlist_and_alias_counts(tmp_path):
     st = Store(tmp_path / 's.sqlite')
     for g in ['hub:gw:hub', 'agent', 'probe-example', 't_abcdef0123456789', 'unknown-worker']:
-        st.put(g, 'tokens_io', [(END - 60, 10.0)])
+        st.put(g, 'sess_in', [(END - 60, 10.0)])
     events = {'created': [(END - 10, 'agent'), (END - 10, 'hub:gw:hub'),
                           (END - 10, 'probe-example')]}
     p = SE.build(st, events, ['hub', 'worker-1', 'probe-example'], 'hub', '1h', now=NOW)
     assert p['gateways'] == ['hub', 'worker-1', 'ephemeral', 'unattributed']
-    assert p['series']['tokens_io']['hub'][-1] == 10.0
+    assert p['series']['sess_in']['hub'][-1] == 10.0
     # No registry at all: reporters stand in, minus actors/probes/card ids (never only the local gateway).
     q = SE.build(st, events, [], 'hub', '1h', now=NOW)
     assert q['gateways'] == ['hub', 'unknown-worker', 'ephemeral', 'unattributed']
-    assert p['sampled']['tokens_io']['hub'][-1] == 1
-    assert p['recent']['tokens_io']['hub'][-1] == 10.0
+    assert p['sampled']['sess_in']['hub'][-1] == 1
+    assert p['recent']['sess_in']['hub'][-1] == 10.0
     assert p['series']['cards_in']['hub'][-1] == 1
     assert p['series']['cards_in']['unattributed'][-1] == 2
-    for metric in SE.METRICS:
+    for metric in (*SE.SESSION_METRICS, 'cards_in', 'cards_out'):
         assert set(p['series'][metric]) == set(p['gateways'])
 
 
@@ -65,24 +65,28 @@ def test_store_bucketed_sums_and_missing(tmp_path):
     assert sampled[("hub", "tokens_io")] == [2, 1, 0, 0]  # the NULL minute is not a sampled one
 
 
-def test_partly_sampled_hour_rates_over_sampled_minutes(tmp_path):
+def test_partly_sampled_hour_rates_over_sampled_minutes(tmp_path, monkeypatch):
     # 7d: the sampler started 7 minutes before the end of the last hour bucket: 7 x 2000 tokens.
     st = Store(tmp_path / "s.sqlite")
-    st.put("hub", "tokens_io", [(END - 60 * i, 2000.0) for i in range(1, 8)])
+    monkeypatch.setattr(st, 'pool_minutes', lambda *a: {
+        ('provider-a', 'model-a', 'io'): {END - 60 * i: 2000.0 for i in range(1, 8)}})
     p = SE.build(st, {}, ["hub"], "hub", "7d", now=NOW)
-    assert p["series"]["tokens_io"]["hub"][-1] == 14000.0
-    assert p["sampled"]["tokens_io"]["hub"][-1] == 7 and p["sampled"]["tokens_io"]["hub"][0] == 0
+    assert p["series"]["tokens_io"]["pool"][-1] == 14000.0
+    assert p["sampled"]["tokens_io"]["pool"][-1] == 7 and p["sampled"]["tokens_io"]["pool"][0] == 0
     # 14000 tokens over 7 sampled minutes = 2000/m (dividing by the whole hour would say 233/m)
     assert SE.rate(14000.0, 7 * 60, "m") == 2000.0
     assert "cards_in" not in p["sampled"]
     assert p["sampled"]["sess_in"]["hub"] is None  # hub never reported sessions here
 
 
-def test_build_payload(tmp_path):
+def test_build_payload(tmp_path, monkeypatch):
     st = Store(tmp_path / "s.sqlite")
     since = END - 3600
     st.put("hub", "tokens_io", [(since + 60 * i, 100.0) for i in range(60)])
     st.put("hub", "tokens_cache", [(since + 60 * i, 1000.0) for i in range(60)])
+    monkeypatch.setattr(st, 'pool_minutes', lambda *a: {
+        ('provider-a', 'model-a', 'io'): {since + 60 * i: 100.0 for i in range(60)},
+        ('provider-a', 'model-a', 'cache'): {since + 60 * i: 1000.0 for i in range(60)}})
     st.put("hub", "sess_in", [(END - 60, 2.0)])
     st.put("hub", "sess_out", [(END - 60, 1.0)])
     st.put("worker-1", "tokens_io", [(since, None)])  # reports, but every sample in range is missing
@@ -93,17 +97,15 @@ def test_build_payload(tmp_path):
     assert p["gateways"] == ["hub", "macbook", "worker-1", "worker-2", "ephemeral", "unattributed"]
     assert set(p["series"]) == {"tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out"}
     s = p["series"]
-    assert s["tokens_io"]["hub"] == [100.0] * 60
-    assert s["tokens_io"]["macbook"] is None  # doesn't report: null, never zeros
-    assert s["tokens_io"]["worker-1"] == [None] * 60  # reports, but missing in range
-    assert s["tokens_cache"]["ephemeral"] is None
+    assert s["tokens_io"] == {"pool": [100.0] * 60}
+    assert s["tokens_cache"] == {"pool": [1000.0] * 60}
+    assert p['token_groups'] == ['pool']  # spend has no caller/gateway labels
     assert s["sess_in"]["hub"][-1] == 2.0 and s["sess_out"]["hub"][-1] == 1.0
     assert s["cards_in"]["hub"][-1] == 1 and sum(s["cards_in"]["hub"]) == 1  # END+5 is in the running minute
     assert s["cards_in"]["worker-2"][-2] == 1
     assert sum(s["cards_out"]["hub"]) == 0 and s["cards_out"]["ephemeral"][-1] == 1
     assert s["cards_in"]["macbook"] == [0] * 60  # cards are known for every gateway
-    assert p["recent"]["tokens_io"]["hub"] == [100.0] * 15
-    assert p["recent"]["tokens_io"]["macbook"] is None
+    assert p["recent"]["tokens_io"] == {"pool": [100.0] * 15}
     assert len(p["recent"]["cards_in"]["hub"]) == 15
     with pytest.raises(ValueError):
         SE.build(st, events, [], "hub", "2h", now=NOW)
