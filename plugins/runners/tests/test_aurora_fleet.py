@@ -241,6 +241,31 @@ def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch
     assert [m['name'] for m in visible['machines']] == ['worker-a1']
     assert visible['hidden_probes'] == 1
     monkeypatch.setitem(fake_cp, 'list_cards', _boom)
-    import pytest
-    with pytest.raises(RuntimeError, match='cp timeout'):
-        api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    assert section['state'] == 'ready'
+    assert section['machines'][0]['busy_slots'] == 0
+
+
+def test_canonical_busy_offline_worker_survives_missing_details_and_registry(monkeypatch):
+    api = _load_plugin_api()
+    cp = dict(api._aurora_cp())
+    now_ms = cp['parse_ts']('2026-12-08T09:21:00+00:00') * 1000
+    payload = capacity([dict(worker_id='worker-a3', status='offline', max_slots=4)])
+    cp['config'] = lambda *_a, **_kw: ('fixture', 'tok')
+    def get(_url, _token, path, **_kw):
+        if path == '/v1/workers':
+            raise OSError('metadata unavailable')
+        return payload
+    cp['get'] = get
+    def cards(*_a, **_kw):
+        raise OSError('details unavailable')
+    cp['list_cards'] = cards
+    monkeypatch.setattr(api, '_aurora_cp', lambda: cp)
+    section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    assert section['state'] == 'ready'
+    assert len(section['machines']) == 1
+    row = section['machines'][0]
+    assert row['name'] == 'worker-a3'
+    assert row['state'] == 'lost'
+    assert row['busy_slots'] == 3
+    assert row['running'] == []

@@ -668,7 +668,9 @@ def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
         return dict(schema_version='fleet-capacity/v1', complete=True,
                     snapshot_at=datetime.now(timezone.utc).isoformat(), snapshot_age_seconds=0,
                     unmatched_ready_cards=0, unmatched_ready_by_reason={},
-                    workers=[dict(worker_id='hub', waiting_ready_cards=len(ready),
+                    online_worker_slots=4, total_busy_slots=len(running),
+                    total_schedulable_slots=4, total_free_schedulable_slots=4-len(running),
+                    workers=[dict(worker_id='hub', status='online', max_slots=4, waiting_ready_cards=len(ready),
                                   schedulable_slots=4, busy_slots=len(running),
                                   free_schedulable_slots=4-len(running), trouble_reason=None)])
     cp['get'] = get
@@ -1291,8 +1293,10 @@ def test_aurora_cp_gateway_section_uses_canonical_counts_without_ready_scan(api,
     capacity = dict(schema_version='fleet-capacity/v1', complete=True, snapshot_age_seconds=0,
                     snapshot_at='2023-11-14T22:13:20+00:00',
                     unmatched_ready_cards=2, unmatched_ready_by_reason={'resource': 2},
-                    workers=[dict(worker_id='worker-a1', waiting_ready_cards=19,
-                                  schedulable_slots=8, trouble_reason=None)])
+                    online_worker_slots=24, total_busy_slots=3,
+                    total_schedulable_slots=8, total_free_schedulable_slots=5,
+                    workers=[dict(worker_id='worker-a1', status='online', max_slots=24, waiting_ready_cards=19,
+                                  busy_slots=3, free_schedulable_slots=5, schedulable_slots=8, trouble_reason=None)])
     paths = []
     def get(_u, _t, path, **_kw):
         paths.append(path)

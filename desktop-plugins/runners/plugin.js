@@ -405,7 +405,7 @@ export function workerTroubles(m, now = Date.now()) {
   if (errs) troubles.push({ kind: 'claim_errors', severity: 'bad', badge: `CLAIM ERR ×${errs.count}`, detail: text(errs.reason) })
   if (m.state === 'draining' && typeof m.hold_at === 'number' && Number.isFinite(m.hold_at)) {
     const drainAgeS = Math.max(0, (now - m.hold_at) / 1000)
-    const busyCount = Array.isArray(m.running) ? m.running.length : 0
+    const busyCount = canonicalMachine(m) ? m.busy_slots : Array.isArray(m.running) ? m.running.length : 0
     const reasonSuffix = m.hold_reason ? `: ${text(m.hold_reason)}` : ''
     if (busyCount === 0 && drainAgeS >= STUCK_DRAIN_IDLE_WARN_S) {
       const dur = shortDuration(drainAgeS)
@@ -1339,7 +1339,7 @@ function CapEditor({ m, caps, row }) {
   return h('span', { className: 'hermes-fleet-cap' },
     h('button', { type: 'button', 'aria-label': `Edit slots for ${m.name}`, title, 'data-tip': title,
       onClick: () => { setValue(String(row.cap)); setOpen(!open) } },
-      `${m.slots == null ? m.running.length : `${m.running.length}/${m.slots}`}${row.override ? ' ·' : ''}`,
+      `${m.slots == null ? busySlots(m) : `${busySlots(m)}/${m.slots}`}${row.override ? ' ·' : ''}`,
       pending ? h('span', { 'data-cap-pending': true, 'aria-label': 'Saved, pending worker adoption',
         style: { opacity: .6, marginLeft: '3px' } }, '◌') : null),
     open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },

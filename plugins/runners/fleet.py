@@ -343,7 +343,7 @@ def _offered(card, name, entry):
 
 
 def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=None, waiting=None,
-                    parked=None, held=None, eligible=None):
+                    parked=None, held=None, eligible=None, canonical_rows=None):
     """One row per registered machine (and per unregistered lease holder).
 
     registry: ``{me, machines: {name: entry}}`` or None when the Board is unreachable.
@@ -401,7 +401,11 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
     for name in sorted(set(machines) | set(by_holder)):
         entry = machines.get(name)
         running = by_holder.get(name, [])
-        if entry is not None and entry.get('state') not in (None, 'active'):
+        canonical = canonical_rows.get(name) if canonical_rows is not None else None
+        if canonical is not None:
+            if canonical['status'] == 'offline' and canonical['busy_slots'] == 0:
+                continue
+        elif entry is not None and entry.get('state') not in (None, 'active'):
             if not running:
                 continue
         slots, slots_source = None, None
@@ -410,7 +414,11 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
         elif name == me and isinstance(local_cap, int):
             slots, slots_source = local_cap, 'local'
         seen = entry.get('last_seen') if entry else None
-        if registry is None:
+        if canonical is not None:
+            state = ('lost' if canonical['status'] == 'offline' else
+                     'draining' if canonical['trouble_reason'] == 'draining' else 'active')
+            reason = canonical['trouble_reason']
+        elif registry is None:
             state, reason = 'unknown', 'machine registry unreachable'
         elif stale:
             state, reason = 'unknown', f'Board not answering; registry read {int(registry_age_s / 60)} min ago'

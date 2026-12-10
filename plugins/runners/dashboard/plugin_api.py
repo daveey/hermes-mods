@@ -299,6 +299,7 @@ def _aurora_cp():
 def _aurora_cp_gateway_section(fleet, now_ms):
     """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
     import socket
+    import logging
     cp = _aurora_cp()
     hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
     cfg = cp['config'](hermes_root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
@@ -311,7 +312,17 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         registry_job = pool.submit(cp['get'], base_url, token, '/v1/workers', timeout=2.0)
         capacity_job = pool.submit(cp['get'], base_url, token, '/v1/views/fleet', timeout=2.0)
         runs_job = pool.submit(cp['list_cards'], base_url, token, status='running', limit=500, timeout=2.0)
-        resp, capacity, running = registry_job.result(), capacity_job.result(), runs_job.result()
+        capacity = capacity_job.result()
+        try:
+            resp = registry_job.result()
+        except Exception:
+            resp = {}  # Optional display metadata never controls canonical capacity.
+        try:
+            running = runs_job.result()
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
+            running = []
     workers = resp.get('workers') if isinstance(resp, dict) else []
     validate_capacity = _load_helper_vars(Path(__file__).resolve().parents[1] / 'canonical.py')['fleet_capacity']
     capacity = validate_capacity(capacity)
@@ -380,7 +391,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     except Exception as exc:
         logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
     section = fleet.gateway_workers({'me': me, 'machines': machines}, leases, now_ms,
-                                    registry_age_s=0.0)
+                                    registry_age_s=0.0, canonical_rows=counts)
     for machine in section['machines']:
         row = counts.get(machine['name'])
         machine['waiting'] = row['waiting_ready_cards'] if row else None
