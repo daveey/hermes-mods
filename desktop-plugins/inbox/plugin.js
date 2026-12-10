@@ -2472,6 +2472,88 @@ export function createStore(ctx) {
     return { ...base, ...extra }
   }
 
+  // CP acknowledgements are authoritative for control fields, not telemetry.
+  // Keep a bounded cache fence: old bridge caches can begin AFTER a PUT.
+  const governorWrites = new Map()
+  const governorAcks = new Map()
+  let governorSeq = 0
+  let governorBusyToken = 0
+  const controlFields = ['max_concurrent_runs', 'paused', 'max_concurrent_runs_set_by', 'max_concurrent_runs_set_at', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'target_share_pct']
+  const controlStamp = value => {
+    if (value == null) return 0
+    const n = Number(value)
+    return Number.isFinite(n) ? n : (Date.parse(value) || 0)
+  }
+  const patchControlRow = (row, patch) => ({
+    ...row, ...patch,
+    ...('paused' in patch && row.status !== 'missing_lane' ? { status: patch.paused ? 'paused' : 'running' } : {}),
+    ...(row.saturation ? { saturation: {
+      ...row.saturation,
+      ...('max_concurrent_runs' in patch ? { cap: patch.max_concurrent_runs } : {}),
+      ...('max_concurrent_runs_set_by' in patch ? { set_by: patch.max_concurrent_runs_set_by } : {}),
+      ...('max_concurrent_runs_reason' in patch ? { set_reason: patch.max_concurrent_runs_reason } : {})
+    } } : {})
+  })
+  const patchControlView = (view, patch) => {
+    const concurrency = { ...(view.header?.concurrency || {}) }
+    if ('max_concurrent_runs' in patch) concurrency.max = patch.max_concurrent_runs
+    for (const k of ['set_by', 'set_at', 'reason', 'expires_at']) {
+      if (`max_concurrent_runs_${k}` in patch) concurrency[k] = patch[`max_concurrent_runs_${k}`]
+    }
+    return { ...view,
+      ...(view.saturation ? { saturation: patchControlRow({ saturation: view.saturation }, patch).saturation } : {}),
+      loop: view.loop ? patchControlRow(view.loop, patch) : view.loop,
+      lane_summary: patchControlRow(view.lane_summary || {}, patch),
+      header: { ...(view.header || {}), ...('paused' in patch ? { lane_paused: patch.paused } : {}), concurrency },
+      throttle_attribution: { ...(view.throttle_attribution || {}), ...Object.fromEntries(['set_by', 'set_at', 'reason', 'expires_at'].filter(k => `max_concurrent_runs_${k}` in patch).map(k => [k, patch[`max_concurrent_runs_${k}`]])) }
+    }
+  }
+  const fencedControl = (lane, row, readSeq) => {
+    const ack = governorAcks.get(lane)
+    if (!ack) return null
+    // Reads already underway at the write cannot supersede its acknowledgement.
+    if (readSeq < ack.token) return ack.patch
+    const stamp = controlStamp(row?.max_concurrent_runs_set_at)
+    const acknowledged = controlStamp(ack.patch.max_concurrent_runs_set_at)
+    if (stamp > acknowledged) {
+      ack.patch = Object.fromEntries(controlFields.filter(k => k in row).map(k => [k, row[k]]))
+      return null
+    }
+    // Unversioned external changes eventually win too; never pin locally forever.
+    return Date.now() < ack.until ? ack.patch : null
+  }
+  const acceptGovernorAck = (lane, res, token) => {
+    if (governorWrites.get(lane) !== token) return false
+    const clearOverride = () => {
+      const overrides = $localThrottleOverrides.get() || {}
+      if (overrides[lane]) {
+        const next = { ...overrides }
+        delete next[lane]
+        $localThrottleOverrides.set(next)
+      }
+    }
+    const row = res?.lane
+    if (!row || typeof row !== 'object') return true
+    const patch = Object.fromEntries(controlFields.filter(k => k in row).map(k => [k, row[k]]))
+    governorAcks.set(lane, { patch, token, until: Date.now() + 35_000 })
+    const data = $loopsData.get() || {}
+    const next = { ...data }
+    for (const key of ['loops', 'project_role_mixes', 'lanes_without_loop']) {
+      if (Array.isArray(data[key])) next[key] = data[key].map(r => str(r?.lane || r?.name) === lane ? patchControlRow(r, patch) : r)
+    }
+    if (data.aurora_lanes?.[lane]) next.aurora_lanes = { ...data.aurora_lanes, [lane]: patchControlRow(data.aurora_lanes[lane], patch) }
+    $loopsData.set(next)
+    const views = $loopViewByLane.get() || {}
+    if (views[lane]) $loopViewByLane.set({ ...views, [lane]: patchControlView(views[lane], patch) })
+    clearOverride()
+    return true
+  }
+  const refreshGovernor = lane => {
+    void Promise.allSettled([
+      fetchLoopView(lane, { campaign: $selectedLoopCampaign.get(), silent: true }),
+      fetchLoops({ silent: true })
+    ])
+  }
   let loopsFetchSeq = 0
   let loopsInflight = null
   let loopsInflightWin = ''
@@ -2488,6 +2570,7 @@ export function createStore(ctx) {
       return loopsInflight
     }
     const seq = ++loopsFetchSeq
+    const controlReadSeq = governorSeq
     loopsInflightWin = win
     loopsInflightLoud = !silent || Boolean($loopsLoading.get())
     if (!silent) $loopsLoading.set(true)
@@ -2529,6 +2612,21 @@ export function createStore(ctx) {
       }
       if (seq !== loopsFetchSeq) return $loopsData.get()
       if (chosen) {
+        chosen = { ...chosen }
+        // Summaries omit the version; reconcile the raw CP row first.
+        for (const [lane, row] of Object.entries(chosen.aurora_lanes || {})) fencedControl(lane, row, controlReadSeq)
+        for (const key of ['loops', 'project_role_mixes', 'lanes_without_loop']) {
+          if (Array.isArray(chosen[key])) chosen[key] = chosen[key].map(row => {
+            const patch = fencedControl(str(row?.lane || row?.name), row, controlReadSeq)
+            return patch ? patchControlRow(row, patch) : row
+          })
+        }
+        if (chosen.aurora_lanes && typeof chosen.aurora_lanes === 'object') {
+          chosen.aurora_lanes = Object.fromEntries(Object.entries(chosen.aurora_lanes).map(([lane, row]) => {
+            const patch = fencedControl(lane, row, controlReadSeq)
+            return [lane, patch ? patchControlRow(row, patch) : row]
+          }))
+        }
         const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
           ? chosen.role_policy_presets
           : null
@@ -2601,6 +2699,7 @@ export function createStore(ctx) {
   const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const controlReadSeq = governorSeq
     if (!silent) $loopViewLoading.set(true)
     $loopViewError.set('')
     try {
@@ -2608,7 +2707,9 @@ export function createStore(ctx) {
       if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
       const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
       if (res && typeof res === 'object') {
-        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: res })
+        const controlRow = { ...(res.lane_summary || {}), max_concurrent_runs_set_at: res.throttle_attribution?.set_at ?? res.header?.concurrency?.set_at ?? res.lane_summary?.max_concurrent_runs_set_at }
+        const patch = fencedControl(laneKey, controlRow, controlReadSeq)
+        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: patch ? patchControlView(res, patch) : res })
       }
       return res
     } catch (e) {
@@ -2622,6 +2723,9 @@ export function createStore(ctx) {
   const updateLoopGovernor = async (lane, payload = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const token = ++governorSeq
+    governorWrites.set(laneKey, token)
+    governorBusyToken = token
     $loopActionBusy.set(`governor:${laneKey}`)
     try {
       const res = await ctx.rest(`/loops/${encodeURIComponent(laneKey)}/governor`, loopsRestOpts({
@@ -2629,16 +2733,13 @@ export function createStore(ctx) {
         timeoutMs: 12_000,
         body: payload
       }))
-      await Promise.allSettled([
-        fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-        fetchLoops({ silent: true })
-      ])
+      if (acceptGovernorAck(laneKey, res, token)) refreshGovernor(laneKey)
       return res
     } catch (e) {
       host.notifyError?.(e, 'Could not update loop governor')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (governorBusyToken === token && $loopActionBusy.get() === `governor:${laneKey}`) $loopActionBusy.set('')
     }
   }
 
@@ -3880,6 +3981,9 @@ export function createStore(ctx) {
       reason = 'operator_override_ci_guard'
     }
     const myToken = ++throttleOvSeq
+    const writeToken = ++governorSeq
+    governorWrites.set(laneKey, writeToken)
+    governorBusyToken = writeToken
     $localThrottleOverrides.set({
       ...prevOv,
       [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl, targetSharePct }
@@ -3939,24 +4043,24 @@ export function createStore(ctx) {
           timeoutMs: 12_000,
           body: apiPayload
         }))
-        await Promise.allSettled([
-          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true, force: true })
-        ])
-        clearInflightThrottleOverride()
+        if (acceptGovernorAck(laneKey, res, writeToken)) {
+          clearInflightThrottleOverride()
+          refreshGovernor(laneKey)
+        }
         return res
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
+      if (governorWrites.get(laneKey) !== writeToken) { clearInflightThrottleOverride(); return null }
       const res = await updateLoopGovernor(laneKey, payload)
       clearInflightThrottleOverride()
       return res
     } catch (e) {
-      $localThrottleOverrides.set(prevOv)
+      clearInflightThrottleOverride()
       host.notifyError?.(e, 'Could not update lane throttle')
       return null
     } finally {
-      $loopActionBusy.set('')
+      if (governorBusyToken === writeToken && $loopActionBusy.get() === `throttle:${laneKey}`) $loopActionBusy.set('')
     }
   }
 
@@ -15445,6 +15549,18 @@ export function LaneDeckRightPane({ store }) {
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
   const [sliderCap, setSliderCap] = useState(null)
+  const [sliderPending] = useState({ timer: null, payload: null })
+  const flushSlider = () => {
+    clearTimeout(sliderPending.timer)
+    sliderPending.timer = null
+    const pending = sliderPending.payload
+    sliderPending.payload = null
+    if (pending) void store.setLaneThrottle?.(pending.lane, pending.options)
+  }
+  useEffect(() => () => {
+    clearTimeout(sliderPending.timer)
+    sliderPending.payload = null
+  }, [selectedLaneRaw, throttleOpen])
   const [pinTtl, setPinTtl] = useState('7200')
   const [sharePct, setSharePct] = useState(25)
   const [policyTtl, setPolicyTtl] = useState('')
@@ -16162,8 +16278,16 @@ export function LaneDeckRightPane({ store }) {
                     min: 0,
                     max: 32,
                     value: curSliderVal,
-                    onChange: e => setSliderCap(Number(e.target.value)),
-                    onMouseUp: () => void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: curSliderVal, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct }),
+                    onChange: e => {
+                      const cap = Number(e.target.value)
+                      setSliderCap(cap)
+                      sliderPending.payload = { lane: laneKey, options: { mode: 'pin', maxConcurrentRuns: cap, ttlSeconds: pinTtl ? Number(pinTtl) : null, targetSharePct: sharePct } }
+                      clearTimeout(sliderPending.timer)
+                      sliderPending.timer = setTimeout(flushSlider, 250)
+                    },
+                    onPointerUp: flushSlider,
+                    onKeyUp: flushSlider,
+                    onBlur: flushSlider,
                     style: { width: '100%' }
                   })
                 ]
