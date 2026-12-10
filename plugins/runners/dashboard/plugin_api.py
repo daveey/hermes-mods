@@ -313,19 +313,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         runs_job = pool.submit(cp['list_cards'], base_url, token, status='running', limit=500, timeout=2.0)
         resp, capacity, running = registry_job.result(), capacity_job.result(), runs_job.result()
     workers = resp.get('workers') if isinstance(resp, dict) else []
-    if (not isinstance(capacity, dict) or capacity.get('schema_version') != 'fleet-capacity/v1'
-            or capacity.get('complete') is not True or not isinstance(capacity.get('workers'), list)):
-        raise RuntimeError('fleet_capacity_unavailable')
-    rows, reasons = capacity['workers'], capacity.get('unmatched_ready_by_reason')
-    if (not isinstance(reasons, dict) or any(not isinstance(k, str) or type(v) is not int or v <= 0 for k, v in reasons.items())
-            or type(capacity.get('unmatched_ready_cards')) is not int
-            or sum(reasons.values()) != capacity['unmatched_ready_cards']
-            or any(not isinstance(w, dict) or not isinstance(w.get('worker_id'), str)
-                   or any(type(w.get(k)) is not int or w[k] < 0 for k in ('waiting_ready_cards', 'schedulable_slots')) for w in rows)):
-        raise RuntimeError('fleet_capacity_unavailable')
-    counts = {w['worker_id']: w for w in rows}
-    if len(counts) != len(rows):
-        raise RuntimeError('fleet_capacity_unavailable')
+    validate_capacity = _load_helper_vars(Path(__file__).resolve().parents[1] / 'canonical.py')['fleet_capacity']
+    capacity = validate_capacity(capacity)
+    counts = {w['worker_id']: w for w in capacity['workers']}
     parse_ts = cp['parse_ts']
     machines = {}
     for w in workers if isinstance(workers, list) else []:
@@ -344,7 +334,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             elif isinstance(raw_at, (int, float)) and 0 < raw_at < 1e11:
                 raw_metrics = {**raw_metrics, 'at': raw_at * 1000.0}
         entry = {
-            'max_card_runs': w.get('max_slots'),
+            'max_card_runs': counts.get(wid, {}).get('max_slots'),
             'last_seen': seen_s * 1000.0 if seen_s is not None else None,
             'host_type': w.get('host_type'),
             'labels': list(w.get('capabilities') or []),
@@ -391,13 +381,17 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     except Exception as exc:
         logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
     section = fleet.gateway_workers({'me': me, 'machines': machines}, leases, now_ms,
-                                    registry_age_s=0.0, local_cap=_local_cap())
+                                    registry_age_s=0.0)
     for machine in section['machines']:
         row = counts.get(machine['name'])
-        machine['waiting'] = row.get('waiting_ready_cards') if row else None
-        machine['schedulable_slots'] = row.get('schedulable_slots') if row else None
-        machine['trouble_reason'] = row.get('trouble_reason') if row else 'capacity_unknown'
-    section.update(source='aurora_cp', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
+        machine['waiting'] = row['waiting_ready_cards'] if row else None
+        for key in ('max_slots', 'busy_slots', 'schedulable_slots', 'free_schedulable_slots'):
+            machine[key] = row[key] if row else None
+        machine['trouble_reason'] = row['trouble_reason'] if row else 'capacity_unknown'
+        machine['slots_source'] = 'fleet-capacity/v1'
+    for key in ('online_worker_slots', 'total_busy_slots', 'total_schedulable_slots', 'total_free_schedulable_slots'):
+        section[key] = capacity[key]
+    section.update(source='aurora_cp', capacity_schema='fleet-capacity/v1', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
                    unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
                    snapshot_at=capacity.get('snapshot_at'))
     age = capacity.get('snapshot_age_seconds')

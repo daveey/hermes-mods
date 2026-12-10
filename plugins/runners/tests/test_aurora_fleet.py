@@ -18,8 +18,13 @@ def capacity(workers):
     return dict(schema_version='fleet-capacity/v1', complete=True,
                 snapshot_at='2026-12-08T09:21:00+00:00', snapshot_age_seconds=0,
                 unmatched_ready_cards=1, unmatched_ready_by_reason={'lane_policy': 1},
-                workers=[dict(worker_id=w['worker_id'], waiting_ready_cards=7,
-                              schedulable_slots=w.get('max_slots', 0), trouble_reason=None) for w in workers])
+                online_worker_slots=sum(w.get('max_slots', 0) for w in workers if w.get('status') == 'online'),
+                total_busy_slots=9, total_schedulable_slots=4, total_free_schedulable_slots=1,
+                workers=[dict(worker_id=w['worker_id'], status=w['status'], max_slots=w.get('max_slots', 0),
+                              busy_slots=3 if w['worker_id'] == 'worker-a3' else 0,
+                              free_schedulable_slots=0 if w.get('draining') else w.get('max_slots', 0),
+                              waiting_ready_cards=7, schedulable_slots=0 if w.get('draining') else w.get('max_slots', 0),
+                              trouble_reason='draining' if w.get('draining') else None) for w in workers])
 
 
 def test_aurora_offline_workers_hidden_unless_holding_running_cards(monkeypatch):
@@ -145,6 +150,10 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
     assert w1['state'] == 'active'
     assert w1['slots'] == 16
     assert len(w1['running']) == 2
+    assert w1['busy_slots'] == 0, 'card-list details must not become canonical occupancy'
+    assert w1['free_schedulable_slots'] == 16
+    assert section['total_busy_slots'] == 9
+    assert section['total_free_schedulable_slots'] == 1
     assert {r['task'] for r in w1['running']} == {'t_aaa', 't_bbb'}
     assert {r['board'] for r in w1['running']} == {'hermes', 'coglet'}
     assert w1['load'] is not None
