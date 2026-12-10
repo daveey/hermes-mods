@@ -552,9 +552,11 @@ def test_gate_caches_its_share_and_fails_open(pool_minutes, tmp_path, monkeypatc
     assert len(reads) == 1  # one series read per PLAN_TTL_S
     gate.plan(NOW + T.PLAN_TTL_S)
     assert len(reads) == 2
-    monkeypatch.setattr(T, "effective", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert gate.plan(NOW) == ("pass",) and gate.wait() == 0.0  # a broken read never stalls a model call
-    monkeypatch.undo()
+    with monkeypatch.context() as broken_read:
+        broken_read.setattr(T, "effective", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert gate.plan(NOW) == ("pass",) and gate.wait() == 0.0  # a broken read never stalls a model call
+    # Keep the isolated CP/membership fixtures; undoing all patches would query
+    # the real fleet and turn this disk-error control into a membership hold.
     monkeypatch.setattr(T.Pacer, "try_take", lambda *a: (_ for _ in ()).throw(OSError("read-only disk")))
     gate, clock = _gate(tmp_path, db)
     assert gate.wait() == 0.0 and clock.sleeps == []  # no slot can be written: the call goes ahead
