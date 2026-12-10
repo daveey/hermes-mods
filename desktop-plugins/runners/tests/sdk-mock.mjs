@@ -60,9 +60,10 @@ export const route = {
   profile: 'alias',
   targetProfile: 'example'
 }
+export const hubHost = (id = 'example') => ({ state: { gateways: atom([{ id, label: 'Primary hub' }]) } })
 export const host = {
   state: {
-    gateways: atom([]),
+    gateways: atom([{ id: 'example', label: 'Primary hub' }]),
     connectionId: atom('example'),
     profile: atom('example')
   },

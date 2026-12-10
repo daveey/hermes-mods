@@ -158,6 +158,12 @@ class _AuroraPassReads:
                           cacheable=lambda value: isinstance(value, dict)
                           and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
 
+    def get_cards_summary(self, card_ids):
+        ids = tuple(sorted({str(cid).strip() for cid in card_ids if str(cid).strip()}))
+        if not ids:
+            return {}
+        return self._read(('summary', ids), lambda: self.client.get_cards_summary(list(ids)))
+
     def session_tasks_client(self, ids):
         # Core's implicit-client singleton path uses the complete open board
         # (<500), whereas its explicit-client singleton path queries only 200.

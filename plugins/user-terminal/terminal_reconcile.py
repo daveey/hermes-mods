@@ -27,11 +27,14 @@ def _scope(job, home):
     target = scope.profile_dir
     if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise CapabilityUnsupported('completions.physical_owner_cp_required')
-    # The provider selector alone misses Aurora's local coordination rollback.
-    # Use the same read-only, scope-aware predicate as AuroraStore.
-    from persistence.aurora._backend import _physical_owner_disabled
-    if _physical_owner_disabled(scope):
-        raise CapabilityUnsupported('completions.physical_owner_cp_required')
+    # Provider selection alone does not establish exact host/home reader policy.
+    from persistence.aurora import AuroraBackend
+    backend = AuroraBackend(read_only=True)
+    try:
+        if not backend.physical_owner_enabled(scope):
+            raise CapabilityUnsupported('completions.physical_owner_cp_required')
+    finally:
+        backend.close()
     owner = meta.get('owner') or {}
     if owner.get('board_backend') == 'cp' and (
             owner.get('profile_home') != str(scope.profile_dir)

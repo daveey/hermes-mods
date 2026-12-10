@@ -124,14 +124,11 @@ def cp_reader(scope, *, loop_provenance: bool = False):
         raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
     from persistence.aurora import AuroraBackend
 
-    if loop_provenance:
-        from persistence.aurora._backend import _physical_owner_disabled
-
-        # In rollback mode, Aurora's ordinary state_meta repository is local.
-        if _physical_owner_disabled(scope):
-            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
     backend = AuroraBackend(read_only=True)
     try:
+        # open_physical forces selection; honor the exact host/home reader policy first.
+        if loop_provenance and not backend.physical_owner_enabled(scope):
+            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
         yield backend.open_physical(scope) if loop_provenance else backend.open(scope)
     finally:
         backend.close()

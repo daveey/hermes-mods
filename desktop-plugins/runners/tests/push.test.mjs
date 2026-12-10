@@ -2,7 +2,7 @@
 // polls resume when it stops; plugin.throughput.snapshot carries the throttle.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { React, loadPlugin, mount, route } from './sdk-mock.mjs'
+import { React, loadPlugin, hubHost, mount, route } from './sdk-mock.mjs'
 
 const P = await loadPlugin()
 const NOW = Date.parse('2026-11-20T06:00:00Z')
@@ -28,7 +28,7 @@ const busy = (view) => view.gateways.machines.find((m) => m.name === 'worker-1')
 test('a live push replaces the poll: no request until the safety read; polls resume when pushes stop', async () => {
   let t = NOW
   const ctx = ctxWith()
-  const transport = P.createTransport(ctx, { profileRoutes: async () => [route] }, () => t)
+  const transport = P.createTransport(ctx, hubHost(route.connectionId), () => t)
   await transport.poll()
   assert.equal(ctx.calls.length, 1)
   assert.equal(transport.applyPush(push(2)), true)
@@ -52,7 +52,7 @@ test('a live push replaces the poll: no request until the safety read; polls res
 test('pushes from another gateway or profile are ignored; a heartbeat confirms only a matching hash', async () => {
   let t = NOW
   const ctx = ctxWith(fleet(1))
-  const transport = P.createTransport(ctx, { profileRoutes: async () => [route] }, () => t)
+  const transport = P.createTransport(ctx, hubHost(route.connectionId), () => t)
   await transport.poll()
   assert.equal(transport.applyPush(push(3, { feed: 'other:1' })), false)
   assert.equal(transport.applyPush(push(3, { profile: 'default' })), false)
@@ -73,7 +73,7 @@ test('pushes from another gateway or profile are ignored; a heartbeat confirms o
 test('a push too big to carry the fleet makes the next poll read it', async () => {
   let t = NOW
   const ctx = ctxWith()
-  const transport = P.createTransport(ctx, { profileRoutes: async () => [route] }, () => t)
+  const transport = P.createTransport(ctx, hubHost(route.connectionId), () => t)
   await transport.poll()
   transport.applyPush(push(1))
   t += P.POLL_OPEN_MS
