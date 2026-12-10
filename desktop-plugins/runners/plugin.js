@@ -75,9 +75,6 @@ export const SNAPSHOT_STALE_MS = PUSH_TRUST_MS
 const text = (v) => String(v ?? '').slice(0, 300)
 const RANK = { ready: 0, stale: 1, unknown: 2, unavailable: 3, not_configured: 4 }
 
-function validRoute(r) {
-  return r && ['connectionId', 'targetProfile'].every((k) => typeof r[k] === 'string' && r[k].trim())
-}
 const routeKey = (r) => JSON.stringify([r.connectionId, r.targetProfile])
 
 // Fleet data is primary-hub-only. Never discover owners by polling peer profiles.

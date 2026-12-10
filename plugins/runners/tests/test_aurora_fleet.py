@@ -14,6 +14,14 @@ def _load_plugin_api():
     return mod
 
 
+def capacity(workers):
+    return dict(schema_version='fleet-capacity/v1', complete=True,
+                snapshot_at='2026-12-08T09:21:00+00:00', snapshot_age_seconds=0,
+                unmatched_ready_cards=1, unmatched_ready_by_reason={'lane_policy': 1},
+                workers=[dict(worker_id=w['worker_id'], waiting_ready_cards=7,
+                              schedulable_slots=w.get('max_slots', 0), trouble_reason=None) for w in workers])
+
+
 def test_aurora_offline_workers_hidden_unless_holding_running_cards(monkeypatch):
     api = _load_plugin_api()
     real_cp = api._aurora_cp()
@@ -27,7 +35,7 @@ def test_aurora_offline_workers_hidden_unless_holding_running_cards(monkeypatch)
                     status='running', lease_owner='worker-a3')]
     fake_cp = dict(real_cp)
     fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
-    fake_cp['get'] = lambda *_a, **_kw: {'workers': workers}
+    fake_cp['get'] = lambda _u, _t, path, **_kw: {'workers': workers} if path == '/v1/workers' else capacity(workers)
     fake_cp['list_cards'] = lambda *_a, status=None, **_kw: running if status == 'running' else []
     monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
     monkeypatch.setattr(api, '_local_cap', lambda: None)
@@ -114,48 +122,22 @@ def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch
         },
     ]
 
-    ready_cards = [
-        {
-            'id': 't_wait',
-            'title': 'Claimable ready card',
-            'lane': 'babybear',
-            'status': 'ready',
-            'unmet_dependencies': 0,
-            'effectively_deferred': False,
-            'required_capabilities': ['pool:worker'],
-        },
-        {
-            'id': 't_dep',
-            'title': 'Waiting on parent',
-            'lane': 'babybear',
-            'status': 'ready',
-            'unmet_dependencies': 1,
-            'effectively_deferred': False,
-        },
-        {
-            'id': 't_def',
-            'title': 'Deferred card',
-            'lane': 'hermes',
-            'status': 'ready',
-            'unmet_dependencies': 0,
-            'effectively_deferred': True,
-        },
-    ]
-
     fake_cp = dict(real_cp)
     fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
-    fake_cp['get'] = lambda _url, _tok, path, **_kw: workers_payload if path == '/v1/workers' else {}
-    fake_cp['list_cards'] = lambda _url, _tok, status=None, **_kw: (
-        running_cards if status == 'running' else ready_cards if status == 'ready' else []
-    )
+    fake_cp['get'] = lambda _url, _tok, path, **_kw: workers_payload if path == '/v1/workers' else capacity(workers_payload['workers'])
+    def list_cards(_url, _tok, status=None, **_kw):
+        assert status == 'running', 'ready placement belongs to CP'
+        return running_cards
+    fake_cp['list_cards'] = list_cards
     monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
     monkeypatch.setattr(api, '_local_cap', lambda: None)
 
     section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
     assert section is not None
     assert section['state'] == 'ready'
-    assert section['waiting'] == 1
-    assert section['parked'] == 2
+    assert section.get('waiting') is None, 'canonical view has no global matched distinct-card count'
+    assert section['unmatched_ready_by_reason'] == {'lane_policy': 1}
+    assert all(m['waiting'] == 7 for m in section['machines'])
 
     by_name = {m['name']: m for m in section['machines']}
     assert set(by_name) == {'worker-a1', 'macbook'}
@@ -211,7 +193,7 @@ def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch
 
     fake_cp = dict(real_cp)
     fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
-    fake_cp['get'] = lambda *_a, **_kw: {
+    payload = {
         'workers': [
             {
                 'worker_id': 'diagnostic-noop-release-91deaed9c9',
@@ -234,10 +216,12 @@ def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch
         ],
     }
 
+    fake_cp['get'] = lambda _u, _t, path, **_kw: payload if path == '/v1/workers' else capacity(payload['workers'])
+
     def _boom(*_a, **_kw):
         raise RuntimeError('cp timeout')
 
-    fake_cp['list_cards'] = _boom
+    fake_cp['list_cards'] = lambda *_a, **_kw: []
     monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
     monkeypatch.setattr(api, '_local_cap', lambda: None)
 
@@ -247,5 +231,7 @@ def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch
 
     assert [m['name'] for m in visible['machines']] == ['worker-a1']
     assert visible['hidden_probes'] == 1
-    assert 'running cards fetch failed' in caplog.text
-    assert 'ready cards fetch failed' in caplog.text
+    monkeypatch.setitem(fake_cp, 'list_cards', _boom)
+    import pytest
+    with pytest.raises(RuntimeError, match='cp timeout'):
+        api._aurora_cp_gateway_section(fleet_mod, now_ms)

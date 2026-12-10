@@ -316,7 +316,16 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     if (not isinstance(capacity, dict) or capacity.get('schema_version') != 'fleet-capacity/v1'
             or capacity.get('complete') is not True or not isinstance(capacity.get('workers'), list)):
         raise RuntimeError('fleet_capacity_unavailable')
-    counts = {w['worker_id']: w for w in capacity['workers']}
+    rows, reasons = capacity['workers'], capacity.get('unmatched_ready_by_reason')
+    if (not isinstance(reasons, dict) or any(not isinstance(k, str) or type(v) is not int or v <= 0 for k, v in reasons.items())
+            or type(capacity.get('unmatched_ready_cards')) is not int
+            or sum(reasons.values()) != capacity['unmatched_ready_cards']
+            or any(not isinstance(w, dict) or not isinstance(w.get('worker_id'), str)
+                   or any(type(w.get(k)) is not int or w[k] < 0 for k in ('waiting_ready_cards', 'schedulable_slots')) for w in rows)):
+        raise RuntimeError('fleet_capacity_unavailable')
+    counts = {w['worker_id']: w for w in rows}
+    if len(counts) != len(rows):
+        raise RuntimeError('fleet_capacity_unavailable')
     parse_ts = cp['parse_ts']
     machines = {}
     for w in workers if isinstance(workers, list) else []:
@@ -392,7 +401,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
                    unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
                    snapshot_at=capacity.get('snapshot_at'))
     age = capacity.get('snapshot_age_seconds')
-    if not isinstance(age, (int, float)) or age > 30:
+    snapshot_s = parse_ts(capacity.get('snapshot_at'))
+    if (type(age) not in (int, float) or not 0 <= age <= 30
+            or snapshot_s is None or not -30 <= now_ms / 1000 - snapshot_s <= 30):
         section.update(state='stale', reason='fleet_capacity_stale')
     return section
 
@@ -876,8 +887,17 @@ def _build_fleet(profile):
     # Copy the profile context into the worker: CI ownership is context-local.
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
+    rebuilding = getattr(_rebuild_local, 'active', False)
+    def gateway_section():
+        # The enclosing SWR rebuild must wait for its nested gateway refresh,
+        # not publish another old value under a fresh envelope timestamp.
+        _rebuild_local.active = rebuilding
+        try:
+            return _shared_gateway_section()
+        finally:
+            _rebuild_local.active = False
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='runners-sections') as pool:
-        gateway = pool.submit(contextvars.copy_context().run, _shared_gateway_section)
+        gateway = pool.submit(contextvars.copy_context().run, gateway_section)
         ci = pool.submit(contextvars.copy_context().run, _section, _ci_section)
         sections = dict(gateways=gateway.result(), ci=ci.result())
     from datetime import datetime, timezone

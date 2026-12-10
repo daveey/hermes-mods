@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { React, loadPlugin, mount } from './sdk-mock.mjs'
+import { React, loadPlugin, hubHost, mount } from './sdk-mock.mjs'
 const P = await loadPlugin()
 const route = { connectionId: 'autoscaler', targetProfile: 'default' }
 const limits = (over = {}) => ({ contract_version: 1, ok: true, min: 1, max: 5, active: 2, asg_max: 5, ...over })
@@ -14,7 +14,7 @@ async function drag(input, value) {
 async function release(input, type = 'pointerup') {
   await React.act(async () => input.dispatchEvent(new window.Event(type, { bubbles: true })))
 }
-function fixture({ fail = false, result = {}, routes = [route] } = {}) {
+function fixture({ fail = false, result = {} } = {}) {
   const calls = []
   const ctx = { rest: async (path, opts) => {
     calls.push({ path, ...opts })
@@ -24,7 +24,7 @@ function fixture({ fail = false, result = {}, routes = [route] } = {}) {
     }
     return limits()
   } }
-  return { calls, ctx, client: P.createScalerClient(ctx, { profileRoutes: async () => routes }) }
+  return { calls, ctx, client: P.createScalerClient(ctx, hubHost(route.connectionId)) }
 }
 const view = { at: Date.now(), gateways: { state: 'ready', machines: [] }, ci: { state: 'ready', machines: [] } }
 
@@ -84,44 +84,19 @@ test('CLI error is shown, unconfirmed state cannot be written again before refre
   } finally { await ui.close() }
 })
 
-test('discovery ignores unsupported gateways, dedupes profiles, pins writes to supported connection', async () => {
+test('primary scaler ignores offline peers, validates responses and hides unsupported controls', async () => {
   const calls = []
-  const client = P.createScalerClient({ rest: async (path, opts) => {
-    calls.push({ path, ...opts })
-    if (opts.connectionId === 'other') throw Object.assign(Error('unsupported'), { status: 404 })
-    return limits()
-  } }, { profileRoutes: async () => [
-    { connectionId: 'other', targetProfile: 'default' }, { ...route, targetProfile: 'alias' }, route
-  ] })
+  const host = { ...hubHost(route.connectionId), profileRoutes: () => { throw Error('peer scan') } }
+  const client = P.createScalerClient({ rest: async (_, opts) => { calls.push(opts); return limits() } }, host)
   const owner = await client.read()
   await client.write(owner, { min: 1, max: 5 })
-  assert.equal(calls.length, 3)
-  assert.equal(calls[2].connectionId, 'autoscaler')
-  assert.equal(calls[2].path, '/v1/scaler/limits?profile=default')
-})
-
-test('all unsupported hides controls; errors and multiple scalers fail closed', async () => {
-  const client = P.createScalerClient({ rest: async () => { throw Object.assign(Error('unsupported'), { status: 404 }) } },
-    { profileRoutes: async () => [route] })
-  const ui = await mount(React.createElement(P.ScalerControls, { client }))
-  assert.equal(ui.container.querySelector('input') === null, true)
-  await ui.close()
-  const f = fixture({ routes: [route, { connectionId: 'second', targetProfile: 'default' }] })
-  await assert.rejects(f.client.read(), /Multiple autoscalers/)
-  const broken = P.createScalerClient({ rest: async () => ({ min: 1, max: 5 }) }, { profileRoutes: async () => [route] })
-  await assert.rejects(broken.read(), /Invalid scaler response/)
-})
-
-test('discovery tolerates an unrelated offline gateway but reports an unreachable scaler', async () => {
-  const offline = { connectionId: 'offline', targetProfile: 'default' }
-  const client = P.createScalerClient({ rest: async (_, opts) => {
-    if (opts.connectionId === 'offline') throw Error('offline')
-    return limits()
-  } }, { profileRoutes: async () => [offline, route] })
-  assert.equal((await client.read()).route.connectionId, route.connectionId)
-  const broken = P.createScalerClient({ rest: async () => { throw Error('offline') } },
-    { profileRoutes: async () => [offline] })
-  await assert.rejects(broken.read(), /offline/)
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(c => c.connectionId === route.connectionId))
+  await assert.rejects(P.createScalerClient({ rest: async () => ({}) }, host).read(), /Invalid scaler response/)
+  await assert.rejects(P.createScalerClient({ rest: async () => { throw Error('offline') } }, host).read(), /offline/)
+  const unsupported = P.createScalerClient({ rest: async () => { throw Object.assign(Error('unsupported'), { status: 404 }) } }, host)
+  const ui = await mount(React.createElement(P.ScalerControls, { client: unsupported }))
+  try { assert.equal(ui.container.querySelector('input'), null) } finally { await ui.close() }
 })
 
 test('a pending save disables both sliders and does not issue a duplicate write', async () => {
@@ -194,7 +169,7 @@ test('a replaced client cannot publish a late read into the new effect', async (
 
 test('bare Desktop 404 errors hide controls without an alert', async () => {
   const client = P.createScalerClient({ rest: async () => { throw Error('404: {"detail":"scaler_unsupported"}') } },
-    { profileRoutes: async () => [route] })
+    hubHost(route.connectionId))
   assert.equal(await client.read(), null)
   const ui = await mount(React.createElement(P.ScalerControls, { client }))
   try {
@@ -251,7 +226,7 @@ test('supports scaling up to 10 workers and rejects values above 10', async () =
     assert.match(ui.container.textContent, /ACTIVE 7/)
   } finally { await ui.close() }
   for (const bad of [{ max: 11 }, { active: 11 }, { asg_max: 11 }]) {
-    const broken = P.createScalerClient({ rest: async () => limits(bad) }, { profileRoutes: async () => [route] })
+    const broken = P.createScalerClient({ rest: async () => limits(bad) }, hubHost(route.connectionId))
     await assert.rejects(broken.read(), /Invalid scaler response/)
   }
 })
@@ -264,50 +239,32 @@ test('unmount cancels a queued commit', async () => {
   assert.equal(f.calls.length, 1)
 })
 
-test('hanging unrelated gateway times out at peerWaitMs and backs off on subsequent reads', async () => {
-  let now = 1000
+test('hanging unrelated gateway is never called, primary reads use short deadline', async () => {
   const calls = []
-  const hung = { connectionId: 'local', targetProfile: 'default' }
-  const client = P.createScalerClient({
-    rest: async (path, opts) => {
-      calls.push({ path, ...opts })
-      if (opts.connectionId === 'local') return new Promise(() => {})
-      return limits()
-    }
-  }, { profileRoutes: async () => [hung, route] }, undefined, undefined, {
-    readTimeoutMs: 500, peerWaitMs: 30, clock: () => now
-  })
-  const first = await client.read()
-  assert.equal(first.route.connectionId, route.connectionId)
-  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 1)
-  assert.equal(calls[0].timeoutMs, 500, 'GET uses readTimeoutMs, not writeTimeoutMs')
-  // Next read within backoff skips the hung peer immediately
-  now += 5000
-  const second = await client.read()
-  assert.equal(second.route.connectionId, route.connectionId)
-  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 1, 'hung peer skipped during backoff')
-  // After backoff expires, peer is probed again
-  now += P.POLL_OPEN_MS
-  const third = await client.read()
-  assert.equal(third.route.connectionId, route.connectionId)
-  assert.equal(calls.filter((c) => c.connectionId === 'local').length, 2, 'hung peer re-probed after backoff')
+  const client = P.createScalerClient({ rest: async (_, opts) => {
+    calls.push(opts)
+    if (opts.connectionId === 'local') return new Promise(() => {})
+    return limits()
+  } }, hubHost(route.connectionId), undefined, undefined, { readTimeoutMs: 500 })
+  await client.read(); await client.read()
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(c => c.connectionId === route.connectionId && c.timeoutMs === 500))
 })
 
 test('single hanging scaler times out at readTimeoutMs instead of hanging forever', async () => {
   const client = P.createScalerClient({ rest: () => new Promise(() => {}) },
-    { profileRoutes: async () => [route] }, undefined, undefined, { readTimeoutMs: 30, peerWaitMs: 10 })
-  await assert.rejects(client.read(), /Scaler read timed out/)
+    hubHost(route.connectionId), undefined, undefined, { readTimeoutMs: 30, peerWaitMs: 10 })
+  await assert.rejects(client.read(), /Runners request timed out/)
 })
 
 test('backed-off unreachable scaler still throws its error when only 404 peers are eligible', async () => {
   let now = 1000
-  const other = { connectionId: 'local', targetProfile: 'default' }
   const client = P.createScalerClient({
     rest: async (_, opts) => {
       if (opts.connectionId === 'local') throw Object.assign(Error('unsupported'), { status: 404 })
       throw Error('hub unreachable')
     }
-  }, { profileRoutes: async () => [other, route] }, undefined, undefined, { clock: () => now })
+  }, hubHost(route.connectionId), undefined, undefined, { clock: () => now })
   await assert.rejects(client.read(), /hub unreachable/)
   now += 5000 // hub is in backoff, local returns 404
   await assert.rejects(client.read(), /hub unreachable/)
