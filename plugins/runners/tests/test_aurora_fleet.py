@@ -14,6 +14,32 @@ def _load_plugin_api():
     return mod
 
 
+def test_aurora_offline_workers_hidden_unless_holding_running_cards(monkeypatch):
+    api = _load_plugin_api()
+    real_cp = api._aurora_cp()
+    now_ms = real_cp['parse_ts']('2026-12-08T09:21:00+00:00') * 1000
+    workers = [dict(worker_id=name, status=status, max_slots=4,
+                    last_seen_at='2026-12-08T08:00:00+00:00' if status == 'offline'
+                    else '2026-12-08T09:20:55+00:00', metadata={})
+               for name, status in [('worker-a1', 'online'), ('worker-a2', 'offline'),
+                                    ('worker-a3', 'offline')]]
+    running = [dict(id='t_example', title='Still running', lane='default',
+                    status='running', lease_owner='worker-a3')]
+    fake_cp = dict(real_cp)
+    fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
+    fake_cp['get'] = lambda *_a, **_kw: {'workers': workers}
+    fake_cp['list_cards'] = lambda *_a, status=None, **_kw: running if status == 'running' else []
+    monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
+    monkeypatch.setattr(api, '_local_cap', lambda: None)
+
+    section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    by_name = {m['name']: m for m in section['machines']}
+    assert set(by_name) == {'worker-a1', 'worker-a3'}
+    assert by_name['worker-a1']['state'] == 'active'
+    assert by_name['worker-a3']['state'] == 'lost'
+    assert [r['task'] for r in by_name['worker-a3']['running']] == ['t_example']
+
+
 def test_aurora_cp_gateway_section_reads_lease_owner_and_iso_metrics(monkeypatch):
     api = _load_plugin_api()
     real_cp = api._aurora_cp()
@@ -191,7 +217,7 @@ def test_diagnostic_workers_hidden_as_probes_and_fetch_errors_logged(monkeypatch
                 'worker_id': 'diagnostic-noop-release-91deaed9c9',
                 'host_type': 'ec2-asg',
                 'max_slots': 1,
-                'status': 'offline',
+                'status': 'online',
                 'draining': False,
                 'last_seen_at': '2026-12-08T04:02:32+00:00',
                 'metadata': {},

@@ -116,10 +116,12 @@ def test_register_replaces_producer_not_router(isolated, monkeypatch):
     core = api._load_feed()
     router = api.router
     saved_restart = core.RESTART
-    path = isolated / 'dashboard/plugin_api.py'
+    path = isolated / 'dashboard/api_bootstrap.py'
     stat = path.stat()
     py_compile.compile(str(path), doraise=True)
-    path.write_bytes(path.read_bytes().replace(b'EVENTS_KEPT = 40', b'EVENTS_KEPT = 41'))
+    source = path.read_bytes()
+    assert b'EVENTS_KEPT = 40' in source
+    path.write_bytes(source.replace(b'EVENTS_KEPT = 40', b'EVENTS_KEPT = 41'))
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     plugin = load('_handoff_registration', isolated / '__init__.py')
     callbacks = []
@@ -181,9 +183,11 @@ def test_real_manager_force_reload_keeps_mounted_auth_and_lifespan(isolated, tmp
     app = FastAPI(lifespan=lifespan)
     app.include_router(api.router, prefix='/panel', dependencies=[Depends(authorized)])
     routes = tuple(app.routes)
-    path = isolated / 'dashboard/plugin_api.py'
+    path = isolated / 'dashboard/api_bootstrap.py'
     stat = path.stat()
-    path.write_bytes(path.read_bytes().replace(b'EVENTS_KEPT = 40', b'EVENTS_KEPT = 42'))
+    source = path.read_bytes()
+    assert b'EVENTS_KEPT = 40' in source
+    path.write_bytes(source.replace(b'EVENTS_KEPT = 40', b'EVENTS_KEPT = 42'))
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     try:
         with TestClient(app) as client:
@@ -364,4 +368,61 @@ def test_launch_failure_retains_started_workers_and_recovers(isolated, monkeypat
     assert all(event.is_set() for event in exited[:started_count])
     assert len(releases) == 1
     assert releases[0] is (attempted[0] if started_count else threading.current_thread())
+    assert not api._LOADER.handoff_pending
+
+
+def test_components_share_only_their_own_facade_globals(isolated, monkeypatch):
+    first = load('_session_panel_composed_first', isolated / 'dashboard/plugin_api.py')
+    second = load('_session_panel_composed_second', isolated / 'dashboard/plugin_api.py')
+    for api in (first, second):
+        for fn in (api.json_safe, api._run, api.changes, api.post_card_action,
+                   api.CoreReaders.linked, api.CoreReaders._card):
+            assert fn.__globals__ is vars(api)
+            assert fn.__module__ == api.__name__
+        assert api.ChangesBody.__module__ == api.__name__
+        assert api.BoardChanges.__module__ == api.__name__
+    assert first._DECISION_LIMITERS is not second._DECISION_LIMITERS
+    assert first._AURORA_ASKS_CACHE is not second._AURORA_ASKS_CACHE
+    monkeypatch.setattr(first, 'FEED_ID', 'patched-feed')
+    assert first.push_payload({})['feed'] == 'patched-feed'
+    assert second.push_payload({})['feed'] != 'patched-feed'
+    monkeypatch.setattr(first, '_slim_task_row', lambda row: {'patched': True})
+    assert first._calm([{}]) == [{'patched': True}]
+    assert second._calm([{}]) == [{}]
+    class Readers(first.CoreReaders):
+        _MAX_CARD_EVENTS = 1
+    assert len(Readers._cp_card_events([{'id': 1}, {'id': 2}])) == 1
+
+
+def test_late_component_syntax_failure_precedes_all_side_effects(isolated):
+    core = types.SimpleNamespace(RESTART=object(), API_SHA='held')
+    sys.modules['_session_panel_feed_core'] = core
+    path = isolated / 'dashboard/api_working_session.py'
+    path.write_text(path.read_text() + '\ndef broken(:\n')
+    with pytest.raises(SyntaxError):
+        load('_session_panel_broken_component', isolated / 'dashboard/plugin_api.py')
+    assert core.API_SHA == 'held'
+    assert '_session_panel_feed_loader' not in sys.modules
+
+
+@pytest.mark.parametrize('failure', ['syntax', 'runtime'])
+def test_component_candidate_failure_and_corrected_retry(isolated, monkeypatch, failure):
+    api, core, old = _held(isolated)
+    restart, digest = core.RESTART, core.API_SHA
+    path = isolated / 'dashboard/api_serialization.py'
+    source = path.read_text()
+    path.write_text(source + ('\ndef broken(:\n' if failure == 'syntax'
+                             else '\nraise RuntimeError("component failed")\n'))
+    with pytest.raises((SyntaxError, RuntimeError)):
+        api._GENERATIONS.replace(isolated / 'dashboard/plugin_api.py')
+    assert sys.modules['_session_panel_feed_core'] is core
+    assert core.RESTART is restart and core.API_SHA == digest
+    assert core.PROCESS_FEED is old and old._successor is None
+    assert api._LOADER.handoff_pending
+    assert api.feed() is old
+    path.write_text(source)
+    _no_workers(api, monkeypatch)
+    api._GENERATIONS.replace(isolated / 'dashboard/plugin_api.py')
+    successor = sys.modules['_session_panel_feed_core'].PROCESS_FEED
+    assert old._successor is successor and successor.epoch == old.epoch
     assert not api._LOADER.handoff_pending
