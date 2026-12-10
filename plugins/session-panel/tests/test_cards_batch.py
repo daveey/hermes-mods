@@ -277,6 +277,28 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path):
         io.pool.shutdown(wait=True)
 
 
+def test_optional_poller_import_is_resolved_once_per_io_pool(monkeypatch):
+    import builtins
+    api = _load_api()
+    original = builtins.__import__
+    attempts = []
+
+    def without_core(name, *args, **kwargs):
+        if name == 'hermes_cli.aurora_read_cache':
+            attempts.append(name)
+            raise ImportError('standalone panel')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', without_core)
+    io = api._AuroraReadPool()
+    try:
+        deadline = time.monotonic() + 1
+        assert [io.submit(lambda: 1, deadline).result() for _ in range(20)] == [1] * 20
+        assert len(attempts) == 1
+    finally:
+        io.pool.shutdown(wait=True)
+
+
 def test_hung_raw_reads_share_deadline_and_capacity_across_passes():
     api = _load_api()
     io = api._AuroraReadPool()

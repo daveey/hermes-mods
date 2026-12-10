@@ -297,6 +297,14 @@ class _AuroraReadPool:
         self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                        thread_name_prefix='panel-aurora-io')
         self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
+        # Resolve optional core integration once, not once per HTTP request.
+        # Failed imports are not cached by Python and can repeatedly scan slow
+        # import paths in standalone/no-core panel hosts.
+        try:
+            from hermes_cli.aurora_read_cache import poller_reads
+        except ImportError:
+            poller_reads = contextlib.nullcontext
+        self.poller_reads = poller_reads
 
     def submit(self, fetch, deadline):
         remaining = deadline - time.monotonic()
@@ -306,11 +314,7 @@ class _AuroraReadPool:
             try:
                 # No Feed/cache mutations here: a late response belongs only to
                 # its abandoned Future, never to a later pass.
-                try:
-                    from hermes_cli.aurora_read_cache import poller_reads
-                except ImportError:
-                    poller_reads = contextlib.nullcontext
-                with poller_reads():
+                with self.poller_reads():
                     return fetch()
             finally:
                 self.slots.release()
