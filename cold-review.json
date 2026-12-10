@@ -1,0 +1,34 @@
+{
+  "repo": "work",
+  "lane": "work",
+  "base": "origin/main",
+  "head": "HEAD",
+  "spec": null,
+  "spec_title": null,
+  "blind_command": "",
+  "subsystem_fast_checks": [],
+  "changed_files": [
+    "plugins/inbox/dashboard/plugin_api.py",
+    "plugins/inbox/tests/repopt_test_helpers.py",
+    "plugins/inbox/tests/test_repopt_bridge.py",
+    "plugins/inbox/tests/test_repopt_discovery.py",
+    "plugins/inbox/tests/test_repopt_heartbeats.py",
+    "plugins/inbox/tests/test_repopt_role_policy.py",
+    "plugins/inbox/tests/test_repopt_routes.py",
+    "plugins/inbox/tests/test_repopt_saturation.py",
+    "plugins/inbox/tests/test_repopt_workflows.py",
+    "plugins/session-panel/dashboard/board_lane.py",
+    "plugins/session-panel/dashboard/feed.py",
+    "plugins/session-panel/tests/test_board_batch.py",
+    "scripts/loc_baseline.json"
+  ],
+  "evidence_hashes": {},
+  "diff_stat": "plugins/inbox/dashboard/plugin_api.py           |    3 -\n plugins/inbox/tests/repopt_test_helpers.py      |  275 +++\n plugins/inbox/tests/test_repopt_bridge.py       | 2868 +----------------------\n plugins/inbox/tests/test_repopt_discovery.py    |  278 +++\n plugins/inbox/tests/test_repopt_heartbeats.py   |  318 +++\n plugins/inbox/tests/test_repopt_role_policy.py  |  401 ++++\n plugins/inbox/tests/test_repopt_routes.py       |  290 +++\n plugins/inbox/tests/test_repopt_saturation.py   |  896 +++++++\n plugins/inbox/tests/test_repopt_workflows.py    |  557 +++++\n plugins/session-panel/dashboard/board_lane.py   |    4 +\n plugins/session-panel/dashboard/feed.py         |    2 +-\n plugins/session-panel/tests/test_board_batch.py |   47 +\n scripts/loc_baseline.json                       |    3 +-\n 13 files changed, 3106 insertions(+), 2836 deletions(-)",
+  "axes": [
+    "AXIS_1_FAITHFUL",
+    "AXIS_2_IMPACT",
+    "AXIS_3_REPO"
+  ],
+  "external_prose": [],
+  "markdown": "# Step 0 Blind-First Judge Bundle \u2014 `work` (`origin/main...HEAD`)\n\n> **Unsteered Verification Rule:** Execute the blind-check command and subsystem fast checks, and probe valid, boundary, and refusal inputs **before** reading any author PR description, commit prose, or test comments.\n\n## Executable Blind-Check Command (`## 3`)\n```sh\npython3 -m unittest discover -s tests\n```\n\n## Subsystem Fast Checks\n- _(no subsystem fast_check configured)_\n\n## Diff Footprint (`git diff --stat origin/main...HEAD`)\n```text\nplugins/inbox/dashboard/plugin_api.py           |    3 -\n plugins/inbox/tests/repopt_test_helpers.py      |  275 +++\n plugins/inbox/tests/test_repopt_bridge.py       | 2868 +----------------------\n plugins/inbox/tests/test_repopt_discovery.py    |  278 +++\n plugins/inbox/tests/test_repopt_heartbeats.py   |  318 +++\n plugins/inbox/tests/test_repopt_role_policy.py  |  401 ++++\n plugins/inbox/tests/test_repopt_routes.py       |  290 +++\n plugins/inbox/tests/test_repopt_saturation.py   |  896 +++++++\n plugins/inbox/tests/test_repopt_workflows.py    |  557 +++++\n plugins/session-panel/dashboard/board_lane.py   |    4 +\n plugins/session-panel/dashboard/feed.py         |    2 +-\n plugins/session-panel/tests/test_board_batch.py |   47 +\n scripts/loc_baseline.json                       |    3 +-\n 13 files changed, 3106 insertions(+), 2836 deletions(-)\n```\n\n## Required 3-Axis Judge Output Contract\n\nEvaluate independently and emit the following exact axes in your verdict:\n- `AXIS_1_FAITHFUL: PASS | FAIL` \u2014 Does behavior satisfy every black-box requirement, edge case, and refusal path without weakening assertions or mocking away the hard part?\n- `AXIS_2_IMPACT: PASS | WEAK_EVIDENCE | FAIL` \u2014 Does the change produce a concrete, measurable improvement on the stated target proportional to diff complexity?\n- `AXIS_3_REPO: PASS | FAIL` \u2014 Does the diff respect subsystem touch-sets, path/XSS/timeout safety, runtime dependency invariants, and `.repopt/notes/` updates?\n- `OVERALL_VERDICT: APPROVE | REVISE | REJECT`\n\nAfter issuing your verdict, log ROI telemetry via:\n`repopt record-judge --lane work --verdict approve|request_changes --pr <N> --cp-url $HERMES_AURORA_CP_URL`\n"
+}
