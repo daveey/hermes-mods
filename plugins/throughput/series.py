@@ -1,7 +1,8 @@
-"""The ``/v1/series`` payload: bucketed counts per metric and gateway.
+"""The ``/v1/series`` payload: pool token spend plus gateway session/card activity.
 
 ``{now, since, bucket_s, range, local, gateways, series, recent, recent_minutes}``:
-* ``series[metric][gateway]`` = counts per bucket over ``[since, now)`` (oldest first), or ``null`` when the
+* Token metrics are keyed by ``token_groups`` (fleet pool, or models), not by gateway. Session/card metrics
+  keep gateway keys. ``series[metric][group]`` = counts per bucket over ``[since, now)`` (oldest first), or ``null`` when the
   gateway doesn't report that metric. Inside an array, ``null`` = no sample in that bucket (never 0).
 * ``recent[metric][gateway]`` = the last ``recent_minutes`` per-minute counts, for the "rate now" numbers
   (the average over the last 5 min on 1h, 15 min otherwise) whatever the range's bucket size.
@@ -20,6 +21,7 @@ from .store import MODEL_KINDS, RESERVED_MODELS, Store, minute_of
 RANGES = {"1h": (60, 60), "6h": (360, 300), "24h": (1440, 900), "7d": (10080, 3600)}  # minutes, bucket seconds
 METRICS = ("tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out")
 STORE_METRICS = METRICS[:4]
+SESSION_METRICS = ("sess_in", "sess_out")
 RECENT_MIN = 15
 BYS = ("gateway", "model")
 TOP_MODELS = 8
@@ -55,30 +57,43 @@ def order_gateways(names: Iterable[str]) -> list[str]:
     return head + rest + tail
 
 
-def model_token_series(store: Store, since: int, until: int, bucket_s: int, r_since: int) -> tuple[list, dict, dict, dict]:
-    """The ``by=model`` token view, aggregated across gateways: ``(models, series, sampled, recent)`` with
-    ``series[kind][model]`` etc. shaped like the gateway view (``kind`` = tokens_io / tokens_cache).
+def pool_token_series(store: Store, since: int, until: int, bucket_s: int, r_since: int,
+                      *, by: str = "model") -> tuple[list, dict, dict, dict]:
+    """Canonical pool token counts and union-minute coverage, with no session-counter fallback.
 
-    ``models``: the top ``TOP_MODELS`` real models by combined io+cache total over the window (ties by name; the
-    reserved ``other``/``unreported`` never compete), then ``other`` (every remaining model, only when there are
-    any) and ``unreported`` (tokens the scalar counters saw that no model row explains, incl. gateways without a
-    model map). Empty when no model row exists in the window: model history starts at deployment, and the
-    gateway view's earlier scalar history is deliberately not reattributed here.
-
-    Sampled minutes are the UNION over gateways (a minute any gateway sampled counts once: the denominator is
-    wall time, not machine-minutes); inside one, a model with no row is 0, in an unsampled minute None."""
+    Pool labels identify resolved providers/models, not callers. The gateway view therefore exposes one
+    fleet-wide ``pool`` group, never an allocation to the scraper host. The model view ranks real models,
+    preserving wire ``other``/``unreported`` only when present; it invents no scalar residual. Missing
+    telemetry stays null; observed zero remains zero. Coverage is wall minutes, not replica-minutes.
+    """
     start = min(since, r_since)
-    mins = store.model_minutes(start, until)
+    try:
+        rows = store.pool_minutes(start, until)
+    except Exception:
+        rows = {}  # token telemetry outage must not hide independent session/card telemetry
+    mins = {kind: {} for kind in MODEL_KINDS}
+    for (_provider, model, kind), per in rows.items():
+        metric = {"io": "tokens_io", "cache": "tokens_cache"}.get(kind)
+        if metric is None:
+            continue
+        target = mins[metric].setdefault(model if by == "model" else "pool", {})
+        for minute, value in per.items():
+            if start <= minute < until:
+                target[minute] = target.get(minute, 0.0) + value
+    # Empty counter rows are not a sample and must not create measured-zero models.
+    mins = {kind: {name: per for name, per in models.items() if per}
+            for kind, models in mins.items()}
     totals: dict[str, float] = {}
     for kind in MODEL_KINDS:
         for model, per in mins[kind].items():
             if model not in RESERVED_MODELS:
                 totals[model] = totals.get(model, 0.0) + sum(v for m, v in per.items() if since <= m < until)
-    ranked = sorted((m for m in totals if totals[m] > 0), key=lambda m: (-totals[m], m))
+    ranked = sorted(totals, key=lambda m: (-totals[m], m))
     top, rest = ranked[:TOP_MODELS], ranked[TOP_MODELS:]
     have_data = any(mins[k] for k in MODEL_KINDS)
     has_other = any("other" in mins[k] for k in MODEL_KINDS)
-    models = top + (["other"] if rest or has_other else []) + (["unreported"] if have_data else [])
+    has_unreported = any("unreported" in mins[k] for k in MODEL_KINDS)
+    models = top + (["other"] if rest or has_other else []) + (["unreported"] if has_unreported else [])
     if not have_data:
         models = []
     series: dict = {}
@@ -107,7 +122,16 @@ def model_token_series(store: Store, since: int, until: int, bucket_s: int, r_si
             series[kind][model] = bucket(per_model, covered, names, since, until, bucket_s)
             sampled[kind][model] = list(cover)
             recent[kind][model] = bucket(per_model, covered, names, r_since, until, 60)
+    # The cache toggle needs the UNION of io/cache sampled minutes, not max(counts) in a large bucket.
+    combined = {m for kind in MODEL_KINDS for per in mins[kind].values() for m in per}
+    combined_cover = bucket_counts({m: 1 for m in combined}, since, until, bucket_s, True)
+    sampled['tokens'] = {model: list(combined_cover) for model in models}
     return models, series, sampled, recent
+
+
+def model_token_series(store: Store, since: int, until: int, bucket_s: int, r_since: int):
+    """Compatibility entry point for the canonical pool's model breakdown."""
+    return pool_token_series(store, since, until, bucket_s, r_since)
 
 
 def build(store: Store, card_events: dict, machines: Iterable[str], local: str, range_key: str,
@@ -115,7 +139,9 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
           value_summary: Optional[Mapping] = None) -> dict:
     """``by="gateway"`` (default): the payload described above. ``by="model"``: same keys, plus ``by: "model"`` and
     ``models`` (ordered); ``series``/``sampled``/``recent`` of ``tokens_io``/``tokens_cache`` are then keyed by model
-    (aggregated across gateways, see ``model_token_series``) while sessions, cards and ``gateways`` are unchanged.
+    (aggregated across providers, see ``model_token_series``) while sessions, cards and ``gateways`` are unchanged.
+    Tokens otherwise use ``token_groups=["pool"]``, a fleet-wide group independent of gateway identity.
+    Session/card data retains its gateway attribution. No pool scraper label is caller attribution.
 
     Also includes top-level ``product_cards_in`` / ``product_cards_out`` and ``overhead_cards_in`` /
     ``overhead_cards_out`` per-gateway bucketed series (plus ``recent_*`` counterparts) and ``product_summary``
@@ -130,7 +156,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     since = until - minutes * 60
     r_since = until - RECENT_MIN * 60
 
-    reporting = store.reporters(until)
+    reporting = {(g, m) for g, m in store.reporters(until) if m in SESSION_METRICS}
     stored, cover = store.bucketed_sampled(since, until, bucket_s)
     recent_stored = store.bucketed(r_since, until, 60)
     # Registry membership, not historical actor/store rows, establishes gateway identity. Without any registry
@@ -211,7 +237,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     } if has_product_split else {}
     nb = minutes * 60 // bucket_s
     for g in gateways:
-        for m in STORE_METRICS:
+        for m in SESSION_METRICS:
             if (g, m) in reporting:
                 series[m][g] = stored.get((g, m), [None] * nb)
                 sampled[m][g] = cover.get((g, m), [0] * nb)
@@ -277,10 +303,14 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     out = {"now": until, "since": since, "bucket_s": bucket_s, "range": range_key, "local": local,
            "gateways": gateways, "series": series, "sampled": sampled, "recent": recent,
            "recent_minutes": RECENT_MIN, **split_series, "product_summary": product_summary}
+    groups, m_series, m_sampled, m_recent = pool_token_series(store, since, until, bucket_s, r_since, by=by)
+    for kind in MODEL_KINDS:
+        series[kind], sampled[kind], recent[kind] = m_series[kind], m_sampled[kind], m_recent[kind]
+    sampled['tokens'] = m_sampled['tokens']
+    out["token_source"] = "hermes_llm_pool_tokens_total"
+    out["token_scope"] = "fleet"
+    out["token_groups"] = groups
     if by == "model":
-        models, m_series, m_sampled, m_recent = model_token_series(store, since, until, bucket_s, r_since)
-        for kind in MODEL_KINDS:
-            series[kind], sampled[kind], recent[kind] = m_series[kind], m_sampled[kind], m_recent[kind]
         out["by"] = "model"
-        out["models"] = models
+        out["models"] = groups
     return out
