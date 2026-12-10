@@ -172,3 +172,56 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   // Dispose runs cleanly without throwing
   for (const fn of disposers) fn()
 })
+
+test('consecutive poll failures after healthy snapshot transition to offline/critical and recover', async () => {
+  host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
+  let shouldFail = false
+  const ctx = {
+    rest: async () => {
+      if (shouldFail) throw new Error('hub unreachable')
+      return {
+        schema_version: 'hermes-health/v1',
+        status: 'healthy',
+        score: 100,
+        window: '24h',
+        uptime_strip: Array(24).fill('healthy'),
+        lenses: { crashes: {}, stuck: {}, slow: {} },
+        incidents: [],
+        domains: { 'aurora-cp': { id: 'aurora-cp', name: 'Aurora CP', status: 'healthy', checks: [] } }
+      }
+    }
+  }
+  const store = m.createStore(ctx)
+
+  // Initial healthy poll
+  await store.refresh('24h')
+  assert.equal(store.$snapshot.get().status, 'healthy')
+  assert.equal(store.$consecutiveFailures.get(), 0)
+  assert.equal(m.chipSummary(store.$snapshot.get(), store.$error.get()).label, 'Health · OK')
+
+  // 1st failure: keeps cached snapshot, records transient error, degrades chip beacon
+  shouldFail = true
+  await store.refresh('24h')
+  assert.equal(store.$consecutiveFailures.get(), 1)
+  assert.equal(store.$snapshot.get().status, 'healthy')
+  assert.equal(store.$error.get(), 'hub unreachable')
+  const warnChip = m.chipSummary(store.$snapshot.get(), store.$error.get())
+  assert.equal(warnChip.status, 'degraded')
+
+  // 2nd consecutive failure: replaces stale snapshot with critical unreachable fallback
+  await store.refresh('24h')
+  assert.equal(store.$consecutiveFailures.get(), 2)
+  assert.equal(store.$snapshot.get().status, 'critical')
+  assert.equal(store.$snapshot.get().incidents[0].component, 'TelemetryBridgeUnreachable')
+  const critChip = m.chipSummary(store.$snapshot.get(), store.$error.get())
+  assert.equal(critChip.status, 'critical')
+  assert.equal(critChip.label, 'Health · Offline')
+
+  // Recovery resets consecutiveFailures and clears error
+  shouldFail = false
+  await store.refresh('24h')
+  assert.equal(store.$consecutiveFailures.get(), 0)
+  assert.equal(store.$error.get(), null)
+  assert.equal(store.$snapshot.get().status, 'healthy')
+  assert.equal(m.chipSummary(store.$snapshot.get(), store.$error.get()).label, 'Health · OK')
+})

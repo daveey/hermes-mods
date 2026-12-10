@@ -134,6 +134,8 @@ def test_incidents_and_domain_proxy(make_client, monkeypatch):
 def test_invalid_domain_id_rejected(make_client):
     resp = make_client.get("/api/plugins/health/domain/BAD$ID")
     assert resp.status_code == 400
+    resp_nl = make_client.get("/api/plugins/health/domain/aurora-cp%0a")
+    assert resp_nl.status_code == 400
 
 
 def test_unreachable_bridge_returns_critical_fallback(make_client, monkeypatch):

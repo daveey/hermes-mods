@@ -225,24 +225,33 @@ export function chipSummary(snapshot, error = null) {
       title: error ? `Hermes Fleet Health — unreachable (${error})` : 'Hermes Fleet Health — loading'
     }
   }
-  const status = normalizeStatus(snapshot.status)
+  const isProxyFallback = snapshot.sources?.proxy?.ok === false
+  let status = normalizeStatus(snapshot.status)
   const incs = Array.isArray(snapshot.incidents) ? snapshot.incidents : []
   const critCount = incs.filter(i => normalizeStatus(i?.severity) === 'critical').length
   const warnCount = incs.filter(i => normalizeStatus(i?.severity) === 'degraded').length
   let label = 'Health · OK'
-  if (critCount > 0) label = `Health · ${critCount} crit`
+  if (isProxyFallback) {
+    status = 'critical'
+    label = 'Health · Offline'
+  } else if (critCount > 0) label = `Health · ${critCount} crit`
   else if (warnCount > 0) label = `Health · ${warnCount} warn`
   else if (status === 'critical') label = 'Health · CRIT'
   else if (status === 'degraded') label = 'Health · WARN'
   else if (status === 'unknown') label = 'Health · —'
 
+  if (error && !isProxyFallback && status === 'healthy') {
+    status = 'degraded'
+  }
+
   const slots = downsampleUptimeStrip(snapshot.uptime_strip, 12)
   const scoreTxt = snapshot.score != null ? ` · Score ${snapshot.score}/100` : ''
+  const errNote = error ? `\nLast poll error: ${error}` : ''
   return {
     status,
     label,
     slots,
-    title: `Hermes Fleet Health (${status.toUpperCase()}${scoreTxt})\n${critCount} critical · ${warnCount} warnings — click to open dashboard`
+    title: `Hermes Fleet Health (${status.toUpperCase()}${scoreTxt})\n${critCount} critical · ${warnCount} warnings — click to open dashboard${errNote}`
   }
 }
 
@@ -393,12 +402,14 @@ export function createStore(ctx) {
   const $window = atom('24h')
   const $snapshot = atom(null)
   const $error = atom(null)
+  const $consecutiveFailures = atom(0)
   const $loading = atom(false)
   const $lastSyncAt = atom(0)
   const $lensFilter = atom(null)
   const $unhealthyOnly = atom(false)
   const $drawer = atom(null) // null | { mode: 'domain', domainId, incidentId?, tab: 'checks'|'api' } | { mode: 'api', compact: true }
   let inflight = null
+  let consecutiveFailures = 0
 
   const conn = () => {
     try { return pickHubConnectionId(host.state?.gateways?.get?.()) } catch { return null }
@@ -423,6 +434,8 @@ export function createStore(ctx) {
           throw new Error('Invalid hermes-health/v1 payload')
         }
         if ($window.get() === win) {
+          consecutiveFailures = 0
+          $consecutiveFailures.set(0)
           $snapshot.set(data)
           $error.set(null)
           $lastSyncAt.set(Date.now())
@@ -430,23 +443,28 @@ export function createStore(ctx) {
         return data
       })
       .catch(err => {
+        if ($window.get() !== win) return null
         const msg = str(err?.message || err || 'Request failed')
+        consecutiveFailures += 1
+        $consecutiveFailures.set(consecutiveFailures)
         $error.set(msg)
-        if (!$snapshot.get()) {
+        if (consecutiveFailures >= 2 || !$snapshot.get()) {
           $snapshot.set(buildFallbackSnapshot(msg, win))
         }
         return null
       })
       .finally(() => {
-        $loading.set(false)
-        if (inflight === req) inflight = null
+        if (inflight === req) {
+          inflight = null
+          $loading.set(false)
+        }
       })
     inflight = req
     return req
   }
 
   return {
-    $window, $snapshot, $error, $loading, $lastSyncAt, $lensFilter, $unhealthyOnly, $drawer,
+    $window, $snapshot, $error, $consecutiveFailures, $loading, $lastSyncAt, $lensFilter, $unhealthyOnly, $drawer,
     conn, refresh
   }
 }
@@ -758,6 +776,8 @@ function DetailDrawer({ store, snapshot, win }) {
 
 function HealthDashboardPane({ store }) {
   const snapshot = useValue(store.$snapshot)
+  const error = useValue(store.$error)
+  const consecutiveFailures = useValue(store.$consecutiveFailures)
   const win = useValue(store.$window)
   const loading = useValue(store.$loading)
   const lastSyncAt = useValue(store.$lastSyncAt)
@@ -872,6 +892,32 @@ function HealthDashboardPane({ store }) {
               })
             ]
           }),
+
+          // Transient poll warning banner (1 failure while holding last healthy snapshot)
+          error && consecutiveFailures === 1 && snapshot && snapshot.sources?.proxy?.ok !== false ? jsxs('div', {
+            className: 'hh-panel',
+            role: 'alert',
+            'data-slot': 'health-transient-warning',
+            style: {
+              padding: '10px 14px',
+              borderColor: 'color-mix(in srgb, var(--hh-warn) 48%, var(--border))',
+              background: 'color-mix(in srgb, var(--hh-warn) 10%, var(--card))',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12
+            },
+            children: [
+              jsxs('span', {
+                children: [
+                  jsx('strong', { style: { color: 'var(--hh-warn)', marginRight: 6 }, children: 'Poll warning:' }),
+                  `Last refresh failed (${error}). Showing cached snapshot; will switch to offline on next failure.`
+                ]
+              }),
+              jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.refresh(win), children: 'Retry now' })
+            ]
+          }) : null,
 
           // 1. Verdict Header
           jsxs('section', {

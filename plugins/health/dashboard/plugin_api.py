@@ -20,7 +20,7 @@ router = APIRouter()
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:9464"
 DEFAULT_TIMEOUT_S = 1.5
 VALID_WINDOWS = ("1h", "24h", "7d")
-DOMAIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+DOMAIN_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 
 CANONICAL_DOMAINS = (
     ("aurora-cp", "Aurora CP & Postgres RDS"),
