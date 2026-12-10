@@ -47,6 +47,42 @@ def test_occupancy_without_any_known_membership_holds(tmp_path, monkeypatch, bod
         assert gate.plan(6180, 'gemini') == ('hold',)
 
 
+@pytest.mark.parametrize('failure', ['exception', 'malformed', 'empty', 'no_config'])
+def test_historical_reporters_do_not_establish_current_membership(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(store.Store, 'bucketed_sampled', lambda *a: ({('a', 'slot_busy'): [1]}, {}))
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: None if failure == 'no_config' else ('unused', 'unused', 'fixture'))
+    def request(*a, **k):
+        if failure == 'exception':
+            raise OSError('CP unavailable')
+        return {} if failure == 'malformed' else {'workers': []}
+    monkeypatch.setattr(store, '_cp_request', request)
+    db = tmp_path / 'series.sqlite'
+    usage = throttle.usage_by_gateway(db, 6180)
+    assert usage is None
+    assert throttle.local_share(usage, 'a') == 0
+    monkeypatch.setattr(throttle, 'local_name', lambda *a: 'a')
+    monkeypatch.setattr(throttle, 'effective', lambda *a: {
+        'mode': throttle.MANUAL, 'percent': 50, 'cap_per_s': 100,
+        'set_at': 6000, 'budget_at': 6000, 'pool_caps': {'gemini': 100}})
+    gate = throttle.Gate(tmp_path, db)
+    assert gate.plan(6180) == ('hold',)
+    assert gate.plan(6180, 'gemini') == ('hold',)
+
+
+def test_provider_history_keeps_disjoint_coverage_unknown(tmp_path, monkeypatch):
+    from throughput_under_test import budget_view
+    monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
+    rows = {('gemini', 'model', 'io'): {3600: 600},
+            ('openai-codex', 'model', 'io'): {7200: 1200},
+            ('anthropic', 'model', 'io'): {7200: 0}}
+    monkeypatch.setattr(store.Store, 'pool_minutes', lambda *a: rows)
+    providers = budget_view.history(tmp_path / 'series.sqlite', 10800, span_s=7200)['providers']
+    assert providers['gemini']['rate'] == [pytest.approx(600 / 3600), None]
+    assert providers['openai-codex']['rate'] == [None, pytest.approx(1200 / 3600)]
+    assert providers['anthropic']['rate'] == [None, 0]
+    assert providers['gemini']['cumulative'] == [600, 600]
+
+
 def test_missing_pool_does_not_dilute_observed_pool_or_add_its_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(store, '_aurora_throughput_config', lambda _: ('unused', 'unused', 'fixture'))
     rows = {('anthropic', 'opaque', 'io'): {6120: 60000},

@@ -101,8 +101,9 @@ def pool_provider_rates(rows: dict) -> Optional[dict[str, float]]:
 def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[str, Optional[float]]]:
     """CP worker busy-seconds used only as cap-allocation weights, never tokens.
 
+    Require current CP membership; historical reporters cannot prove the fleet.
     Keep known series reporters and workers with missing occupancy as unknown
-    (None), so a failed/partial read cannot give each gateway the whole cap.
+    (None) only after a successful membership read.
     The retired slot_busy producer is not an occupancy source.
     """
     until = int(now) // 60 * 60
@@ -115,13 +116,13 @@ def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[s
     try:
         cfg = _aurora_throughput_config(Path(series_db))
         if cfg is None:
-            return usage or None
+            return None
         url, token, _namespace = cfg
         body = _cp_request(url, token, "GET", "/v1/workers/usage",
                                      params={"window_s": window_s})
         workers = body.get("workers") if isinstance(body, dict) else None
-        if not isinstance(workers, list):
-            return usage or None
+        if not isinstance(workers, list) or not workers:
+            return None
         seen = set()
         for worker in workers:
             if not isinstance(worker, dict):
@@ -135,7 +136,7 @@ def gateway_usage(series_db: Path, now: float, window_s: int) -> Optional[dict[s
                      and math.isfinite(raw) else None)
             usage[name] = value if value is not None and value >= 0 else None
     except Exception:
-        pass
+        return None
     return usage or None
 
 
