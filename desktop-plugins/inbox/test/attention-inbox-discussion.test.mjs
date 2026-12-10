@@ -1,7 +1,7 @@
 // Attention Inbox: discussion.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, host, sleep, render, all, text, slot } from '../test-support/attention-inbox.mjs'
+import { m, host, sleep, render, text, slot } from '../test-support/attention-inbox.mjs'
 
 test('Inline Discussion Session: lazy hidden session creation, live streaming + tool status, Stop interrupt, and resolved-in-place hold', async () => {
   const rpcCalls = []
