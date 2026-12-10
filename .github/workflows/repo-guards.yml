@@ -21,11 +21,17 @@ jobs:
         python: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
       - name: Install interpreter
         run: |
           uv python install '${{ matrix.python }}'
           echo "PY=$(uv python find '${{ matrix.python }}')" >> "$GITHUB_ENV"
+      - name: Production source LOC ratchet
+        env:
+          LOC_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: '"$PY" -B scripts/check_loc.py --base "$LOC_BASE"'
       - name: Git identity for fixture repos
         run: |
           git config --global user.name ci

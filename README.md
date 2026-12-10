@@ -42,6 +42,8 @@ hermes config set skills.external_dirs '["~/code/hermes-mods/skills"]'
 
 See [Runners harness qualification](docs/runners-harness.md) for canonical Python
 lanes, pinned file-only auth provisioning, core-backed selection and retained logs.
+The [production source LOC ratchet](docs/loc-ratchet.md) caps new source files at
+1,000 lines and makes existing oversized files shrink-only in fast CI.
 
 ## Grafana links in Desktop telemetry popovers
 
