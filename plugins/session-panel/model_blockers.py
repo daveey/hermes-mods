@@ -17,6 +17,7 @@ from _panel_model_cards import (
 )
 from _panel_model_common import (
     clean,
+    key,
     datetime,
     model_text,
     number,
@@ -37,6 +38,41 @@ from _panel_model_waits import (
     _pr_number,
     wait_info,
 )
+
+
+def stuck_waiting_roots(rows, bundle):
+    """Snapshot-scoped blast radius; CP alone decides whether a wait is stuck.
+
+    Resolve roots only over accepted owner-qualified dependency snapshots. Missing
+    hydration/cycles stay unknown, never infer a stuck root from a blocked status.
+    Counts are distinct waiting cards in this panel snapshot, not global totals.
+    """
+    roots_by_card, dependents = {}, {}
+    for row in rows:
+        if row.get('transitively_stuck') is not True or row.get('effectively_deferred') is True:
+            continue
+        pending = list(wait_parents(row, bundle, primary=False))
+        visited, roots = {key(row)}, {}
+        for _ in range(80):
+            if not pending:
+                break
+            parent = pending.pop(0)
+            identity = key(parent)
+            if any(parent.get(coord) != row.get(coord) for coord in ('gateway', 'profile', 'board')):
+                continue
+            if identity in visited:
+                continue
+            visited.add(identity)
+            if parent.get('source') == 'aurora' and parent.get('panel_bucket') in ('stuck', 'needs_you', 'failed_done'):
+                roots[identity] = {**target(parent), 'title': clean(parent.get('title'))}
+                dependents.setdefault(identity, set()).add(key(row))
+            else:
+                pending.extend(wait_parents(parent, bundle, primary=False))
+        roots_by_card[key(row)] = roots
+    return {card: [{**root, 'waiting_count': len(dependents[identity]),
+                    'count_scope': 'panel_snapshot'}
+                   for identity, root in sorted(roots.items())]
+            for card, roots in roots_by_card.items()}
 
 
 def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=None):
