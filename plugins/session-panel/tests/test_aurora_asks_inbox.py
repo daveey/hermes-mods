@@ -81,51 +81,24 @@ def test_list_open_asks_reads_v1_asks_and_enriches_recommendations():
     assert "TouchID" in second["recommendation"]["why"]
 
 
-def test_list_open_asks_falls_back_to_v1_state_on_404():
+def test_list_open_asks_propagates_endpoint_errors_without_state_fallback():
+    import pytest
+
     aa = _load_aurora_asks()
     client = aa.AuroraAsksClient(base_url="http://127.0.0.1:19999", api_token="tok")
+    for status in (401, 404, 405, 500, 501):
+        calls = []
+        error = aa.AuroraAsksError(status, "Unavailable")
 
-    def fake_req(method, path, *, query=None, body=None):
-        if path == "/v1/asks":
-            raise aa.AuroraAsksError(404, "Not found")
-        assert path == "/v1/state"
-        return {
-            "cursor": 9,
-            "sessions": [
-                {
-                    "identity": {"id": "s1", "title": "Repo Chat"},
-                    "asks": [
-                        {
-                            "id": "ask_s1",
-                            "session_id": "s1",
-                            "question": "Approve PR #12?",
-                            "state": "open",
-                            "why_human": "Touches protected config.",
-                            "choices": [{"id": "yes", "label": "Approve", "consequence": "Merges PR #12", "recommended": True}],
-                        }
-                    ],
-                    "cards": [],
-                }
-            ],
-            "open_cards": [
-                {
-                    "id": "c_orphan",
-                    "owning_session_id": "hidden_sess",
-                    "status": "blocked",
-                    "block_kind": "human",
-                    "red": True,
-                    "title": "Grant disk permission",
-                    "blocking_question": "Enable Full Disk Access",
-                }
-            ],
-        }
+        def fake_req(method, path, *, query=None, body=None):
+            calls.append((method, path, query))
+            raise error
 
-    client._request = fake_req  # type: ignore[method-assign]
-    asks = client.list_open_asks()
-    assert [a["requestId"] for a in asks] == ["ask_s1", "card:c_orphan"]
-    for a in asks:
-        assert a["recommendation"]["label"]
-        assert a["recommendation"]["why"]
+        client._request = fake_req
+        with pytest.raises(aa.AuroraAsksError) as raised:
+            client.list_open_asks()
+        assert raised.value is error
+        assert calls == [("GET", "/v1/asks", {"limit": 200})]
 
 
 def test_normalize_choice_binding_drops_unsupported_actions():
@@ -180,59 +153,27 @@ def test_panel_recommendation_filters_boilerplate_and_never_echoes_title():
     }
 
 
-def test_list_open_asks_skips_owning_session_only_holds_even_with_stale_human_block_kind():
+def test_state_cards_never_reproject_holds_or_stale_block_fields():
     aa = _load_aurora_asks()
-    client = aa.AuroraAsksClient(base_url="http://127.0.0.1:19999", api_token="tok")
+    cards = [
+        {"id": "c_vetter", "status": "blocked", "block_kind": "human", "red": True,
+         "holds": [{"state": "active", "clear_authority": "owning_session"}]},
+        {"id": "c_human", "status": "blocked", "panel_bucket": "needs_you",
+         "holds": [{"state": "active", "clear_authority": "human"}]},
+        {"id": "c_legacy", "status": "blocked", "block_kind": "needs_input", "red": True},
+    ]
+    asks, counts, by_id = aa._extract_asks_from_state({"cards": cards, "asks": []}, "s1")
+    assert asks == []
+    assert counts == {"needs_you": 0}
+    assert set(by_id) == {"c_vetter", "c_human", "c_legacy"}
 
-    def fake_req(method, path, *, query=None, body=None):
-        assert method == "GET"
-        if path == "/v1/asks":
-            raise aa.AuroraAsksError(404, "Not found")
-        assert path == "/v1/state"
-        return {
-            "cursor": 10,
-            "sessions": [],
-            "open_cards": [
-                {
-                    "id": "c_vetter_only",
-                    "owning_session_id": "project_inbox_general",
-                    "status": "blocked",
-                    "block_kind": "human",
-                    "red": True,
-                    "title": "Internal Repo Manager question",
-                    "blocking_question": "Repo Manager question: internal routing",
-                    "holds": [
-                        {
-                            "id": "h1",
-                            "kind": "human_decision",
-                            "state": "active",
-                            "clear_authority": "owning_session",
-                        }
-                    ],
-                },
-                {
-                    "id": "c_human_hold",
-                    "owning_session_id": "s_human",
-                    "status": "blocked",
-                    "block_kind": "human",
-                    "red": True,
-                    "title": "Approve production deploy",
-                    "blocking_question": "Approve production deploy?",
-                    "holds": [
-                        {
-                            "id": "h2",
-                            "kind": "human_decision",
-                            "state": "active",
-                            "clear_authority": "human",
-                        }
-                    ],
-                },
-            ],
-        }
-
-    client._request = fake_req  # type: ignore[method-assign]
-    asks = client.list_open_asks()
-    assert [a["requestId"] for a in asks] == ["card:c_human_hold"]
+    # The CP materialized ask is authoritative even when card metadata is stale.
+    materialized = {"id": "ask_human", "card_id": "c_human", "state": "open",
+                    "question": "Approve?", "choices": []}
+    asks, _, _ = aa._extract_asks_from_state({"cards": cards, "asks": [materialized]}, "s1")
+    assert [a["id"] for a in asks] == ["ask_human"]
+    assert asks[0]["session_id"] == "s1"
+    assert "session_id" not in materialized
 
 
 def test_extension_rationale_propagation_and_unvetted_retry_guard():
