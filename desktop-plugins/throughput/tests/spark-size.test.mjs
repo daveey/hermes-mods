@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { pluginSource } from './module-graph.mjs'
 
-const source = await readFile(new URL('../plugin.js', import.meta.url), 'utf8')
+const source = await pluginSource()
 
 test('titlebar spark keeps its chart dimensions against shell icon sizing', () => {
   // The titlebar button's descendant-svg utility overrides SVG width/height attributes.
