@@ -54,22 +54,11 @@ def fetch(cp, store):
         result = rates(body, now)
     except Exception:
         pass
-    try:
-        lanes, observations = read(cp, minute)
-        for lane, value in observations.values():
-            if lane:
-                lanes[lane] = (lanes.get(lane) or 0) + value
-        result['lanes'] = lanes
-        result['lane_coverage'] = {name: 'unknown' if value is None else 'partial'
-                                   for name, value in lanes.items()}
-        # Two overlapping observation systems must never be added together.
-        # The CP minute observation takes precedence, including numeric zero.
-        if result['total'] is None and observations:
-            result['total'] = result['observed_total'] = sum(v for _, v in observations.values())
-            result['basis'] = 'cp_run_samples'
-            result['coverage'] = 'partial'
-    except Exception:
-        pass
+    lanes = read(cp)
+    result['lanes'] = lanes
+    result['lane_coverage'] = {name: 'unknown' for name in lanes}
+    # Monetary coverage never establishes token coverage. Missing lane reporting
+    # is unknown even when CP explicitly reports a known-zero subscription cost.
     if int(time.time() // 60) != int(now // 60):
         result = rates(None, now)
     return dict(result, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)))
