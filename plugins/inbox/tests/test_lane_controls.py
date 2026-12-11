@@ -248,6 +248,47 @@ def test_routes_use_real_bridge(env):
         assert client.get("/lanes/a/role-logs?role=accelerate&limit=0").status_code == 400
 
 
+def test_dashboard_lifecycle_uncapped_and_preset_routes(env):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    bridge, home = env
+    api = load("_lane_controls_complete_routes", HERE / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.include_router(api.router)
+    with patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)), patch.object(api, "_repopt", return_value=bridge):
+        client = TestClient(app)
+        for action in ("pause", "resume"):
+            bridge._cp_request.reset_mock()
+            response = client.post(f"/lanes/a/{action}", json={"expected_epoch": 19})
+            assert response.status_code == 200
+            post = next(c for c in bridge._cp_request.call_args_list if c.args[2] == "POST")
+            assert post.args[3] == f"/v1/lanes/a/{action}"
+            if action == "resume":
+                assert post.kwargs["body"]["expected_epoch"] == 19
+        assert client.put("/lanes/a/throttle", json={"mode": "uncapped"}).status_code == 200
+        bridge._cp_request.reset_mock()
+        response = client.put("/loops/lanes/a/role-policy", json={"preset": "future-preset", "dials": {"future": "future-level"}, "ttl_seconds": 600})
+        assert response.status_code == 200
+        write = next(c for c in bridge._cp_request.call_args_list if c.args[2] == "PATCH")
+        assert write.kwargs["body"]["changes"] == {"roles.preset": "future-preset", "roles.dials.future": "future-level"}
+        assert write.kwargs["body"]["expected_revision"] == 7
+        assert write.kwargs["body"]["ttl_seconds"] == 600
+        bridge._cp_request.reset_mock()
+        original = bridge._cp_request.side_effect
+        def current(*args, **kwargs):
+            if args[2] == "GET" and args[3].endswith("/policy"):
+                return {"revision": 7, "switches": {"roles.preset": {}, "roles.dials.future": {}, "budget.daily_card_cap": {}}}
+            return original(*args, **kwargs)
+        bridge._cp_request.side_effect = current
+        assert client.put("/loops/lanes/a/role-policy", json={"clear": True}).status_code == 200
+        write = next(c for c in bridge._cp_request.call_args_list if c.args[2] == "PATCH")
+        assert write.kwargs["body"]["changes"] == {"roles.preset": None, "roles.dials.future": None}
+        for path in ("/loops/lanes/a/role-policy", "/lanes/a/role-frequency"):
+            bridge._cp_request.reset_mock()
+            assert client.put(path, json={"preset": "balanced", "max_concurrent_runs": 1}).status_code == 400
+            bridge._cp_request.assert_not_called()
+
+
 def test_routes_map_cp_timeout_and_url_errors_cleanly(env):
     import urllib.error
     fastapi = pytest.importorskip("fastapi")

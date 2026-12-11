@@ -1476,6 +1476,18 @@ async def lane_ensure_session(
     )
 
 
+@router.post("/lanes/{lane}/pause")
+async def lane_pause(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None):
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(home, lane, {**payload, "paused": True}))
+
+
+@router.post("/lanes/{lane}/resume")
+async def lane_resume(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None):
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(home, lane, {**payload, "paused": False}))
+
+
 @router.put("/loops/{lane}/governor")
 async def loop_governor(
     lane: str,

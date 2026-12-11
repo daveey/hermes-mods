@@ -45,6 +45,14 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
         if ttl is not None and type(ttl) is not int:
             raise ValueError("ttl_seconds must be an integer")
         groups.setdefault(ttl, {})[key] = value
+    current = None
+    if body.get("clear_role_policy"):
+        current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+        if not isinstance(current, dict) or not isinstance(current.get("switches"), dict):
+            raise RuntimeError("CP did not return lane policy switches")
+        for key in current["switches"]:
+            if key == "roles.preset" or key.startswith("roles.dials."):
+                add(key, None)
     policy = body.get("role_policy") or {}
     role_ttl = body.get("role_policy_ttl_seconds")
     if "preset" in policy:
@@ -61,7 +69,8 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
         raise ValueError("no supported lane policy changes")
     result = {}
     for ttl, changes in groups.items():
-        current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+        if current is None:
+            current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
         if not isinstance(current, dict) or type(current.get("revision")) is not int:
             raise RuntimeError("CP did not return lane policy revision")
         request = {"actor": body.get("actor", ACTOR),
@@ -72,6 +81,7 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
         result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
         if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
             raise RuntimeError("CP did not acknowledge lane policy update")
+        current = None
     return {**result, "lane": _read_lane(bridge, cfg, lane)}
 
 
@@ -79,7 +89,11 @@ def role_frequency(bridge, home, lane, payload):
     cfg, path = _connection(bridge, home, lane)
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
+    if payload.get("max_concurrent_runs") is not None:
+        raise ValueError("lanes are uncapped; use pause/resume instead")
     body: dict[str, Any] = {"actor": ACTOR}
+    if payload.get("clear"):
+        body["clear_role_policy"] = True
     policy = {}
     # CP's registry owns switch names, enum values, limits and TTL constraints.
     if "preset" in payload:
@@ -103,7 +117,7 @@ def role_frequency(bridge, home, lane, payload):
         body["role_policy"] = policy
         if payload.get("ttl_seconds") is not None:
             body["role_policy_ttl_seconds"] = payload["ttl_seconds"]
-    if not policy and not body.get("approval_overrides"):
+    if not policy and not body.get("approval_overrides") and not body.get("clear_role_policy"):
         raise ValueError("preset, dials or approval_overrides is required")
     try:
         return {"ok": True, **_write(bridge, cfg, path, body, lane=lane)}
@@ -115,7 +129,7 @@ def throttle(bridge, home, lane, payload):
     cfg, path = _connection(bridge, home, lane)
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
-    if payload.get("mode") != "elastic" or payload.get("max_concurrent_runs") is not None or payload.get("ttl_seconds") is not None:
+    if payload.get("mode") not in ("elastic", "uncapped") or payload.get("max_concurrent_runs") is not None or payload.get("ttl_seconds") is not None:
         raise ValueError("lanes are uncapped; throttle only clears a legacy cap; use pause/resume instead")
     # target_share_pct remains ignored for compatibility with older clients.
     body = {"actor": ACTOR, "clear_max_concurrent_runs": True, "reason": "desktop elastic"}

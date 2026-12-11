@@ -56,6 +56,13 @@ _install_components(globals())
 del _install_components
 
 
+def update_lane_role_policy(hermes_home, lane, payload):
+    """Compatibility preset route using CP-owned policy validation."""
+    lane_name = str(lane or "").strip()
+    with _key_lock(_LANE_CONTROL_LOCKS, str(hermes_home) + ":roles:" + lane_name):
+        return _lane_controls().role_frequency(_controls_bridge(), hermes_home, lane_name, payload)
+
+
 def update_lane_governor(hermes_home, lane, payload):
     """Compatibility endpoint: policy cap clearing and lifecycle pause/resume only."""
     lane_name = str(lane or "").strip()
