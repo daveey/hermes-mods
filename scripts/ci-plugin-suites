@@ -4,7 +4,7 @@ summarize their results.
 
   scripts/ci-plugin-suites select --all [--shard K/N] [--python X.Y]
   scripts/ci-plugin-suites select --base <sha> [--head HEAD] [--shard K/N] [--python X.Y]
-      Paths = the net diff from merge-base(base, head) plus every path a commit in that range touched.
+      Paths = `git diff --name-only <base>...<head>` (net diff from merge-base(base, head)).
       Prints the selected suite names, one per line (stdout), and why each was picked (stderr).
       With --shard K/N (1 <= K <= N), partitions the selected suites into N deterministic, disjoint,
       exhaustive LPT-balanced shards (splitting plugins/coach across plugins/coach/1 and plugins/coach/2
@@ -113,23 +113,19 @@ def list_suites(root: Path) -> list[str]:
 
 
 def changed_paths(root: Path, base: str | None, head: str) -> list[str] | None:
-    """Paths changed or touched by any commit between merge-base(base, head) and head; None when the base
+    """Paths in `git diff --name-only base...head` (net change since the merge-base); None when the base
     can't be used."""
     if not base or set(base) == {"0"}:
         return None
     git = ["git", "-C", str(root)]
     if subprocess.run(git + ["cat-file", "-e", base + "^{commit}"], capture_output=True).returncode:
         return None
-    mb = subprocess.run(git + ["merge-base", base, head], capture_output=True, text=True)
-    if mb.returncode:
+    if subprocess.run(git + ["merge-base", base, head], capture_output=True).returncode:
         return None
-    mb = mb.stdout.strip()
-    # The net diff plus every path any commit in the range touched: a PR that breaks a suite and then
-    # reverts it nets to no diff, but its green must still come from running that suite.
-    out = subprocess.run(git + ["diff", "--name-only", "--no-renames", mb, head],
+    # Exactly `git diff --name-only BASE...HEAD`: the PR's own net change since the merge-base, so a base
+    # that moved on (behind-main PR) contributes nothing. Three-dot form resolves the merge-base itself.
+    out = subprocess.run(git + ["diff", "--name-only", f"{base}...{head}"],
                          check=True, capture_output=True, text=True).stdout
-    out += subprocess.run(git + ["log", "--format=", "--name-only", "--no-renames", f"{mb}..{head}"],
-                          check=True, capture_output=True, text=True).stdout
     return sorted({p for p in out.splitlines() if p})
 
 

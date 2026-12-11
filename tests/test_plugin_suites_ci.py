@@ -654,13 +654,27 @@ class ChangedPaths(unittest.TestCase):
             moved = git("rev-parse", "HEAD")
             self.assertEqual(mod.changed_paths(Path(d), moved, "pr"), ["plugins/x/f.py"])
             self.assertEqual(mod.changed_paths(Path(d), base, "pr"), ["plugins/x/f.py"])
-            # A break then its revert nets to no diff, but the suite it touched must still run.
+            # Exactly `git diff --name-only BASE...HEAD`: a break-then-revert nets to no path, and files only
+            # the (moved-on) base changed never appear, however far behind main the PR is.
             git("checkout", "-q", "pr")
             Path(d, "plugins", "y").mkdir(parents=True)
             Path(d, "plugins", "y", "t.py").write_text("break")
             git("add", "."), git("commit", "-qm", "break y")
             git("rm", "-q", "plugins/y/t.py"), git("commit", "-qm", "revert y")
-            self.assertEqual(mod.changed_paths(Path(d), moved, "pr"), ["plugins/x/f.py", "plugins/y/t.py"])
+            expected = subprocess.run(["git", "-C", d, "diff", "--name-only", f"{moved}...pr"], check=True,
+                                      capture_output=True, text=True).stdout.split()
+            self.assertEqual(expected, ["plugins/x/f.py"])
+            self.assertEqual(mod.changed_paths(Path(d), moved, "pr"), expected)
+            # Behind-main classification: main-only paths under shared prefixes must not select every suite.
+            git("checkout", "-q", "main")
+            Path(d, "scripts").mkdir()
+            Path(d, "scripts", "shared.py").write_text("main only")
+            git("add", "."), git("commit", "-qm", "main touches scripts")
+            ahead = git("rev-parse", "HEAD")
+            paths = mod.changed_paths(Path(d), ahead, "pr")
+            self.assertEqual(paths, ["plugins/x/f.py"])
+            suites = ["plugins/x", "plugins/z", "repo-guards", "tests"]
+            self.assertEqual(mod.select(Path(d), suites, paths)[0], ["plugins/x"])
 
 
 class Summary(unittest.TestCase):
