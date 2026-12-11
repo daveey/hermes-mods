@@ -94,13 +94,14 @@ export default {
         const deckActive = Boolean(store.$laneDeckOpen.get() && !store.$laneDeckAutoHidden.get())
         if (currentHashPath() === LOOPS_PATH || deckActive) {
           loopsOffRouteTicks = 0
+          if (!store.shouldPollLoops()) return
           void store.fetchLoops({ silent: true })
           const selLane = str(store.$selectedLoopLane.get() || '').trim()
           if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true, coalesce: true })
           return
         }
         loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3
-        if (loopsOffRouteTicks === 0) void store.fetchLoops({ silent: true })
+        if (loopsOffRouteTicks === 0 && store.shouldPollLoops()) void store.fetchLoops({ silent: true })
       },
       LOOPS_POLL_MS,
       () => {

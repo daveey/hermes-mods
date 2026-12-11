@@ -1,16 +1,19 @@
-import { isHidden } from './client-feeds.js'
+import { isHidden, routedGateway } from './client-feeds.js'
 
 export const AURORA_EVENT = 'plugin.session-panel.aurora'
 const TOPICS = new Set(['cards', 'lanes', 'workers', 'sessions'])
 
 // Notifications are invalidations, never row patches. Card/session/worker IDs
 // cannot reliably identify a lane, so refresh the aggregate and selected detail.
-// Keep the existing polls: CP push does not cover every Inbox/loop input.
-export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, selectedLane, selectedCampaign }) {
+// Keep non-CP Inbox polls and a safety loop poll for inputs outside this stream.
+export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, selectedLane, selectedCampaign, loopsGateway }) {
   let dirty = false
   let timer = null
   let running = false
   let disposed = false
+  let healthyAt = null
+  let healthyRoute = null
+  let lastSafetyPoll = Date.now()
   const controller = new AbortController()
 
   const schedule = () => {
@@ -44,10 +47,26 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
   return {
     onEvent(ev) {
       const payload = ev?.payload
-      if (!payload || !(payload.topic === null || TOPICS.has(payload.topic))) return
-      if (disposed) return
+      if (!payload || disposed) return
+      const validTopic = payload.topic === null || TOPICS.has(payload.topic)
+      if (!validTopic && payload.topic !== 'health') return
+      if (payload.healthy === true) {
+        healthyAt = Date.now()
+        healthyRoute = routedGateway()
+      } else if (payload.healthy === false) healthyAt = null
+      // A health heartbeat renews a lease, never invalidates canonical data.
+      if (!validTopic) return
       dirty = true
       schedule()
+    },
+    shouldPollLoops() {
+      const now = Date.now()
+      const route = routedGateway()
+      const lease = healthyAt !== null && now >= healthyAt && now - healthyAt < 25_000
+        && route === healthyRoute && (!loopsGateway?.() || loopsGateway() === route)
+      if (lease && now - lastSafetyPoll >= 0 && now - lastSafetyPoll < 60_000) return false
+      lastSafetyPoll = now
+      return !disposed
     },
     onShow: schedule,
     dispose() {

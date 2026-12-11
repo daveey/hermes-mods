@@ -46,8 +46,12 @@ Portfolio refresh uses `refresh=1` to invalidate backend portfolio/detail TTL
 caches before reading selected detail; older in-flight reads are awaited first.
 Disposal removes the subscription, cancels the timer, and fences queued reads.
 
-Existing 5-minute Inbox and 20-second visible loop safety polls remain unchanged:
-CP push does not cover non-CP inputs, and silence is not transport health proof.
+The 5-minute Inbox poll remains for non-CP inputs. A healthy SSE lease (renewed
+by health-only heartbeats every 10 seconds) suppresses redundant visible loop
+polls, retaining a 60-second safety read. An unhealthy signal or a lease older
+than 25 seconds restores the existing 20-second active / 60-second off-route
+fallback. A route change cannot reuse the prior route's lease. Health packets
+never enqueue reads. Backend canonical polling lanes remain intact.
 
 Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported
@@ -67,4 +71,5 @@ collects these automatically; the fast contract suite must remain under 3s.
 
 `test/aurora-push.test.mjs` exercises all topics/resync, burst coalescing,
 selected campaign refresh, hidden/show, trailing invalidations, older poll races,
-disposal fencing, actual plugin event subscription, and unchanged fallback polls.
+disposal fencing, actual plugin event subscription, health-only lease renewal,
+expiry/disconnect fallback, route changes, and the 60-second safety poll.

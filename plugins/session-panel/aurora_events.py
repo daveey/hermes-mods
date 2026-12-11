@@ -43,7 +43,7 @@ class EventStream:
     Socket timeouts bound both half-open connections and generation retirement.
     A reconnect resync is itself an invalidation, including retention gaps.
     """
-    def __init__(self, base_url, token, on_event, *, opener=urlopen, refusal=None):
+    def __init__(self, base_url, token, on_event, *, opener=urlopen, refusal=None, on_health=None):
         if refusal:
             raise RuntimeError(refusal)
         self.url, self.token = base_url.rstrip('/'), token
@@ -53,7 +53,15 @@ class EventStream:
         self.lock = threading.Lock()
         self.response = None
         self.healthy = False
+        self.on_health = on_health
+        self._delivered = False
         self.thread = threading.Thread(target=self.run, name='session-panel-aurora-sse', daemon=True)
+
+    def _health(self, healthy):
+        if self.healthy != healthy:
+            self.healthy = healthy
+            if self.on_health is not None:
+                self.on_health(healthy)
 
     def start(self):
         self.thread.start()
@@ -84,7 +92,8 @@ class EventStream:
                 raise ValueError('CP event cursor missing or invalid')
             self.on_event(topic, body.get('entity_id'))
             self.cursor = cursor
-            self.healthy = True
+            self._delivered = True
+            self._health(True)
 
     def run(self):
         delay = 1.0
@@ -96,6 +105,7 @@ class EventStream:
             if self.cursor is not None:
                 headers['Last-Event-ID'] = self.cursor
             request = Request(self.url + '/v1/events?' + urlencode(params), headers=headers)
+            self._delivered = False
             try:
                 with self.opener(request, timeout=20) as response:
                     if 'text/event-stream' not in response.headers.get('Content-Type', ''):
@@ -109,9 +119,13 @@ class EventStream:
                 # Never log request headers or server bodies (may contain secrets).
                 pass
             finally:
-                self.healthy = False
+                self._health(False)
                 with self.lock:
                     self.response = None
+            # Opening a socket is not recovery: only an accepted invalidation
+            # resets backoff, even when the server then immediately closes.
+            if self._delivered:
+                delay = 1.0
             if self.stop.wait(delay):
                 break
             delay = min(30.0, delay * 2)

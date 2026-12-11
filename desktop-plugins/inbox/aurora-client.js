@@ -613,6 +613,7 @@ export function createStore(ctx) {
 
   const auroraInvalidation = createAuroraInvalidation({
     refresh, fetchLoops, fetchLoopView,
+    loopsGateway: () => $loopsGateway.get(),
     selectedLane: () => str($selectedLoopLane.get()).trim(),
     selectedCampaign: () => $selectedLoopCampaign.get()
   })
@@ -699,6 +700,7 @@ export function createStore(ctx) {
     onChanged,
     onPanelChanged,
     onAuroraChanged: auroraInvalidation.onEvent,
+    shouldPollLoops: auroraInvalidation.shouldPollLoops,
     onGatewayEvent,
     onShow,
     open,

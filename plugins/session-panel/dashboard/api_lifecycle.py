@@ -82,8 +82,15 @@ def _quiesce(f, timeout=25.0):
             threads.update(getattr(f, name, None) for name in
                            ('_feed_thread', '_decision_thread', '_board_thread', '_cold_thread', '_watch_thread', '_aurora_thread'))
             owner = getattr(f, '_board_lane', None)
+            stream = getattr(f, '_aurora_stream', None)
+            if stream is not None:
+                threads.add(stream.thread)
         finally:
             f.lock.release()
+        # The owner may already have died while its socket reader survived.
+        # Retain independent custody and interrupt it before proving retirement.
+        if stream is not None:
+            stream.close()
         if owner is not None:
             lock = getattr(owner, 'lock', f.lock)
             if not lock.acquire(timeout=remaining()):

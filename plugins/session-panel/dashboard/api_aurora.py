@@ -15,37 +15,70 @@ def _aurora_admit(f, topics):
     from hermes_cli.plugin_events import broadcast_plugin_event
     # A mixed batch is a resync hint, not a synthetic canonical revision.
     topic = next(iter(topics)) if len(topics) == 1 else None
-    broadcast_plugin_event(PLUGIN_ID, 'aurora', {'topic': topic})
+    broadcast_plugin_event(PLUGIN_ID, 'aurora', {'topic': topic, 'healthy': True})
 
 
 def _run_aurora(f, cfg):
     cp = _aurora_cp()
     mod = _load_helper_vars(Path(__file__).resolve().parents[1] / 'aurora_events.py')
     pending, lock, wake = set(), threading.Lock(), threading.Event()
+    health_lock = threading.Lock()
+    health = [False]
+
+    def publish_health(value=None):
+        # Health packets never enter invalidation/read lanes or advance revisions.
+        with health_lock:
+            if f.stopped.is_set():
+                return
+            if value is not None:
+                if health[0] == value:
+                    return
+                health[0] = value
+            try:
+                from hermes_cli.plugin_events import broadcast_plugin_event
+                broadcast_plugin_event(PLUGIN_ID, 'aurora',
+                                       {'healthy': health[0], 'topic': 'health'})
+            except Exception:
+                log.warning('session-panel Aurora health publication failed', exc_info=True)
 
     def receive(topic, entity):
         with lock:
             pending.add(topic)
         wake.set()
 
-    stream = mod['EventStream'](*cfg, receive, refusal=cp['live_cp_refusal_message'](cfg[0]))
+    stream = mod['EventStream'](*cfg, receive, refusal=cp['live_cp_refusal_message'](cfg[0]),
+                                on_health=publish_health)
     f._aurora_stream = stream
+    publish_health()
+    next_health, next_admit = time.monotonic() + 10.0, 0.0
     stream.start()
     try:
         while not f.stopped.is_set():
-            if not wake.wait(.5):
+            wake.wait(.5)
+            wake.clear()
+            now = time.monotonic()
+            if now >= next_health:
+                publish_health()
+                next_health = now + 10.0
+            if f.stopped.is_set() or now < next_admit:
                 continue
             # Leading-edge bounded batching: continuous writes cannot postpone
             # delivery forever, and never dispatch more than one pass per 3s.
-            wake.clear()
             with lock:
                 topics = set(pending)
                 pending.clear()
+            if not topics:
+                continue
+            next_admit = now + 3.0
             try:
                 _aurora_admit(f, topics)
             except Exception:
+                # Acknowledge only admission; preserve concurrently queued topics
+                # and retry without requiring another frame from the server.
+                with lock:
+                    pending.update(topics)
+                wake.set()
                 log.warning('session-panel Aurora invalidation failed', exc_info=True)
-            f.stopped.wait(3.0)
     finally:
         stream.close()
         stream.thread.join(21)

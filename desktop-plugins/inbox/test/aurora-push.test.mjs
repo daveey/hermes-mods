@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, sleep } from '../test-support/attention-inbox.mjs'
+import { m, host, sleep } from '../test-support/attention-inbox.mjs'
 
 function setup() {
   const calls = []
@@ -23,6 +23,73 @@ function setup() {
 }
 const notify = (store, topic) => store.onAuroraChanged({ payload: { topic, entity_id: 'entity-a' } })
 const counts = calls => [calls.filter(p => p === '/items').length, calls.filter(p => p === '/loops' || p.startsWith('/loops?')).length, calls.filter(p => p.startsWith('/loops/view')).length]
+
+test('health-only lease suppresses redundant loop polls, expires closed, and retains 60s safety', async () => {
+  const realNow = Date.now
+  let now = 100_000
+  Date.now = () => now
+  const { store, calls } = setup()
+  const health = healthy => store.onAuroraChanged({ payload: { topic: 'health', healthy } })
+  try {
+    assert.equal(store.shouldPollLoops(), true, 'no push proof: preserve fallback')
+    health(true)
+    assert.equal(store.shouldPollLoops(), false)
+    now += 24_999
+    assert.equal(store.shouldPollLoops(), false)
+    now += 1
+    assert.equal(store.shouldPollLoops(), true, '25s lease expires even without unhealthy event')
+    health(true)
+    health(false)
+    assert.equal(store.shouldPollLoops(), true, 'disconnect resumes fallback immediately')
+    for (let i = 0; i < 5; i++) {
+      now += 10_000
+      health(true)
+      assert.equal(store.shouldPollLoops(), false)
+    }
+    now += 10_000
+    health(true)
+    assert.equal(store.shouldPollLoops(), true, 'healthy stream retains 60s safety poll')
+    host.activeConnectionId = () => 'other'
+    assert.equal(store.shouldPollLoops(), true, 'route change cannot inherit prior route lease')
+    await sleep(450)
+    assert.deepEqual(calls, [], 'health messages never enqueue reads')
+  } finally { store.dispose(); Date.now = realNow }
+})
+
+test('registered loop timer obeys health lease but keeps safety and disconnect fallback', async () => {
+  const callbacks = new Map(), disposers = [], intervals = [], calls = []
+  const realNow = Date.now
+  let now = 100_000
+  Date.now = () => now
+  globalThis.window = { location: { hash: '#/loops' } }
+  m.default.register({
+    storage: { get: (k, f) => f, set() {} },
+    rest: async path => { calls.push(path); return { items: [], asks: [], available: true, loops: [] } },
+    onEvent: (type, callback) => { callbacks.set(type, callback); return () => callbacks.delete(type) },
+    onDispose: callback => disposers.push(callback),
+    setInterval: (fn, ms) => intervals.push({ fn, ms }), register() {}
+  })
+  try {
+    await sleep(30)
+    calls.length = 0
+    const tick = intervals.find(i => i.ms === 20_000).fn
+    const health = healthy => callbacks.get(m.AURORA_EVENT)({ payload: { topic: 'health', healthy } })
+    health(true)
+    tick()
+    await sleep(20)
+    assert.deepEqual(calls, [])
+    now += 60_000
+    health(true)
+    tick()
+    await sleep(20)
+    assert.equal(counts(calls)[1], 1)
+    calls.length = 0
+    health(false)
+    tick()
+    await sleep(20)
+    assert.equal(counts(calls)[1], 1)
+  } finally { disposers.forEach(fn => fn()); Date.now = realNow; delete globalThis.window }
+})
 
 test('all CP topics and null resync invalidate items, portfolio and selected campaign; bursts coalesce', async () => {
   const { store, calls } = setup()

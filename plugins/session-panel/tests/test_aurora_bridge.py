@@ -56,12 +56,12 @@ def test_push_invalidates_warm_session_and_card_caches(tmp_path, monkeypatch):
     api._aurora_admit(f, {'sessions'})
     assert f._decide.is_set() and f._board.is_set()
     assert f.__dict__['_keyed_pending'] == {'s1'}
-    assert packets == [('session-panel', 'aurora', {'topic': 'sessions'})]
+    assert packets == [('session-panel', 'aurora', {'topic': 'sessions', 'healthy': True})]
     assert readers._aurora_session_rows(['s1']) != before
     assert readers._aurora_cp_session_tasks(['s1'], ['running'])[0]['id'] == 'c2'
     assert calls == ['s1', 's1'] and len(card_calls) == 2
     api._aurora_admit(f, {'cards', 'lanes'})
-    assert packets[-1][-1] == {'topic': None}
+    assert packets[-1][-1] == {'topic': None, 'healthy': True}
     f.stopped.set()
     generation, count = api._AURORA_INVALIDATION, len(packets)
     api._aurora_admit(f, {'workers'})
@@ -161,7 +161,11 @@ def test_feed_startup_real_http_wakes_and_retires_stream(tmp_path, monkeypatch):
             assert api.feed() is f
         assert connected.wait(2)
         assert f._decide.wait(2) and f._board.wait(2)
-        assert packets == [('session-panel', 'aurora', {'topic': None})]
+        assert packets == [
+            ('session-panel', 'aurora', {'topic': 'health', 'healthy': False}),
+            ('session-panel', 'aurora', {'topic': 'health', 'healthy': True}),
+            ('session-panel', 'aurora', {'topic': None, 'healthy': True}),
+        ]
         stream, owner = f._aurora_stream, f._aurora_thread
         assert stream.healthy
         assert 'HERMES_AURORA_PRIMARY' in config_calls[0][1]['enable_keys']
