@@ -126,10 +126,13 @@ def cp_reader(scope, *, loop_provenance: bool = False):
 
     backend = AuroraBackend(read_only=True)
     try:
-        # open_physical forces selection; honor the exact host/home reader policy first.
-        if loop_provenance and not backend.physical_owner_enabled(scope):
-            raise ProvenanceUnavailable(UNAVAILABLE_REFUSAL)
-        yield backend.open_physical(scope) if loop_provenance else backend.open(scope)
+        if loop_provenance:
+            # Loop metadata remains in its dedicated owner-scoped CP domain;
+            # current core no longer exposes it through cell-reader selection.
+            from types import SimpleNamespace
+            yield SimpleNamespace(state_meta=backend.physical(scope).repositories['state_meta'])
+        else:
+            yield backend.open(scope)
     finally:
         backend.close()
 

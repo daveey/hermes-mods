@@ -656,7 +656,7 @@ def test_stored_loop_object_is_not_absent_loop_provenance(relay, stored):
     assert sent == []
 
 
-@pytest.mark.parametrize("mode", ["optout", "physical-optout", "offline", "loop-outage", "transcript-outage", "empty"])
+@pytest.mark.parametrize("mode", ["optout", "offline", "loop-outage", "transcript-outage", "empty"])
 def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
     pytest.importorskip("persistence_assembly")
     pytest.importorskip("persistence.aurora.coordination_cp.metadata")
@@ -666,14 +666,15 @@ def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0" if mode == "optout" else "1")
     monkeypatch.setenv("HERMES_AURORA_SESSIONS", "0")
-    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0" if mode == "physical-optout" else "1")
+    # The old physical-cell rollout switch no longer selects CP repositories.
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
     monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "fixture-token")
     monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "fixture-token")
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     _user_message(tmp_path, "chat-1", 1700.0, "[coach] scripted nudge")
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
-    if mode in {"optout", "physical-optout", "offline"}:
+    if mode in {"optout", "offline"}:
         monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
         monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:1")
         assert _guard() == {"action": "block", "message": sm.rh.UNAVAILABLE_REFUSAL}
@@ -722,3 +723,35 @@ def test_real_cp_relay_guard(tmp_path, monkeypatch, mode):
             expected.append('/v1/coordination/state-meta')
         assert calls == expected
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_loop_cp_reader_owns_backend_lifetime(tmp_path, monkeypatch, outage):
+    from types import ModuleType, SimpleNamespace
+    closed = []
+    scope = SimpleNamespace(profile_dir=tmp_path)
+    metadata = SimpleNamespace(get=lambda key: None)
+    class Backend:
+        def __init__(self, *, read_only):
+            assert read_only is True
+        def physical(self, target):
+            assert target is scope
+            if outage:
+                raise RuntimeError('fixture outage')
+            return SimpleNamespace(repositories={'state_meta': metadata})
+        def close(self):
+            closed.append(True)
+    assembly = ModuleType('persistence_assembly')
+    assembly.store_location = lambda target: None
+    aurora = ModuleType('persistence.aurora')
+    aurora.AuroraBackend = Backend
+    monkeypatch.setitem(sys.modules, 'persistence_assembly', assembly)
+    monkeypatch.setitem(sys.modules, 'persistence.aurora', aurora)
+    if outage:
+        with pytest.raises(RuntimeError, match='fixture outage'):
+            with sm.rh.cp_reader(scope, loop_provenance=True):
+                pytest.fail('outage must not yield a reader')
+    else:
+        with sm.rh.cp_reader(scope, loop_provenance=True) as store:
+            assert store.state_meta is metadata
+            assert closed == []
+    assert closed == [True]
