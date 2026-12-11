@@ -1897,11 +1897,42 @@ def _policy_reroute_flag(headers: Optional[Any] = None, body: Optional[dict] = N
     return None
 
 
+def _response_format_instruction(response_format: Any) -> Optional[str]:
+    """Prompt fallback for subscription APIs, independent of model/SDK capabilities.
+
+    This conveys the schema; it is not constrained decoding or output validation.
+    Gemini also keeps its native response_format passthrough.
+    """
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    instruction = "Return only valid JSON, with no markdown fences or surrounding commentary."
+    if kind == "json_object":
+        return instruction + " The response must be a JSON object."
+    if kind != "json_schema":
+        raise ValueError("response_format.type must be text, json_object or json_schema")
+    spec = response_format.get("json_schema")
+    if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
+        raise ValueError("response_format.json_schema.schema must be an object")
+    schema = json.dumps(spec["schema"], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return instruction + " The response must conform to this JSON Schema:\n" + schema
+
+
 def _chat_completions(body: dict, route: dict, *, headers: Optional[Any] = None) -> dict:
     raw_model = body.get("model")
     messages = body.get("messages") or []
     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
         raise ValueError("messages must be a list of objects")
+    instruction = _response_format_instruction(body.get("response_format"))
+    if instruction:
+        # Copy once at the boundary so legacy, routed/failover and tool paths all
+        # see the same constraint without mutating the caller's conversation.
+        messages = [*messages, {"role": "system", "content": instruction}]
+        body = dict(body, messages=messages)
 
     ctx = r2.classify_workload(headers=headers, body=body)
     cfg = r2.load_router_config()
