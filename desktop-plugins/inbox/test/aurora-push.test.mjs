@@ -29,7 +29,7 @@ test('health-only lease suppresses redundant loop polls, expires closed, and ret
   let now = 100_000
   Date.now = () => now
   const { store, calls } = setup()
-  const health = healthy => store.onAuroraChanged({ payload: { topic: 'health', healthy } })
+  const health = healthy => store.onAuroraChanged({ connectionId: 'local', payload: { topic: 'health', healthy } })
   try {
     assert.equal(store.shouldPollLoops(), true, 'no push proof: preserve fallback')
     health(true)
@@ -56,6 +56,31 @@ test('health-only lease suppresses redundant loop polls, expires closed, and ret
   } finally { store.dispose(); Date.now = realNow }
 })
 
+test('health lease requires the current gateway source; foreign and unknown health cannot suppress fallback', () => {
+  host.activeConnectionId = () => 'cp-b'
+  const { store } = setup()
+  store.$loopsGateway.set('cp-b')
+  const health = (connectionId, healthy = true) => store.onAuroraChanged({ connectionId, payload: { topic: 'health', healthy } })
+  try {
+    for (const source of ['cp-a', undefined, '']) {
+      health(source)
+      assert.equal(store.shouldPollLoops(), true, `unverified source ${source} preserves polling`)
+    }
+    health('cp-b')
+    assert.equal(store.shouldPollLoops(), false, 'matching source establishes lease')
+    health('cp-a', false)
+    assert.equal(store.shouldPollLoops(), false, 'foreign disconnect cannot revoke matching lease')
+    health('cp-b', false)
+    assert.equal(store.shouldPollLoops(), true)
+    host.activeConnectionId = () => 'cp-a'
+    store.$loopsGateway.set('cp-a')
+    health('cp-b')
+    assert.equal(store.shouldPollLoops(), true, 'old route heartbeat cannot renew new route')
+    health('cp-a')
+    assert.equal(store.shouldPollLoops(), false)
+  } finally { store.dispose() }
+})
+
 test('registered loop timer obeys health lease but keeps safety and disconnect fallback', async () => {
   const callbacks = new Map(), disposers = [], intervals = [], calls = []
   const realNow = Date.now
@@ -73,7 +98,7 @@ test('registered loop timer obeys health lease but keeps safety and disconnect f
     await sleep(30)
     calls.length = 0
     const tick = intervals.find(i => i.ms === 20_000).fn
-    const health = healthy => callbacks.get(m.AURORA_EVENT)({ payload: { topic: 'health', healthy } })
+    const health = healthy => callbacks.get(m.AURORA_EVENT)({ connectionId: 'local', payload: { topic: 'health', healthy } })
     health(true)
     tick()
     await sleep(20)

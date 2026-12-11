@@ -50,10 +50,15 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
       if (!payload || disposed) return
       const validTopic = payload.topic === null || TOPICS.has(payload.topic)
       if (!validTopic && payload.topic !== 'health') return
-      if (payload.healthy === true) {
-        healthyAt = Date.now()
-        healthyRoute = routedGateway()
-      } else if (payload.healthy === false) healthyAt = null
+      // The host stamps the gateway on the event envelope. Never attribute a
+      // foreign/legacy heartbeat to whichever route happens to be active now.
+      const source = typeof ev.connectionId === 'string' ? ev.connectionId.trim() : ''
+      if (source && source === routedGateway()) {
+        if (payload.healthy === true) {
+          healthyAt = Date.now()
+          healthyRoute = source
+        } else if (payload.healthy === false) healthyAt = null
+      }
       // A health heartbeat renews a lease, never invalidates canonical data.
       if (!validTopic) return
       dirty = true
