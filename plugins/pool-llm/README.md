@@ -63,6 +63,19 @@ message; `parallel_tool_calls: false` disables parallel tool use. Tool-chat cont
 unsupported content or tool types fail explicitly. Codex chat tool requests return HTTP 400
 `tools are not supported on this route` (use native `/v1/responses` for Codex tools).
 Plain chat requests without tool fields/history keep their legacy response shape and behavior.
+
+Chat `response_format` supports `json_object` and `json_schema` on every route,
+including explicit models, class/auto failover and Claude function-tool chats.
+A deterministic system instruction requests JSON only (no markdown); `json_schema`
+includes the complete, canonically serialized `json_schema.schema`. Existing
+system/developer instructions and the caller's request are preserved. This is a
+prompt-based fallback for Anthropic and Codex subscriptions, not constrained
+decoding: callers must still validate the output, even with `strict: true`.
+Gemini additionally retains its native `response_format` passthrough. Absent/null
+formats and `type: "text"` add no constraint; malformed/unsupported formats return
+HTTP 400 before provider access. Regression coverage:
+`tests/test_response_format.py` captures final SDK kwargs on all three providers.
+
 This support is on the HTTP serve endpoint, not the text-only `complete()`/`client()` library helpers.
 Regression coverage: `tests/test_chat_tools.py`. `POST /v1/embeddings` is forwarded to OpenRouter (key `OPENROUTER_API_KEY` from Hermes's `.env`; a bare model such
 as `text-embedding-3-large` becomes `openai/text-embedding-3-large` and the reply names the model as asked; upstream

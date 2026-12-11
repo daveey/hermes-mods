@@ -1898,10 +1898,10 @@ def _policy_reroute_flag(headers: Optional[Any] = None, body: Optional[dict] = N
 
 
 def _chat_completions(body: dict, route: dict, *, headers: Optional[Any] = None) -> dict:
+    # Normalize before routing so legacy, failover and tools share constraints.
+    body = _load_sibling("response_formats").prepare_chat(body)
     raw_model = body.get("model")
     messages = body.get("messages") or []
-    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
-        raise ValueError("messages must be a list of objects")
 
     ctx = r2.classify_workload(headers=headers, body=body)
     cfg = r2.load_router_config()
