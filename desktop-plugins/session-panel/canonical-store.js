@@ -4,6 +4,43 @@ export const CANONICAL_STORE_EVENT = 'hermes:canonical-store-changed'
 export function createCanonicalStore({ subscribe, event, document: doc = globalThis.document,
   setInterval: every = globalThis.setInterval, clearInterval: clear = globalThis.clearInterval } = {}) {
   const slices = new Map()
+  // Flights include ingestion, not just HTTP: every consumer awaits the same
+  // committed typed projection. Never merge global asks into scoped models.
+  const flights = new Map()
+  const read = id => {
+    if (disposed) return Promise.resolve(false)
+    const slice = slices.get(id)
+    if (!slice) return Promise.resolve(false)
+    const prior = flights.get(slice)
+    if (prior) return prior
+    const p = Promise.resolve().then(() => {
+      if (disposed || slices.get(id) !== slice) return false
+      return slice.refresh?.()
+    }).finally(() => {
+      if (flights.get(slice) === p) flights.delete(slice)
+    })
+    flights.set(slice, p)
+    return p
+  }
+  // A completed write must not join a pre-write snapshot. Multiple invalidations
+  // during one flight share exactly one subsequent read/reducer pass.
+  const invalidations = new Map()
+  const invalidate = id => {
+    const slice = slices.get(id)
+    if (disposed || !slice) return Promise.resolve(false)
+    const queued = invalidations.get(slice)
+    if (queued) { queued.dirty = true; return queued.promise }
+    const entry = { dirty: true }
+    entry.promise = (async () => {
+      await Promise.resolve(flights.get(slice)).catch(() => {})
+      while (entry.dirty && !disposed && slices.get(id) === slice) {
+        entry.dirty = false
+        await read(id)
+      }
+    })().finally(() => { if (invalidations.get(slice) === entry) invalidations.delete(slice) })
+    invalidations.set(slice, entry)
+    return entry.promise
+  }
   let disposed = false
   const visible = () => !doc?.hidden
   const call = fn => { try { Promise.resolve(fn?.()).catch(() => {}) } catch {} }
@@ -21,6 +58,8 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
   }
   return {
     version: 1,
+    read,
+    invalidate,
     // Identity, not a copied snapshot: all consumer doors see the same atoms/cache.
     get: id => slices.get(id)?.state || null,
     attach({ id, state, refresh, changed, show, interval }) {
@@ -28,7 +67,7 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
       const prior = slices.get(id)
       if (prior) throw Error(`Canonical slice already attached: ${id}`)
       const slice = { id, state, refresh, changed, show }
-      slice.timer = every(() => { if (visible() && slices.get(id) === slice) call(refresh) }, interval)
+      slice.timer = every(() => { if (visible() && slices.get(id) === slice) call(() => read(id)) }, interval)
       slices.set(id, slice)
       return () => detach(slice)
     },

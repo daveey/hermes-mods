@@ -378,6 +378,12 @@ export function createFeedStore({
     onShow,
     pendingAskDismissals,
     refresh,
+    // Canonical cross-consumer writes require a read started after any old pass.
+    // Existing refresh callers retain their coalesced/trailing-pass semantics.
+    refreshCommitted: async () => {
+      while (inflight) await inflight
+      return refresh()
+    },
     refreshGateway
   }
 }

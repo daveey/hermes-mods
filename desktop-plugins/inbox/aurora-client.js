@@ -274,6 +274,7 @@ export function createStore(ctx) {
     onShow,
     pendingAskDismissals,
     refresh,
+    refreshCommitted,
     refreshGateway
   } = createFeedStore({
     $items,
@@ -682,6 +683,7 @@ export function createStore(ctx) {
     $busy,
     $selected,
     refresh,
+    refreshCommitted,
     refreshGateway,
     onChanged,
     onPanelChanged,

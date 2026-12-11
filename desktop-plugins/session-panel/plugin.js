@@ -1917,6 +1917,8 @@ async function refreshDecisionPanel(intent, call, timing = null) {
     const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
     // A late refresh must not clear the receipt for a newer canonical revision.
     if (!applyDecisionRefresh(route, data)) throw Error('Panel refresh superseded; check status')
+    // The global list has its own authority/reducer; a scoped model is not its replacement.
+    void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
     for (const [id, p] of provisionalDecisions) if (ownReceipt(id, p)) provisionalDecisions.delete(id)
     modelChanged()
     feedLog(`decision model-applied refresh_ms=${(performance.now()-started).toFixed(1)} rev=${data.rev}`)
@@ -2264,6 +2266,7 @@ export function Panel() {
         void runAction.then(() => {
           host.notify?.({ kind: 'success', message: `${verb} ${t.id}` })
           void feedReconcile(route)
+          void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
         }).catch(e => {
           host.notify?.({ kind: 'error', message: panelErrorMessage(e) })
         })
@@ -2336,7 +2339,7 @@ export default {
     if (typeof window !== 'undefined') window.__sessionPanel = facade
     announce()
     const offSidebar = watchSidebar()
-    const feedFirst = setTimeout(() => void feedPass(), 1_000)
+    const feedFirst = setTimeout(() => void projection.read('session-panel'), 1_000)
     return () => {
       clearTimeout(feedFirst)
       if (typeof window !== 'undefined' && window.__sessionPanel === facade) {

@@ -4,11 +4,21 @@
 // creates a second reducer, atom set, or in-flight read owner.
 import { POLL_MS, SESSION_PANEL_CHANGED_EVENT } from './client-shared.js'
 export const CANONICAL_STORE_EVENT = 'hermes:canonical-store-changed'
+// Cross-consumer reads include the existing typed reducer and optimistic fences.
+// No session is guessed from a global ask; the model owner refreshes its own targets.
+export function reconcileCanonicalInbox(refresh, { models = false, window: win = globalThis.window } = {}) {
+  const service = win?.__sessionPanel?.projection
+  if (typeof service?.invalidate !== 'function' || !service.get('inbox')) return refresh()
+  return Promise.all([
+    service.invalidate('inbox'),
+    ...(models ? [service.invalidate('session-panel')] : [])
+  ])
+}
 export function linkCanonicalStore(store, { subscribe, window: win = globalThis.window,
   document: doc = globalThis.document, setInterval: every = globalThis.setInterval,
   clearInterval: clear = globalThis.clearInterval } = {}) {
   let current = null, stop = null, disposed = false
-  const slice = { id: 'inbox', state: store, refresh: store.refresh,
+  const slice = { id: 'inbox', state: store, refresh: store.refreshCommitted || store.refresh,
     changed: store.onPanelChanged, show: store.onShow, interval: POLL_MS }
   const standalone = () => {
     const off = subscribe?.(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged)
