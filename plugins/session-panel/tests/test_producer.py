@@ -856,3 +856,22 @@ def test_the_watcher_lists_at_registration_not_once_per_write(tmp_path, monkeypa
             r.db.write_bytes(b'stop')
         t.join(5)
     assert not t.is_alive()
+
+
+def test_run_logs_timeout_without_traceback(tmp_path, caplog):
+    import logging
+    api = load('_spf_run_timeout', API)
+    r = Watched(tmp_path)
+    f = Feed(r, emit=lambda p: None)
+
+    def boom():
+        f.stopped.set()
+        raise TimeoutError('Aurora panel pass deadline exceeded')
+
+    f.tick = boom
+    f._wake.set()
+    with caplog.at_level(logging.WARNING):
+        api._run(f)
+    recs = [rec for rec in caplog.records if 'session-panel feed tick timed out' in rec.getMessage()]
+    assert len(recs) == 1
+    assert recs[0].exc_info is None
