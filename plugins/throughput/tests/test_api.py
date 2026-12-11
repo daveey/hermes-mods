@@ -587,12 +587,12 @@ def test_spend_proxy_preserves_unknown_zero_and_unavailable(api, monkeypatch):
     paths = []
     def cp(path):
         paths.append(path)
-        return {'lanes': [{'name': 'one', 'live_tokens_per_min': 0}, {'name': 'bad', 'live_tokens_per_min': True}]} if path == '/v1/lanes' else payload
+        return payload
     monkeypatch.setattr(api, '_control_plane', lambda *_: cp)
     result = api._spend_payload()
     assert result['total'] == payload['total']
-    assert result['lane_token_estimates'] == {'one': 0}
-    assert paths == ['/v1/usage/spend', '/v1/lanes']
+    assert 'lane_token_estimates' not in result
+    assert paths == ['/v1/usage/spend']
     payload['total']['usd_per_hour'] = None
     assert api._spend_payload()['total']['usd_per_hour'] is None
     monkeypatch.setattr(api, '_control_plane', lambda *_: None)

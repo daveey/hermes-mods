@@ -59,7 +59,7 @@ export async function fleetRest(ctx, path, opts = {}) {
     return await ctx.rest(path, { ...opts, connectionId: connId })
   } catch (err) {
     // Never retry a state-mutating request on another gateway: a timeout/5xx may have already landed on the hub.
-    if (!isReadOrWatch(path, opts)) throw err
+    if (!isReadOrWatch(path, opts) || path === '/v1/burn-tokens') throw err
     const status = err?.status ?? err?.statusCode
     const msg = String(err?.message || '')
     if (status === 400 || status === 409 || status === 422 || /^(400|409|422)\b/.test(msg)) throw err

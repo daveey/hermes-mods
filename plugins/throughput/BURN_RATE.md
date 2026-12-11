@@ -6,7 +6,7 @@ The gateway proxies CP `GET /v1/usage/spend` through `GET /api/plugins/throughpu
 
 The window is five minutes. Historical cumulative baselines are excluded. `known_usd_per_hour` is the observed lower bound when the complete rate is unknown. Model attribution is never inferred from token weights.
 
-Total IO tok/min uses the existing CP-backed gateway series (five-minute observed minute average; nulls excluded, known zero retained, cache excluded). Per-lane tok/min uses CP `/v1/lanes` rolling `live_tokens_per_min`, explicitly marked `~` estimates because the API does not expose lane token coverage. A lane estimate is not a fully observed zero. Missing estimates stay unknown. No pool-llm metric, token-to-money allocation or new collector is used. Monetary responses older than 90 seconds or future-dated become unknown locally.
+Total and per-lane IO tok/min read the existing authenticated pool-llm `/v1/usage/minutes` export through `/v1/burn-tokens`, independently of CP spend availability. The last complete minute is summed once per snapshot, excluding cache and provisional current-minute rows. A process that started after that minute, malformed/oversized/failed reads, and missing lane attribution remain unknown; a fully observed empty pool minute is known zero. No collector, CP token-rate fallback, token-to-money allocation or historical interpolation is added. Monetary and token responses older than 90 seconds or from the future expire to unknown.
 
 Tests:
 
