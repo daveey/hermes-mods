@@ -193,6 +193,7 @@ const clamp = n => ({ display: '-webkit-box', WebkitLineClamp: n, WebkitBoxOrien
 const pill = color => ({ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color, border: '1px solid currentColor', borderRadius: 999, padding: '1px 6px', whiteSpace: 'nowrap' })
 const askLinkBtn = { background: 'none', border: 0, padding: 0, font: 'inherit', fontSize: 12, color: 'light-dark(#0969da, #58a6ff)', cursor: 'pointer' }
 
+import { createCanonicalStore, CANONICAL_STORE_EVENT } from './canonical-store.js'
 import {
   FEED_CATCHUP_MS,
   FEED_EVENT,
@@ -2325,22 +2326,25 @@ export default {
   name: 'Session Panel',
   register(ctx) {
     osApi = ctx?.os || null
-    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue, requestRefresh }
     ctx.register({ id: 'panel', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Panel, {}) })
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
-    const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null
+    const projection = createCanonicalStore({ subscribe, event: FEED_EVENT })
+    projection.attach({ id: 'session-panel', state: { cachedModel, healthCache, feeds, modelSubs, requestRefresh },
+      refresh: feedPass, changed: onFeedEvent, interval: FEED_CATCHUP_MS })
+    const facade = { active: true, version: VERSION, projection, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue, requestRefresh }
+    const announce = () => { if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') window.dispatchEvent(new window.Event(CANONICAL_STORE_EVENT)) }
+    if (typeof window !== 'undefined') window.__sessionPanel = facade
+    announce()
     const offSidebar = watchSidebar()
     const feedFirst = setTimeout(() => void feedPass(), 1_000)
-    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void feedPass() }, FEED_CATCHUP_MS)
-    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) void feedPass() }
-    if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible)
     return () => {
       clearTimeout(feedFirst)
-      clearInterval(feedTimer)
-      if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisible)
-      if (typeof offFeed === 'function') offFeed()
+      if (typeof window !== 'undefined' && window.__sessionPanel === facade) {
+        delete window.__sessionPanel
+        announce()
+      }
+      projection.dispose()
       offSidebar()
-      if (typeof window !== 'undefined' && window.__sessionPanel?.version === VERSION) delete window.__sessionPanel
     }
   }
 }

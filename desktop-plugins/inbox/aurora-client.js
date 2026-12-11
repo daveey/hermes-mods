@@ -1,5 +1,6 @@
 // Public client exports and per-store composition.
 import { atom } from '@hermes/plugin-sdk'
+export { linkCanonicalStore } from './client-canonical-store.js'
 import { currentHashPath } from './client-desktop-layout.js'
 import { createAttentionState } from './client-attention-state.js'
 import { createFeedStore } from './client-feed-store.js'
