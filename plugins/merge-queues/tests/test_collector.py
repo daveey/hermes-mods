@@ -96,21 +96,6 @@ def test_merge_train_reads_newest_open_prs_first():
     assert 'field: UPDATED_AT, direction: DESC' in q
 
 
-def test_local_train_dir_is_read_only_and_bounded(tmp_path):
-    d = tmp_path / 'trains'
-    d.mkdir()
-    (d / 'a.json').write_text(json.dumps({'prs': [5, 6], 'state': 'queued', 'created_at': collector.iso(NOW - 60)}))
-    (d / 'bad.json').write_text('{not json')
-    (d / 'huge.json').write_text('[' + '1,' * 70000 + '1]')
-    t = FakeTransport(graphql={'r0': repo_node(mq=False)}, rest={'/repos/acme/widgets/actions/runs': {'workflow_runs': []}})
-    col, _ = make(t)
-    before = sorted(p.name for p in d.iterdir())
-    r = col.collect(cfg({'repo': 'acme/widgets', 'mode': 'merge_train', 'local_train_dir': str(d)}))['repos'][0]
-    assert [e['candidates'] for e in r['entries']] == [[5, 6]]
-    assert r['entries'][0]['wait_s'] == 60
-    assert sorted(p.name for p in d.iterdir()) == before
-
-
 def test_pr_queue_counts_ready_prs_and_alarms_only_auto_merge():
     prs = [pr(1, NOW - 7200, auto=NOW - 3000, roll=rollup('SUCCESS')),  # auto-merge: queued since enablement
            pr(2, NOW - 600, roll=rollup('PENDING')),  # young ready PR: listed, no alarm

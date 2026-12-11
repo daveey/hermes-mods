@@ -19,7 +19,6 @@ repos:
     mode: auto                  # auto | native_mq | merge_train | pr_queue
     train_branch_prefix: mq/train-          # merge_train: open PRs whose head starts with this are trains
     main_health_workflow: main-health.yml   # optional: its latest completed run on `branch` is the main badge
-    local_train_dir: /path/to/trains        # optional, read-only directory of train JSON files
     train_comment_marker: queue-status     # optional paired settings: machine-readable HTML comment
     train_bot_login: queue-bot[bot]
     pr_queue_max_age_hours: 48  # pr_queue: PRs older than this without auto-merge are not listed
