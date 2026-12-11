@@ -34,7 +34,7 @@ test('composed HUD keeps CP observed subtotal separate from fleet coverage and s
   const at = new Date().toISOString()
   const ctx = { onEvent: () => () => {}, rest: async path => {
     calls.push(path)
-    if (path === '/v1/burn-tokens') return { source: 'cp_minutes', at, total: null, observed_total: 321, lanes: { hermes: null, product: null } }
+    if (path === '/v1/burn-tokens') return { source: 'cp_minutes', at, total: 321, observed_total: 321, coverage: 'partial', lane_coverage: { hermes: 'partial', product: 'unknown' }, lanes: { hermes: 123, product: null } }
     if (path === '/v1/spend') return { source: 'cp_run_usage', at, total: { coverage: 'complete', usd_per_hour: 0, top_card: 'top-card', top_model: 'model-a' }, lanes: [{ lane: 'hermes', coverage: 'incomplete', top_model: 'unknown' }] }
     if (path === '/v1/watch') return { feed: 'fixture', series: {} }
     throw Error('unavailable fixture')
@@ -44,8 +44,8 @@ test('composed HUD keeps CP observed subtotal separate from fleet coverage and s
     assert.equal(ui.container.querySelector('[data-chip-usd]').textContent, '$0.00/hr · ')
     await ui.click(ui.container.querySelector('[data-slot="throughput-chip"]'))
     const strip = document.querySelector('[data-burn-strip]')
-    assert.match(strip.textContent, /total: – tok\/min.*\$0.00\/hr.*top-card \/ model-a/)
-    assert.match(strip.textContent, /hermes: – tok\/min.*\$\/hr unknown/)
+    assert.match(strip.textContent, /total: observed 321 tok\/min.*\$0.00\/hr.*top-card \/ model-a/)
+    assert.match(strip.textContent, /hermes: observed 123 tok\/min.*\$\/hr unknown/)
     assert.match(strip.textContent, /product: – tok\/min.*\$\/hr unknown/)
     assert.match(strip.textContent, /CP sampled subtotal: 321 tok\/min \(fleet coverage unknown\)/)
     assert.ok(calls.includes('/v1/burn-tokens') && calls.includes('/v1/spend'))

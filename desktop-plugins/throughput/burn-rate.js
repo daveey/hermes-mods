@@ -20,7 +20,8 @@ export function BurnRateStrip({ spend, tokens = null }) {
     ...rows.map((row) => {
       const dollar = row.coverage === 'complete' && Number.isFinite(row.usd_per_hour) && row.usd_per_hour >= 0 ? `$${row.usd_per_hour.toFixed(2)}/hr` : '$/hr unknown'
       const rate = row.lane === 'total' ? tokens?.total : tokens?.lanes?.[row.lane]
-      const prefix = ''
+      const coverage = row.lane === 'total' ? tokens?.coverage : tokens?.lane_coverage?.[row.lane]
+      const prefix = coverage === 'partial' ? 'observed ' : ''
       const model = row.top_model || 'unknown'
       return h('span', { key: row.lane, 'data-burn-lane': row.lane, title: 'Tokens: CP observations only; fleet/lane coverage unavailable is unknown. Spend: attributed 5-minute window; unknown is not zero.' },
         `${row.lane}: ${Number.isFinite(rate) && rate >= 0 ? prefix + fmt(rate) : '–'} tok/min · ${dollar} · `,
