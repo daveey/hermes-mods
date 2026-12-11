@@ -578,7 +578,9 @@ def ci_identity(name, ephemeral, labels, group=None):
 # An elastic (Blacksmith/Namespace/per-instance) runner is one-shot: if no enumeration has confirmed it for
 # this long it is gone. Its scope may simply never complete (shared GitHub request cap), so absence is never
 # recorded as ``missing``; without this the last 'online' snapshot would count as a live runner forever.
-ELASTIC_AGE_OUT_S = 6 * 3600
+# Keep this tight (15 min): high-churn Blacksmith pools spawn 1000+ ephemeral runners/hour, and retaining
+# hours of stale elastic rows bloats GET /v1/fleet past FLEET_PUSH_MAX_BYTES and the Desktop poll timeout.
+ELASTIC_AGE_OUT_S = 15 * 60
 
 
 def _epoch(iso_s):

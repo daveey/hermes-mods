@@ -537,7 +537,7 @@ def _fleet_invalidate():
     # ``gen`` drops the result of a rebuild already running: it may have read the state before the change.
     with _fleet_guard:
         for entry in list(_fleet_cache.values()) + [_gateway_cache]:
-            entry.update(at=None, value=None, gen=entry.get('gen', 0) + 1)
+            entry.update(at=None, value=None, digest=None, digest_body=None, gen=entry.get('gen', 0) + 1)
 
 
 def _section(build):
@@ -873,18 +873,18 @@ def set_scaler_limits(payload: dict):
 
 @router.get('/fleet')
 def fleet_view():
-    """Machines and slots: gateway workers (Board registry + leases) and CI workers (collector).
-
-    One build per FLEET_CACHE_S per profile, single-flight per profile (a poll arriving during a rebuild gets
-    the previous value, see ``_cached``); the machine-wide gateway
-    section inside it is built once per FLEET_CACHE_S for all profiles (_shared_gateway_section), so
-    a poll burst over every profile costs one registry/replica read plus one CI projection each.
-    """
-    profile = active_profile()
-    fleet_pusher().note()
-    body = _cached(_fleet_entry(profile), lambda: _build_fleet(profile))
-    # ``hash`` is what this process's pushes call the same fleet: a heartbeat with it confirms this answer is current.
-    return {**body, 'feed': FEED_ID, 'hash': fleet_digest(_json_safe(body))}
+    """Machines and slots: gateway workers and CI workers, single-flight cached per profile."""
+    profile, _ = active_profile(), fleet_pusher().note()
+    entry = _fleet_entry(profile)
+    body = _cached(entry, lambda: _build_fleet(profile))
+    with _fleet_guard:
+        digest = entry.get('digest') if entry.get('digest_body') is body else None
+    if digest is None:
+        digest = fleet_digest(_json_safe(body))
+        with _fleet_guard:
+            if entry.get('value') is body:
+                entry.update(digest_body=body, digest=digest)
+    return {**body, 'feed': FEED_ID, 'hash': digest}
 
 
 def _build_fleet(profile):

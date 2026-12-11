@@ -528,7 +528,8 @@ def test_ci_ages_out_stale_elastic_runners_but_keeps_fixed_machines():
                     freshness=freshness, observed_at=at, labels=[], **kw)
     rows = [
         row('nsc-runner-dead', 'stale', '2026-10-30T10:00:00Z'),        # month-old namespace runner: gone
-        row('nsc-runner-recent', 'stale', '2026-12-01T20:00:00Z'),      # 2 h: still plausible, kept as history
+        row('nsc-runner-recent', 'stale', '2026-12-01T21:50:00Z'),      # 10 min: still plausible, kept as history
+        row('blacksmith-4vcpu-20m', 'stale', '2026-12-01T21:40:00Z'),   # 20 min (> ELASTIC_AGE_OUT_S): gone
         row('blacksmith-4vcpu-old', 'stale', '2026-11-25T10:00:00Z'),   # gone
         row('nsc-runner-undated', 'unknown', None),                     # never read: unobserved, not aged
         row('nsc-runner-live', 'fresh', '2026-12-01T21:59:00Z'),        # fresh never ages out
@@ -538,7 +539,7 @@ def test_ci_ages_out_stale_elastic_runners_but_keeps_fixed_machines():
                                 data=dict(runners=rows)), now=now)
     names = {s['runner']: s for m in out['machines'] for s in m['slots']}
     assert set(names) == {'nsc-runner-recent', 'nsc-runner-live', 'mac-mini-1', 'nsc-runner-undated'}
-    assert out['aged_out'] == 2
+    assert out['aged_out'] == 3
     assert names['nsc-runner-live']['state'] == 'busy'
     assert names['nsc-runner-recent']['state'] == 'unknown'
     assert names['mac-mini-1']['state'] == 'unknown'
