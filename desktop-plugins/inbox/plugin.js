@@ -8967,9 +8967,7 @@ export function LanesSidebarSection({ store }) {
                         'data-slot': 'lane-col-max',
                         style: row.isThrottled
                           ? cellNumStyle('#f59e0b', 700, 1)
-                          : row.isBurstActive
-                            ? cellNumStyle('#06b6d4', 700, 1)
-                            : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
+                          : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
                         children: row.maxSlots != null ? String(row.maxSlots) : '—'
                       }),
                       jsx('span', {
@@ -14737,7 +14735,7 @@ export function LaneDeckRightPane({ store }) {
           style: { display: 'flex', flexDirection: 'column', gap: 7, padding: 12 },
           children: rows.map(r => {
             const statusCol = r.needsYou > 0 ? '#ef4444' : (r.isThrottled || r.isPaused ? '#f59e0b' : (r.running > 0 ? '#22c55e' : C.muted))
-            const statusLbl = r.isPaused ? 'PAUSED' : (r.isThrottled ? 'THROTTLED' : (r.isBurstActive ? 'BURST' : (r.running > 0 ? 'RUNNING' : 'IDLE')))
+            const statusLbl = r.isPaused ? 'PAUSED' : (r.isThrottled ? 'THROTTLED' : (r.running > 0 ? 'RUNNING' : 'IDLE'))
             return jsxs('button', {
               type: 'button',
               'data-slot': 'lane-deck-portfolio-card',
