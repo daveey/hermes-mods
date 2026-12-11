@@ -480,9 +480,6 @@ export {
 export {
   ROLE_COLOR_MAP,
   roleColor,
-  ROLE_POLICY_LEVELS,
-  ROLE_POLICY_TTLS,
-  parseLaneCapInput,
   summarizeLaneGuardian,
   LaneGuardianPill,
   LaneGuardianPanel,

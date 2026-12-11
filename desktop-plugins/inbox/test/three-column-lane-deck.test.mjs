@@ -22,7 +22,7 @@ const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgement releases controls before hanging refreshes and fences stale reads`, async () => {
+for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgement releases drawer before hanging refreshes and fences stale reads`, async () => {
   const reads = []
   let cap = 12
   const store = m.createStore({ rest: (path, opts = {}) => {
@@ -36,10 +36,11 @@ for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgem
   store.$loopsData.set({ available: true, loops: [oldLane] })
   store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: oldLane } })
   store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
   try {
     const save = () => writer === 'throttle'
-      ? store.setLaneThrottle('sample', { mode: 'resume' })
-      : store.updateLoopGovernor('sample', { max_concurrent_runs: cap })
+      ? store.setLaneThrottle('sample', { mode: 'uncapped' })
+      : store.updateLoopGovernor('sample', { clear_max_concurrent_runs: true })
     let settled = false
     const first = save().then(() => { settled = true })
     await sleep(0)
@@ -48,7 +49,6 @@ for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgem
     assert.equal(store.$localThrottleOverrides.get().sample, undefined, 'ack is committed before dropping optimism')
     assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 12)
     assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 12)
-    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs_set_by, 'human:operator')
     cap = 18
     await save()
     for (const read of reads.splice(0)) read.resolve(read.path.startsWith('/loops/view')
@@ -57,7 +57,6 @@ for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgem
     await sleep(0)
     assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs, 18, 'old list read cannot undo newer save')
     assert.equal(store.$loopViewByLane.get().sample.lane_summary.max_concurrent_runs, 18, 'old detail read cannot undo newer save')
-    assert.equal(store.$loopsData.get().loops[0].max_concurrent_runs_set_by, 'human:operator')
     assert.ok(reads.every(r => !r.path.includes('refresh=1')))
     await first
   } finally {
@@ -74,7 +73,7 @@ for (const share of [undefined, 25]) test(`ack convergence respects projected fi
   const store = m.createStore({ rest: (path, opts = {}) => opts.method === 'PUT'
     ? Promise.resolve({ ok: true, lane: ack }) : new Promise(resolve => reads.push({ path, resolve })) })
   try {
-    await store.updateLoopGovernor('sample', { paused: false })
+    await store.setLaneThrottle('sample', { mode: 'uncapped' })
     const settle = async row => {
       const detail = reads.findIndex(r => r.path.startsWith('/loops/view'))
       reads.splice(detail, 1)[0].resolve({ lane: 'sample', lane_summary: row })
@@ -113,12 +112,12 @@ test('saving another lane preserves a converged lane newer authoritative cap on 
   }
   try {
     store.$loopsData.set(data({ ...a, max_concurrent_runs: 4 }))
-    await store.updateLoopGovernor('a', { paused: false })
+    await store.setLaneThrottle('a', { mode: 'uncapped' })
     await settleList(a)
     const newer = store.fetchLoops({ silent: true })
     await settleList({ ...a, max_concurrent_runs: 20 })
     await newer
-    await store.updateLoopGovernor('b', { paused: false })
+    await store.setLaneThrottle('b', { mode: 'uncapped' })
     const state = store.$loopsData.get()
     for (const surface of ['loops', 'project_role_mixes', 'lanes_without_loop']) {
       assert.equal(state[surface].find(row => row.lane === 'a').max_concurrent_runs, 20, surface)
@@ -131,77 +130,51 @@ test('saving another lane preserves a converged lane newer authoritative cap on 
   }
 })
 
-test('lane HUD has no cap editor and only pause/resume or clear writes', async () => {
-  const puts = []
+test('lanes are always uncapped; legacy cap modes cannot send concurrency writes', async () => {
+  const writes = []
   const store = m.createStore({ rest: async (path, opts = {}) => {
-    if (opts.method === 'PUT') puts.push({ path, ...opts.body })
-    return { ok: true, lane: { max_concurrent_runs: null, paused: opts.body?.paused ?? false } }
+    if (opts.method === 'PUT' || opts.method === 'POST') writes.push({ path, ...opts })
+    return { ok: true, lane: { lane: 'sample', max_concurrent_runs: null, paused: false } }
   } })
-  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', running: 3, max_concurrent_runs: null }] })
+  store.$loopsData.set({ available: true, gateway: 'local', loops: [{ lane: 'sample', max_concurrent_runs: 4, available_actions: ['clear_concurrency'],
+    max_concurrent_runs_reason: 'red_main_cap [restore_cap=12]', max_concurrent_runs_set_by: 'repopt:watch-main' }] })
   store.$selectedLoopLane.set('sample')
+  store.$throttleDrawerOpen.set(true)
   try {
     const tree = render(m.LaneDeckRightPane({ store }))
-    for (const name of ['lane-deck-throttle-btn', 'lane-deck-throttle-drawer', 'lane-throttle-cap-input', 'lane-throttle-limit-editor']) assert.equal(slot(tree, name).length, 0)
-    for (const action of ['throttle-mode-pin', 'throttle-limit-open', 'throttle-override-ci', 'clear-lane-cap']) assert.equal(all(tree, n => n?.props?.['data-action'] === action).length, 0)
-    assert.doesNotMatch(text(tree), /Limit lane|Change limit|Apply limit|Max concurrent/)
-    assert.equal(slot(tree, 'lane-kpi-running')[0].props.onClick, undefined)
-    assert.equal(puts.length, 0)
-    for (const mode of ['pin', 'burst', 'override_ci']) await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 4 })
-    assert.equal(puts.length, 0, 'retired commands cannot write caps')
-    await all(tree, n => n?.props?.['data-action'] === 'toggle-lane-pause')[0].props.onClick()
-    await sleep(0)
-    assert.equal(puts.at(-1).paused, true)
-    await store.setLaneThrottle('sample', { mode: 'resume' })
-    assert.equal(puts.at(-1).paused, false)
-    store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: 4 }] })
-    const capped = render(m.LaneDeckRightPane({ store }))
-    await all(capped, n => n?.props?.['data-action'] === 'clear-lane-cap')[0].props.onClick()
-    await sleep(0)
-    assert.equal(puts.at(-1).paused, false)
-    store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: 0, paused: true }] })
-    const pausedTree = render(m.LaneDeckRightPane({ store }))
-    await all(pausedTree, n => n?.props?.['data-action'] === 'clear-lane-cap')[0].props.onClick()
-    await sleep(0)
-    assert.equal(puts.at(-1).paused, true, 'clearing a legacy cap preserves pause')
-    assert.equal(puts.length, 4)
-    assert.ok(puts.every(p => p.path === '/loops/sample/governor' && p.max_concurrent_runs === null && p.clear_max_concurrent_runs === true))
-    assert.equal(store.$throttleDrawerOpen, undefined)
-    assert.equal(store.scheduleThrottleSlider, undefined)
-  } finally { store.dispose?.() }
-})
-
-for (const flat of [false, true]) test(`pause acknowledgement accepts flat=${flat} and replaces stale paused status`, async () => {
-  const reads = []
-  const store = m.createStore({ rest: (path, opts = {}) => {
-    if (opts.method === 'PUT') {
-      const row = { lane: 'sample', max_concurrent_runs: null, paused: opts.body.paused }
-      return Promise.resolve(flat ? { ok: true, ...row } : { ok: true, lane: row })
+    const body = text(tree)
+    assert.match(body, /Clear legacy concurrency limit/)
+    assert.doesNotMatch(body, /Limit lane…|Change limit…|Apply limit|Override CI Guard|Cap 4→12/)
+    for (const name of ['lane-throttle-cap-slider', 'lane-throttle-share-slider', 'lane-throttle-cap-input', 'lane-throttle-limit-editor']) {
+      assert.equal(slot(tree, name).length, 0, name)
     }
-    return new Promise(resolve => reads.push({ path, resolve }))
-  } })
-  const old = { lane: 'sample', paused: true, status: 'paused', max_concurrent_runs: 0 }
-  store.$loopsData.set({ loops: [old] })
-  store.$loopViewByLane.set({ sample: { lane_summary: old } })
-  store.$selectedLoopLane.set('sample')
-  try {
-    await store.setLaneThrottle('sample', { mode: 'resume' })
-    const row = store.$loopsData.get().loops[0]
-    assert.equal(row.paused, false)
-    assert.equal(row.max_concurrent_runs, null)
-    assert.notEqual(row.status, 'paused')
-    assert.equal(text(all(render(m.LaneDeckRightPane({ store })), n => n?.props?.['data-action'] === 'toggle-lane-pause')[0]), '⏸ Pause')
-    await store.setLaneThrottle('sample', { mode: 'pause' })
-    assert.equal(store.$loopsData.get().loops[0].paused, true)
-  } finally {
-    for (const read of reads) read.resolve({})
-    store.dispose()
-  }
-})
-
-test('parseLaneCapInput accepts positive integers only', () => {
-  assert.equal(m.parseLaneCapInput('12'), 12)
-  assert.equal(m.parseLaneCapInput(' 450 '), 450)
-  for (const bad of ['', '0', '-3', '2.5', 'abc', null, undefined]) assert.equal(m.parseLaneCapInput(bad), null, String(bad))
+    for (const mode of ['pin', 'pinned', 'burst', 'override_ci', 'override_ci_guard', '__proto__', 'constructor']) {
+      assert.equal(await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 200 }), null)
+    }
+    assert.equal(writes.length, 0)
+    for (const mode of ['uncapped', 'elastic', 'auto']) {
+      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 200, ttlSeconds: 7200 })
+      assert.equal(writes.at(-1).path, '/lanes/sample/throttle')
+      assert.deepEqual(writes.at(-1).body, { mode: 'uncapped' })
+    }
+    for (const mode of ['pause', 'resume']) {
+      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 0, expectedEpoch: 12, renderedGateway: store.$loopsGateway.get() || 'local' })
+      assert.equal(writes.at(-1).path, `/lanes/sample/${mode}`)
+      assert.equal(writes.at(-1).method, 'POST')
+      assert.deepEqual(writes.at(-1).body, mode === 'resume' ? { expected_epoch: 12 } : {})
+    }
+    const beforeMissingEpoch = writes.length
+    assert.equal(await store.setLaneThrottle('sample', { mode: 'resume', renderedGateway: 'local' }), null)
+    assert.equal(writes.length, beforeMissingEpoch)
+    await store.updateLoopGovernor('sample', { paused: false, expected_epoch: 8 }, null, store.$loopsGateway.get() || 'local')
+    assert.equal(writes.at(-1).path, '/lanes/sample/resume')
+    assert.deepEqual(writes.at(-1).body, { expected_epoch: 8 })
+    const beforeLegacyWrite = writes.length
+    assert.equal(await store.updateLoopGovernor('sample', { max_concurrent_runs: 8, target_share_pct: 25 }), null)
+    assert.equal(writes.length, beforeLegacyWrite, 'legacy governor entry rejects cap writes')
+    await store.updateLoopGovernor('sample', { clear_max_concurrent_runs: true })
+    assert.deepEqual(writes.at(-1).body, { mode: 'uncapped' })
+  } finally { store.dispose?.() }
 })
 
 test('throttle acknowledgement fences out-of-order detail and aurora dictionary reads', async () => {
@@ -214,7 +187,7 @@ test('throttle acknowledgement fences out-of-order detail and aurora dictionary 
   store.$loopsData.set({ available: true, loops: [stale], aurora_lanes: { sample: stale } })
   store.$loopViewByLane.set({ sample: { lane: 'sample', lane_summary: stale, governor: stale } })
   try {
-    await store.updateLoopGovernor('sample', { paused: false })
+    await store.setLaneThrottle('sample', { mode: 'uncapped' })
     const oldView = reads.find(r => r.path.startsWith('/loops/view'))
     const newer = store.fetchLoopView('sample', { silent: true })
     reads.filter(r => r.path.startsWith('/loops/view'))[1].resolve({ lane: 'sample', lane_summary: ack, governor: ack })
@@ -229,6 +202,47 @@ test('throttle acknowledgement fences out-of-order detail and aurora dictionary 
     for (const r of reads) r.resolve({})
     store.dispose?.()
   }
+})
+
+test('POST lifecycle acknowledgement releases busy state without waiting for refresh', async () => {
+  const reads = []
+  const writes = []
+  const store = m.createStore({ rest: (path, opts = {}) => {
+    if (opts.method === 'POST') {
+      writes.push({ path, ...opts })
+      return Promise.resolve({ ok: true, lane: { lane: 'sample', paused: path.endsWith('/pause'), pause_epoch: 7, max_concurrent_runs: null } })
+    }
+    return new Promise(resolve => reads.push({ path, resolve }))
+  } })
+  try {
+    store.$loopsData.set({ loops: [{ lane: 'sample', paused: false, max_concurrent_runs: null }] })
+    for (const mode of ['pause', 'resume']) {
+      await store.setLaneThrottle('sample', { mode, expectedEpoch: 7, renderedGateway: 'local' })
+      assert.equal(store.$loopActionBusy.get(), '')
+      assert.equal(store.$localThrottleOverrides.get().sample, undefined)
+      assert.equal(store.$loopsData.get().loops.find(row => row.lane === 'sample').paused, mode === 'pause')
+      assert.deepEqual(writes.at(-1).body, mode === 'resume' ? { expected_epoch: 7 } : {})
+    }
+  } finally {
+    for (const read of reads) read.resolve({})
+    store.dispose?.()
+  }
+})
+
+test('failed lifecycle write rolls back optimism and never falls back to capped governor', async () => {
+  const writes = []
+  const store = m.createStore({ rest: async (path, opts = {}) => {
+    if (opts.method) { writes.push({ path, ...opts }); throw new Error('404 not found') }
+    return {}
+  } })
+  try {
+    assert.equal(await store.setLaneThrottle('sample', { mode: 'pause', renderedGateway: 'local' }), null)
+    assert.equal(writes.length, 1)
+    assert.equal(writes[0].path, '/lanes/sample/pause')
+    assert.equal(store.$localThrottleOverrides.get().sample, undefined)
+    assert.equal(store.$loopActionBusy.get(), '')
+    assert.equal(store.scheduleThrottleSlider, undefined)
+  } finally { store.dispose?.() }
 })
 
 function render(node) {
@@ -505,9 +519,23 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
           }
         }
       }
-      // Simulate 404 on Slice-3 endpoints to verify fallback to live /loops/* endpoints works seamlessly
-      if (path.startsWith('/lanes/')) {
-        throw new Error('404 Not Found')
+      if (path === '/lanes/policy/schema') return { switches: [
+        { key: 'roles.preset', values: ['balanced'], ttl_values: [600] },
+        ...['build', 'accelerate', 'discover', 'judge', 'retro_hygiene'].map(key => ({
+          key: `roles.dials.${key}`, values: ['off', 'low', 'med', 'high', 'surge'], ttl_range: [1200, 1800]
+        })),
+        ...['critic_promoter', 'vetter'].map(role => ({ key: `approvals.${role}`, values: ['ask_all', 5, 15, 30], ttl_values: [3600] }))
+      ] }
+      if (path === '/loops/lanes/babybear/role-policy' && !opts.method) return { revision: 6, switches: {
+        'roles.preset': { effective: 'balanced' },
+        'roles.dials.accelerate': { effective: 'med' },
+        'roles.dials.discover': { effective: 'high' },
+        'approvals.critic_promoter': { effective: { limit_usd: 15 } },
+        'approvals.vetter': { effective: { limit_usd: 30 } }
+      } }
+      if (path.startsWith('/lanes/') && ['PUT', 'POST'].includes(opts.method)) {
+        return { ok: true, lane: { lane: 'babybear', max_concurrent_runs: null,
+          paused: path.endsWith('/pause') } }
       }
       return { ok: true }
     }
@@ -519,6 +547,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await store.refresh()
     await store.fetchLoops()
     await store.fetchLoopView('babybear')
+    await store.fetchLanePolicy('babybear')
     await sleep(15)
 
     // 1. Right-column Lane Deck is registered in PANES_AREA docked right of workspace, while 178px top needs-you-drawer is suppressed over chat!
@@ -574,7 +603,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const deckTree = render(m.LaneDeckRightPane({ store }))
     assert.equal(text(slot(deckTree, 'lane-deck-title')[0]), 'babybear')
     assert.equal(text(slot(deckTree, 'lane-deck-status-badge')[0]), 'CI RED')
-    assert.match(text(slot(deckTree, 'lane-kpi-running')[0]), /Running6/)
+    assert.match(text(slot(deckTree, 'lane-kpi-running')[0]), /6\/4/)
     assert.match(text(slot(deckTree, 'lane-kpi-waiting')[0]), /Needs You1blocked · 1 ideas/)
     assert.match(text(slot(deckTree, 'lane-kpi-burn')[0]), /4\.9k|4\.8k/)
     assert.match(text(slot(deckTree, 'lane-kpi-ci')[0]), /MAIN RED/)
@@ -690,22 +719,35 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(retroMetrics, /2950\/4000/)
 
 
-    // Open Throttle & Concurrency Governor drawer and click Override CI Guard (verifies fallback to PUT /loops/babybear/governor)
+    // Lane controls offer legacy clearing, never a CI override cap
+    slot(deckTree, 'lane-deck-throttle-btn')[0].props.onClick()
     const opsToggle = slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'ops')
     opsToggle.props.onClick()
     assert.equal(store.$laneDeckSections.get().ops, true, 'clicking the Ops & Roles header expands it')
+    store.$loopsData.set({ ...store.$loopsData.get(), loops: store.$loopsData.get().loops.map(row => ({ ...row, available_actions: ['clear_concurrency'] })) })
     const deckWithThrottle = render(m.LaneDeckRightPane({ store }))
     assert.equal(slot(deckWithThrottle, 'lane-deck-burndown').length, 1, 'expanding Ops keeps Burndown open (independent panels)')
-    assert.equal(slot(deckWithThrottle, 'lane-deck-throttle-drawer').length, 0)
+    assert.equal(slot(deckWithThrottle, 'lane-deck-throttle-drawer').length, 1)
+    assert.equal(all(deckWithThrottle, n => n?.props?.['data-action'] === 'throttle-override-ci').length, 0)
+    const clearBtn = all(deckWithThrottle, n => n?.props?.['data-action'] === 'throttle-mode-auto')[0]
+    await clearBtn.props.onClick()
+    assert.ok(restCalls.some(c => c.path === '/lanes/babybear/throttle' && c.method === 'PUT' && c.body?.mode === 'uncapped'))
 
     // 7 Canonical Roles + clickable concrete frequency pills + Session Log Inspector + Open Wide in Middle
     const roleRows = slot(deckWithThrottle, 'lane-role-row')
     assert.equal(roleRows.length, 7, 'renders all 7 loop roles')
-    const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === '30m')[0]
-    assert.ok(accelFreq30m, 'renders concrete 30m pill for accelerate role')
+    const [presetTtl] = all(deckWithThrottle, n => n.props['aria-label'] === 'Role policy TTL (seconds)')
+    assert.deepEqual(presetTtl.props.children.map(text), ['Always', '600s'])
+    const ttlFor = role => all(roleRows.find(n => n.props['data-role'] === role),
+      n => n.type === 'input' || n.type === 'select')[0]
+    assert.equal(ttlFor('accelerate')?.props.min, 1200)
+    assert.equal(ttlFor('accelerate').props.max, 1800)
+    assert.deepEqual(ttlFor('vetter').props.children.map(text), ['Always', '3600s'])
+    const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === 'high')[0]
+    assert.equal(text(accelFreq30m), '30m', 'keeps the label for a known schema level')
     await accelFreq30m.props.onClick()
     assert.ok(
-      restCalls.some(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT' && c.body?.dials?.accelerate === 'high'),
+      restCalls.some(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT' && c.body?.dials?.accelerate === 'high' && c.body.expected_revision === 6),
       'clicking 30m pill maps to accelerate=high and persists via role-policy'
     )
 
@@ -730,17 +772,15 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     store.$laneDeckMode.set('detail')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true)
 
-    // (b) Builder Paused -> Steady pauses without clobbering max_concurrent_runs=0, then unpauses cleanly; preset clears local dial overrides
-    await store.setLaneRoleFrequency('babybear', 'builder', 'Paused')
-    assert.ok(
-      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === true && c.body?.max_concurrent_runs === undefined),
-      'Builder Paused sets governor paused=true without clobbering max_concurrent_runs to 0'
-    )
-    await store.setLaneRoleFrequency('babybear', 'builder', 'Steady')
-    assert.ok(
-      restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT' && c.body?.paused === false && c.body?.reason === 'role_builder_resumed'),
-      'Builder Steady after Paused unpauses governor cleanly'
-    )
+    // (b) Builder dial values stay policy writes and use the CP registry verbatim.
+    const beforeDialEdits = restCalls.length
+    for (const value of ['off', 'surge']) {
+      await store.setLaneRoleFrequency('babybear', 'builder', value, { expectedRevision: 6, renderedGateway: store.$loopsGateway.get() })
+      const edit = restCalls.slice(beforeDialEdits).filter(c => c.method === 'PUT').at(-1)
+      assert.deepEqual(edit.body, { dials: { build: value }, expected_revision: 6 })
+    }
+    assert.equal(restCalls.slice(beforeDialEdits).some(c => c.path.endsWith('/pause') || c.path.endsWith('/resume')), false)
+    store.$localRoleOverrides.set({ 'babybear:accelerate': '1h' })
     await store.updateLaneRolePolicy('babybear', { preset: 'balanced' })
     assert.equal(store.$localRoleOverrides.get()?.['babybear:accelerate'], undefined, 'applying preset clears stale dial-backed local role overrides')
 
@@ -752,30 +792,61 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     scopeToggleBtn.props.onClick()
     assert.equal(store.$laneDeckWaitingScope.get(), 'lane')
 
-    // (d) Slice-3 readback parity: max_concurrent_runs=0 without paused=true still projects PAUSED + ▶ Resume; approval_overrides decouple Critic->Promoter & Vetter from Scout discover dial
+    // (d) A legacy zero cap offers clear and Pause. Resume uses the rendered lifecycle epoch.
     const prevLoopsSnap = store.$loopsData.get()
+    const prevViews = store.$loopViewByLane.get()
+    const gateway = store.$loopsGateway.get()
+    const withLifecycle = (paused, pause_epoch, connection = gateway) => store.$loopViewByLane.set({
+      ...prevViews, babybear: { ...prevViews.babybear, gateway: connection, lane_summary: { paused, pause_epoch } }
+    })
     store.$loopsData.set({
       ...prevLoopsSnap,
-      loops: prevLoopsSnap.loops.map(l => (l.lane === 'babybear'
-        ? {
-            ...l,
-            paused: false,
-            max_concurrent_runs: 0,
-            max_concurrent_runs_reason: 'no-throttle pin-red: desktop paused',
-            effective_role_policy: { preset: 'explore_ideate', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' } },
-            approval_overrides: { critic_promoter: { limit_usd: 15 }, vetter: { limit_usd: 30 } }
-          }
-        : l))
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear'
+        ? { ...l, paused: false, max_concurrent_runs: 0, available_actions: ['clear_concurrency'], max_concurrent_runs_reason: 'desktop paused' }
+        : l)
     })
-    const pausedReadbackTree = render(m.LaneDeckRightPane({ store }))
-    assert.equal(text(slot(pausedReadbackTree, 'lane-deck-status-badge')[0]), 'PAUSED', 'max_concurrent_runs=0 projects PAUSED even when lane.paused is false')
-    const resumeBtn = all(pausedReadbackTree, n => n?.props?.['data-action'] === 'toggle-lane-pause')[0]
-    assert.equal(text(resumeBtn), '▶ Resume', 'standalone button offers Resume for legacy zero caps')
-    const criticActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'critic_promoter' && n.props['aria-pressed'] === 'true')[0]
-    assert.equal(criticActivePill?.props?.['data-option'], 'Auto <=$15', 'Critic->Promoter reads approval_overrides.limit_usd=15 independently of Scout discover=high')
-    const vetterActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'vetter' && n.props['aria-pressed'] === 'true')[0]
-    assert.equal(vetterActivePill?.props?.['data-option'], 'Autonomous', 'Vetter reads approval_overrides.limit_usd=30 -> Autonomous')
+    withLifecycle(false, 8)
+    const legacyCapTree = render(m.LaneDeckRightPane({ store }))
+    const byDrawerAction = (tree, action) => all(tree, n => n?.props?.['data-action'] === action)[0]
+    assert.notEqual(text(slot(legacyCapTree, 'lane-deck-status-badge')[0]), 'PAUSED')
+    assert.equal(text(byDrawerAction(legacyCapTree, 'throttle-mode-pause')), '⏸ Pause')
+    assert.equal(text(byDrawerAction(legacyCapTree, 'throttle-mode-auto')), 'Clear legacy concurrency limit')
+    const activeApproval = role => all(legacyCapTree, n => n.props['data-slot'] === 'lane-role-freq-pill' &&
+      n.props['data-role'] === role && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(activeApproval('critic_promoter').props['data-option'], 15)
+    assert.equal(activeApproval('vetter').props['data-option'], 30)
+
+    // A newer portfolio pause wins over a cached detail resume.
+    store.$loopsData.set({ ...prevLoopsSnap, gateway,
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear' ? { ...l, paused: true, pause_epoch: 9 } : l)
+    })
+    assert.equal(text(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')), '▶ Resume')
+    // At the same epoch, the resumed surface wins over a delayed paused one.
+    store.$loopsData.set({ ...prevLoopsSnap, gateway,
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear' ? { ...l, paused: false, pause_epoch: 9 } : l)
+    })
+    withLifecycle(true, 9)
+    assert.equal(text(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')), '⏸ Pause')
     store.$loopsData.set(prevLoopsSnap)
+    withLifecycle(true, 8)
+    const resumeBtn = byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')
+    assert.equal(text(resumeBtn), '▶ Resume')
+    store.$loopsGateway.set('other-gateway')
+    assert.equal(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause'), undefined)
+    withLifecycle(true, 8, 'other-gateway')
+    const beforeSwitchClick = restCalls.filter(c => c.method === 'PUT' || c.method === 'POST').length
+    await resumeBtn.props.onClick()
+    await accelFreq30m.props.onClick()
+    await store.updateLoopGovernor('babybear', { paused: false, expected_epoch: 8 }, null, gateway)
+    assert.equal(restCalls.filter(c => c.method === 'PUT' || c.method === 'POST').length, beforeSwitchClick)
+
+    store.$loopsGateway.set(gateway)
+    withLifecycle(true, 9)
+    await resumeBtn.props.onClick()
+    const resume = restCalls.find(c => c.path === '/lanes/babybear/resume' && c.method === 'POST')
+    assert.deepEqual(resume.body, { expected_epoch: 8 })
+    store.$loopsData.set(prevLoopsSnap)
+    store.$loopViewByLane.set(prevViews)
 
     const accelLogsBtn = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-logs-btn' && n.props['data-role'] === 'accelerate')[0]
     await accelLogsBtn.props.onClick()

@@ -199,6 +199,7 @@ export function createStore(ctx) {
   const $laneDeckMode = atom('detail') // 'detail' | 'portfolio'
   // Right-pane sections are independent collapsible panels (no tabs). Burndown open by default.
   const $laneDeckSections = atom(normalizeLaneDeckSections(ctx.storage?.get?.('laneDeckSections', null)))
+  const $throttleDrawerOpen = atom(false)
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
   const $laneSessionsByLane = atom({})
   const $laneSessionsHydrated = atom(false)
@@ -211,6 +212,7 @@ export function createStore(ctx) {
   const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
+  const $lanePolicies = atom({})
   const $loopsLoading = atom(false)
   const $loopsError = atom('')
   const $loopsMode = atom('portfolio') // 'portfolio' | 'detail' | 'setup'
@@ -308,15 +310,16 @@ export function createStore(ctx) {
   })
 
   const {
+    acknowledgeLaneControl,
     beginLaneControl,
     fetchLoopView,
     fetchLoops,
     laneWriteTokens,
     loopsRestOpts,
     matchLoopForEntry,
-    nextThrottleOverrideToken,
     setLoopsWindow,
-    updateLoopGovernor
+    updateLoopGovernor,
+    selectedLoopsGateway
   } = createLoopReads({
     $loopsGateway,
     $loopsData,
@@ -448,8 +451,12 @@ export function createStore(ctx) {
   const {
     setLaneRoleFrequency,
     setLaneThrottle,
+    fetchLanePolicy,
     updateLaneRolePolicy
   } = createLaneControls({
+    $lanePolicies,
+    $loopsGateway,
+    selectedLoopsGateway,
     ctx,
     $localRoleOverrides,
     $loopsData,
@@ -457,14 +464,12 @@ export function createStore(ctx) {
     $selectedLoopCampaign,
     $loopViewByLane,
     $loopActionBusy,
-    loopsRestOpts,
     fetchLoops,
     fetchLoopView,
     $localThrottleOverrides,
-    nextThrottleOverrideToken,
-    updateLoopGovernor,
     laneWriteTokens,
-    beginLaneControl
+    beginLaneControl,
+    acknowledgeLaneControl
   })
 
   const {
@@ -659,6 +664,7 @@ export function createStore(ctx) {
     $laneDeckSections,
     setLaneDeckSection,
     toggleLaneDeckSection,
+    $throttleDrawerOpen,
     $laneDeckWaitingScope,
     $laneSessionsByLane,
     $roleLogInspector,
@@ -707,7 +713,10 @@ export function createStore(ctx) {
     fetchLoops,
     setLoopsWindow,
     fetchLoopView,
+    selectedLoopsGateway,
     updateLoopGovernor,
+    $lanePolicies,
+    fetchLanePolicy,
     updateLaneRolePolicy,
     updateLaneGuardian,
     triggerLaneGuardian,

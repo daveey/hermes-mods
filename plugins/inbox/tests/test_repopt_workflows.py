@@ -23,54 +23,62 @@ else:
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
-    def test_update_lane_governor_forwards_put(self) -> None:
-        calls: list[tuple] = []
-
-        def _fake_req(base, tok, method, path, *, params=None, body=None, timeout=8.0):
-            calls.append((method, path, body))
-            return {"lane": "alpha", "max_concurrent_runs": body["max_concurrent_runs"], "paused": body["paused"]}
-
-        fake_cp = SimpleNamespace(
-            config=lambda home: ("http://127.0.0.1:9999", "tok"),
-            request_json=_fake_req,
-        )
-        with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
-            out = self.bridge.update_lane_governor(
-                self.hermes_home,
-                "alpha",
-                {"max_concurrent_runs": 5, "paused": True, "reason": "canary pause"},
-            )
+    def test_update_lane_governor_uses_lifecycle_not_legacy_put(self) -> None:
+        calls = []
+        row = {"name": "alpha", "paused": True, "max_concurrent_runs": None}
+        def request(base, token, method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            if method == "POST":
+                return {"lane": row}
+            return {"lanes": [row]}
+        with (
+            mock.patch.object(self.bridge, "_cp_config", return_value=("http://example.test", "tok")),
+            mock.patch.object(self.bridge, "_cp_request", side_effect=request),
+        ):
+            out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": True, "reason": "canary pause"})
         self.assertTrue(out["ok"])
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], "PUT")
-        self.assertEqual(calls[0][1], "/v1/lanes/alpha")
-        self.assertEqual(
-            calls[0][2],
-            {"actor": "operator:desktop", "max_concurrent_runs": 5, "paused": True, "reason": "canary pause"},
-        )
+        self.assertEqual(out["lane"], row)
+        self.assertEqual([(m, p) for m, p, _ in calls], [("POST", "/v1/lanes/alpha/pause"), ("GET", "/v1/lanes")])
+        self.assertEqual(calls[0][2]["body"], {"actor": "operator:desktop", "reason": "canary pause"})
 
 
-    def test_update_lane_governor_forwards_explicit_clear_and_pause(self) -> None:
+    def test_update_lane_governor_requires_separate_clear_and_pause(self) -> None:
         calls = []
 
+        row = {"name": "alpha", "max_concurrent_runs": 4, "paused": False, "pause_epoch": 3}
         def request(base, token, method, path, *, body=None, **kwargs):
-            assert body is not None
             calls.append((method, path, body))
-            # CP ignores null; only the explicit clear flag removes a legacy pin.
-            cap = None if body.get("clear_max_concurrent_runs") is True else 4
-            return {"lane": "alpha", "max_concurrent_runs": cap, "paused": body.get("paused", False)}
+            if method == "GET" and path.endswith("/policy"):
+                return {"revision": 7}
+            if method == "PATCH":
+                self.assertEqual(body["changes"], {"throttle.mode": "elastic", "throttle.cap": None})
+                self.assertEqual(body["expected_revision"], 7)
+                row["max_concurrent_runs"] = None
+                return {"policy": {"revision": 8}}
+            if method == "POST":
+                row["paused"] = path.endswith("/pause")
+                if path.endswith("/resume"):
+                    self.assertEqual(body["expected_epoch"], 3)
+                return {"lane": dict(row)}
+            return {"lanes": [dict(row)]}
 
         fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), request_json=request)
         with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
             for paused in (True, False):
-                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {
-                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                before = len(calls)
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                        "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                    })
+                self.assertEqual(len(calls), before)
+                self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True,
                 })
-                self.assertIsNone(out["max_concurrent_runs"])
-                self.assertEqual(out["paused"], paused)
-                self.assertEqual(calls[-1], ("PUT", "/v1/lanes/alpha", {
-                    "actor": "operator:desktop", "clear_max_concurrent_runs": True, "paused": paused,
-                }))
+                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": paused, **({} if paused else {"expected_epoch": 3})})
+                self.assertIsNone(out["lane"]["max_concurrent_runs"])
+                self.assertEqual(out["lane"]["paused"], paused)
+                self.assertEqual(calls[-1][:2], ("GET", "/v1/lanes"))
+                self.assertFalse(any(method == "PUT" for method, _, _ in calls))
 
     def test_preview_bootstrap_and_rejects_external_paths(self) -> None:
         repos = self._setup_sample_repos()
@@ -117,6 +125,14 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
             self.assertGreaterEqual(applied["doctor"]["checks_passed"], 7)
             self.assertEqual(cp_calls[-1][0], "PUT")
             self.assertEqual(cp_calls[-1][1], "/v1/lanes/gamma")
+            self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
+            self.assertNotIn("paused", cp_calls[-1][2])
+            again = self.bridge.apply_bootstrap(self.hermes_home, {
+                "repo_path": str(repos["gamma"]), "lane": "gamma", "max_concurrent_runs": 9, "paused": False,
+            })
+            self.assertTrue(again["ok"])
+            self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
+            self.assertNotIn("paused", cp_calls[-1][2])
 
 
     def test_create_repo_idea_and_run_repo_doctor(self) -> None:

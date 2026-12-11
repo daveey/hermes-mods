@@ -10,7 +10,7 @@ export function renderLaneHud({
   store,
   row,
   statusBadge,
-  effectivePaused,
+  throttleOpen,
   isCiRed,
   effectiveCap,
   setQuickIdeaOpen,
@@ -28,6 +28,7 @@ export function renderLaneHud({
   settledPct,
   inCiMq,
   healthAlerts,
+  hasThrottleAlert,
   totalCards,
   settled
 }) {
@@ -83,21 +84,20 @@ export function renderLaneHud({
               jsx('button', {
                 type: 'button',
                 className: BTN,
-                'data-action': 'toggle-lane-pause',
-                disabled: Boolean(actionBusy),
-                onClick: () => void store.setLaneThrottle?.(laneKey, { mode: effectivePaused ? 'resume' : 'pause' }),
-                style: { height: 22, padding: '0 7px', fontSize: '0.67rem' },
-                children: effectivePaused ? '▶ Resume' : '⏸ Pause'
+                'data-slot': 'lane-deck-throttle-btn',
+                'data-action': 'toggle-throttle-drawer',
+                'aria-expanded': throttleOpen ? 'true' : 'false',
+                onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+                style: {
+                  height: 22,
+                  padding: '0 7px',
+                  fontSize: '0.67rem',
+                  fontWeight: 650,
+                  borderColor: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined,
+                  color: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined
+                },
+                children: 'Lane controls'
               }),
-              effectiveCap != null
-                ? jsx('button', {
-                    type: 'button', className: BTN,
-                    'data-action': 'clear-lane-cap',
-                    disabled: Boolean(actionBusy),
-                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'auto', paused: effectivePaused }),
-                    children: 'Clear legacy cap'
-                  })
-                : null,
               jsx('button', {
                 type: 'button',
                 className: BTN,
@@ -187,10 +187,11 @@ export function renderLaneHud({
         children: [
           jsxs('div', {
             'data-slot': 'lane-kpi-running',
-            style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)' },
+            onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+            style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)', cursor: 'pointer' },
             children: [
               jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Running' }),
-              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: String(row.running) }),
+              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: `${row.running}/${effectiveCap ?? '∞'}` }),
               jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: noTasksActive ? '0 scheduled' : ((row.scheduled || 0) > 0 ? `${row.ready} ready · ${row.scheduled} sched` : `${row.ready} ready`) })
             ]
           }),
@@ -254,6 +255,16 @@ export function renderLaneHud({
                 style: { color: healthAlerts[0].tone, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                 children: `⚠ ${healthAlerts.map(a => a.text).join(' · ')}`
               }),
+              hasThrottleAlert
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'lane-health-adjust',
+                    onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
+                    style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
+                    children: throttleOpen ? 'Hide' : 'Adjust'
+                  })
+                : null
             ]
           })
         : jsx('div', {
@@ -264,6 +275,37 @@ export function renderLaneHud({
               totalCards > 0 ? jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} cards settled` }, 'settled') : null
             ]
           })
+    ]
+  })
+}
+
+export function renderThrottleDrawer({ effectiveCap, canClearConcurrency, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey }) {
+  return jsxs('div', {
+    'data-slot': 'lane-deck-throttle-drawer',
+    style: { display: 'flex', flexDirection: 'column', gap: 8, margin: '10px 12px 0', padding: 10, border: `1px solid ${C.border}`, borderRadius: 9 },
+    children: [
+      jsx('strong', { style: { fontSize: '0.76rem' }, children: 'Lane lifecycle' }),
+      jsxs('div', {
+        'data-slot': 'lane-throttle-state',
+        style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
+        children: [
+          jsx('span', { children: effectivePaused ? 'Paused · no new runs' : (effectiveCap != null ? 'Legacy concurrency limit detected' : 'Unlimited concurrency') }),
+          canClearConcurrency && renderedGateway != null
+            ? jsx('button', {
+                type: 'button', className: BTN, 'data-action': 'throttle-mode-auto',
+                disabled: Boolean(actionBusy),
+                onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'uncapped', renderedGateway }),
+                children: 'Clear legacy concurrency limit'
+              })
+            : null,
+          lifecycleReady ? jsx('button', {
+            type: 'button', className: BTN, 'data-action': 'throttle-mode-pause',
+            disabled: Boolean(actionBusy) || (effectivePaused && !Number.isSafeInteger(pauseEpoch)),
+            onClick: () => void store.setLaneThrottle?.(laneKey, { mode: effectivePaused ? 'resume' : 'pause', expectedEpoch: pauseEpoch, renderedGateway: selectedGateway }),
+            children: effectivePaused ? '▶ Resume' : '⏸ Pause'
+          }) : null
+        ]
+      })
     ]
   })
 }

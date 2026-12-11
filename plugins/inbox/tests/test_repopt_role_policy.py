@@ -286,13 +286,18 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
 
         def _fake_req(base, tok, method, path, params=None, body=None, timeout=8.0):
             calls.append((method, path, body))
-            return {
-                "name": "alpha",
-                "role_policy": body.get("role_policy"),
-                "effective_role_policy": body.get("role_policy"),
-                "role_policy_set_by": body.get("actor"),
-                "role_policy_expires_at": "2026-12-06T01:00:00Z" if body.get("role_policy_ttl_seconds") else None,
-            }
+            if method == "GET" and path.endswith("/policy"):
+                return {"revision": 7, "switches": {key: {} for key in ("roles.preset", "roles.dials.build", "roles.dials.retro_hygiene")}}
+            if method == "GET":
+                return {"lanes": [{"name": "alpha"}]}
+            self.assertEqual((method, path), ("PATCH", "/v1/lanes/alpha/policy"))
+            # These fixture rejections represent CP validation, not client enums.
+            if (body["changes"].get("roles.preset") == "turbo_bogus"
+                or "roles.dials.unknown_dial" in body["changes"]
+                or body["changes"].get("roles.dials.build") == "max"
+                or body.get("ttl_seconds", 1) < 0):
+                raise ValueError("CP rejected policy")
+            return {"policy": {"revision": 8}}
 
         fake_cp = SimpleNamespace(
             config=lambda home: ("http://127.0.0.1:9999", "tok"),
@@ -309,16 +314,15 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
                 },
             )
             self.assertTrue(res["ok"])
-            self.assertEqual(calls[-1][0], "PUT")
-            self.assertEqual(calls[-1][1], "/v1/lanes/alpha")
-            self.assertEqual(calls[-1][2]["actor"], "david:inbox-ui")
-            self.assertEqual(calls[-1][2]["role_policy"]["preset"], "blitz_build")
-            self.assertEqual(calls[-1][2]["role_policy"]["dials"], {"build": "high", "retro_hygiene": "low"})
-            self.assertEqual(calls[-1][2]["role_policy_ttl_seconds"], 21600)
+            self.assertEqual(calls[-1][:2], ("GET", "/v1/lanes"))
+            self.assertEqual(calls[-2][2], {
+                "actor": "operator:desktop", "reason": "desktop lane policy update", "expected_revision": 7,
+                "changes": {"roles.preset": "blitz_build", "roles.dials.build": "high", "roles.dials.retro_hygiene": "low"},
+                "ttl_seconds": 21600})
 
             res_clear = self.bridge.update_lane_role_policy(self.hermes_home, "alpha", {"clear": True})
             self.assertTrue(res_clear["ok"])
-            self.assertEqual(calls[-1][2], {"actor": "david:inbox-ui", "clear_role_policy": True})
+            self.assertEqual(calls[-2][2]["changes"], {"roles.preset": None, "roles.dials.build": None, "roles.dials.retro_hygiene": None})
 
             with self.assertRaises(ValueError):
                 self.bridge.update_lane_role_policy(self.hermes_home, "alpha", {})

@@ -54,3 +54,29 @@ def _install_components(namespace):
 
 _install_components(globals())
 del _install_components
+
+
+def get_lane_policy(hermes_home, lane=None):
+    if lane is None:
+        cfg = _cp_config(hermes_home)
+        path = "/v1/lanes/policy/schema"
+        if cfg is None:
+            raise RuntimeError("Aurora Control Plane is not configured")
+    else:
+        cfg, path = _lane_controls()._connection(_controls_bridge(), hermes_home, lane)
+        path += "/policy"
+    return _cp_request(*cfg, "GET", path, timeout=20.0)
+
+
+def update_lane_role_policy(hermes_home, lane, payload):
+    """Compatibility preset route using CP-owned policy validation."""
+    lane_name = str(lane or "").strip()
+    with _key_lock(_LANE_CONTROL_LOCKS, str(hermes_home) + ":roles:" + lane_name):
+        return _lane_controls().role_frequency(_controls_bridge(), hermes_home, lane_name, payload)
+
+
+def update_lane_governor(hermes_home, lane, payload):
+    """Compatibility endpoint: policy cap clearing and lifecycle pause/resume only."""
+    lane_name = str(lane or "").strip()
+    with _key_lock(_LANE_CONTROL_LOCKS, str(hermes_home) + ":governor:" + lane_name):
+        return _lane_controls().governor(_controls_bridge(), hermes_home, lane_name, payload)

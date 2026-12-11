@@ -1,30 +1,72 @@
-import { useState } from 'react'
+import { useValue } from '@hermes/plugin-sdk'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import {
-  ACCENT,
-  BTN,
-  C,
-  DEFAULT_ROLE_POLICY_DIALS,
-  matchRolePolicyPreset,
-  normalizeRolePolicyPresets,
-  resolveRolePolicyState,
-  ROLE_POLICY_DIALS,
-  str
-} from './aurora-client.js'
+import { ACCENT, BTN, C, FALLBACK_BOOL_ATOM, ROLE_POLICY_DIALS, str } from './aurora-client.js'
 
-export const ROLE_POLICY_LEVELS = [
-  { id: 'off', label: 'Off' },
-  { id: 'low', label: 'Low' },
-  { id: 'med', label: 'Med' },
-  { id: 'high', label: 'High' }
-]
+const label = value => str(value).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+const presetLabels = { blitz_build: 'Blitz', harden_simplify: 'Harden', explore_ideate: 'Explore' }
 
-export const ROLE_POLICY_TTLS = [
-  { id: '', label: 'Always', seconds: null },
-  { id: '21600', label: '6h', seconds: 21600 },
-  { id: '86400', label: '24h', seconds: 86400 },
-  { id: '259200', label: '72h', seconds: 259200 }
-]
+export function useLanePolicy(store, lane) {
+  const gateway = useValue(store?.$loopsGateway || FALLBACK_BOOL_ATOM)
+  const snapshots = useValue(store?.$lanePolicies || FALLBACK_BOOL_ATOM)
+  useEffect(() => {
+    if (!lane || !store?.fetchLanePolicy) return
+    let pending = false
+    const refresh = async () => {
+      if (pending) return
+      pending = true
+      try { await store.fetchLanePolicy(lane) } catch {} finally { pending = false }
+    }
+    void refresh()
+    const timer = setInterval(refresh, 15_000)
+    return () => clearInterval(timer)
+  }, [store, gateway, lane])
+  return snapshots?.[JSON.stringify([gateway, lane])]
+}
+
+export function policyControls(snapshot) {
+  const registry = Object.fromEntries((snapshot?.schema?.switches || []).map(entry => [entry.key, entry]))
+  const policy = snapshot?.policy
+  const switches = policy?.switches || {}
+  const preset = registry['roles.preset']
+  const dials = Object.values(registry).filter(entry => entry.key.startsWith('roles.dials.')).map(entry => {
+    const key = entry.key.slice('roles.dials.'.length)
+    const display = ROLE_POLICY_DIALS.find(dial => dial.key === key)
+    return { ...entry, key, label: display?.label || label(key), hint: entry.description || display?.hint }
+  })
+  return {
+    registry, switches, preset, dials, gateway: snapshot?.gateway,
+    revision: Array.isArray(snapshot?.schema?.switches) ? policy?.revision : undefined,
+    presets: (preset?.values || []).filter(id => id !== 'custom').map(id => ({ id, label: presetLabels[id] || label(id) })),
+    activePreset: switches['roles.preset']?.effective,
+    hasExplicit: Object.entries(switches).some(([key, entry]) => key.startsWith('roles.') && entry.active)
+  }
+}
+
+export function policyTtl(entry, value) {
+  const seconds = Number(value)
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return {}
+  const range = entry?.ttl_range
+  if (entry?.ttl_values?.includes(seconds) ||
+      (range && seconds >= (range.min ?? range[0]) && seconds <= (range.max ?? range[1]))) {
+    return { ttl_seconds: seconds }
+  }
+  return {}
+}
+
+export function PolicyTtlInput({ entry, value, onChange, disabled, ...props }) {
+  const range = entry?.ttl_range
+  const common = { ...props, value, disabled, onChange: e => onChange(e.target.value) }
+  if (entry?.ttl_values?.length) return jsx('select', {
+    ...common,
+    children: [jsx('option', { value: '', children: 'Always' }, 'always'),
+      ...entry.ttl_values.map(seconds => jsx('option', { value: seconds, children: `${seconds}s` }, seconds))]
+  })
+  if (range) return jsx('input', {
+    ...common, type: 'number', min: range.min ?? range[0], max: range.max ?? range[1], step: 1, placeholder: 'Always'
+  })
+  return null
+}
 
 function fmtPolicyExpiry(expiresAt) {
   const raw = str(expiresAt).trim()
@@ -41,82 +83,35 @@ function fmtPolicyExpiry(expiresAt) {
 
 export function RolePolicyControlBar({
   lane,
-  policy = null,
-  effectivePolicy = null,
-  setBy = null,
-  setAt = null,
-  expiresAt = null,
-  presets = null,
-  rolePolicyPresets = null,
-  onSave,
+  store,
   compact = false,
   defaultExpanded = false
 }) {
   const laneKey = str(lane).trim()
+  const snapshot = useLanePolicy(store, laneKey)
+  const { switches, preset, dials, revision, gateway, presets: presetList, activePreset, hasExplicit } = policyControls(snapshot)
   const [expanded, setExpanded] = useState(Boolean(defaultExpanded))
-  const [ttlId, setTtlId] = useState('')
-  const [optimistic, setOptimistic] = useState(null)
+  const [ttls, setTtls] = useState({})
+  const ttlId = ttls['roles.preset'] ?? ''
   const [saving, setSaving] = useState(false)
   const [errMsg, setErrMsg] = useState('')
-  const presetList = normalizeRolePolicyPresets(presets ?? rolePolicyPresets)
-  const defaultDials = presetList.find(p => p.id === 'balanced')?.dials || DEFAULT_ROLE_POLICY_DIALS
-  const baseState = resolveRolePolicyState(policy, effectivePolicy, presetList)
-  const activePreset = optimistic ? optimistic.activePreset : baseState.activePreset
-  const activeDials = optimistic ? optimistic.dials : baseState.dials
-  const isCustom = optimistic ? optimistic.isCustom : baseState.isCustom
-  const hasExplicit = optimistic ? !optimistic.cleared : baseState.hasExplicit
-  const expiryTxt = optimistic?.cleared ? '' : fmtPolicyExpiry(expiresAt)
-  const currentTtlSeconds = () => {
-    const found = ROLE_POLICY_TTLS.find(t => t.id === ttlId)
-    return found ? found.seconds : null
-  }
-  const commitPolicy = async (nextOptimistic, payload) => {
-    if (!laneKey || typeof onSave !== 'function' || saving) return
-    setOptimistic(nextOptimistic)
+  if (!Number.isSafeInteger(revision)) return null
+  const isCustom = activePreset === 'custom' || dials.some(dial => switches[`roles.dials.${dial.key}`]?.active)
+  const attribution = switches['roles.preset']
+  const { set_by: setBy, set_at: setAt, expires_at: expiresAt } = attribution || {}
+  const expiryTxt = fmtPolicyExpiry(expiresAt)
+  const invalidPresetTtl = ttlId !== '' && !policyTtl(preset, ttlId).ttl_seconds
+  const commitPolicy = async payload => {
+    if (!laneKey || !store?.updateLaneRolePolicy || saving) return
     setSaving(true)
     setErrMsg('')
     try {
-      await onSave(laneKey, payload)
-      setOptimistic(null)
+      await store.updateLaneRolePolicy(laneKey, { ...payload, expected_revision: revision }, gateway)
     } catch (e) {
-      setOptimistic(null)
       setErrMsg(str(e?.message || e || 'Failed to save role policy'))
     } finally {
       setSaving(false)
     }
-  }
-  const handlePresetClick = presetObj => {
-    const nextDials = { ...presetObj.dials }
-    const ttlSeconds = currentTtlSeconds()
-    const payload = {
-      preset: presetObj.id,
-      ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {})
-    }
-    void commitPolicy(
-      { activePreset: presetObj.id, dials: nextDials, isCustom: false, cleared: false },
-      payload
-    )
-  }
-  const handleDialClick = (dialKey, levelId) => {
-    const nextDials = { ...activeDials, [dialKey]: levelId }
-    const matched = matchRolePolicyPreset(nextDials, presetList)
-    const nextPreset = matched || 'custom'
-    const ttlSeconds = currentTtlSeconds()
-    const payload = {
-      preset: nextPreset,
-      dials: nextDials,
-      ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {})
-    }
-    void commitPolicy(
-      { activePreset: nextPreset, dials: nextDials, isCustom: !matched, cleared: false },
-      payload
-    )
-  }
-  const handleResetClick = () => {
-    void commitPolicy(
-      { activePreset: 'balanced', dials: { ...defaultDials }, isCustom: false, cleared: true },
-      { clear: true }
-    )
   }
   return jsxs('div', {
     'data-slot': 'role-policy-control-bar',
@@ -164,7 +159,7 @@ export function RolePolicyControlBar({
               return jsx('button', {
                 type: 'button',
                 className: BTN,
-                disabled: saving,
+                disabled: saving || invalidPresetTtl,
                 'data-action': 'role-policy-preset',
                 'data-preset': p.id,
                 'data-lane': laneKey,
@@ -181,7 +176,7 @@ export function RolePolicyControlBar({
                     ? ACCENT
                     : { background: 'transparent', color: C.muted })
                 },
-                onClick: () => handlePresetClick(p),
+                onClick: () => void commitPolicy({ preset: p.id, ...policyTtl(preset, ttlId) }),
                 children: p.label
               }, p.id)
             })
@@ -200,13 +195,14 @@ export function RolePolicyControlBar({
                 children: 'Custom'
               })
             : null,
-          jsxs('select', {
+          jsx(PolicyTtlInput, {
+            entry: preset,
             'data-slot': 'role-policy-ttl',
             'data-lane': laneKey,
-            'aria-label': `Role policy TTL for ${laneKey}`,
+            'aria-label': `Role policy TTL (seconds) for ${laneKey}`,
             disabled: saving,
             value: ttlId,
-            onChange: e => setTtlId(str(e?.target?.value ?? '')),
+            onChange: value => setTtls(previous => ({ ...previous, 'roles.preset': value })),
             style: {
               height: 22,
               padding: '0 6px',
@@ -216,10 +212,7 @@ export function RolePolicyControlBar({
               color: C.muted,
               fontSize: '0.66rem',
               cursor: 'pointer'
-            },
-            children: ROLE_POLICY_TTLS.map(t =>
-              jsx('option', { value: t.id, children: t.label }, t.id || 'always')
-            )
+            }
           }),
           jsx('button', {
             type: 'button',
@@ -288,8 +281,10 @@ export function RolePolicyControlBar({
                   gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
                   gap: 8
                 },
-                children: ROLE_POLICY_DIALS.map(dial => {
-                  const curLv = activeDials[dial.key] || 'med'
+                children: dials.map(dial => {
+                  const dialTtl = ttls[dial.key] ?? ''
+                  const ttl = policyTtl(dial, dialTtl)
+                  const curLv = switches[`roles.dials.${dial.key}`]?.effective
                   return jsxs('div', {
                     'data-slot': 'role-policy-dial',
                     'data-dial': dial.key,
@@ -307,16 +302,16 @@ export function RolePolicyControlBar({
                       jsx('span', { style: { fontSize: '0.7rem', fontWeight: 650 }, children: dial.label }),
                       jsxs('div', {
                         style: { display: 'inline-flex', gap: 2 },
-                        children: ROLE_POLICY_LEVELS.map(lv => {
-                          const isSel = curLv === lv.id
+                        children: (dial.values || []).map(lv => {
+                          const isSel = curLv === lv
                           return jsx('button', {
                             type: 'button',
                             className: BTN,
-                            disabled: saving,
+                            disabled: saving || (dialTtl !== '' && !ttl.ttl_seconds),
                             'data-action': 'role-policy-dial-level',
                             'data-lane': laneKey,
                             'data-dial': dial.key,
-                            'data-level': lv.id,
+                            'data-level': lv,
                             'aria-pressed': isSel ? 'true' : 'false',
                             style: {
                               flex: 1,
@@ -325,10 +320,17 @@ export function RolePolicyControlBar({
                               fontSize: '0.64rem',
                               ...(isSel ? ACCENT : { color: C.muted })
                             },
-                            onClick: () => handleDialClick(dial.key, lv.id),
-                            children: lv.label
-                          }, lv.id)
+                            onClick: () => void commitPolicy({ dials: { [dial.key]: lv }, ...ttl }),
+                            children: label(lv)
+                          }, lv)
                         })
+                      }),
+                      jsx(PolicyTtlInput, {
+                        entry: dial,
+                        value: dialTtl,
+                        onChange: value => setTtls(previous => ({ ...previous, [dial.key]: value })),
+                        disabled: saving,
+                        'aria-label': `${dial.label} TTL (seconds) for ${laneKey}`
                       }),
                       jsx('span', {
                         'data-slot': 'role-policy-dial-hint',
@@ -344,14 +346,14 @@ export function RolePolicyControlBar({
                 children: [
                   jsx('span', {
                     style: { fontSize: '0.64rem', color: C.muted },
-                    children: hasExplicit ? 'Active lane override' : 'Using default balanced policy'
+                    children: hasExplicit ? 'Active lane override' : 'Using default policy'
                   }),
                   jsx('button', {
                     type: 'button',
                     'data-action': 'role-policy-reset',
                     'data-lane': laneKey,
                     disabled: saving,
-                    onClick: handleResetClick,
+                    onClick: () => void commitPolicy({ clear: true }),
                     style: {
                       background: 'transparent',
                       border: 'none',
@@ -361,7 +363,8 @@ export function RolePolicyControlBar({
                       textDecoration: 'underline',
                       cursor: saving ? 'default' : 'pointer'
                     },
-                    children: 'Reset to Default'
+                    title: 'Apply CP default values as an explicit lane override; this does not remove the override.',
+                    children: 'Apply defaults as lane override'
                   })
                 ]
               })

@@ -13,15 +13,13 @@ import {
   isLaneMainCiRed,
   normalizeLaneDeckSections,
   normalizeLoopSpecs,
-  normalizeRolePolicyPresets,
-  resolveRolePolicyState,
   str
 } from './aurora-client.js'
 import { buildDagCardMap, resolveDagNodeStatus } from './deck-dag.js'
 import { summarizeLaneGuardian } from './deck-guardian.js'
 import { renderPendingIdeas, renderWaitingAsks } from './deck-lane-asks.js'
 import { renderCircuitBreakers, renderMainIncident, resolveLaneMainIncident } from './deck-lane-health.js'
-import { renderLaneHud } from './deck-lane-hud.js'
+import { renderLaneHud, renderThrottleDrawer } from './deck-lane-hud.js'
 import {
   buildLaneInFlightRows,
   buildLaneMilestoneRows,
@@ -36,6 +34,7 @@ import {
 } from './deck-lane-progress.js'
 import { renderLaneOperations, renderMetaOperations } from './deck-lane-roles.js'
 import { fmtDeckEta, renderDeckSummaryParts } from './deck-lane-section.js'
+import { policyControls, useLanePolicy } from './deck-role-policy.js'
 import { CANONICAL_DECK_ROLES } from './deck-role-log.js'
 
 export function LaneDeckRightPane({ store }) {
@@ -49,6 +48,7 @@ export function LaneDeckRightPane({ store }) {
   const deckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM) || 'detail'
   const deckSections = normalizeLaneDeckSections(useValue(store.$laneDeckSections || FALLBACK_BOOL_ATOM))
   const toggleSection = id => () => store.toggleLaneDeckSection?.(id)
+  const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
   const loopViewErrorByLane = useValue(store.$loopViewErrorByLane || FALLBACK_BOOL_ATOM) || {}
@@ -58,10 +58,9 @@ export function LaneDeckRightPane({ store }) {
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
   const expandedMilestones = useValue(store.$expandedLaneMilestones || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
-  const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
-  const [policyTtl, setPolicyTtl] = useState('')
+  const [policyTtls, setPolicyTtls] = useState({})
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
 
@@ -74,9 +73,11 @@ export function LaneDeckRightPane({ store }) {
   })
 
   const laneKey = str(typeof selectedLaneRaw === 'string' && selectedLaneRaw ? selectedLaneRaw : rows[0]?.lane || '').trim()
+  const policy = policyControls(useLanePolicy(store, deckMode === 'portfolio' || !deckSections.ops ? '' : laneKey))
   const row = rows.find(r => r.lane === laneKey) || rows[0] || null
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const loop = loopsList.find(l => str(l?.lane) === laneKey) || null
+  const selectedGateway = store.selectedLoopsGateway?.() ?? loopsGateway
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
@@ -84,7 +85,7 @@ export function LaneDeckRightPane({ store }) {
     if (laneKey) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
-  }, [laneKey])
+  }, [laneKey, selectedGateway])
 
   // Portfolio ("All Lanes") mode inside the Right Column
   if (deckMode === 'portfolio' || !row) {
@@ -95,9 +96,16 @@ export function LaneDeckRightPane({ store }) {
   const throtOv = localThrottleOv[laneKey] || null
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
   const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {})
-  const effectivePaused = throtOv
-    ? (Boolean(throtOv.paused) || throtOv.cap === 0)
-    : (row.isPaused || effectiveCap === 0 || /\bdesktop paused\b/i.test(str(concAttr?.reason)))
+  const detailHasLifecycle = view?.gateway === selectedGateway && typeof view?.lane_summary?.paused === 'boolean'
+  const listOwnsLane = loopsData?.gateway === selectedGateway && row.lane === laneKey
+  const listHasLifecycle = listOwnsLane && Number.isSafeInteger(row.pauseEpoch)
+  const viewHasLifecycle = detailHasLifecycle && (!listHasLifecycle ||
+    view.lane_summary.pause_epoch > row.pauseEpoch ||
+    (view.lane_summary.pause_epoch === row.pauseEpoch && view.lane_summary.paused === false))
+  const effectivePaused = viewHasLifecycle ? view.lane_summary.paused : listOwnsLane && row.isPaused
+  const pauseEpoch = viewHasLifecycle ? view.lane_summary.pause_epoch : listOwnsLane ? row.pauseEpoch : undefined
+  const lifecycleReady = viewHasLifecycle || (listOwnsLane && Number.isSafeInteger(row.pauseEpoch))
+  const renderedGateway = listOwnsLane ? selectedGateway : null
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
   const isCiRed = isLaneMainCiRed({ watchMain: wm, concAttr })
   const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
@@ -112,11 +120,9 @@ export function LaneDeckRightPane({ store }) {
       ? { label: 'CI RED', color: '#ef4444' }
       : row.isThrottled
         ? { label: 'THROTTLED', color: '#f59e0b' }
-        : throtOv?.mode === 'burst'
-          ? { label: 'BURST', color: '#06b6d4' }
-          : row.running > 0
-            ? { label: 'RUNNING', color: '#22c55e' }
-            : { label: 'IDLE', color: C.muted }
+        : row.running > 0
+          ? { label: 'RUNNING', color: '#22c55e' }
+          : { label: 'IDLE', color: C.muted }
 
   // Waiting on You items (strictly blocking cards preventing work; pending idea approvals live in their own section)
   const allBlockingAsks = attention.filter(e => e && !e.resolvedByAgent && e.kind !== 'idea_approval' && e.raw?.kind !== 'idea_approval')
@@ -170,14 +176,6 @@ export function LaneDeckRightPane({ store }) {
     || (Number(retroTl?.active_count) || 0) > 0
     || str(retroMeta?.status).toLowerCase() === 'running'
   )
-
-  // Role policy presets & dials
-  const policyState = resolveRolePolicyState(
-    loop?.role_policy ?? view?.telemetry?.rolesAndRoi?.role_policy,
-    loop?.effective_role_policy ?? view?.telemetry?.rolesAndRoi?.effective_role_policy,
-    loopsData?.role_policy_presets
-  )
-  const presets = normalizeRolePolicyPresets(loopsData?.role_policy_presets)
 
   // Working On Now & Working On Soon
   const activeNowCards = (Array.isArray(view?.active) ? view.active : []).filter(c => isLoopCardActivelyRunning(c))
@@ -261,7 +259,7 @@ export function LaneDeckRightPane({ store }) {
           ])
         : 'no dependency nodes')
   const activeRoleCount = roleTimeline.filter(r => (Number(r?.active_count) || 0) > 0).length
-  const activePresetLabel = presets.find(p => p.id === policyState.activePreset)?.label || ''
+  const activePresetLabel = policy.presets.find(p => p.id === policy.activePreset)?.label || ''
   const soonCount = workingSoonCards.length || row.ready || 0
   const opsSummary = renderDeckSummaryParts([
     { key: 'soon', text: `${soonCount} soon`, color: soonCount > 0 ? '#06b6d4' : null },
@@ -319,8 +317,9 @@ export function LaneDeckRightPane({ store }) {
   const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
   const serverViewStaleError = view?.view_stale ? str(view?.view_stale_error || '').trim() : ''
   const healthAlerts = []
-  if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused — no new runs' })
-  if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
+  const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
+  if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (no new runs)' })
+  if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: 'Main CI broken' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (effectiveRedCbCount > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
   else if (cbTriagingCards.length > 0) healthAlerts.push({ tone: '#f59e0b', text: `${cbTriagingCards.length} circuit-breaker card${cbTriagingCards.length === 1 ? '' : 's'} in Auto-Vetter triage` })
@@ -328,6 +327,7 @@ export function LaneDeckRightPane({ store }) {
   else if (serverViewStaleError) healthAlerts.push({ tone: '#f59e0b', text: `View stale (server refresh failed): ${firstLine(serverViewStaleError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
+
 
   return jsxs('div', {
     'data-slot': 'lane-deck-pane',
@@ -347,7 +347,7 @@ export function LaneDeckRightPane({ store }) {
         store,
         row,
         statusBadge,
-        effectivePaused,
+        throttleOpen,
         isCiRed,
         effectiveCap,
         setQuickIdeaOpen,
@@ -365,9 +365,15 @@ export function LaneDeckRightPane({ store }) {
         settledPct,
         inCiMq,
         healthAlerts,
+        hasThrottleAlert,
         totalCards,
         settled
       }),
+
+      // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
+      throttleOpen
+        ? renderThrottleDrawer({ effectiveCap, canClearConcurrency: row.canClearConcurrency, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey })
+        : null,
 
       // ── Body Container ──────────────────────────────────────────────────────
       jsxs('div', {
@@ -465,17 +471,15 @@ export function LaneDeckRightPane({ store }) {
             opsSummary,
             deckSections,
             toggleSection,
-            presets,
-            policyState,
+            policy,
             actionBusy,
             store,
             laneKey,
-            policyTtl,
-            setPolicyTtl,
+            policyTtls,
+            setPolicyTtls,
             view,
             loop,
             roleRowByKey,
-            localRoleOv,
             roleInspector,
             workingSoonCards,
             row

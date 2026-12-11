@@ -140,7 +140,8 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
     const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs)
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
-    const isPaused = Boolean(lp?.paused ?? al?.paused ?? pm?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
+    const lifecycle = [lp, al, pm].find(item => typeof item?.paused === 'boolean')
+    const isPaused = Boolean(lifecycle?.paused ?? ((lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'))
     const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
@@ -191,6 +192,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
 
     return {
       lane,
+      canClearConcurrency: (lp?.available_actions ?? al?.available_actions ?? pm?.available_actions ?? []).includes('clear_concurrency'),
       title,
       hasLoop: Boolean(lp),
       running,
@@ -206,6 +208,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       tokensPerSec: Math.round((tokensPerMin / 60) * 10) / 10,
       totalTokens: Number(totals.tokens ?? 0) || 0,
       isPaused,
+      pauseEpoch: lifecycle?.pause_epoch,
       isCiRed,
       isThrottled,
       throttleReason,

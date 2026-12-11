@@ -45,7 +45,7 @@ from types import SimpleNamespace
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
 _REPOPT = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
@@ -1460,26 +1460,30 @@ async def lane_ensure_session(
     payload: Optional[Dict[str, Any]] = Body(default=None),
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    home = _inbox(profile).home
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().ensure_lane_session(home, lane, payload or {}),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().ensure_lane_session(_inbox(profile).home, lane, payload or {}))
 
 
+@router.post("/lanes/{lane}/pause")
+@router.post("/lanes/{lane}/resume")
 @router.put("/loops/{lane}/governor")
-async def loop_governor(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
-    inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_governor(inbox.home, lane, payload),
-    )
+async def loop_governor(request: Request, lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    if request.method == "POST":
+        paused = request.url.path.endswith("/pause")
+        epoch = payload.get("expected_epoch")
+        if not paused and (type(epoch) is not int or epoch < 0):
+            raise HTTPException(status_code=400, detail="expected_epoch must be a nonnegative integer")
+        payload = {"paused": paused, **({"expected_epoch": epoch} if not paused else {})}
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(_inbox(profile).home, lane, payload))
+
+
+@router.get("/lanes/policy/schema")
+async def read_lane_policy_schema(profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_lane_policy(_inbox(profile).home))
+
+
+@router.get("/loops/lanes/{lane}/role-policy")
+async def read_lane_policy(lane: str, profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_lane_policy(_inbox(profile).home, lane))
 
 
 @router.put("/loops/lanes/{lane}/role-policy")
@@ -1489,12 +1493,8 @@ async def loop_lane_role_policy(
     payload: Dict[str, Any] = Body(...),
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
-    inbox = _inbox(profile)
     return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_role_policy(inbox.home, lane, payload),
+        _run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload)
     )
 
 

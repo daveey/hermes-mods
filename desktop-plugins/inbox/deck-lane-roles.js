@@ -3,7 +3,7 @@ import { BTN, C, str } from './aurora-client.js'
 import { fmtRelShort } from './deck-lane-progress-model.js'
 import { LaneDeckSection } from './deck-lane-section.js'
 import { CANONICAL_DECK_ROLES, RoleTranscriptView } from './deck-role-log.js'
-import { ROLE_POLICY_TTLS } from './deck-role-policy.js'
+import { PolicyTtlInput, policyTtl } from './deck-role-policy.js'
 
 export function renderMetaOperations({
   metaSummary,
@@ -217,21 +217,24 @@ export function renderLaneOperations({
   opsSummary,
   deckSections,
   toggleSection,
-  presets,
-  policyState,
+  policy,
   actionBusy,
   store,
   laneKey,
-  policyTtl,
-  setPolicyTtl,
+  policyTtls,
+  setPolicyTtls,
   view,
   loop,
   roleRowByKey,
-  localRoleOv,
   roleInspector,
   workingSoonCards,
   row
 }) {
+  const { presets, activePreset, preset, switches, registry, revision, gateway } = policy
+  const ready = Number.isSafeInteger(revision)
+  const presetTtlValue = policyTtls['roles.preset'] ?? ''
+  const presetTtl = policyTtl(preset, presetTtlValue)
+  const updateTtl = key => value => setPolicyTtls(previous => ({ ...previous, [key]: value }))
   return jsx(LaneDeckSection, {
     id: 'ops',
     title: 'Ops & Roles',
@@ -263,16 +266,17 @@ export function renderLaneOperations({
                     style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' },
                     children: [
                       ...presets.map(p => {
-                        const isAct = policyState.activePreset === p.id
+                        const isAct = activePreset === p.id
                         return jsx('button', {
                           type: 'button',
                           'data-slot': 'lane-role-preset-pill',
                           'data-preset': p.id,
-                          disabled: Boolean(actionBusy),
+                          disabled: Boolean(actionBusy) || !ready || (presetTtlValue !== '' && !presetTtl.ttl_seconds),
                           onClick: () => void store.updateLaneRolePolicy?.(laneKey, {
                             preset: p.id,
-                            ...(policyTtl ? { ttl_seconds: Number(policyTtl) } : {})
-                          }),
+                            expected_revision: revision,
+                            ...presetTtl
+                          }, gateway).catch(() => {}),
                           style: {
                             padding: '1px 6px',
                             borderRadius: 5,
@@ -286,12 +290,10 @@ export function renderLaneOperations({
                           children: p.label
                         }, p.id)
                       }),
-                      jsx('select', {
-                        'aria-label': 'Role policy TTL',
-                        value: policyTtl,
-                        onChange: e => setPolicyTtl(e.target.value),
-                        style: { height: 20, fontSize: '0.61rem', borderRadius: 4, border: `1px solid ${C.border}`, background: 'transparent', color: C.muted, padding: '0 3px' },
-                        children: ROLE_POLICY_TTLS.map(t => jsx('option', { value: t.id, children: t.label }, t.id || 'always'))
+                      jsx(PolicyTtlInput, {
+                        entry: preset, 'aria-label': 'Role policy TTL (seconds)',
+                        value: presetTtlValue, onChange: updateTtl('roles.preset'),
+                        style: { height: 20, fontSize: '0.61rem', color: C.muted }
                       })
                     ]
                   })
@@ -300,40 +302,15 @@ export function renderLaneOperations({
 
               // All 7 Canonical Loop Roles
               ...(() => {
-                const approvalOverrides = (view?.approval_overrides && typeof view.approval_overrides === 'object' ? view.approval_overrides : null)
-                  || (loop?.approval_overrides && typeof loop.approval_overrides === 'object' ? loop.approval_overrides : null)
-                  || (view?.lane_summary?.approval_overrides && typeof view.lane_summary.approval_overrides === 'object' ? view.lane_summary.approval_overrides : {})
-                const optionFromApprovalOverride = roleName => {
-                  const entry = approvalOverrides?.[roleName]
-                  if (!entry || typeof entry !== 'object' || entry.limit_usd === undefined || entry.limit_usd === null) return null
-                  const lim = entry.limit_usd
-                  if (roleName === 'critic_promoter') {
-                    if (lim === 'ask_all') return 'Ask All'
-                    if (Number(lim) >= 30) return 'Auto <=$30'
-                    if (Number(lim) >= 15) return 'Auto <=$15'
-                    return 'Auto <=$5'
-                  }
-                  if (roleName === 'vetter') {
-                    if (lim === 'ask_all') return 'Conservative'
-                    if (Number(lim) >= 30) return 'Autonomous'
-                    return 'Standard'
-                  }
-                  return null
-                }
                 return CANONICAL_DECK_ROLES.map(spec => {
                   const tlRow = roleRowByKey[spec.role] || null
-                  const opts = Array.isArray(tlRow?.frequency_options) && tlRow.frequency_options.length > 0
-                    ? tlRow.frequency_options
-                    : spec.options
-                  const dialLevel = spec.dialKey ? str(policyState.dials?.[spec.dialKey] || 'med').toLowerCase() : str(tlRow?.level || 'med').toLowerCase()
-                  const ovVal = localRoleOv[`${laneKey}:${spec.role}`]
-                  const approvalOpt = optionFromApprovalOverride(spec.role)
-                  const currentOpt = ovVal
-                    || approvalOpt
-                    || (spec.dialKey ? spec.levelToOption[dialLevel] : null)
-                    || (tlRow?.next_trigger_label && opts.includes(tlRow.next_trigger_label) ? tlRow.next_trigger_label : null)
-                    || spec.levelToOption[dialLevel]
-                    || opts[Math.min(2, opts.length - 1)]
+                  const key = spec.dialKey ? `roles.dials.${spec.dialKey}` : `approvals.${spec.role}`
+                  const entry = registry[key]
+                  const effective = switches[key]?.effective
+                  const currentOpt = spec.dialKey ? effective : effective?.limit_usd
+                  const opts = spec.dialKey ? entry?.values : (entry?.properties?.limit_usd?.values ?? entry?.values)
+                  const ttlValue = policyTtls[key] ?? ''
+                  const ttl = policyTtl(entry, ttlValue).ttl_seconds
                 const activeCnt = Number(tlRow?.active_count || 0) || 0
                 const ticks = Array.isArray(tlRow?.ticks_12h) ? tlRow.ticks_12h : []
                 const logsActive = roleInspector && roleInspector.lane === laneKey && roleInspector.role === spec.role
@@ -407,20 +384,29 @@ export function renderLaneOperations({
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
                       children: [
+                        jsx(PolicyTtlInput, {
+                          entry, value: ttlValue, onChange: updateTtl(key),
+                          'aria-label': `${spec.title} TTL (seconds)`,
+                          style: { height: 20, fontSize: '0.61rem', color: C.muted }
+                        }),
                         jsx('div', {
                           'data-slot': 'lane-role-freq-pills',
                           'data-role': spec.role,
                           style: { display: 'inline-flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' },
-                          children: opts.map(opt => {
-                            const activeOpt = str(currentOpt).toLowerCase() === str(opt).toLowerCase()
-                            const disp = spec.optionDisplay?.[opt] || opt
+                          children: (opts || []).map(option => {
+                            const opt = option?.limit_usd ?? option
+                            const activeOpt = currentOpt === opt
+                            const display = spec.dialKey ? (spec.levelToOption[opt] ?? opt)
+                              : opt === 'ask_all' ? 'Ask All' : `≤$${opt}`
+                            const disp = spec.optionDisplay?.[display] || str(display)
                             return jsx('button', {
                               type: 'button',
                               'data-slot': 'lane-role-freq-pill',
                               'data-role': spec.role,
                               'data-option': opt,
+                              disabled: Boolean(actionBusy) || !ready || (ttlValue !== '' && !ttl),
                               'aria-pressed': activeOpt ? 'true' : 'false',
-                              onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: policyTtl ? Number(policyTtl) : null }),
+                              onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: ttl, expectedRevision: revision, renderedGateway: gateway }),
                               style: {
                                 padding: '1px 6px',
                                 borderRadius: 5,
@@ -459,7 +445,7 @@ export function renderLaneOperations({
                               style: { fontSize: '0.59rem', color: C.muted, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
                               children: tlRow?.last_run_at
                                 ? `last ${fmtRelShort(tlRow.last_run_at)}`
-                                : `next: ${spec.optionDisplay?.[currentOpt] || currentOpt}`
+                                : `next: ${tlRow?.next_trigger_label ?? currentOpt ?? '—'}`
                             })
                           ]
                         })

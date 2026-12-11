@@ -16,6 +16,7 @@ import { extractPrNum, loopToneColor } from './deck-status.js'
 
 export function renderLoopsDetail({
   loopViewByLane,
+  selectedGateway,
   selectedLane,
   etaMode,
   addSoak,
@@ -49,7 +50,6 @@ export function renderLoopsDetail({
   decidedSpecs,
   setExplorerStatus,
   setExplorerQuery,
-  rolePolicyPresets,
   roleMetric,
   setRoleMetric
 }) {
@@ -95,11 +95,13 @@ export function renderLoopsDetail({
     allCards.filter(c => cardSt(c) === 'merge_queue' || str(c.wait?.kind).toLowerCase() === 'merge_queue').length
   ) || 0
   const inCiCount = Number(pipeline.in_ci_mq ?? metrics.in_ci_mq ?? (prCiCount + mqCount)) || 0
-  const maxConc = header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? null
+  const maxConc = view?.lane_summary && 'max_concurrent_runs' in view.lane_summary
+    ? view.lane_summary.max_concurrent_runs
+    : header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? null
   const total = Math.max(settled + running, Number(metrics.total ?? header.total ?? 0) || 0)
   const pct = total > 0 ? Math.round((settled / total) * 100) : 0
   const cbTripped = Number(metrics.cbTrippedCount ?? metrics.cb_tripped ?? 0) || 0
-  const paused = Boolean(header.lane_paused ?? header.paused)
+  const paused = Boolean(view?.lane_summary?.paused ?? header.lane_paused ?? header.paused)
   const nextGate = telemetry.nextFanoutGate || null
   const nextGateKey = nextGate ? str(nextGate.nodeKey ?? nextGate.cardId ?? nextGate.key ?? nextGate.card_id ?? nextGate.id) : ''
   const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
@@ -189,21 +191,10 @@ export function renderLoopsDetail({
 
       // Missing Lane Banner
       view?.lane_status === 'missing_lane'
-        ? jsxs('div', {
+        ? jsx('div', {
             'data-slot': 'loops-missing-lane-banner',
-            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderRadius: 9, border: '1px solid #f59e0b', background: 'color-mix(in srgb, #f59e0b 10%, transparent)', fontSize: '0.8rem' },
-            children: [
-              jsx('span', { style: { flex: 1, fontWeight: 600, color: '#f59e0b' }, children: `Lane "${selectedLane}" is configured locally but not yet registered in Aurora Control Plane.` }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'register-aurora-lane',
-                style: ACCENT,
-                disabled: Boolean(actionBusy),
-                onClick: () => void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: null, clear_max_concurrent_runs: true, paused: false, reason: 'Register Aurora lane' }),
-                children: 'Register Aurora Lane'
-              })
-            ]
+            style: { padding: '9px 12px', color: '#f59e0b', fontSize: '0.8rem' },
+            children: `Lane "${selectedLane}" is configured locally but not yet registered in Aurora Control Plane.`
           })
         : null,
 
@@ -261,6 +252,7 @@ export function renderLoopsDetail({
         spineServices,
         store,
         paused,
+        selectedGateway,
         running,
         workers
       }),
@@ -390,7 +382,6 @@ export function renderLoopsDetail({
           selectedLane,
           projectRoleMixes,
           rolesRoi,
-          rolePolicyPresets,
           store,
           fProposed,
           fPassed,
@@ -540,6 +531,7 @@ function renderDetailHeader({
   spineServices,
   store,
   paused,
+  selectedGateway,
   running,
   workers
 }) {
@@ -552,6 +544,11 @@ function renderDetailHeader({
       ? loopsData.lanes_without_loop.find(l => str(l?.lane || l?.name) === selectedLane)
       : null)
     || null
+  const pauseEpoch = typeof view?.lane_summary?.paused === 'boolean' ? view.lane_summary.pause_epoch : header.pause_epoch
+  const renderedGateway = view?.gateway
+  const lifecycleReady = renderedGateway === selectedGateway && (
+    typeof view?.lane_summary?.paused === 'boolean' || typeof header.lane_paused === 'boolean' || typeof header.paused === 'boolean'
+  )
   const detailAttr = describeConcurrencyAttribution({
     max_concurrent_runs: maxConc,
     max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? null,
@@ -614,15 +611,21 @@ function renderDetailHeader({
                     children: detailAttr.badgeLabel
                   })
                 : null,
-              jsx('button', {
+              renderedGateway === selectedGateway && view?.lane_summary?.available_actions?.includes('clear_concurrency') && view?.lane_status !== 'missing_lane' ? jsx('button', {
+                type: 'button', className: BTN, 'data-action': 'clear-legacy-concurrency',
+                disabled: Boolean(actionBusy),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped', renderedGateway }),
+                children: 'Clear legacy concurrency limit'
+              }) : null,
+              lifecycleReady && view?.lane_status !== 'missing_lane' ? jsx('button', {
                 type: 'button',
                 className: BTN,
                 'data-action': 'toggle-loop-pause',
-                disabled: Boolean(actionBusy),
+                disabled: Boolean(actionBusy) || (paused && !Number.isSafeInteger(pauseEpoch)),
                 style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
-                onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused, max_concurrent_runs: null, clear_max_concurrent_runs: true }),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: paused ? 'resume' : 'pause', expectedEpoch: pauseEpoch, renderedGateway }),
                 children: paused ? '▶ Resume' : '⏸ Pause'
-              })
+              }) : null
             ]
           })
         ]

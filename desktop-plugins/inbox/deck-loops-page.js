@@ -21,6 +21,7 @@ export function LoopsPage({ store }) {
   const selectedLane = useValue(store.$selectedLoopLane)
   const selectedTab = useValue(store.$selectedLoopTab)
   const groupFilter = useValue(store.$explorerGroupFilter)
+  const loopsGateway = useValue(store.$loopsGateway || FALLBACK_BOOL_ATOM)
   const loopViewByLane = useValue(store.$loopViewByLane)
   const loopViewLoading = useValue(store.$loopViewLoading)
   const loopViewError = useValue(store.$loopViewError)
@@ -107,6 +108,7 @@ export function LoopsPage({ store }) {
   if (mode === 'detail' && selectedLane) {
     return renderLoopsDetail({
       loopViewByLane,
+      selectedGateway: store.selectedLoopsGateway?.() ?? loopsGateway,
       selectedLane,
       etaMode,
       addSoak,

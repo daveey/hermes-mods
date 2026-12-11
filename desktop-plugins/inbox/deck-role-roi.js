@@ -18,7 +18,6 @@ export function renderRolesTab({
   selectedLane,
   projectRoleMixes,
   rolesRoi,
-  rolePolicyPresets,
   store,
   fProposed,
   fPassed,
@@ -43,26 +42,7 @@ export function renderRolesTab({
     'data-slot': 'loops-tab-roles',
     style: { display: 'flex', flexDirection: 'column', gap: 14 },
     children: [
-      (() => {
-        const laneLoop = loops.find(l => str(l?.lane) === selectedLane)
-        const laneMix = projectRoleMixes.find(p => str(p?.lane) === selectedLane)
-        const lanePolicy = rolesRoi.role_policy ?? laneLoop?.role_policy ?? laneMix?.role_policy ?? null
-        const laneEffPolicy = rolesRoi.effective_role_policy ?? laneLoop?.effective_role_policy ?? laneMix?.effective_role_policy ?? null
-        const laneSetBy = rolesRoi.role_policy_set_by ?? laneLoop?.role_policy_set_by ?? laneMix?.role_policy_set_by ?? null
-        const laneSetAt = rolesRoi.role_policy_set_at ?? laneLoop?.role_policy_set_at ?? laneMix?.role_policy_set_at ?? null
-        const laneExpiresAt = rolesRoi.role_policy_expires_at ?? laneLoop?.role_policy_expires_at ?? laneMix?.role_policy_expires_at ?? null
-        return jsx(RolePolicyControlBar, {
-          lane: selectedLane,
-          policy: lanePolicy,
-          effectivePolicy: laneEffPolicy,
-          setBy: laneSetBy,
-          setAt: laneSetAt,
-          expiresAt: laneExpiresAt,
-          rolePolicyPresets,
-          onSave: (laneName, payload) => store.updateLaneRolePolicy?.(laneName, payload),
-          compact: false
-        }, selectedLane)
-      })(),
+      jsx(RolePolicyControlBar, { lane: selectedLane, store }, selectedLane),
       // KPI Strip
       jsxs('div', {
         'data-slot': 'roles-kpi-strip',

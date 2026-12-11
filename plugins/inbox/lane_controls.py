@@ -1,8 +1,4 @@
-"""Thin Three-Column lane controls; CP remains authoritative.
-
-CP commits first, then the locked cron update. Either failure is an error;
-retrying the same desired frequency reconciles cron (not a distributed commit).
-"""
+"""Thin Three-Column lane controls; CP owns policy validation and cadence."""
 from __future__ import annotations
 
 import json
@@ -12,14 +8,9 @@ from urllib.parse import quote
 
 ACTOR = "operator:desktop"
 WRITE_TIMEOUT_S = 20.0
-FREQUENCIES = {"off": None, "low": 120, "med": 60, "high": 30}
-DIALS = {"build", "accelerate", "retro_hygiene", "judge", "discover"}
-PRESETS = {"balanced", "blitz_build", "harden_simplify", "explore_ideate", "custom"}
+REFRESH_TIMEOUT_S = 2.0
 ROLES = {"accelerate", "scout", "retro", "probes"}
 LOG_ROLES = ROLES | {"critic", "promoter", "builder", "judge", "vetter", "all"}
-# Sanity bound only (typo guard), not a policy ceiling: unlimited = null cap.
-MAX_LANE_CAP = 100_000
-
 
 def _integer(value, name, lo, hi):
     if type(value) is not int or not lo <= value <= hi:
@@ -36,123 +27,176 @@ def _connection(bridge, home, lane):
     return cfg, f"/v1/lanes/{quote(lane, safe='')}"
 
 
-def _write(bridge, cfg, path, body, *, lane: str | None = None):
-    result = (
-        bridge._cp_put_or_create_lane(*cfg, lane, body, timeout=WRITE_TIMEOUT_S)
-        if lane
-        else bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
-    )
-    if not isinstance(result, dict) or not isinstance(result.get("lane"), dict):
-        raise RuntimeError("CP did not acknowledge lane update")
-    return result
+def _read_lane(bridge, cfg, lane):
+    response = bridge._cp_request(*cfg, "GET", "/v1/lanes", timeout=REFRESH_TIMEOUT_S)
+    rows = response.get("lanes") or []
+    row = next((row for row in rows if isinstance(row, dict) and row.get("name") == lane), None)
+    if not isinstance(row, dict):
+        raise RuntimeError("CP lane readback failed")
+    return row
+
+
+def _with_lane_refresh(bridge, cfg, lane, acknowledgement, *, clearing_cap=False):
+    try:
+        row = _read_lane(bridge, cfg, lane)
+    except Exception:
+        return {**acknowledgement, "refresh_confirmed": False}
+    if clearing_cap and ("max_concurrent_runs" not in row or row["max_concurrent_runs"] is not None
+                         or "clear_concurrency" in (row.get("available_actions") or [])):
+        return {**acknowledgement, "refresh_confirmed": False}
+    acknowledged = acknowledgement.get("lane")
+    if isinstance(acknowledged, dict) and "paused" in acknowledged:
+        epoch, seen = acknowledged.get("pause_epoch"), row.get("pause_epoch")
+        newer = type(epoch) is int and type(seen) is int and seen > epoch
+        consistent = type(epoch) is int and type(seen) is int and seen == epoch and row.get("paused") is acknowledged["paused"]
+        if not newer and not consistent:
+            return {**acknowledgement, "refresh_confirmed": False}
+    return {**acknowledgement, "lane": row, "refresh_confirmed": True}
+
+
+def _write(bridge, cfg, path, body, *, lane):
+    if body.get("max_concurrent_runs") is not None:
+        raise ValueError("lanes are uncapped; use pause/resume instead")
+    groups = {}
+    def add(key, value, ttl=None):
+        if ttl is not None and type(ttl) is not int:
+            raise ValueError("ttl_seconds must be an integer")
+        groups.setdefault(ttl, {})[key] = value
+    current = None
+    if body.get("clear_role_policy"):
+        current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+        if not isinstance(current, dict) or not isinstance(current.get("switches"), dict):
+            raise RuntimeError("CP did not return lane policy switches")
+        for key in current["switches"]:
+            if key == "roles.preset" or key.startswith("roles.dials."):
+                add(key, None)
+    policy = body.get("role_policy") or {}
+    role_ttl = body.get("role_policy_ttl_seconds")
+    if "preset" in policy:
+        add("roles.preset", policy["preset"], role_ttl)
+    for key, value in policy.get("dials", {}).items():
+        add(f"roles.dials.{key}", value, role_ttl)
+    for key, value in (body.get("approval_overrides") or {}).items():
+        add(f"approvals.{key}", {"limit_usd": value["limit_usd"]} if value is not None else None,
+            value.get("ttl_seconds") if value is not None else None)
+    if body.get("clear_max_concurrent_runs"):
+        add("throttle.mode", "elastic")
+        add("throttle.cap", None)
+    if not groups:
+        raise ValueError("no supported lane policy changes")
+    if len(groups) != 1:
+        raise ValueError("lane policy changes must use the same TTL")
+    ttl, changes = next(iter(groups.items()))
+    revision = body.get("expected_revision")
+    if revision is None:
+        if current is None:
+            current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+        if not isinstance(current, dict) or type(current.get("revision")) is not int:
+            raise RuntimeError("CP did not return lane policy revision")
+        revision = current["revision"]
+    request = {"actor": body.get("actor", ACTOR),
+               "reason": body.get("reason") or "desktop lane policy update",
+               "changes": changes, "expected_revision": revision}
+    if ttl is not None:
+        request["ttl_seconds"] = ttl
+    result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
+    if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
+        raise RuntimeError("CP did not acknowledge lane policy update")
+    return _with_lane_refresh(bridge, cfg, lane, result, clearing_cap=bool(body.get("clear_max_concurrent_runs")))
 
 
 def role_frequency(bridge, home, lane, payload):
     cfg, path = _connection(bridge, home, lane)
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    if payload.get("max_concurrent_runs") is not None:
+        raise ValueError("lanes are uncapped; use pause/resume instead")
     body: dict[str, Any] = {"actor": ACTOR}
+    if "expected_revision" in payload:
+        revision = payload["expected_revision"]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("expected_revision must be a nonnegative integer")
+        body["expected_revision"] = revision
+    if payload.get("clear"):
+        body["clear_role_policy"] = True
     policy = {}
+    # CP's registry owns switch names, enum values, limits and TTL constraints.
     if "preset" in payload:
-        if not isinstance(payload["preset"], str) or payload["preset"] not in PRESETS:
-            raise ValueError("invalid preset")
+        if not isinstance(payload["preset"], str):
+            raise ValueError("preset must be a string")
         policy["preset"] = payload["preset"]
     if "dials" in payload:
         raw = payload["dials"]
-        if not isinstance(raw, dict) or not raw or any(k not in DIALS or not isinstance(v, str) or v not in FREQUENCIES for k, v in raw.items()):
-            raise ValueError("invalid role frequency dials")
+        if not isinstance(raw, dict) or not raw or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw.items()):
+            raise ValueError("dials must be a nonempty object of strings")
         policy["dials"] = dict(raw)
-    # Canonical independent approval overrides; never bury these in role_policy.
     if "approval_overrides" in payload:
         overrides = payload["approval_overrides"]
-        if not isinstance(overrides, dict) or any(k not in {"critic_promoter", "vetter"} for k in overrides):
-            raise ValueError("invalid approval override roles")
-        for entry in overrides.values():
-            if entry is None:
-                continue
-            if not isinstance(entry, dict) or set(entry) - {"limit_usd", "ttl_seconds"}:
+        if not isinstance(overrides, dict):
+            raise ValueError("approval_overrides must be an object")
+        for key, entry in overrides.items():
+            if not isinstance(key, str) or (entry is not None and (not isinstance(entry, dict) or set(entry) - {"limit_usd", "ttl_seconds"} or "limit_usd" not in entry)):
                 raise ValueError("invalid approval override")
-            limit = entry.get("limit_usd")
-            if limit != "ask_all" and (type(limit) is not int or limit not in {5, 15, 30}):
-                raise ValueError("limit_usd must be ask_all, 5, 15, or 30")
-            if entry.get("ttl_seconds") is not None:
-                _integer(entry["ttl_seconds"], "ttl_seconds", 1, 31536000)
         body["approval_overrides"] = overrides
-    sync = "preset" in policy or "accelerate" in policy.get("dials", {})
     if policy:
-        if "preset" not in policy:
-            lanes = bridge._cp_request(*cfg, "GET", "/v1/lanes").get("lanes") or []
-            current = next((row for row in lanes if row.get("name") == lane), None)
-            existing = (current.get("effective_role_policy") or current.get("role_policy") or {}) if isinstance(current, dict) else {}
-            policy = {"preset": "custom", "dials": {**(existing.get("dials") or {}), **policy["dials"]}}
         body["role_policy"] = policy
         if payload.get("ttl_seconds") is not None:
-            body["role_policy_ttl_seconds"] = _integer(payload["ttl_seconds"], "ttl_seconds", 1, 31536000)
-    if len(body) == 1:
+            body["role_policy_ttl_seconds"] = payload["ttl_seconds"]
+    if not policy and not body.get("approval_overrides") and not body.get("clear_role_policy"):
         raise ValueError("preset, dials or approval_overrides is required")
-    jobs = job = None
-    if sync:
-        from cron import jobs
-        with jobs.use_cron_store(home):
-            job = jobs.resolve_job_ref(f"repo-manager-{lane}")
-        if job is None:
-            raise FileNotFoundError(f"repo-manager-{lane} cron job not found")
     try:
-        result = _write(bridge, cfg, path, body, lane=lane)
-        if sync:
-            assert jobs is not None and job is not None
-            ln = result["lane"]
-            effective = ln.get("effective_role_policy") or ln.get("role_policy") or {}
-            level = (effective.get("dials") or {}).get("accelerate")
-            if level not in FREQUENCIES:
-                raise RuntimeError("CP response missing effective accelerate frequency; retry to reconcile cron")
-            updates = {"enabled": level != "off", "state": "paused" if level == "off" else "scheduled",
-                       "attach_to_session": False, "deliver": "local", "failure_deliver": "local"}
-            if level != "off":
-                updates["schedule"] = {"kind": "interval", "minutes": FREQUENCIES[level]}
-            with jobs.use_cron_store(home):
-                updated = jobs.update_job(job["id"], updates)
-                actual = jobs.get_job(job["id"])
-            if updated is None or actual is None or any(actual.get(k) != v for k, v in updates.items()):
-                raise RuntimeError("cron frequency sync failed; CP saved, retry to reconcile")
-            result["cron"] = {"id": actual["id"], **updates}
-        return {"ok": True, **result}
+        return {"ok": True, **_write(bridge, cfg, path, body, lane=lane)}
     finally:
         bridge.invalidate_cache(lane)
 
 
 def throttle(bridge, home, lane, payload):
     cfg, path = _connection(bridge, home, lane)
-    mode = payload.get("mode")
-    if not isinstance(mode, str) or mode not in {"elastic", "pinned", "burst", "paused", "override_ci_guard"}:
-        raise ValueError("invalid throttle mode")
-    ttl = payload.get("ttl_seconds")
-    if ttl is not None and (type(ttl) is not int or ttl not in {7200, 21600, 86400}):
-        raise ValueError("ttl_seconds must be 7200, 21600, 86400 or null")
-    cap = payload.get("max_concurrent_runs")
-    if mode == "elastic":
-        if cap is not None or ttl is not None:
-            raise ValueError("elastic requires a null cap and TTL")
-    else:
-        # No artificial ceiling: lanes are unlimited (null cap) by default and an
-        # explicit limit may be any non-negative integer.
-        cap = 0 if mode == "paused" else _integer(cap, "max_concurrent_runs", 0, MAX_LANE_CAP)
-        if mode == "burst" and ttl is None:
-            raise ValueError("burst requires a TTL")
-    # target_share_pct (Target Fleet Pool Share) was removed from the UI; older
-    # clients may still send it, so it is ignored rather than rejected.
-    body: dict[str, Any] = {"actor": ACTOR}
-    if mode == "elastic":
-        body.update(clear_max_concurrent_runs=True, reason="desktop elastic")
-    else:
-        # watch-main honors the existing human pin marker. CP TTL
-        # expires the cap to elastic; it does not restore a previous ceiling.
-        body.update(max_concurrent_runs=cap,
-                    reason=f"no-throttle pin-red: desktop {mode}",
-                    max_concurrent_runs_ttl_seconds=ttl)
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    if payload.get("mode") not in ("elastic", "uncapped") or payload.get("max_concurrent_runs") is not None or payload.get("ttl_seconds") is not None:
+        raise ValueError("lanes are uncapped; throttle only clears a legacy cap; use pause/resume instead")
+    # target_share_pct remains ignored for compatibility with older clients.
+    body = {"actor": ACTOR, "clear_max_concurrent_runs": True, "reason": "desktop elastic"}
     try:
-        return {"ok": True, "mode": mode, **_write(bridge, cfg, path, body, lane=lane)}
+        return {"ok": True, "mode": "elastic", **_write(bridge, cfg, path, body, lane=lane)}
     finally:
         bridge.invalidate_cache(lane)
 
+
+def governor(bridge, home, lane, payload):
+    """Compatibility governor: clear legacy caps and use lifecycle pause/resume."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    if payload.get("max_concurrent_runs") is not None:
+        raise ValueError("lanes are uncapped; use pause/resume instead")
+    if "paused" in payload and type(payload["paused"]) is not bool:
+        raise ValueError("paused must be a boolean")
+    clear = "max_concurrent_runs" in payload or payload.get("clear_max_concurrent_runs") is True
+    if clear and "paused" in payload:
+        raise ValueError("clear legacy caps and pause/resume in separate requests")
+    if not clear and "paused" not in payload:
+        raise ValueError("paused or clearing a legacy cap is required")
+    epoch = payload.get("expected_epoch")
+    if (payload.get("paused") is False or epoch is not None) and (type(epoch) is not int or epoch < 0):
+        raise ValueError("expected_epoch must be a nonnegative integer")
+    cfg, path = _connection(bridge, home, lane)
+    body = {"actor": ACTOR, "reason": payload.get("reason") or "desktop lane governor update"}
+    try:
+        result = {}
+        if clear:
+            result = _write(bridge, cfg, path, {**body, "clear_max_concurrent_runs": True}, lane=lane)
+        if "paused" in payload:
+            action = "pause" if payload["paused"] else "resume"
+            if action == "resume":
+                body["expected_epoch"] = epoch
+            response = bridge._cp_request(*cfg, "POST", path + "/" + action, body=body, timeout=WRITE_TIMEOUT_S)
+            if not isinstance(response, dict) or not isinstance(response.get("lane"), dict):
+                raise RuntimeError("CP did not acknowledge lane lifecycle update")
+            result = _with_lane_refresh(bridge, cfg, lane, response)
+        return {"ok": True, **result}
+    finally:
+        bridge.invalidate_cache(lane)
 
 def trigger_role(bridge, home, lane, payload):
     cfg, path = _connection(bridge, home, lane)
