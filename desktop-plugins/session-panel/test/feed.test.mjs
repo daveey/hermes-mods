@@ -18,6 +18,20 @@ const memoryStorage = () => {
 }
 globalThis.window = { localStorage: memoryStorage() }
 const m = await import('../plugin.js')
+const projection = await import('../aurora-projection.js')
+test('panel facade and projection module share exact transport and cache identity', () => {
+ for (const name of ['cachedModel', 'ingestBundle', 'feedCatchUp', 'feedPeek', 'feedPass', 'onFeedEvent', 'requestRefresh']) {
+  assert.equal(m[name], projection[name], name)
+ }
+ const route = { connectionId: 'shared', profile: 'default', session: 'identity' }
+ const health = { asks_ok: true }
+ projection.ingestBundle(route.connectionId, route.profile, { session: route.session, model: model('identity'), panel_health: health })
+ assert.equal(m.cachedModel(route), projection.cachedModel(route))
+ assert.equal(projection.healthCache.get(projection.routeKey(route)), health)
+ m.resetFeedForTests()
+ assert.equal(projection.cachedModel(route), null)
+ assert.equal(projection.healthCache.size, 0)
+})
 const route = (session = 'S1', connectionId = 'C1', profile = 'default') => ({ connectionId, profile, session })
 const model = revision => ({ version: 1, revision, header: { state: 'hub says waiting', counts: {}, pips: [] }, sections: Object.fromEntries(['needs_you', 'stuck', 'running', 'waiting', 'ready', 'done'].map(s => [s, []])) })
 const bundle = (session = 'S1', revision = 'r1') => ({ session, model: model(revision), tasks: [{ status: 'running' }], cards: { arbitrary: { human_request: 'ignored' } } })
