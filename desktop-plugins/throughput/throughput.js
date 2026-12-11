@@ -152,7 +152,13 @@ export function Throughput({ ctx, placement = 'bar' }) {
     refetchOnWindowFocus: false, retry: false, staleTime: 10000
   })
   const spendPayload = spendQuery.isError ? null : freshSpend(spendQuery.data, clock)
-  const burnTokens = burnTokenRates(query.data)
+  const tokenQuery = useQuery({
+    queryKey: ['throughput', 'burn-tokens'],
+    queryFn: () => fleetRest(ctx, '/v1/burn-tokens', { timeoutMs: REQUEST_TIMEOUT_MS }),
+    refetchInterval: visible ? POLL_MS : false, refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false, retry: false, staleTime: 10000
+  })
+  const burnTokens = burnTokenRates(tokenQuery.isError ? null : freshSpend(tokenQuery.data, clock))
   const hasValueApi = !!query.data?.value_summary
   const hasSweeperApi = !!query.data?.sweeper_api
   const prefetch = (range) => {
