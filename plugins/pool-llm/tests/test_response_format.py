@@ -118,3 +118,32 @@ def test_invalid_format_rejected_before_provider(wire, fmt):
         pl._chat_completions({"model": "claude-test", "messages": [{"role": "user", "content": "Hi"}],
                               "response_format": fmt}, {})
     assert not wire
+
+
+@pytest.mark.parametrize("provider,model", [("anthropic", "claude-test"), ("openai-codex", "gpt-test"),
+                                           ("gemini", "gemini-test")])
+@pytest.mark.parametrize("fmt", FORMATS + [{"type": "unsupported"}])
+def test_real_http_format_boundary(wire, monkeypatch, provider, model, fmt):
+    from test_router_v2_failover_and_reroute import _serve_bg, _http_req
+
+    def run(**kwargs):
+        route = {}
+        reply, _ = kwargs["invoke"](NS(provider=provider, model=model), route)
+        return reply, route
+
+    monkeypatch.setattr(pl, "_run_routed", run)
+    server, token = _serve_bg(pl, 0, monkeypatch)
+    try:
+        status, _, reply = _http_req(server.server_port, token, "/v1/chat/completions", {
+            "model": model, "messages": [{"role": "user", "content": "Review"}], "response_format": fmt})
+        assert isinstance(reply, dict)
+        if fmt["type"] == "unsupported":
+            assert status == 400 and "response_format" in reply["error"]["message"]
+            assert not wire
+        else:
+            assert status == 200
+            assert json.loads(reply["choices"][0]["message"]["content"]) == {"verdict": "approve"}
+            assert "JSON" in instructions(*wire[0])
+    finally:
+        server.shutdown()
+        server.server_close()
