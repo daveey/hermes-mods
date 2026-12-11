@@ -136,7 +136,7 @@ test('lanes are always uncapped; legacy cap modes cannot send concurrency writes
     if (opts.method === 'PUT' || opts.method === 'POST') writes.push({ path, ...opts })
     return { ok: true, lane: { lane: 'sample', max_concurrent_runs: null, paused: false } }
   } })
-  store.$loopsData.set({ available: true, gateway: 'local', loops: [{ lane: 'sample', max_concurrent_runs: 4,
+  store.$loopsData.set({ available: true, gateway: 'local', loops: [{ lane: 'sample', max_concurrent_runs: 4, available_actions: ['clear_concurrency'],
     max_concurrent_runs_reason: 'red_main_cap [restore_cap=12]', max_concurrent_runs_set_by: 'repopt:watch-main' }] })
   store.$selectedLoopLane.set('sample')
   store.$throttleDrawerOpen.set(true)
@@ -724,6 +724,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const opsToggle = slot(deckTree, 'lane-deck-section-toggle').find(b => b.props['data-section'] === 'ops')
     opsToggle.props.onClick()
     assert.equal(store.$laneDeckSections.get().ops, true, 'clicking the Ops & Roles header expands it')
+    store.$loopsData.set({ ...store.$loopsData.get(), loops: store.$loopsData.get().loops.map(row => ({ ...row, available_actions: ['clear_concurrency'] })) })
     const deckWithThrottle = render(m.LaneDeckRightPane({ store }))
     assert.equal(slot(deckWithThrottle, 'lane-deck-burndown').length, 1, 'expanding Ops keeps Burndown open (independent panels)')
     assert.equal(slot(deckWithThrottle, 'lane-deck-throttle-drawer').length, 1)
@@ -801,7 +802,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     store.$loopsData.set({
       ...prevLoopsSnap,
       loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear'
-        ? { ...l, paused: false, max_concurrent_runs: 0, max_concurrent_runs_reason: 'desktop paused' }
+        ? { ...l, paused: false, max_concurrent_runs: 0, available_actions: ['clear_concurrency'], max_concurrent_runs_reason: 'desktop paused' }
         : l)
     })
     withLifecycle(false, 8)

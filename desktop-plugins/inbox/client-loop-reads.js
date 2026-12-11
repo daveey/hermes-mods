@@ -82,7 +82,8 @@ export function createLoopReads({
     // Detail summaries project cap metadata + paused, but not portfolio share.
     // Other surfaces have narrower shapes: compare their projected keys, including
     // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
-    if (Number.isSafeInteger(row.pause_epoch) && row.pause_epoch > ack.patch.pause_epoch) {
+    if (Number.isSafeInteger(row.pause_epoch) && (row.pause_epoch > ack.patch.pause_epoch ||
+        (row.pause_epoch === ack.patch.pause_epoch && row.paused === false && ack.patch.paused === true))) {
       ack[surface] = false
       return finish(row)
     }

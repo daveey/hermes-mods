@@ -193,6 +193,7 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
         "concurrency_capped": bool(ln.get("concurrency_capped")),
         "paused": paused,
         "pause_epoch": ln.get("pause_epoch"),
+        "available_actions": ln.get("available_actions", []),
         "settled": settled,
         "total": total,
         "settled_pct": settled_pct,

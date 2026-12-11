@@ -611,7 +611,7 @@ function renderDetailHeader({
                     children: detailAttr.badgeLabel
                   })
                 : null,
-              renderedGateway === selectedGateway && maxConc != null && view?.lane_status !== 'missing_lane' ? jsx('button', {
+              renderedGateway === selectedGateway && view?.lane_summary?.available_actions?.includes('clear_concurrency') && view?.lane_status !== 'missing_lane' ? jsx('button', {
                 type: 'button', className: BTN, 'data-action': 'clear-legacy-concurrency',
                 disabled: Boolean(actionBusy),
                 onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped', renderedGateway }),

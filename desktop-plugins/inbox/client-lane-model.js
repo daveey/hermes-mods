@@ -192,6 +192,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
 
     return {
       lane,
+      canClearConcurrency: (lp?.available_actions ?? al?.available_actions ?? pm?.available_actions ?? []).includes('clear_concurrency'),
       title,
       hasLoop: Boolean(lp),
       running,

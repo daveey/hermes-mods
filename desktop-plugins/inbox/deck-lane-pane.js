@@ -372,7 +372,7 @@ export function LaneDeckRightPane({ store }) {
 
       // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
       throttleOpen
-        ? renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey })
+        ? renderThrottleDrawer({ effectiveCap, canClearConcurrency: row.canClearConcurrency, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey })
         : null,
 
       // ── Body Container ──────────────────────────────────────────────────────

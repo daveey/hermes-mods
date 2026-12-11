@@ -152,7 +152,7 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.equal(slot(progTree, 'concurrency-pip').length, 0)
     assert.equal(byAction(progTree, 'concurrency-dec').length, 0)
     assert.equal(byAction(progTree, 'concurrency-inc').length, 0)
-    store.$loopViewByLane.set({ babybear: { ...SAMPLE_VIEW, lane_status: 'active', gateway: store.$loopsGateway.get() || 'local' } })
+    store.$loopViewByLane.set({ babybear: { ...SAMPLE_VIEW, lane_summary: { ...SAMPLE_VIEW.lane_summary, available_actions: ['clear_concurrency'] }, lane_status: 'active', gateway: store.$loopsGateway.get() || 'local' } })
     const selectedGateway = store.$loopsGateway.get()
     store.$loopsGateway.set('other-gateway')
     const foreignTree = render(m.LoopsPage({ store }))

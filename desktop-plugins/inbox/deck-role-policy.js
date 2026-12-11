@@ -363,7 +363,8 @@ export function RolePolicyControlBar({
                       textDecoration: 'underline',
                       cursor: saving ? 'default' : 'pointer'
                     },
-                    children: 'Reset to Default'
+                    title: 'Apply CP default values as an explicit lane override; this does not remove the override.',
+                    children: 'Apply default values'
                   })
                 ]
               })

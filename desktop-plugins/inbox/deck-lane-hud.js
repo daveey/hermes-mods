@@ -279,7 +279,7 @@ export function renderLaneHud({
   })
 }
 
-export function renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey }) {
+export function renderThrottleDrawer({ effectiveCap, canClearConcurrency, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey }) {
   return jsxs('div', {
     'data-slot': 'lane-deck-throttle-drawer',
     style: { display: 'flex', flexDirection: 'column', gap: 8, margin: '10px 12px 0', padding: 10, border: `1px solid ${C.border}`, borderRadius: 9 },
@@ -290,7 +290,7 @@ export function renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch
         style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
         children: [
           jsx('span', { children: effectivePaused ? 'Paused · no new runs' : (effectiveCap != null ? 'Legacy concurrency limit detected' : 'Unlimited concurrency') }),
-          effectiveCap != null && renderedGateway != null
+          canClearConcurrency && renderedGateway != null
             ? jsx('button', {
                 type: 'button', className: BTN, 'data-action': 'throttle-mode-auto',
                 disabled: Boolean(actionBusy),
