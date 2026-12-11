@@ -180,6 +180,44 @@ def test_rate_limit_lowest_ignores_expired_reset_window():
     assert rl.lowest(now=2001.0) is None
 
 
+def test_urllib_transport_retries_once_on_incomplete_read(monkeypatch):
+    import http.client
+    calls = []
+
+    class FakeResp:
+        status = 200
+        headers = {'X-Test': '1'}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            if len(calls) == 1:
+                raise http.client.IncompleteRead(b'partial')
+            return b'{"ok":true}'
+
+    def fake_urlopen(req, timeout=0):
+        calls.append(req.full_url)
+        return FakeResp()
+
+    monkeypatch.setattr(github.urllib.request, 'urlopen', fake_urlopen)
+    status, headers, body = github._urllib_transport('GET', 'https://api.github.com/test', {}, None)
+    assert status == 200 and body == b'{"ok":true}' and len(calls) == 2
+
+    calls.clear()
+
+    class AlwaysIncomplete(FakeResp):
+        def read(self):
+            raise http.client.IncompleteRead(b'partial')
+
+    monkeypatch.setattr(github.urllib.request, 'urlopen', lambda req, timeout=0: AlwaysIncomplete())
+    with pytest.raises(github.GitHubError, match='network: IncompleteRead'):
+        github._urllib_transport('GET', 'https://api.github.com/test', {}, None)
+
+
 @pytest.mark.parametrize('values', [dict(train_comment_marker='status'), dict(train_bot_login='bot'),
                                     dict(train_comment_marker='bad marker', train_bot_login='bot')])
 def test_config_requires_valid_paired_marker_and_bot(values):

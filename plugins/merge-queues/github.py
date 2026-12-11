@@ -6,6 +6,7 @@ minutes, in memory only). It is never logged or returned. ``transport`` is injec
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
@@ -31,14 +32,20 @@ class GitHubError(RuntimeError):
 
 
 def _urllib_transport(method, url, headers, body):
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # noqa: S310 -- fixed https API host
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b''
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
-        raise GitHubError(f'network: {type(e).__name__}') from None
+    last_exc = None
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # noqa: S310 -- fixed https API host
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b''
+        except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as e:
+            last_exc = e
+            if attempt == 0 and isinstance(e, http.client.HTTPException):
+                continue
+            break
+    raise GitHubError(f'network: {type(last_exc).__name__}') from None
 
 
 class TokenSource:
