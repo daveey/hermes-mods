@@ -149,14 +149,10 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     await byAction(progTree, 'register-aurora-lane')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT'))
 
-    // Concurrency pips replace range slider and fire single PUT /loops/babybear/governor
-    const pips = slot(progTree, 'concurrency-pip')
-    assert.ok(pips.length >= 7)
-    const activePip = pips.find(p => p.props['aria-pressed'] === 'true')
-    assert.equal(activePip?.props['data-value'], '16')
-    const pip4 = pips.find(p => p.props['data-value'] === '4')
-    await pip4.props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.body?.max_concurrent_runs === 4))
+    // No controls can set or lower a lane cap.
+    for (const name of ['loops-concurrency-pips', 'concurrency-pip']) assert.equal(slot(progTree, name).length, 0)
+    for (const action of ['concurrency-dec', 'concurrency-inc']) assert.equal(byAction(progTree, action).length, 0)
+    assert.ok(restCalls.filter(c => c.method === 'PUT' && c.path.endsWith('/governor')).every(c => c.body.max_concurrent_runs === null))
 
     // Pause button calls PUT /loops/babybear/governor with paused: true
     await byAction(progTree, 'toggle-loop-pause')[0].props.onClick()

@@ -17,8 +17,7 @@ export function createLaneControls({
   nextThrottleOverrideToken,
   updateLoopGovernor,
   laneWriteTokens,
-  beginLaneControl,
-  acknowledgeLaneControl
+  beginLaneControl
 }) {
   const updateLaneRolePolicy = async (lane, payload = {}) => {
     const laneKey = str(lane).trim()
@@ -186,7 +185,8 @@ export function createLaneControls({
             $localThrottleOverrides.set(nextMap)
             await updateLoopGovernor(laneKey, {
               paused: false,
-              ...(level === 'high' ? { max_concurrent_runs: Math.max(16, Number(lp.max_concurrent_runs) || 16), ttl_seconds: Number(ttlSeconds) || 7200 } : {}),
+              max_concurrent_runs: null,
+              clear_max_concurrent_runs: true,
               reason: 'role_builder_resumed'
             })
           }
@@ -215,53 +215,21 @@ export function createLaneControls({
     }
   }
 
-  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, restoreCap = null } = {}) => {
+  // Only pause/resume and clearing a legacy cap remain supported. Never pin a cap.
+  const setLaneThrottle = async (lane, { mode = 'resume', paused: keepPaused = false } = {}) => {
     const laneKey = str(lane).trim()
-    if (!laneKey) return null
-    cancelThrottleSlider(laneKey)
-    const prevOv = $localThrottleOverrides.get() || {}
-    let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : undefined
-    let nextPaused = Boolean(paused)
-    let nextTtl = ttlSeconds != null && Number(ttlSeconds) > 0 ? Number(ttlSeconds) : null
-    let reason = 'operator_governor'
-    let actor = undefined
-    if (mode === 'auto') {
-      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : undefined
-      nextPaused = false
-      nextTtl = null
-      reason = 'operator_auto_elastic'
-    } else if (mode === 'pause') {
-      nextCap = undefined
-      nextPaused = true
-      reason = 'operator_pause'
-    } else if (mode === 'resume') {
-      nextCap = undefined
-      nextPaused = false
-      reason = 'operator_resume'
-    } else if (mode === 'burst') {
-      nextCap = nextCap != null && nextCap > 0 ? nextCap : 20
-      nextPaused = false
-      nextTtl = nextTtl || 7200
-      reason = 'operator_burst_2h'
-    } else if (mode === 'override_ci') {
-      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : (nextCap || 12)
-      nextPaused = false
-      nextTtl = nextTtl || 7200
-      reason = 'operator_override_ci_guard'
-    }
+    if (!laneKey || !['pause', 'resume', 'auto'].includes(mode)) return null
     const myToken = beginLaneControl(laneKey)
+    const paused = mode === 'auto' ? Boolean(keepPaused) : mode === 'pause'
     $localThrottleOverrides.set({
-      ...prevOv,
-      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl }
+      ...($localThrottleOverrides.get() || {}),
+      [laneKey]: { token: myToken, mode, cap: null, paused }
     })
     const payload = {
-      mode,
-      ...(actor ? { actor } : {}),
-      ...(nextCap !== undefined ? { max_concurrent_runs: nextCap } : {}),
-      ...(mode === 'auto' ? { clear_max_concurrent_runs: true } : {}),
-      paused: nextPaused,
-      ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
-      reason
+      paused,
+      max_concurrent_runs: null,
+      clear_max_concurrent_runs: true,
+      reason: paused ? 'operator_pause' : 'operator_resume'
     }
     const clearInflightThrottleOverride = () => {
       const cur = $localThrottleOverrides.get() || {}
@@ -273,47 +241,6 @@ export function createLaneControls({
     }
     $loopActionBusy.set(`throttle:${laneKey}`)
     try {
-      try {
-        const apiMode = (mode === 'auto' || mode === 'resume' || mode === 'elastic')
-          ? 'elastic'
-          : mode === 'pause' || mode === 'paused'
-            ? 'paused'
-            : mode === 'burst'
-              ? 'burst'
-              : (mode === 'override_ci' || mode === 'override_ci_guard')
-                ? 'override_ci_guard'
-                : 'pinned'
-        const validTtls = new Set([7200, 21600, 86400])
-        const normTtl = apiMode === 'elastic'
-          ? null
-          : (nextTtl != null && validTtls.has(Math.round(Number(nextTtl)))
-              ? Math.round(Number(nextTtl))
-              : (apiMode === 'burst' ? 7200 : null))
-        const normCap = apiMode === 'elastic'
-          ? null
-          : apiMode === 'paused'
-            ? 0
-            : Math.max(0, Math.round(Number(nextCap ?? 8)))
-        const apiPayload = {
-          mode: apiMode,
-          max_concurrent_runs: normCap,
-          ttl_seconds: normTtl
-        }
-        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
-          method: 'PUT',
-          timeoutMs: 12_000,
-          body: apiPayload
-        }))
-        acknowledgeLaneControl(laneKey, res, myToken)
-        void Promise.allSettled([
-          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true })
-        ])
-        clearInflightThrottleOverride()
-        return res
-      } catch (err) {
-        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
-      }
       const res = await updateLoopGovernor(laneKey, payload, myToken)
       clearInflightThrottleOverride()
       return res
@@ -326,31 +253,7 @@ export function createLaneControls({
     }
   }
 
-  const pendingThrottleSliders = new Map()
-
-  const cancelThrottleSlider = lane => {
-    const pending = pendingThrottleSliders.get(lane)
-    if (pending) clearTimeout(pending.timer)
-    pendingThrottleSliders.delete(lane)
-  }
-
-  const scheduleThrottleSlider = (lane, payload) => {
-    cancelThrottleSlider(lane)
-    const commit = () => {
-      pendingThrottleSliders.delete(lane)
-      void setLaneThrottle(lane, payload)
-    }
-    pendingThrottleSliders.set(lane, { timer: setTimeout(commit, 250) })
-  }
-
-  const clearThrottleSliders = () => {
-    for (const lane of pendingThrottleSliders.keys()) cancelThrottleSlider(lane)
-  }
-
   return {
-    cancelThrottleSlider,
-    clearThrottleSliders,
-    scheduleThrottleSlider,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy

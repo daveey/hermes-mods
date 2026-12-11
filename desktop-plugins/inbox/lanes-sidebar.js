@@ -138,7 +138,7 @@ export function TitlebarNavTabs({ store }) {
 
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
-export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 24px 28px 26px 36px'
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 36px'
 
 export function LanesSidebarSection({ store }) {
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
@@ -170,18 +170,8 @@ export function LanesSidebarSection({ store }) {
   const deckVisible = Boolean(laneDeckOpen && !laneDeckAutoHidden)
   const totalRunning = rows.reduce((s, r) => s + r.running, 0)
   const totalOpenTasks = rows.reduce((s, r) => s + r.openTasks, 0)
-  const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
-  const cappedRunning = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.running : 0), 0)
-  const uncappedRunning = rowMaxSum > 0 ? Math.max(0, totalRunning - cappedRunning) : 0
-  const totalMaxSlots = rowMaxSum
-  const headerRunText = totalMaxSlots > 0
-    ? (uncappedRunning > 0 ? `${cappedRunning}/${totalMaxSlots}↻ +${uncappedRunning}` : `${totalRunning}/${totalMaxSlots}↻`)
-    : `${totalRunning}↻`
-  const headerRunTitle = totalMaxSlots > 0
-    ? (uncappedRunning > 0
-        ? `${cappedRunning} running of ${totalMaxSlots} capped slots + ${uncappedRunning} uncapped (${totalRunning} total)`
-        : `${totalRunning} running of ${totalMaxSlots} active max slots`)
-    : `${totalRunning} running`
+  const headerRunText = `${totalRunning}↻`
+  const headerRunTitle = `${totalRunning} running`
   const throttledCount = rows.filter(r => r.isThrottled).length
   const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
 
@@ -226,7 +216,7 @@ export function LanesSidebarSection({ store }) {
                     className: 'shrink-0 text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--theme-primary)',
                     children: 'Lanes'
                   }),
-                  (totalRunning > 0 || totalMaxSlots > 0)
+                  totalRunning > 0
                     ? jsx('span', {
                         'data-slot': 'lanes-header-running',
                         title: headerRunTitle,
@@ -348,7 +338,6 @@ export function LanesSidebarSection({ store }) {
                 children: [
                   jsx('span', { style: { ...colHdrStyle('left'), paddingLeft: 14 }, children: 'lane' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Running processes now', children: 'run' }),
-                  jsx('span', { style: colHdrStyle('right'), title: 'Max concurrent slots', children: 'max' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Total open tasks (running + ready + scheduled + blocked)', children: 'tot' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Cards waiting for human input', children: 'asks' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
@@ -371,15 +360,10 @@ export function LanesSidebarSection({ store }) {
                     : row.running > 0
                       ? '#22c55e'
                       : 'var(--ui-text-quaternary, rgba(255,255,255,0.28))'
-                const utilPct = row.maxSlots != null && row.maxSlots > 0
-                  ? Math.round((row.running / row.maxSlots) * 100)
-                  : null
                 const tipParts = [
                   row.title,
                   row.isCiRed ? 'main CI red' : null,
-                  row.maxSlots != null
-                    ? `${row.running}/${row.maxSlots} running${utilPct !== null ? ` (${utilPct}%)` : ''}`
-                    : `${row.running} running`,
+                  `${row.running} running`,
                   row.openTasks > 0 ? `${row.openTasks} total open task${row.openTasks === 1 ? '' : 's'}` : null,
                   (!row.isPaused && row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0) ? 'no tasks running or scheduled' : null,
                   row.concAttr && row.concAttr.kind !== 'default' ? row.concAttr.tooltip : null,
@@ -501,13 +485,6 @@ export function LanesSidebarSection({ store }) {
                           ? cellNumStyle(row.isThrottled ? '#f59e0b' : '#22c55e', 650, 1)
                           : cellNumStyle(C.muted, 400, 0.45),
                         children: String(row.running)
-                      }),
-                      jsx('span', {
-                        'data-slot': 'lane-col-max',
-                        style: row.isThrottled
-                          ? cellNumStyle('#f59e0b', 700, 1)
-                          : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
-                        children: row.maxSlots != null ? String(row.maxSlots) : '—'
                       }),
                       jsx('span', {
                         'data-slot': 'lane-col-total',

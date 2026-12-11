@@ -21,7 +21,7 @@ import { buildDagCardMap, resolveDagNodeStatus } from './deck-dag.js'
 import { summarizeLaneGuardian } from './deck-guardian.js'
 import { renderPendingIdeas, renderWaitingAsks } from './deck-lane-asks.js'
 import { renderCircuitBreakers, renderMainIncident, resolveLaneMainIncident } from './deck-lane-health.js'
-import { renderLaneHud, renderThrottleDrawer } from './deck-lane-hud.js'
+import { renderLaneHud } from './deck-lane-hud.js'
 import {
   buildLaneInFlightRows,
   buildLaneMilestoneRows,
@@ -37,7 +37,6 @@ import {
 import { renderLaneOperations, renderMetaOperations } from './deck-lane-roles.js'
 import { fmtDeckEta, renderDeckSummaryParts } from './deck-lane-section.js'
 import { CANONICAL_DECK_ROLES } from './deck-role-log.js'
-import { parseLaneCapInput } from './client-role-policy.js'
 
 export function LaneDeckRightPane({ store }) {
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
@@ -50,7 +49,6 @@ export function LaneDeckRightPane({ store }) {
   const deckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM) || 'detail'
   const deckSections = normalizeLaneDeckSections(useValue(store.$laneDeckSections || FALLBACK_BOOL_ATOM))
   const toggleSection = id => () => store.toggleLaneDeckSection?.(id)
-  const throttleOpen = Boolean(useValue(store.$throttleDrawerOpen || FALLBACK_BOOL_ATOM))
   const waitingScope = useValue(store.$laneDeckWaitingScope || FALLBACK_BOOL_ATOM) || 'lane'
   const viewsByLane = useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM) || {}
   const loopViewErrorByLane = useValue(store.$loopViewErrorByLane || FALLBACK_BOOL_ATOM) || {}
@@ -63,8 +61,6 @@ export function LaneDeckRightPane({ store }) {
   const localRoleOv = useValue(store.$localRoleOverrides || FALLBACK_BOOL_ATOM) || {}
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
-  const [capDraft, setCapDraft] = useState(null)
-  const [pinTtl, setPinTtl] = useState('')
   const [policyTtl, setPolicyTtl] = useState('')
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
@@ -84,12 +80,10 @@ export function LaneDeckRightPane({ store }) {
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
-    setCapDraft(null)
     setQuickIdeaOpen(false)
     if (laneKey) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
-    return () => store.cancelThrottleSlider?.(laneKey)
   }, [laneKey])
 
   // Portfolio ("All Lanes") mode inside the Right Column
@@ -325,8 +319,7 @@ export function LaneDeckRightPane({ store }) {
   const laneViewError = str(loopViewErrorByLane?.[laneKey] || '').trim()
   const serverViewStaleError = view?.view_stale ? str(view?.view_stale_error || '').trim() : ''
   const healthAlerts = []
-  const hasThrottleAlert = Boolean(effectivePaused || isCiRed || row.isThrottled)
-  if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused (max slots = 0)' })
+  if (effectivePaused) healthAlerts.push({ tone: '#f59e0b', text: 'Lane paused — no new runs' })
   if (isCiRed) healthAlerts.push({ tone: '#ef4444', text: concAttr.badgeLabel || 'Red main CI guard active' })
   else if (row.isThrottled) healthAlerts.push({ tone: '#f59e0b', text: concAttr.badgeLabel || `Concurrency capped (${row.running}/${effectiveCap ?? '—'})` })
   if (effectiveRedCbCount > 0) healthAlerts.push({ tone: '#ef4444', text: `${effectiveCbTripped} circuit-breaker card${effectiveCbTripped === 1 ? '' : 's'} tripped` })
@@ -335,16 +328,6 @@ export function LaneDeckRightPane({ store }) {
   else if (serverViewStaleError) healthAlerts.push({ tone: '#f59e0b', text: `View stale (server refresh failed): ${firstLine(serverViewStaleError).slice(0, 80)}` })
   if (str(loop?.pass?.last_error).trim()) healthAlerts.push({ tone: '#ef4444', text: `Manager cron error: ${firstLine(loop.pass.last_error).slice(0, 90)}` })
   const noTasksActive = row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0 && activeNowCards.length === 0 && workingSoonCards.length === 0
-
-  // Lanes are unlimited (no CP cap) by default; a numeric limit is an explicit, secondary operation.
-  const isUnlimited = effectiveCap == null && !effectivePaused
-  const limitEditorOpen = capDraft !== null
-  const parsedCapDraft = parseLaneCapInput(capDraft)
-  const applyCapDraft = () => {
-    if (parsedCapDraft == null) return
-    setCapDraft(null)
-    void store.setLaneThrottle?.(laneKey, { mode: 'pin', maxConcurrentRuns: parsedCapDraft, ttlSeconds: pinTtl ? Number(pinTtl) : null })
-  }
 
   return jsxs('div', {
     'data-slot': 'lane-deck-pane',
@@ -364,7 +347,7 @@ export function LaneDeckRightPane({ store }) {
         store,
         row,
         statusBadge,
-        throttleOpen,
+        effectivePaused,
         isCiRed,
         effectiveCap,
         setQuickIdeaOpen,
@@ -382,31 +365,9 @@ export function LaneDeckRightPane({ store }) {
         settledPct,
         inCiMq,
         healthAlerts,
-        hasThrottleAlert,
         totalCards,
         settled
       }),
-
-      // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
-      throttleOpen
-        ? renderThrottleDrawer({
-          effectiveCap,
-          concAttr,
-          effectivePaused,
-          isUnlimited,
-          actionBusy,
-          setCapDraft,
-          store,
-          laneKey,
-          limitEditorOpen,
-          isCiRed,
-          applyCapDraft,
-          capDraft,
-          setPinTtl,
-          pinTtl,
-          parsedCapDraft
-        })
-        : null,
 
       // ── Body Container ──────────────────────────────────────────────────────
       jsxs('div', {

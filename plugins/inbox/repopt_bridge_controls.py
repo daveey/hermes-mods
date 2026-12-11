@@ -106,6 +106,9 @@ def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) 
         if val < 0:
             raise ValueError("max_concurrent_runs must be >= 0")
         body["max_concurrent_runs"] = val
+    if payload.get("clear_max_concurrent_runs") is True:
+        body.pop("max_concurrent_runs", None)
+        body["clear_max_concurrent_runs"] = True
     if "paused" in payload and payload["paused"] is not None:
         body["paused"] = bool(payload["paused"])
     if "reason" in payload and payload["reason"] is not None:

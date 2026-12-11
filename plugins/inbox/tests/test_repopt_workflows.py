@@ -50,6 +50,28 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         )
 
 
+    def test_update_lane_governor_forwards_explicit_clear_and_pause(self) -> None:
+        calls = []
+
+        def request(base, token, method, path, *, body=None, **kwargs):
+            assert body is not None
+            calls.append((method, path, body))
+            # CP ignores null; only the explicit clear flag removes a legacy pin.
+            cap = None if body.get("clear_max_concurrent_runs") is True else 4
+            return {"lane": "alpha", "max_concurrent_runs": cap, "paused": body.get("paused", False)}
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), request_json=request)
+        with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
+            for paused in (True, False):
+                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                })
+                self.assertIsNone(out["max_concurrent_runs"])
+                self.assertEqual(out["paused"], paused)
+                self.assertEqual(calls[-1], ("PUT", "/v1/lanes/alpha", {
+                    "actor": "operator:desktop", "clear_max_concurrent_runs": True, "paused": paused,
+                }))
+
     def test_preview_bootstrap_and_rejects_external_paths(self) -> None:
         repos = self._setup_sample_repos()
         with mock.patch.object(self.bridge, "_code_root", return_value=self.code_root):

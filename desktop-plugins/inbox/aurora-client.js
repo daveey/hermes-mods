@@ -196,7 +196,6 @@ export function createStore(ctx) {
   const $laneDeckMode = atom('detail') // 'detail' | 'portfolio'
   // Right-pane sections are independent collapsible panels (no tabs). Burndown open by default.
   const $laneDeckSections = atom(normalizeLaneDeckSections(ctx.storage?.get?.('laneDeckSections', null)))
-  const $throttleDrawerOpen = atom(false)
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
   const $laneSessionsByLane = atom({})
   const $laneSessionsHydrated = atom(false)
@@ -445,9 +444,6 @@ export function createStore(ctx) {
   })
 
   const {
-    cancelThrottleSlider,
-    clearThrottleSliders,
-    scheduleThrottleSlider,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy
@@ -466,8 +462,7 @@ export function createStore(ctx) {
     nextThrottleOverrideToken,
     updateLoopGovernor,
     laneWriteTokens,
-    beginLaneControl,
-    acknowledgeLaneControl
+    beginLaneControl
   })
 
   const {
@@ -610,7 +605,6 @@ export function createStore(ctx) {
 
   const dispose = () => {
     disableSpecRefresh()
-    clearThrottleSliders()
     clearFeedTimer()
     clearUndoTimers()
     clearVerifyTimers()
@@ -651,7 +645,6 @@ export function createStore(ctx) {
     $laneDeckSections,
     setLaneDeckSection,
     toggleLaneDeckSection,
-    $throttleDrawerOpen,
     $laneDeckWaitingScope,
     $laneSessionsByLane,
     $roleLogInspector,
@@ -729,8 +722,6 @@ export function createStore(ctx) {
     toggleLaneDeck,
     setLaneRoleFrequency,
     setLaneThrottle,
-    scheduleThrottleSlider,
-    cancelThrottleSlider,
     triggerLaneRole,
     openRoleSessionLogs,
     selectRoleSessionRun,
