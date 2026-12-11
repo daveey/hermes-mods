@@ -23,6 +23,8 @@ Aurora Control Plane and `hermes-vetter.service` enforce **Vetter-Before-Human**
 
 For PR lifecycle waits, keep one end-to-end owner through checks, high-risk-only independent review, merge, postmerge CI and deploy. Do not route routine receipt/postmerge phases into successor cards; see `references/pr-owner-waits.md`.
 
+For fleet incident dependency policy and migration pitfalls, see `references/fleet-incident-conditions.md`.
+
 ## 1. Worker settlement (`kanban_ask_human` / `kanban_block` vs. waits)
 
 - **Async waits & dependencies:** Never block on a human for another card, GitHub PR checks, workflow runs, merge queue, release SHA, or timers. Use **`kanban_depend_on`** or **`kanban_wait`** (`github_pr_checks`, `github_run`, `merge_queue`, `release_sha`, `git_ancestor`, `timer`, `named_probe`).
@@ -52,6 +54,12 @@ A block may escalate to David **only** when it falls into one of these five cate
 - **Capped/circuit-broken cards: archive before asking.** Before a 'clear breaker / extend caps' ask, check whether live cards or PRs already own the work (same PR, same title family). If so, move dependents' edges to the live owner and archive the capped card (archive needs no human). Ask only when no live owner exists.
 - **Physical/person asks: search existing evidence first.** Before asking David to play, click or test something, search his chat history, card comments, screenshots and authorized-host logs for an equivalent action he already did; if found, record it as the evidence and automate the remaining checks.
 - **Execute in-limits picks directly:** Apply your own recommended `$0` / in-limits engineering option directly instead of asking David to read a design doc or audit internal IDs.
+
+## Builder ceiling recovery and prompt verification
+
+- Treat builder `max_runs >= 20` or `422 builder_automated_run_cap_ceiling` as a decomposition boundary, not a human `loop_escalation` cap-bump boundary. Never lower a current cap to fit the ceiling. Reuse or create fresh single-PR builder slices with 10–15 runs, preserve session/lane/project/routing and PR custody, and wire them as prerequisites OF the parent with dependency-respecting `unblock`. Reserve human `extension_request` for an indivisible final slice that cannot transfer cleanly.
+- Keep new Vetter guidance within the existing 24,000-byte prompt budget; run `tests/test_vetter_context_budget.py`, including the many-structural-record identity fixture. Policy additions can overflow one-card batches even when ordinary prompts fit; compress duplicate guidance rather than raising the budget or dropping IDs.
+- Run daemon pytest from an isolated Python 3.12 worktree with explicit `PYTHONPATH`, an empty test HOME, `env -i`, and `umask 022`. Inherited worker seed/provider/CP environment can redirect fixtures into canonical Aurora bootstrap; group-writable umask 0002 causes private identity-file fixtures to fail closed. Correct test environment, not production security checks.
 
 ## 4. Escalation brief (when a human-only gate is reached)
 
