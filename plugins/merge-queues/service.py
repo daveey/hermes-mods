@@ -245,11 +245,13 @@ class Service:
         if self.collector is None:
             self.collector = Collector(self.github_factory())
         snap = self.collector.collect(cfg)
+        active = any(r.get('depth') for r in snap['repos'])
+        self.interval_s = next_interval(cfg, active=active, remaining=self.collector.gh.rate.lowest())
         snap['poll_interval_s'] = self.interval_s
         self.store().record(snap)
         self.store().set_meta('last_error', None)
         self.store().set_meta('last_poll_at', snap['generated_at'])
-        return any(r.get('depth') for r in snap['repos'])
+        return active
 
     def request_refresh(self) -> Dict:
         """Ask the collecting process for an immediate poll. Rate-limited to one per REFRESH_MIN_S on this root."""
@@ -290,7 +292,7 @@ class Service:
         stale_reason = None
         if generated is None:
             stale_reason = (last_error or {}).get('error') or 'collecting'
-        elif now - generated > max(STALE_AFTER_S, 2 * (latest.get('poll_interval_s') or 0) + 30):
+        elif now - generated > max(STALE_AFTER_S, 2 * (latest.get('poll_interval_s') or 0) + 60):
             stale_reason = (last_error or {}).get('error') or 'no_recent_poll'
         elif last_error:
             stale_reason = last_error.get('error')
