@@ -184,3 +184,18 @@ def test_real_merge_queues_sort_before_manual_pr_queues(api):
     ))
     st = svc.status('24h')
     assert [r['repo'] for r in st['repos']] == ['acme/real-train', 'acme/manual-heavy']
+    # Author-held merge_train entries (alarm=False) must not force severity='blocked'.
+    svc.store().record(dict(
+        generated_at=svc.clock(),
+        repos=[
+            dict(repo='acme/real-train', branch='main', mode='merge_train', depth=2,
+                 entries=[
+                     dict(number=2, state='AWAITING_CHECKS', wait_s=100, alarm=True),
+                     dict(number=3, state='UNMERGEABLE', train_state='held', wait_s=99999, alarm=False),
+                 ]),
+        ],
+        bottlenecks=[], merged=[], jobs_done=[], rate_limit={}, calls={},
+    ))
+    st2 = svc.status('24h')
+    train_repo = next(r for r in st2['repos'] if r['repo'] == 'acme/real-train')
+    assert train_repo['severity'] == 'active'
