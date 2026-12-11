@@ -1,29 +1,19 @@
-"""GET /api/plugins/throughput/v1/series?range=1h|6h|24h|7d[&by=gateway|model] (see ../series.py for the payload).
-GET / PUT /api/plugins/throughput/v1/throttle: the fleet's token throttle level (../throttle.py) and the
-subscription pools' runway (../runway.py). PUT body ``{"percent": 0..100}``.
-PUT / DELETE /api/plugins/throughput/v1/throttle/burst: start a burst on the budget level (body ``{"factor": 1 < f <= 4,
-"hours": 0 < h <= 24}``; 409 on a manual or expired level) or end it now.
-PUT /api/plugins/throughput/v1/throttle/pacing: the budget pacing switch (body ``{"on": true|false}``, anything else a
-400); answers with the GET /v1/throttle payload, whose ``pacing`` is ``{state, publisher, budget_seen}``.
-GET /api/plugins/throughput/v1/budget[?factor=&hours=[&projection_only=1]]: this host's capacity model, the measured
-spend per provider over 7 days (cached a minute per process) and the current burst, plus the cost of the given burst
-(../budget_view.py); ``projection_only`` returns just the burst and its cost.
+"""Throughput dashboard REST routes (`/v1/series`, `/v1/value`, `/v1/sweeper`, `/v1/throttle*`, `/v1/budget`, `/v1/watch`).
 
-POST /api/plugins/throughput/v1/watch (body ``{"series": [{"range": "6h", "by": "gateway"}, ...], "advisory": bool}``):
-register interest (5 min) and catch up: answers the current snapshot (below). GET /v1/throttle and /v1/series count as
-interest too. Only GET /v1/throttle and a watch with ``advisory: true`` keep the per-minute slots advisory computing.
-Push: ``plugin.throughput.snapshot`` ``{feed, epoch, seq, at, minute, interval_s, throttle, series, series_keys}`` once a
-minute (right after the minute's advisory flight, advisory.py; at the latest ``PUSH_DEADLINE_S`` into the minute), once
-when interest starts, and after every other finished advisory flight (a cold start), while a client showed interest
-in the last ``INTEREST_S``. ``throttle`` is
-the GET /v1/throttle payload, ``series`` the GET /v1/series payloads of the (range, by) views read or watched lately
-(at most ``MAX_SERIES_KEYS``). JSON-safe; over ``PUSH_MAX_BYTES`` the series are sent by name only (``series_keys``).
-``feed`` (host:pid) is also on the GET /v1/throttle payload, so a client can tell which connection a push is from.
+- `GET /v1/series?range=1h|6h|24h|7d[&by=gateway|model]`: single-flight per `(range, by)` for 15 s (SWR).
+  Token metrics (`tokens_io`, `tokens_cache`, per-model minutes) source directly from `hermes-llm` when active,
+  merging session rows from Aurora CP and preserving gateway-keyed wire compatibility for Desktop chips.
+- `GET / PUT /v1/throttle`, `PUT / DELETE /v1/throttle/burst`, `PUT /v1/throttle/pacing`: local throttle/pacing/burst
+  level (`../throttle.py`) and subscription pool runway (`../runway.py`), plus best-effort non-fatal mirroring of
+  operator mutations to `hermes-llm` `PUT /admin/v1/pacing`.
+- `GET /v1/budget[?factor=&hours=[&projection_only=1]]`: capacity model, 7d provider spend, and burst projection.
+- `POST /v1/watch`: register 5 min snapshot interest (`plugin.throughput.snapshot`) and return the catch-up snapshot.
+  `GET /v1/throttle` and `watch(advisory=True)` keep per-minute slot advisory flights alive (`../advisory.py`).
+  Payloads exceeding `PUSH_MAX_BYTES` send `series_keys` names only so clients refetch individual views.
 
-Loaded by path by the dashboard, outside its package: the plugin package is imported under a private name.
-Single-flight per (range, by) for 15 s; the slow work (sqlite reads, registry fetch) runs in a worker thread.
-Requesting the series also starts the sampler in this process if no other process on this Hermes root runs it
-(a file lock keeps it to one).
+Loaded by path by the dashboard under a private module name (`hermes_throughput_plugin`).
+Requesting series starts the process-local sampler and value scorer if no peer holds the root lock.
+``feed`` (`host:pid`) is also attached to `GET /v1/throttle` so Desktop clients match push ownership.
 """
 from __future__ import annotations
 
@@ -748,6 +738,11 @@ async def get_concurrency() -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+def _mirror_pacing(payload: Dict[str, Any]) -> None:
+    import importlib
+    importlib.import_module(pkg().__name__ + ".store").mirror_pacing(payload)
+
+
 def set_cap(cap_per_min: Any) -> Dict[str, Any]:
     """A person sets the fleet's token cap in tokens per minute (None = no cap of their own; the budget alone
     then caps on a budget fleet). Stored as a ``manual`` level stamped after the level in force."""
@@ -757,11 +752,13 @@ def set_cap(cap_per_min: Any) -> Dict[str, Any]:
     sampler, _ = _services()
     import importlib
     throttle = importlib.import_module(pkg().__name__ + ".throttle")
+    store_mod = importlib.import_module(pkg().__name__ + ".store")
     root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
     level = throttle.effective(root, hub_db, now)
     stamp = max(now, level["set_at"] + 0.002)  # 2 ms: stamps round to 1 ms
     throttle.write_cap(root, None if cap_per_min is None else cap_per_min / 60.0, stamp, level)
     throttle.note_seen(root, hub_db, stamp)
+    _mirror_pacing(store_mod.pacing_for_cap(cap_per_min, pacing_off=throttle.pacing_off(level)))
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -771,13 +768,15 @@ def set_throttle(percent: Any) -> Dict[str, Any]:
     sampler, _ = _services()
     import importlib
     throttle = importlib.import_module(pkg().__name__ + ".throttle")
+    store_mod = importlib.import_module(pkg().__name__ + ".store")
     root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    # Stamp it after the level in force, so a gateway whose clock runs ahead cannot outrank this newer setting.
     level = throttle.effective(root, hub_db, now)
     stamp = _stamp_after(level, now)
-    # On a budget level only percent and set_at change: the pool caps (reserve holds) stay in force fleet-wide.
-    throttle.set_level(root, level, percent, stamp, throttle.reference_rate(sampler.series_path(root), now))
+    ref = throttle.reference_rate(sampler.series_path(root), now)
+    throttle.set_level(root, level, percent, stamp, ref)
     throttle.note_seen(root, hub_db, stamp)
+    _mirror_pacing(store_mod.pacing_for_throttle(percent, pacing_off=throttle.pacing_off(level),
+                                                 ref_per_s=level.get("cap_per_s") or ref))
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -941,6 +940,7 @@ def set_burst(factor: Any, hours: Any) -> Dict[str, Any]:
     stamp = _stamp_after(level, now)
     throttle.set_burst(root, level, factor, hours * 3600.0, stamp)  # BurstRefused on a manual or expired level
     throttle.note_seen(root, hub_db, stamp)
+    _mirror_pacing({"mode": "burst", "burst_multiplier": factor, "burst_duration_sec": hours * 3600.0})
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -953,6 +953,7 @@ def clear_burst() -> Dict[str, Any]:
     stamp = _stamp_after(level, now)
     if throttle.clear_burst(root, level, stamp):
         throttle.note_seen(root, hub_db, stamp)
+    _mirror_pacing({"mode": "unlimited" if throttle.pacing_off(level) else "auto_budget"})
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -970,6 +971,7 @@ def set_pacing(on: Any) -> Dict[str, Any]:
     stamp = throttle.set_pacing(root, level, on, now, throttle.reference_rate(sampler.series_path(root), now))
     if stamp is not None:
         throttle.note_seen(root, hub_db, stamp)
+    _mirror_pacing({"mode": "auto_budget" if on else "unlimited"})
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -1066,8 +1068,6 @@ async def get_budget(factor: float | None = Query(None), hours: float | None = Q
 # ── push: one snapshot a minute while someone looks ──────────────────────────────────────────────────────────────────
 import itertools  # noqa: E402
 import json  # noqa: E402
-import logging  # noqa: E402
-import os  # noqa: E402
 import socket  # noqa: E402
 import uuid  # noqa: E402
 

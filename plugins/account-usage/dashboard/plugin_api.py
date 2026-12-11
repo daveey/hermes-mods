@@ -35,7 +35,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import functools
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Body, Depends, HTTPException, Query, Request
 from starlette.concurrency import run_in_threadpool
 
 
@@ -148,7 +148,7 @@ _QUOTA_MARKERS = ('quota', 'rate_limit', 'usage_limit', 'billing', 'exhausted')
 @router.get('/ping')
 def ping() -> Dict[str, Any]:
     return {'api': 2, 'features': ['reconnect_status', 'auth_launch', 'reconnect_removed', 'sign_in_route',
-                                   'credential_health']}
+                                   'credential_health', 'vault_proxy']}
 
 
 class ReconnectBody(BaseModel):
@@ -561,3 +561,128 @@ async def post_forecast(body: ForecastBody, request: Request):
     # Small reads (the weekly windows + a 0.5 s-bounded pacing history): the control lane, so the bar's
     # sparklines keep loading while slow session/kanban reads fill the shared pool.
     return await _on_lane('control', forecasts, body, request=request)
+
+
+# ── hermes-llm vault & call introspection proxy (/vault/*) ───────────────────
+
+import urllib.error  # noqa: E402
+import urllib.parse  # noqa: E402
+import urllib.request  # noqa: E402
+
+_VAULT_SECRET_KEYS = frozenset({
+    'credentials', 'credentials_ciphertext', 'access_token', 'refresh_token', 'api_key', 'token', 'client_secret',
+})
+
+
+def _hermes_llm_url() -> str:
+    return os.environ.get('HERMES_LLM_URL', '').strip().rstrip('/') or 'http://127.0.0.1:8765'
+
+
+def _hermes_llm_token() -> str:
+    tok = os.environ.get('HERMES_LLM_TOKEN', '').strip()
+    if tok:
+        return tok
+    try:
+        return (Path.home() / '.config' / 'hermes-llm' / 'token').read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+
+
+def _scrub_vault(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _scrub_vault(v) for k, v in value.items() if k not in _VAULT_SECRET_KEYS}
+    if isinstance(value, list):
+        return [_scrub_vault(item) for item in value]
+    return value
+
+
+def _vault_request(method: str, endpoint: str, *, payload: Dict[str, Any] | None = None,
+                   params: Dict[str, Any] | None = None, timeout: float = 10.0) -> Dict[str, Any]:
+    url = f"{_hermes_llm_url()}{endpoint}"
+    clean_params = {k: v for k, v in (params or {}).items() if v not in (None, '')}
+    if clean_params:
+        url = f"{url}?{urllib.parse.urlencode(clean_params)}"
+    headers = {'Accept': 'application/json'}
+    tok = _hermes_llm_token()
+    if tok:
+        headers['Authorization'] = f'Bearer {tok}'
+    raw_body = None
+    if payload is not None:
+        raw_body = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        parsed = json.loads(raw.decode('utf-8')) if raw else {}
+        return _scrub_vault(parsed) if isinstance(parsed, dict) else {'data': _scrub_vault(parsed)}
+    except urllib.error.HTTPError as exc:
+        detail = f'Vault request failed ({exc.code})'
+        try:
+            err_body = json.loads(exc.read().decode('utf-8', errors='replace'))
+            if isinstance(err_body, dict):
+                msg = err_body.get('error') or err_body.get('detail')
+                if isinstance(msg, str) and msg.strip():
+                    detail = msg.strip()[:240]
+        except Exception:
+            pass
+        raise HTTPException(status_code=exc.code if 400 <= exc.code < 600 else 502, detail=detail) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='hermes-llm vault is unavailable') from None
+
+
+def _vault_account_path(account_id: str, action: str = '') -> str:
+    aid = str(account_id or '').strip()
+    if not aid or len(aid) > 256:
+        raise HTTPException(status_code=400, detail='Invalid account_id')
+    encoded = urllib.parse.quote(aid, safe='')
+    return f'/admin/v1/accounts/{encoded}/{action}' if action else f'/admin/v1/accounts/{encoded}'
+
+
+@router.get('/vault/accounts')
+async def get_vault_accounts(request: Request, include_archived: bool = Query(False)) -> Dict[str, Any]:
+    params = {'include_archived': '1'} if include_archived else None
+    return await _on_lane('control', _vault_request, 'GET', '/admin/v1/accounts', params=params, request=request)
+
+
+@router.post('/vault/accounts')
+async def post_vault_account(request: Request, body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='JSON object required')
+    return await _on_lane('control', _vault_request, 'POST', '/admin/v1/accounts', payload=body, request=request)
+
+
+@router.post('/vault/accounts/{account_id}/pause')
+async def post_vault_account_pause(account_id: str, request: Request,
+                                   body: Dict[str, Any] = Body(default_factory=dict)) -> Dict[str, Any]:
+    path = _vault_account_path(account_id, 'pause')
+    return await _on_lane('control', _vault_request, 'POST', path, payload=body if isinstance(body, dict) else {},
+                          request=request)
+
+
+@router.post('/vault/accounts/{account_id}/resume')
+async def post_vault_account_resume(account_id: str, request: Request) -> Dict[str, Any]:
+    path = _vault_account_path(account_id, 'resume')
+    return await _on_lane('control', _vault_request, 'POST', path, payload={}, request=request)
+
+
+@router.post('/vault/accounts/{account_id}/ping')
+async def post_vault_account_ping(account_id: str, request: Request) -> Dict[str, Any]:
+    path = _vault_account_path(account_id, 'ping')
+    return await _on_lane('control', _vault_request, 'POST', path, payload={}, timeout=15.0, request=request)
+
+
+@router.delete('/vault/accounts/{account_id}')
+async def delete_vault_account(account_id: str, request: Request) -> Dict[str, Any]:
+    path = _vault_account_path(account_id)
+    return await _on_lane('control', _vault_request, 'DELETE', path, request=request)
+
+
+@router.get('/vault/calls')
+async def get_vault_calls(request: Request, limit: int = Query(30, ge=1, le=200),
+                          provider: str = Query('', max_length=64), account: str = Query('', max_length=256),
+                          outcome: str = Query('', max_length=64), lane: str = Query('', max_length=128),
+                          workload: str = Query('', max_length=64)) -> Dict[str, Any]:
+    params = {'limit': limit, 'provider': provider, 'account': account, 'outcome': outcome, 'lane': lane,
+              'workload': workload}
+    return await _on_lane('control', _vault_request, 'GET', '/v1/introspect/calls', params=params, request=request)

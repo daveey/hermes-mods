@@ -12,9 +12,116 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import threading
+import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
+
+DEFAULT_HERMES_LLM_URL = "http://127.0.0.1:8765"
+_LLM_PROBE_TTL_S = 30.0
+_llm_probe_lock = threading.Lock()
+_llm_probe_cache: dict[str, tuple[float, bool]] = {}
+
+
+def _hermes_llm_token() -> str:
+    tok = os.environ.get("HERMES_LLM_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        return (Path.home() / ".config" / "hermes-llm" / "token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _explicit_hermes_llm_url() -> Optional[str]:
+    if os.environ.get("HERMES_THROUGHPUT_USE_HERMES_LLM", "").strip() == "0":
+        return None
+    url = os.environ.get("HERMES_LLM_URL", "").strip().rstrip("/")
+    if url:
+        return url
+    if os.environ.get("HERMES_THROUGHPUT_USE_HERMES_LLM", "").strip() == "1":
+        return DEFAULT_HERMES_LLM_URL
+    return None
+
+
+def _hermes_llm_request(base_url: str, method: str, endpoint: str, *, payload: Optional[dict[str, Any]] = None,
+                        params: Optional[dict[str, Any]] = None, timeout: float = 5.0) -> Any:
+    url = f"{base_url.rstrip('/')}{endpoint}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    headers = {"Accept": "application/json"}
+    tok = _hermes_llm_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _probe_hermes_llm(base_url: str = DEFAULT_HERMES_LLM_URL) -> bool:
+    key = base_url.rstrip("/")
+    now = time.monotonic()
+    with _llm_probe_lock:
+        hit = _llm_probe_cache.get(key)
+        if hit is not None and now - hit[0] < _LLM_PROBE_TTL_S:
+            return hit[1]
+    ok = False
+    try:
+        res = _hermes_llm_request(key, "GET", "/healthz", timeout=0.5)
+        ok = isinstance(res, dict) and bool(res.get("ok"))
+    except Exception:
+        ok = False
+    with _llm_probe_lock:
+        _llm_probe_cache[key] = (time.monotonic(), ok)
+    return ok
+
+
+def mirror_pacing(payload: dict[str, Any]) -> bool:
+    """Best-effort mirror of operator throttle/pacing/burst mutations to hermes-llm PUT /admin/v1/pacing."""
+    url = _explicit_hermes_llm_url()
+    if url is None:
+        if os.environ.get("HERMES_THROUGHPUT_USE_HERMES_LLM", "").strip() == "0" or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        if not _probe_hermes_llm(DEFAULT_HERMES_LLM_URL):
+            return False
+        url = DEFAULT_HERMES_LLM_URL
+    try:
+        _hermes_llm_request(url, "PUT", "/admin/v1/pacing", payload=payload, timeout=1.5)
+        return True
+    except Exception:
+        return False
+
+
+def pacing_for_cap(cap_per_min: Optional[float], *, pacing_off: bool = False) -> dict[str, Any]:
+    if cap_per_min is None:
+        return {"mode": "unlimited" if pacing_off else "auto_budget"}
+    if cap_per_min <= 0:
+        return {"mode": "pause_background", "manual_tok_per_min": 0}
+    return {"mode": "manual_cap", "manual_tok_per_min": max(1, int(round(float(cap_per_min))))}
+
+
+def pacing_for_throttle(percent: float, *, pacing_off: bool = False,
+                        ref_per_s: Optional[float] = None) -> dict[str, Any]:
+    if percent >= 100:
+        return {"mode": "pause_background"}
+    if percent <= 0:
+        return {"mode": "unlimited" if pacing_off else "auto_budget"}
+    if ref_per_s and ref_per_s > 0:
+        tpm = max(1, int(round((1.0 - float(percent) / 100.0) * float(ref_per_s) * 60.0)))
+        return {"mode": "manual_cap", "manual_tok_per_min": tpm}
+    return {"mode": "auto_budget"}
+
+
+def _is_token_metric(metric: str) -> bool:
+    return metric in ("tokens_io", "tokens_cache") or metric.startswith(("tokens_io:", "tokens_cache:"))
 
 _AURORA_GUARD: Optional[dict[str, Any]] = None
 
@@ -141,11 +248,33 @@ def counter_delta(prev: float, cur: float) -> float:
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._aurora = _aurora_throughput_config(self.path)
-        if self._aurora is None:
+        has_env_llm = bool(os.environ.get("HERMES_LLM_URL", "").strip()) and (
+            os.environ.get("HERMES_THROUGHPUT_USE_HERMES_LLM", "").strip() != "0"
+        )
+        try:
+            self._aurora = _aurora_throughput_config(self.path)
+        except RuntimeError:
+            if not has_env_llm:
+                raise
+            self._aurora = None
+        if self._aurora is None and not has_env_llm:
             raise RuntimeError("Aurora throughput configuration required")
 
+    def _cp_is_default(self) -> bool:
+        return "_cp" not in self.__dict__ and getattr(type(self), "_cp", None) is _DEFAULT_STORE_CP
 
+    def _hermes_llm_source(self) -> tuple[Optional[str], bool]:
+        """Return ``(base_url, explicit)`` when reads should source token series from hermes-llm."""
+        explicit = _explicit_hermes_llm_url()
+        if explicit is not None:
+            return explicit, True
+        if (os.environ.get("HERMES_THROUGHPUT_USE_HERMES_LLM", "").strip() == "0"
+                or os.environ.get("PYTEST_CURRENT_TEST")
+                or not self._cp_is_default()):
+            return None, False
+        if _probe_hermes_llm(DEFAULT_HERMES_LLM_URL):
+            return DEFAULT_HERMES_LLM_URL, False
+        return None, False
 
     def _cp(self, method: str, endpoint: str, *, payload: Optional[dict[str, Any]] = None,
             params: Optional[dict[str, Any]] = None):
@@ -241,9 +370,36 @@ class Store:
         return
 
     # --- reads --------------------------------------------------------------------------------------
+    def _cp_optional_read(self, endpoint: str, params: dict[str, Any], *, explicit_llm: bool) -> dict[str, Any]:
+        if self._aurora is None and self._cp_is_default():
+            return {}
+        try:
+            res = self._cp("GET", endpoint, params=params)
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            if explicit_llm:
+                return {}
+            raise
+
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
-        res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": int(now) - RETENTION_S})
+        cutoff = int(now) - RETENTION_S
+        llm_url, explicit = self._hermes_llm_source()
+        if llm_url is not None:
+            try:
+                llm_res = _hermes_llm_request(llm_url, "GET", "/v1/stats/throughput-store/reporters",
+                                              params={"cutoff": cutoff})
+                token_reps = {(str(g), str(m)) for g, m in llm_res.get("reporters", []) if _is_token_metric(str(m))}
+                cp_res = self._cp_optional_read("/v1/stores/throughput/reporters", {"cutoff": cutoff},
+                                                explicit_llm=explicit)
+                other_reps = {(g, m) for g, m in cp_res.get("reporters", []) if not _is_token_metric(str(m))}
+                return token_reps | other_reps
+            except Exception:
+                if explicit:
+                    raise
+                with _llm_probe_lock:
+                    _llm_probe_cache.pop(llm_url.rstrip("/"), None)
+        res = self._cp("GET", "/v1/stores/throughput/reporters", params={"cutoff": cutoff})
         return {(g, m) for g, m in res.get("reporters", [])}
 
     def bucketed(self, since: int, until: int, bucket_s: int) -> dict[tuple[str, str], list[Optional[float]]]:
@@ -255,13 +411,29 @@ class Store:
         """``(sums, sampled)``: ``bucketed`` plus ``{(gateway, metric): [sampled minutes per bucket]}``, so a
         partly sampled bucket's rate can be its sum over the sampled minutes, not over the whole bucket.
 
-        Aggregation is performed by the control plane, not a local SQL reader."""
+        Aggregation is performed by the control plane (or hermes-llm for token metrics), not a local SQL reader."""
         n = (until - since) // bucket_s
         out: dict[tuple[str, str], list[Optional[float]]] = {}
         cover: dict[tuple[str, str], list[int]] = {}
-        res = self._cp("GET", "/v1/stores/throughput/bucketed-sampled",
-                       params={"since": int(since), "until": int(until), "bucket_s": int(bucket_s)})
-        rows = res.get("rows", [])
+        params = {"since": int(since), "until": int(until), "bucket_s": int(bucket_s)}
+        rows = None
+        llm_url, explicit = self._hermes_llm_source()
+        if llm_url is not None:
+            try:
+                llm_res = _hermes_llm_request(llm_url, "GET", "/v1/stats/throughput-store/bucketed-sampled",
+                                              params=params)
+                cp_res = self._cp_optional_read("/v1/stores/throughput/bucketed-sampled", params,
+                                                explicit_llm=explicit)
+                rows = [r for r in llm_res.get("rows", []) if _is_token_metric(str(r[1]))]
+                rows.extend(r for r in cp_res.get("rows", []) if not _is_token_metric(str(r[1])))
+            except Exception:
+                if explicit:
+                    raise
+                with _llm_probe_lock:
+                    _llm_probe_cache.pop(llm_url.rstrip("/"), None)
+        if rows is None:
+            res = self._cp("GET", "/v1/stores/throughput/bucketed-sampled", params=params)
+            rows = res.get("rows", [])
         for g, m, b, total, sampled in rows:
             arr = out.setdefault((g, m), [None] * n)
             cov = cover.setdefault((g, m), [0] * n)
@@ -274,8 +446,19 @@ class Store:
         """``{kind: {model: {minute: tokens summed over gateways}}}`` over ``[since, until)`` for the model rows
         (``unreported`` included: it marks the sampled minutes). Minutes where every gateway's row is NULL are
         absent."""
-        res = self._cp("GET", "/v1/stores/throughput/model-minutes",
-                       params={"since": int(since), "until": int(until)})
+        params = {"since": int(since), "until": int(until)}
+        res = None
+        llm_url, explicit = self._hermes_llm_source()
+        if llm_url is not None:
+            try:
+                res = _hermes_llm_request(llm_url, "GET", "/v1/stats/throughput-store/model-minutes", params=params)
+            except Exception:
+                if explicit:
+                    raise
+                with _llm_probe_lock:
+                    _llm_probe_cache.pop(llm_url.rstrip("/"), None)
+        if res is None:
+            res = self._cp("GET", "/v1/stores/throughput/model-minutes", params=params)
         kinds = res.get("kinds", {})
         return {
             k: {
@@ -284,3 +467,6 @@ class Store:
             }
             for k in MODEL_KINDS
         }
+
+
+_DEFAULT_STORE_CP = Store._cp
