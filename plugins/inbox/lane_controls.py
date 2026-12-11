@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 ACTOR = "operator:desktop"
 WRITE_TIMEOUT_S = 20.0
+REFRESH_TIMEOUT_S = 2.0
 ROLES = {"accelerate", "scout", "retro", "probes"}
 LOG_ROLES = ROLES | {"critic", "promoter", "builder", "judge", "vetter", "all"}
 
@@ -27,7 +28,7 @@ def _connection(bridge, home, lane):
 
 
 def _read_lane(bridge, cfg, lane):
-    response = bridge._cp_request(*cfg, "GET", "/v1/lanes", timeout=WRITE_TIMEOUT_S)
+    response = bridge._cp_request(*cfg, "GET", "/v1/lanes", timeout=REFRESH_TIMEOUT_S)
     rows = response.get("lanes") or []
     row = next((row for row in rows if isinstance(row, dict) and row.get("name") == lane), None)
     if not isinstance(row, dict):
@@ -35,7 +36,15 @@ def _read_lane(bridge, cfg, lane):
     return row
 
 
-def _write(bridge, cfg, path, body, *, lane: str | None = None):
+def _with_lane_refresh(bridge, cfg, lane, acknowledgement):
+    try:
+        row = _read_lane(bridge, cfg, lane)
+    except Exception:
+        return {**acknowledgement, "refresh_confirmed": False}
+    return {**acknowledgement, "lane": row, "refresh_confirmed": True}
+
+
+def _write(bridge, cfg, path, body, *, lane):
     if body.get("max_concurrent_runs") is not None:
         raise ValueError("lanes are uncapped; use pause/resume instead")
     groups = {}
@@ -83,7 +92,7 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
     result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
     if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
         raise RuntimeError("CP did not acknowledge lane policy update")
-    return {**result, "lane": _read_lane(bridge, cfg, lane)}
+    return _with_lane_refresh(bridge, cfg, lane, result)
 
 
 def role_frequency(bridge, home, lane, payload):
@@ -159,7 +168,7 @@ def governor(bridge, home, lane, payload):
     if not clear and "paused" not in payload:
         raise ValueError("paused or clearing a legacy cap is required")
     epoch = payload.get("expected_epoch")
-    if epoch is not None and (type(epoch) is not int or epoch < 0):
+    if (payload.get("paused") is False or epoch is not None) and (type(epoch) is not int or epoch < 0):
         raise ValueError("expected_epoch must be a nonnegative integer")
     cfg, path = _connection(bridge, home, lane)
     body = {"actor": ACTOR, "reason": payload.get("reason") or "desktop lane governor update"}
@@ -170,16 +179,11 @@ def governor(bridge, home, lane, payload):
         if "paused" in payload:
             action = "pause" if payload["paused"] else "resume"
             if action == "resume":
-                if epoch is None:  # Compatibility callers without a displayed snapshot.
-                    current = _read_lane(bridge, cfg, lane)
-                    epoch = current.get("pause_epoch")
-                    if type(epoch) is not int:
-                        raise RuntimeError("CP did not return lane pause epoch")
                 body["expected_epoch"] = epoch
             response = bridge._cp_request(*cfg, "POST", path + "/" + action, body=body, timeout=WRITE_TIMEOUT_S)
             if not isinstance(response, dict) or not isinstance(response.get("lane"), dict):
                 raise RuntimeError("CP did not acknowledge lane lifecycle update")
-            result = {**result, **response, "lane": _read_lane(bridge, cfg, lane)}
+            result = _with_lane_refresh(bridge, cfg, lane, response)
         return {"ok": True, **result}
     finally:
         bridge.invalidate_cache(lane)

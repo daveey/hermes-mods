@@ -136,7 +136,7 @@ test('lanes are always uncapped; legacy cap modes cannot send concurrency writes
     if (opts.method === 'PUT' || opts.method === 'POST') writes.push({ path, ...opts })
     return { ok: true, lane: { lane: 'sample', max_concurrent_runs: null, paused: false } }
   } })
-  store.$loopsData.set({ available: true, loops: [{ lane: 'sample', max_concurrent_runs: 4,
+  store.$loopsData.set({ available: true, gateway: 'local', loops: [{ lane: 'sample', max_concurrent_runs: 4,
     max_concurrent_runs_reason: 'red_main_cap [restore_cap=12]', max_concurrent_runs_set_by: 'repopt:watch-main' }] })
   store.$selectedLoopLane.set('sample')
   store.$throttleDrawerOpen.set(true)
@@ -520,11 +520,11 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
         }
       }
       if (path === '/lanes/policy/schema') return { switches: [
-        { key: 'roles.preset', values: ['balanced'], ttl_range: [1, 31536000] },
+        { key: 'roles.preset', values: ['balanced'], ttl_values: [600] },
         ...['build', 'accelerate', 'discover', 'judge', 'retro_hygiene'].map(key => ({
-          key: `roles.dials.${key}`, values: ['off', 'low', 'med', 'high', 'surge'], ttl_range: [1, 31536000]
+          key: `roles.dials.${key}`, values: ['off', 'low', 'med', 'high', 'surge'], ttl_range: [1200, 1800]
         })),
-        ...['critic_promoter', 'vetter'].map(role => ({ key: `approvals.${role}`, values: ['ask_all', 5, 15, 30] }))
+        ...['critic_promoter', 'vetter'].map(role => ({ key: `approvals.${role}`, values: ['ask_all', 5, 15, 30], ttl_values: [3600] }))
       ] }
       if (path === '/loops/lanes/babybear/role-policy' && !opts.method) return { revision: 6, switches: {
         'roles.preset': { effective: 'balanced' },
@@ -735,6 +735,13 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     // 7 Canonical Roles + clickable concrete frequency pills + Session Log Inspector + Open Wide in Middle
     const roleRows = slot(deckWithThrottle, 'lane-role-row')
     assert.equal(roleRows.length, 7, 'renders all 7 loop roles')
+    const [presetTtl] = all(deckWithThrottle, n => n.props['aria-label'] === 'Role policy TTL (seconds)')
+    assert.deepEqual(presetTtl.props.children.map(text), ['Always', '600s'])
+    const ttlFor = role => all(roleRows.find(n => n.props['data-role'] === role),
+      n => n.type === 'input' || n.type === 'select')[0]
+    assert.equal(ttlFor('accelerate')?.props.min, 1200)
+    assert.equal(ttlFor('accelerate').props.max, 1800)
+    assert.deepEqual(ttlFor('vetter').props.children.map(text), ['Always', '3600s'])
     const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === 'high')[0]
     assert.equal(text(accelFreq30m), '30m', 'keeps the label for a known schema level')
     await accelFreq30m.props.onClick()
@@ -812,6 +819,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     const resumeBtn = byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')
     assert.equal(text(resumeBtn), '▶ Resume')
     store.$loopsGateway.set('other-gateway')
+    assert.equal(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause'), undefined)
     withLifecycle(true, 8, 'other-gateway')
     const beforeSwitchClick = restCalls.filter(c => c.method === 'PUT' || c.method === 'POST').length
     await resumeBtn.props.onClick()

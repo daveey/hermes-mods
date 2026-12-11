@@ -221,8 +221,8 @@ export function renderLaneOperations({
   actionBusy,
   store,
   laneKey,
-  policyTtl: policyTtlValue,
-  setPolicyTtl,
+  policyTtls,
+  setPolicyTtls,
   view,
   loop,
   roleRowByKey,
@@ -232,7 +232,9 @@ export function renderLaneOperations({
 }) {
   const { presets, activePreset, preset, switches, registry, revision, gateway } = policy
   const ready = Number.isSafeInteger(revision)
-  const presetTtl = policyTtl(preset, policyTtlValue)
+  const presetTtlValue = policyTtls['roles.preset'] ?? ''
+  const presetTtl = policyTtl(preset, presetTtlValue)
+  const updateTtl = key => value => setPolicyTtls(previous => ({ ...previous, [key]: value }))
   return jsx(LaneDeckSection, {
     id: 'ops',
     title: 'Ops & Roles',
@@ -269,7 +271,7 @@ export function renderLaneOperations({
                           type: 'button',
                           'data-slot': 'lane-role-preset-pill',
                           'data-preset': p.id,
-                          disabled: Boolean(actionBusy) || !ready || (policyTtlValue !== '' && !presetTtl.ttl_seconds),
+                          disabled: Boolean(actionBusy) || !ready || (presetTtlValue !== '' && !presetTtl.ttl_seconds),
                           onClick: () => void store.updateLaneRolePolicy?.(laneKey, {
                             preset: p.id,
                             expected_revision: revision,
@@ -290,7 +292,7 @@ export function renderLaneOperations({
                       }),
                       jsx(PolicyTtlInput, {
                         entry: preset, 'aria-label': 'Role policy TTL (seconds)',
-                        value: policyTtlValue, onChange: setPolicyTtl,
+                        value: presetTtlValue, onChange: updateTtl('roles.preset'),
                         style: { height: 20, fontSize: '0.61rem', color: C.muted }
                       })
                     ]
@@ -307,7 +309,8 @@ export function renderLaneOperations({
                   const effective = switches[key]?.effective
                   const currentOpt = spec.dialKey ? effective : effective?.limit_usd
                   const opts = spec.dialKey ? entry?.values : (entry?.properties?.limit_usd?.values ?? entry?.values)
-                  const ttl = policyTtl(entry, policyTtlValue).ttl_seconds
+                  const ttlValue = policyTtls[key] ?? ''
+                  const ttl = policyTtl(entry, ttlValue).ttl_seconds
                 const activeCnt = Number(tlRow?.active_count || 0) || 0
                 const ticks = Array.isArray(tlRow?.ticks_12h) ? tlRow.ticks_12h : []
                 const logsActive = roleInspector && roleInspector.lane === laneKey && roleInspector.role === spec.role
@@ -381,6 +384,11 @@ export function renderLaneOperations({
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
                       children: [
+                        jsx(PolicyTtlInput, {
+                          entry, value: ttlValue, onChange: updateTtl(key),
+                          'aria-label': `${spec.title} TTL (seconds)`,
+                          style: { height: 20, fontSize: '0.61rem', color: C.muted }
+                        }),
                         jsx('div', {
                           'data-slot': 'lane-role-freq-pills',
                           'data-role': spec.role,
@@ -396,7 +404,7 @@ export function renderLaneOperations({
                               'data-slot': 'lane-role-freq-pill',
                               'data-role': spec.role,
                               'data-option': opt,
-                              disabled: Boolean(actionBusy) || !ready || (policyTtlValue !== '' && !ttl),
+                              disabled: Boolean(actionBusy) || !ready || (ttlValue !== '' && !ttl),
                               'aria-pressed': activeOpt ? 'true' : 'false',
                               onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: ttl, expectedRevision: revision, renderedGateway: gateway }),
                               style: {

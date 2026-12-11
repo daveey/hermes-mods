@@ -713,6 +713,7 @@ export function createStore(ctx) {
     fetchLoops,
     setLoopsWindow,
     fetchLoopView,
+    selectedLoopsGateway,
     updateLoopGovernor,
     $lanePolicies,
     fetchLanePolicy,

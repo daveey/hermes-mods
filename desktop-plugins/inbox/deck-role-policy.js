@@ -82,7 +82,8 @@ export function RolePolicyControlBar({
   const snapshot = useLanePolicy(store, laneKey)
   const { switches, preset, dials, revision, gateway, presets: presetList, activePreset, hasExplicit } = policyControls(snapshot)
   const [expanded, setExpanded] = useState(Boolean(defaultExpanded))
-  const [ttlId, setTtlId] = useState('')
+  const [ttls, setTtls] = useState({})
+  const ttlId = ttls['roles.preset'] ?? ''
   const [saving, setSaving] = useState(false)
   const [errMsg, setErrMsg] = useState('')
   if (!Number.isSafeInteger(revision)) return null
@@ -90,7 +91,7 @@ export function RolePolicyControlBar({
   const attribution = switches['roles.preset']
   const { set_by: setBy, set_at: setAt, expires_at: expiresAt } = attribution || {}
   const expiryTxt = fmtPolicyExpiry(expiresAt)
-  const invalidTtl = entry => ttlId !== '' && !policyTtl(entry, ttlId).ttl_seconds
+  const invalidPresetTtl = ttlId !== '' && !policyTtl(preset, ttlId).ttl_seconds
   const commitPolicy = async payload => {
     if (!laneKey || !store?.updateLaneRolePolicy || saving) return
     setSaving(true)
@@ -149,7 +150,7 @@ export function RolePolicyControlBar({
               return jsx('button', {
                 type: 'button',
                 className: BTN,
-                disabled: saving || invalidTtl(preset),
+                disabled: saving || invalidPresetTtl,
                 'data-action': 'role-policy-preset',
                 'data-preset': p.id,
                 'data-lane': laneKey,
@@ -192,7 +193,7 @@ export function RolePolicyControlBar({
             'aria-label': `Role policy TTL (seconds) for ${laneKey}`,
             disabled: saving,
             value: ttlId,
-            onChange: setTtlId,
+            onChange: value => setTtls(previous => ({ ...previous, 'roles.preset': value })),
             style: {
               height: 22,
               padding: '0 6px',
@@ -272,6 +273,8 @@ export function RolePolicyControlBar({
                   gap: 8
                 },
                 children: dials.map(dial => {
+                  const dialTtl = ttls[dial.key] ?? ''
+                  const ttl = policyTtl(dial, dialTtl)
                   const curLv = switches[`roles.dials.${dial.key}`]?.effective
                   return jsxs('div', {
                     'data-slot': 'role-policy-dial',
@@ -295,7 +298,7 @@ export function RolePolicyControlBar({
                           return jsx('button', {
                             type: 'button',
                             className: BTN,
-                            disabled: saving || invalidTtl(dial),
+                            disabled: saving || (dialTtl !== '' && !ttl.ttl_seconds),
                             'data-action': 'role-policy-dial-level',
                             'data-lane': laneKey,
                             'data-dial': dial.key,
@@ -308,10 +311,17 @@ export function RolePolicyControlBar({
                               fontSize: '0.64rem',
                               ...(isSel ? ACCENT : { color: C.muted })
                             },
-                            onClick: () => void commitPolicy({ dials: { [dial.key]: lv }, ...policyTtl(dial, ttlId) }),
+                            onClick: () => void commitPolicy({ dials: { [dial.key]: lv }, ...ttl }),
                             children: label(lv)
                           }, lv)
                         })
+                      }),
+                      jsx(PolicyTtlInput, {
+                        entry: dial,
+                        value: dialTtl,
+                        onChange: value => setTtls(previous => ({ ...previous, [dial.key]: value })),
+                        disabled: saving,
+                        'aria-label': `${dial.label} TTL (seconds) for ${laneKey}`
                       }),
                       jsx('span', {
                         'data-slot': 'role-policy-dial-hint',

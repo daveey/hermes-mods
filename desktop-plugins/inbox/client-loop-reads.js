@@ -3,6 +3,15 @@ import { gatewayIds, routedGateway } from './client-feeds.js'
 import { normalizeLoopSpecs } from './client-lane-model.js'
 import { str } from './client-shared.js'
 
+// Policy writes may need a revision read, then a mutation and a bounded refresh.
+export const LANE_MUTATION_TIMEOUT_MS = 45_000
+
+export function reportLaneRefresh(acknowledgement) {
+  if (acknowledgement?.refresh_confirmed === false) {
+    host.notify?.({ kind: 'info', message: 'Lane update accepted. The lane refresh could not be confirmed.' })
+  }
+}
+
 export function createLoopReads({
   $loopsGateway,
   $loopsData,
@@ -72,6 +81,7 @@ export function createLoopReads({
 
   const acknowledgeLaneControl = (lane, res, token, gateway) => {
     if (gateway !== selectedLoopsGateway() || laneWriteTokens.get(lane) !== token) return
+    reportLaneRefresh(res)
     const row = res?.lane && typeof res.lane === 'object' ? res.lane : res
     if (!row || typeof row !== 'object') return
     const patch = {}
@@ -92,8 +102,7 @@ export function createLoopReads({
       aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? applyControlPatch(value, patch) : value]))
     })
     const views = $loopViewByLane.get() || {}
-    const view = views[lane]
-    if (view?.gateway && view.gateway !== gateway) return
+    const view = views[lane]?.gateway === gateway ? views[lane] : null
     $loopViewByLane.set({ ...views, [lane]: { ...view, gateway,
       lane_summary: applyControlPatch(view?.lane_summary || {}, patch),
       governor: applyControlPatch(view?.governor || {}, patch)
@@ -242,32 +251,39 @@ export function createLoopReads({
   const loopViewFetchSeq = new Map()
 
   const loopViewInFlight = new Map()
+  let loopViewLoadingRequest
 
   const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false, afterInflight = false, signal = null } = {}) => {
     if (signal?.aborted) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const campKey = str(campaign).trim()
-    const inflightKey = `${laneKey}|${campKey}`
+    const gateway = selectedLoopsGateway()
+    const inflightKey = JSON.stringify([gateway, laneKey, campKey])
     if (afterInflight && loopViewInFlight.has(inflightKey)) {
       await loopViewInFlight.get(inflightKey)
+      if (gateway !== selectedLoopsGateway()) return null
       return fetchLoopView(laneKey, { campaign, silent, coalesce: true, signal })
     }
     if (coalesce && loopViewInFlight.has(inflightKey)) {
       return loopViewInFlight.get(inflightKey)
     }
     const controlSnapshot = new Map(laneControlAcks)
-    const gateway = selectedLoopsGateway()
     const seq = (loopViewFetchSeq.get(laneKey) || 0) + 1
     loopViewFetchSeq.set(laneKey, seq)
-    if (!silent) $loopViewLoading.set(true)
+    const isCurrent = () => !signal?.aborted && gateway === selectedLoopsGateway() && seq === loopViewFetchSeq.get(laneKey)
+    const request = {}
+    if (!silent) {
+      loopViewLoadingRequest = request
+      $loopViewLoading.set(true)
+    }
     $loopViewError.set('')
     const run = (async () => {
       try {
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
         const res = await ctx.rest(`/loops/view?${qs.toString()}`, { connectionId: gateway, timeoutMs: 25_000 })
-        if (signal?.aborted || seq !== loopViewFetchSeq.get(laneKey)) return null
+        if (!isCurrent()) return null
         if (res && typeof res === 'object') {
           $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, gateway, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending', gateway), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending', gateway) } })
         }
@@ -279,16 +295,14 @@ export function createLoopReads({
         }
         return res
       } catch (e) {
-        if (signal?.aborted) return null
+        if (!isCurrent()) return null
         const msg = str(e?.message || e)
         $loopViewError.set(msg)
-        if (seq === loopViewFetchSeq.get(laneKey)) {
-          $loopViewErrorByLane.set({ ...($loopViewErrorByLane.get() || {}), [laneKey]: msg })
-        }
+        $loopViewErrorByLane.set({ ...($loopViewErrorByLane.get() || {}), [laneKey]: msg })
         return null
       } finally {
         if (loopViewInFlight.get(inflightKey) === run) loopViewInFlight.delete(inflightKey)
-        if (!silent) $loopViewLoading.set(false)
+        if (loopViewLoadingRequest === request) $loopViewLoading.set(false)
       }
     })()
     loopViewInFlight.set(inflightKey, run)
@@ -311,7 +325,7 @@ export function createLoopReads({
       const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${action}`, {
         connectionId: gateway,
         method: lifecycle ? 'POST' : 'PUT',
-        timeoutMs: 12_000,
+        timeoutMs: LANE_MUTATION_TIMEOUT_MS,
         body: action === 'resume' ? { expected_epoch: payload.expected_epoch } : lifecycle ? {} : { mode: 'uncapped' }
       })
       acknowledgeLaneControl(laneKey, res, token, gateway)

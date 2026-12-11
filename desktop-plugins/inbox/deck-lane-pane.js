@@ -60,7 +60,7 @@ export function LaneDeckRightPane({ store }) {
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
-  const [policyTtl, setPolicyTtl] = useState('')
+  const [policyTtls, setPolicyTtls] = useState({})
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
 
@@ -77,6 +77,7 @@ export function LaneDeckRightPane({ store }) {
   const row = rows.find(r => r.lane === laneKey) || rows[0] || null
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const loop = loopsList.find(l => str(l?.lane) === laneKey) || null
+  const selectedGateway = store.selectedLoopsGateway?.() ?? loopsGateway
   const view = (laneKey && viewsByLane?.[laneKey]) || null
 
   useEffect(() => {
@@ -84,7 +85,7 @@ export function LaneDeckRightPane({ store }) {
     if (laneKey) {
       void store.fetchLoopView?.(laneKey, { silent: true })
     }
-  }, [laneKey])
+  }, [laneKey, selectedGateway])
 
   // Portfolio ("All Lanes") mode inside the Right Column
   if (deckMode === 'portfolio' || !row) {
@@ -95,10 +96,12 @@ export function LaneDeckRightPane({ store }) {
   const throtOv = localThrottleOv[laneKey] || null
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
   const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {})
-  const effectivePaused = Boolean(throtOv?.paused ?? view?.lane_summary?.paused ?? row.isPaused)
-  const viewHasLifecycle = typeof view?.lane_summary?.paused === 'boolean'
-  const pauseEpoch = viewHasLifecycle ? view.lane_summary.pause_epoch : row.pauseEpoch
-  const renderedGateway = (viewHasLifecycle ? view.gateway : loopsData?.gateway) || ''
+  const viewHasLifecycle = view?.gateway === selectedGateway && typeof view?.lane_summary?.paused === 'boolean'
+  const listOwnsLane = loopsData?.gateway === selectedGateway && row.lane === laneKey
+  const effectivePaused = viewHasLifecycle ? view.lane_summary.paused : listOwnsLane && row.isPaused
+  const pauseEpoch = viewHasLifecycle ? view.lane_summary.pause_epoch : listOwnsLane ? row.pauseEpoch : undefined
+  const lifecycleReady = viewHasLifecycle || (listOwnsLane && Number.isSafeInteger(row.pauseEpoch))
+  const renderedGateway = listOwnsLane ? selectedGateway : null
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
   const isCiRed = isLaneMainCiRed({ watchMain: wm, concAttr })
   const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
@@ -365,7 +368,7 @@ export function LaneDeckRightPane({ store }) {
 
       // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
       throttleOpen
-        ? renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, renderedGateway, actionBusy, store, laneKey })
+        ? renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, renderedGateway, lifecycleReady, selectedGateway, actionBusy, store, laneKey })
         : null,
 
       // ── Body Container ──────────────────────────────────────────────────────
@@ -468,8 +471,8 @@ export function LaneDeckRightPane({ store }) {
             actionBusy,
             store,
             laneKey,
-            policyTtl,
-            setPolicyTtl,
+            policyTtls,
+            setPolicyTtls,
             view,
             loop,
             roleRowByKey,

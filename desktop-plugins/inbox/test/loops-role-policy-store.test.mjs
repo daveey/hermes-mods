@@ -355,3 +355,72 @@ test('fetchLoops passes refresh=1 when force is true', async () => {
     store.dispose()
   }
 })
+
+test('detail coalescing stays on the selected gateway while another gateway is pending', async () => {
+  const pending = new Map()
+  const store = m.createStore({
+    rest: (_path, { connectionId }) => new Promise(resolve => pending.set(connectionId, resolve))
+  })
+  try {
+    store.$loopsGateway.set('A')
+    const a = store.fetchLoopView('babybear', { coalesce: true })
+    store.$loopsGateway.set('B')
+    const b = store.fetchLoopView('babybear', { coalesce: true })
+    assert.deepEqual([...pending.keys()], ['A', 'B'])
+    pending.get('A')({ lane_summary: { paused: true, pause_epoch: 7 } })
+    assert.equal(await a, null)
+    assert.equal(store.$loopViewByLane.get().babybear, undefined)
+    pending.get('B')({ lane_summary: { paused: true, pause_epoch: 9 } })
+    await b
+    assert.equal(store.$loopViewByLane.get().babybear.gateway, 'B')
+    assert.equal(store.$loopViewByLane.get().babybear.lane_summary.pause_epoch, 9)
+
+    const stale = store.fetchLoopView('babybear')
+    store.$loopsGateway.set('C')
+    pending.get('B')({ lane_summary: { paused: true, pause_epoch: 10 } })
+    assert.equal(await stale, null, 'deselection alone invalidates the response')
+    assert.equal(store.$loopViewByLane.get().babybear.lane_summary.pause_epoch, 9)
+  } finally {
+    store.dispose()
+  }
+})
+
+test('role policy bar offers independent preset and dial TTLs', () => {
+  const schema = { switches: [
+    { key: 'roles.preset', values: ['balanced'], ttl_values: [600] },
+    { key: 'roles.dials.build', values: ['high'], ttl_range: [1200, 1800] }
+  ] }
+  const policy = policySnapshot({ preset: 'balanced', dials: { build: 'high' } })
+  const bar = render(m.RolePolicyControlBar({
+    lane: 'babybear', store: editorStore(schema, policy), defaultExpanded: true
+  }))
+  assert.deepEqual(slot(bar, 'role-policy-ttl')[0].props.children.map(text), ['Always', '600s'])
+  const [dialTtl] = all(slot(bar, 'role-policy-dial')[0], n => n.type === 'input')
+  assert.equal(dialTtl?.props.min, 1200)
+  assert.equal(dialTtl.props.max, 1800)
+})
+
+test('an acknowledged policy save with unconfirmed refresh reports success and writes once', async () => {
+  const writes = []
+  const notifications = []
+  const previousNotify = host.notify
+  host.notify = message => notifications.push(message)
+  const acknowledgement = { ok: true, refresh_confirmed: false, policy: { revision: 5 }, revision: 5 }
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      if (opts.method === 'PUT') {
+        writes.push(path)
+        return acknowledgement
+      }
+      throw new Error('read unavailable')
+    }
+  })
+  try {
+    assert.deepEqual(await store.updateLaneRolePolicy('babybear', { preset: 'balanced' }), acknowledgement)
+    assert.deepEqual(writes, ['/loops/lanes/babybear/role-policy'])
+    assert.match(notifications[0]?.message, /accepted.*refresh could not be confirmed/i)
+  } finally {
+    store.dispose()
+    host.notify = previousNotify
+  }
+})

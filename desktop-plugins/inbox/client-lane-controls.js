@@ -1,5 +1,6 @@
 import { host } from '@hermes/plugin-sdk'
 import { str } from './client-shared.js'
+import { LANE_MUTATION_TIMEOUT_MS, reportLaneRefresh } from './client-loop-reads.js'
 
 export function createLaneControls({
   ctx,
@@ -59,10 +60,11 @@ export function createLaneControls({
       const res = await ctx.rest(`/loops/lanes/${encodeURIComponent(laneKey)}/role-policy`, {
         connectionId: gateway,
         method: 'PUT',
-        timeoutMs: 12_000,
+        timeoutMs: LANE_MUTATION_TIMEOUT_MS,
         body: payload
       })
       if (gateway !== selectedLoopsGateway()) return res
+      reportLaneRefresh(res)
       const laneObj = (res && typeof res.lane === 'object' && res.lane) ? res.lane : (res && typeof res === 'object' ? res : {})
       const policyPatch = {}
       for (const k of ['role_policy', 'effective_role_policy', 'role_policy_set_by', 'role_policy_set_at', 'role_policy_expires_at']) {
@@ -178,7 +180,7 @@ export function createLaneControls({
       const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${lifecycle ? (nextPaused ? 'pause' : 'resume') : 'throttle'}`, {
         connectionId: gateway,
         method: lifecycle ? 'POST' : 'PUT',
-        timeoutMs: 12_000,
+        timeoutMs: LANE_MUTATION_TIMEOUT_MS,
         body: apiMode === 'resume' ? { expected_epoch: expectedEpoch } : lifecycle ? {} : { mode: 'uncapped' }
       })
       acknowledgeLaneControl(laneKey, res, myToken, gateway)

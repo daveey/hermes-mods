@@ -74,7 +74,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
                 self.bridge.update_lane_governor(self.hermes_home, "alpha", {
                     "max_concurrent_runs": None, "clear_max_concurrent_runs": True,
                 })
-                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": paused})
+                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": paused, **({} if paused else {"expected_epoch": 3})})
                 self.assertIsNone(out["lane"]["max_concurrent_runs"])
                 self.assertEqual(out["lane"]["paused"], paused)
                 self.assertEqual(calls[-1][:2], ("GET", "/v1/lanes"))
@@ -126,11 +126,13 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
             self.assertEqual(cp_calls[-1][0], "PUT")
             self.assertEqual(cp_calls[-1][1], "/v1/lanes/gamma")
             self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
+            self.assertNotIn("paused", cp_calls[-1][2])
             again = self.bridge.apply_bootstrap(self.hermes_home, {
-                "repo_path": str(repos["gamma"]), "lane": "gamma", "max_concurrent_runs": 9,
+                "repo_path": str(repos["gamma"]), "lane": "gamma", "max_concurrent_runs": 9, "paused": False,
             })
             self.assertTrue(again["ok"])
             self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
+            self.assertNotIn("paused", cp_calls[-1][2])
 
 
     def test_create_repo_idea_and_run_repo_doctor(self) -> None:

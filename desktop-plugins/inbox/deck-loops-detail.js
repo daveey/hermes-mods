@@ -16,6 +16,7 @@ import { extractPrNum, loopToneColor } from './deck-status.js'
 
 export function renderLoopsDetail({
   loopViewByLane,
+  selectedGateway,
   selectedLane,
   etaMode,
   addSoak,
@@ -251,6 +252,7 @@ export function renderLoopsDetail({
         spineServices,
         store,
         paused,
+        selectedGateway,
         running,
         workers
       }),
@@ -529,6 +531,7 @@ function renderDetailHeader({
   spineServices,
   store,
   paused,
+  selectedGateway,
   running,
   workers
 }) {
@@ -542,7 +545,10 @@ function renderDetailHeader({
       : null)
     || null
   const pauseEpoch = typeof view?.lane_summary?.paused === 'boolean' ? view.lane_summary.pause_epoch : header.pause_epoch
-  const renderedGateway = view?.gateway || ''
+  const renderedGateway = view?.gateway
+  const lifecycleReady = renderedGateway === selectedGateway && (
+    typeof view?.lane_summary?.paused === 'boolean' || typeof header.lane_paused === 'boolean' || typeof header.paused === 'boolean'
+  )
   const detailAttr = describeConcurrencyAttribution({
     max_concurrent_runs: maxConc,
     max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? null,
@@ -605,13 +611,13 @@ function renderDetailHeader({
                     children: detailAttr.badgeLabel
                   })
                 : null,
-              maxConc != null && view?.lane_status !== 'missing_lane' ? jsx('button', {
+              renderedGateway === selectedGateway && maxConc != null && view?.lane_status !== 'missing_lane' ? jsx('button', {
                 type: 'button', className: BTN, 'data-action': 'clear-legacy-concurrency',
                 disabled: Boolean(actionBusy),
                 onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped', renderedGateway }),
                 children: 'Clear legacy concurrency limit'
               }) : null,
-              view?.lane_status !== 'missing_lane' ? jsx('button', {
+              lifecycleReady && view?.lane_status !== 'missing_lane' ? jsx('button', {
                 type: 'button',
                 className: BTN,
                 'data-action': 'toggle-loop-pause',

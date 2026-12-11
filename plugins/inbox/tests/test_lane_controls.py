@@ -115,8 +115,8 @@ def test_governor_rejects_all_non_null_caps_before_any_request(env, cap):
 def test_governor_lifecycle_and_authoritative_readback(env, paused, expected):
     bridge, home = env
     payload = {"paused": paused, "reason": "operator action"}
-    if expected == 9:
-        payload["expected_epoch"] = 9
+    if not paused:
+        payload["expected_epoch"] = expected
     out = bridge.update_lane_governor(home, "a", payload)
     calls = bridge._cp_request.call_args_list
     posts = [c for c in calls if c.args[2] == "POST"]
@@ -168,14 +168,27 @@ def test_policy_conflict_is_not_retried(env):
     bridge.invalidate_cache.assert_called_once_with("a")
 
 
-@pytest.mark.parametrize("response", [{}, {"lanes": [{"name": "other"}]}])
-def test_authoritative_readback_required_after_patch(env, response):
+@pytest.mark.parametrize("response", [{}, {"lanes": [{"name": "other"}]}, TimeoutError()])
+@pytest.mark.parametrize("lifecycle", [False, True])
+def test_acknowledgement_survives_failed_readback(env, response, lifecycle):
     bridge, home = env
-    bridge._cp_request.side_effect = [{"revision": 7}, {"policy": {}}, response]
-    with pytest.raises(RuntimeError, match="readback"):
-        bridge.update_throttle(home, "a", {"mode": "elastic"})
-    assert bridge._cp_request.call_count == 3
+    ack = {"lane": {"name": "a", "paused": True, "pause_epoch": 7}} if lifecycle else {"policy": {}, "revision": 8}
+    bridge._cp_request.side_effect = [ack, response] if lifecycle else [{"revision": 7}, ack, response]
+    out = (bridge.update_lane_governor(home, "a", {"paused": True}) if lifecycle
+           else bridge.update_throttle(home, "a", {"mode": "elastic"}))
+    assert out["ok"] and out["refresh_confirmed"] is False
+    assert all(out[key] == value for key, value in ack.items())
+    assert [call.args[2] for call in bridge._cp_request.call_args_list] == (
+        ["POST", "GET"] if lifecycle else ["GET", "PATCH", "GET"]
+    )
     bridge.invalidate_cache.assert_called_once_with("a")
+
+
+def test_governor_resume_requires_explicit_epoch(env):
+    bridge, home = env
+    with pytest.raises(ValueError, match="expected_epoch"):
+        bridge.update_lane_governor(home, "a", {"paused": False})
+    bridge._cp_request.assert_not_called()
 
 
 def test_resume_conflict_is_not_retried_or_replaced_with_cap(env):

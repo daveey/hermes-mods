@@ -292,7 +292,6 @@ def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
         lane_body: dict[str, Any] = {
             "actor": str(payload.get("actor") or "operator:desktop").strip() or "operator:desktop",
             "max_concurrent_runs": None,
-            "paused": bool(payload.get("paused", False)),
         }
         try:
             cp_lane = _cp_request(
