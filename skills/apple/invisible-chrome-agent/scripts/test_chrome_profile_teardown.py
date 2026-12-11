@@ -88,6 +88,7 @@ class ProfileTeardownTests(unittest.TestCase):
         proc.kill()
         proc.wait(timeout=5)
 
+    @unittest.skipUnless(os.path.isdir('/proc'), 'needs /proc to find profile holders (Linux)')
     def test_reap_stops_a_process_named_with_the_profile(self):
         root = tempfile.mkdtemp(prefix='profile-reap-')
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
