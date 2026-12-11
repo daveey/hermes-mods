@@ -106,30 +106,25 @@ def test_chart_v2_drops_account_readings_and_unknown_events():
                                 "events": [], "curve": {}}
 
 
-def test_history_hourly_rates_and_cumulative_per_provider(tmp_path, pool_minutes):
+def test_history_hourly_rates_and_cumulative_per_provider(tmp_path):
     st = Store(tmp_path / "series.sqlite")
-    pool_minutes[st.path.resolve()] = {
-        ("anthropic", "opaque-model-a", "io"): {
-            SINCE + 60: 1800.0,  # bucket 0
-            UNTIL - 60: 3600.0,  # last bucket
-            SINCE - 60: 99_999.0,  # before the window
-            UNTIL: 99_999.0,  # the current minute
-        },
-        ("openai-codex", "claude-via-codex", "io"): {SINCE + 7200: 0.0, UNTIL - 120: 7200.0},
-        ("anthropic", "opaque-model-a", "cache"): {SINCE + 60: 9e9},
-    }
-    # Legacy scalar/model/unreported rows must not supplement canonical pool counts.
-    st.put("hub", "tokens_io", [(UNTIL - 60, 3700.0)])
-    st.put("hub", "tokens_io:claude-opus-5-5", [(UNTIL - 60, 9e9)])
-    st.put("hub", "tokens_io:unreported", [(UNTIL - 60, 100.0)])
+    put = lambda gw, model, minute, value: st.put(gw, f"tokens_io:{model}", [(minute, value)])  # noqa: E731
+    put("hub", "claude-opus-5-5", SINCE + 60, 1800.0)  # bucket 0
+    put("hub", "unreported", SINCE + 60, 5.0)
+    put("hub", "claude-opus-5-5", UNTIL - 60, 3600.0)  # last bucket
+    put("hub", "unreported", UNTIL - 60, 100.0)
+    put("worker-1", "gpt-6-astra", UNTIL - 120, 7200.0)
+    put("worker-1", "unreported", UNTIL - 120, 0.0)
+    put("hub", "claude-opus-5-5", SINCE - 60, 99_999.0)  # before the window
+    put("hub", "claude-opus-5-5", UNTIL, 99_999.0)  # the current minute
+    st.put("hub", "tokens_io", [(UNTIL - 60, 3700.0)])  # the scalar row is not a model row
     out = B.history(tmp_path / "series.sqlite", NOW)
     assert out["bucket_s"] == 3600 and out["since"] == SINCE and out["until"] == UNTIL
     assert len(out["t"]) == 168 and out["t"][0] == SINCE and out["t"][-1] == UNTIL - 3600
     a, o = out["providers"]["anthropic"], out["providers"]["openai-codex"]
     assert set(out["providers"]) == {"anthropic", "openai-codex"}  # unreported belongs to no provider
-    assert a["rate"][0] == pytest.approx(0.5) and o["rate"][0] is None  # only anthropic sampled bucket 0
+    assert a["rate"][0] == pytest.approx(0.5) and o["rate"][0] == 0.0  # bucket 0 was sampled: 0, not missing
     assert a["rate"][1] is None and o["rate"][1] is None  # nobody sampled hour 1
-    assert a["rate"][2] is None and o["rate"][2] == 0.0  # a provider's explicit zero is not missing
     assert a["rate"][-1] == pytest.approx(1.0) and o["rate"][-1] == pytest.approx(2.0)
     assert a["cumulative"][0] == 1800.0 and a["cumulative"][1] == 1800.0 and a["cumulative"][-1] == 5400.0
     assert o["cumulative"][-1] == 7200.0 and o["cumulative"][-2] == 0.0

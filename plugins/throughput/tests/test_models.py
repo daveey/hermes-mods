@@ -315,13 +315,10 @@ NOW = 1_800_000_030
 END = NOW // 60 * 60
 
 
-def put_models(st, provider, kind, minute, models, unreported=0.0):
-    """Explicit canonical pool fixture, independent of legacy CP session model rows."""
-    rows = getattr(st, '_pool_fixture', {})
-    for model, value in {**models, 'unreported': unreported}.items():
-        rows.setdefault((provider, model, kind.removeprefix('tokens_')), {})[minute] = value
-    st._pool_fixture = rows
-    st.pool_minutes = lambda *_: rows
+def put_models(st, gw, kind, minute, models, unreported=0.0):
+    for m, v in models.items():
+        st.put(gw, f"{kind}:{m}", [(minute, v)])
+    st.put(gw, f"{kind}:unreported", [(minute, unreported)])
 
 
 def test_by_model_top8_other_unreported_and_union_coverage(tmp_path):
@@ -350,20 +347,18 @@ def test_by_model_top8_other_unreported_and_union_coverage(tmp_path):
     assert sum(s[m][0] for m in p["models"]) == pytest.approx(sum(100.0 * (k + 1) for k in range(10)) + 5 + 1 + 1500 + 3)
 
 
-def test_by_model_reserved_never_in_top8_and_no_predeploy_fallback(tmp_path, monkeypatch):
+def test_by_model_reserved_never_in_top8_and_no_predeploy_fallback(tmp_path):
     st = Store(tmp_path / "s.sqlite")
     since = END - 3600
     # lots of scalar-only history, no model rows at all: by=model has no models, history is not reattributed
     st.put("hub", "tokens_io", [(since + 60 * i, 500.0) for i in range(60)])
-    monkeypatch.setattr(st, 'pool_minutes', lambda *_: {})
     p = SE.build(st, {}, ["hub"], "hub", "1h", now=NOW, by="model")
     assert p["by"] == "model" and p["models"] == [] and p["series"]["tokens_io"] == {} and p["series"]["tokens_cache"] == {}
-    # Gateway mode must not resurrect retired scalar token rows either.
+    # gateway view of the same store is unchanged
     g = SE.build(st, {}, ["hub"], "hub", "1h", now=NOW)
-    assert "by" not in g and "models" not in g and g["series"]["tokens_io"] == {}
-    # A wire-reported reserved model is preserved, never inferred from old scalar rows.
-    monkeypatch.setattr(st, 'pool_minutes', lambda *_: {
-        ('provider-a', 'unreported', 'io'): {END - 60: 40.0}})
+    assert "by" not in g and "models" not in g and g["series"]["tokens_io"]["hub"] == [500.0] * 60
+    # only unreported rows (e.g. a worker without a model map): reserved bucket only
+    st.put("worker-1", "tokens_io:unreported", [(END - 60, 40.0)])
     p = SE.build(st, {}, ["hub", "worker-1"], "hub", "1h", now=NOW, by="model")
     assert p["models"] == ["unreported"] and p["series"]["tokens_io"]["unreported"][-1] == 40.0
     assert p["series"]["tokens_io"]["unreported"][0] is None

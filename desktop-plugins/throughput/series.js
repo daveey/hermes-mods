@@ -55,11 +55,9 @@ export const toRate = (counts, seconds, unit) => counts.map((c, i) => {
 
 // Seconds actually sampled per bucket for a sampled metric (tokens, sessions); null = whole buckets (cards, or an
 // older backend without `sampled`).
-export function sampledSeconds(payload, metric, gw, cache = false) {
+export function sampledSeconds(payload, metric, gw) {
   const s = payload?.sampled || {}
-  const a = metric === 'tokens'
-    ? (cache && s.tokens?.[gw] ? s.tokens[gw] : (s.tokens_io?.[gw] ?? s.tokens_cache?.[gw]))
-    : s[metric]?.[gw]
+  const a = metric === 'tokens' ? (s.tokens_io?.[gw] ?? s.tokens_cache?.[gw]) : s[metric]?.[gw]
   return Array.isArray(a) ? a.map((n) => n * 60) : null
 }
 
@@ -85,14 +83,7 @@ function combine(a, b) {
 
 // Rate now = average over the last 5 min (range 1h) or 15 min (other ranges) of the sampled minutes.
 export const nowWindow = (range) => (range === '1h' ? 5 : 15)
-// Pool counters have provider/model labels, not caller gateways. A gateway subset cannot inherit fleet spend.
-export function tokenGroups(payload, gws) {
-  if (payload?.token_scope !== 'fleet' || payload?.by === 'model') return gws
-  const groups = payload.token_groups || []
-  return payload.gateways?.every((g) => gws.includes(g)) || (gws.length > 0 && gws.every((g) => groups.includes(g))) ? groups : []
-}
 export function rateNow(payload, metric, gws, view) {
-  if (metric === 'tokens') gws = tokenGroups(payload, gws)
   const w = nowWindow(view.range)
   const per = new Array(w).fill(null) // summed per minute over the gateways; null = nobody sampled it
   for (const g of gws) {
@@ -122,16 +113,10 @@ export function legendClick(filter, g, shift) {
 
 // Stacked layers (rates) for the visible gateways that report `metric`, and the per-bucket totals.
 export function layers(payload, metric, gws, view) {
-  if (metric === 'tokens') gws = tokenGroups(payload, gws)
   const L = []
-  // Model layers are contributions to fleet throughput. Their per-model sample
-  // durations remain available for breakdowns but cannot be added as rates.
-  const stackMinutes = metric === 'tokens' && payload?.token_scope === 'fleet' && payload?.by === 'model'
-    ? payload.sampled?.token_stack?.[view.cache ? 'tokens' : 'tokens_io'] : null
-  const stackSeconds = Array.isArray(stackMinutes) ? stackMinutes.map(n => n * 60) : null
   for (const g of gws) {
     const c = counts(payload, metric, g, view.cache)
-    if (c) L.push({ g, v: toRate(c, stackSeconds ?? sampledSeconds(payload, metric, g, view.cache) ?? payload.bucket_s, view.unit) })
+    if (c) L.push({ g, v: toRate(c, sampledSeconds(payload, metric, g) ?? payload.bucket_s, view.unit) })
   }
   const len = L[0]?.v.length ?? Math.round(((payload?.now ?? 0) - (payload?.since ?? 0)) / (payload?.bucket_s || 60))
   const total = Array.from({ length: len }, (_, i) => {
@@ -143,7 +128,6 @@ export function layers(payload, metric, gws, view) {
 }
 
 export function notReporting(payload, metric, gws) {
-  if (metric === 'tokens') gws = tokenGroups(payload, gws)
   const key = metric === 'tokens' ? 'tokens_io' : metric
   const map = payload?.series?.[key] || payload?.[key] || {}
   return gws.filter((g) => map[g] == null)
@@ -158,7 +142,6 @@ export function timeLabel(t, range) {
 // Gateways that completed cards in the rate-now window but have no token sample in it: their tokens are unknown,
 // so the token rate is not the fleet's (EC2 workers whose usage never reached the series read as `0 tok/m`).
 export function unreportedBusy(payload, gws, view) {
-  if (payload?.token_scope === 'fleet') return [] // missing pool telemetry is null, not missing gateway reporters
   const w = nowWindow(view.range)
   return gws.filter((g) => {
     const done = (payload?.recent?.cards_out?.[g] || []).slice(-w).some((v) => v > 0)
@@ -190,8 +173,7 @@ export function chipNumbers(payload, view) {
   const ps = payload.product_summary
   const val = vs?.has_data && typeof vs.rate_per_min === 'number' ? valueRateInUnit(vs.rate_per_min, view.unit) : null
   const valSpark = vs?.has_data && Array.isArray(vs.spark) ? vs.spark : null
-  // Legacy summaries use a gateway/session denominator, never the canonical fleet pool.
-  const valPerMtok = payload.token_scope === 'fleet' ? null : (typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : (typeof ps?.val_per_mtok === 'number' ? ps.val_per_mtok : null))
+  const valPerMtok = typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : (typeof ps?.val_per_mtok === 'number' ? ps.val_per_mtok : null)
   const overheadRatioPct = typeof ps?.overhead_ratio_pct === 'number'
     ? ps.overhead_ratio_pct
     : (typeof vs?.overhead_ratio_pct === 'number' ? vs.overhead_ratio_pct : null)

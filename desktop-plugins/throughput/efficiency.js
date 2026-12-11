@@ -1,5 +1,5 @@
 // Historic efficiency, window scorecards and gateway/model breakdowns.
-import { counts, finiteMetric, layers, sampledSeconds, tokenGroups, toRate, valueRateInUnit } from './series.js'
+import { counts, finiteMetric, layers, sampledSeconds, toRate, valueRateInUnit } from './series.js'
 import { validValue } from './snapshots.js'
 import { UNIT_S } from './constants.js'
 import { accountRow, fmtFactor, limitChoice, tiles } from './throttle-model.js'
@@ -61,7 +61,7 @@ export function computeHistoricEfficiency(payload, valuePayload, gws, view) {
   const prodOut = new Array(len).fill(0)
   const overOut = new Array(len).fill(0)
 
-  for (const g of tokenGroups(payload, gws)) {
+  for (const g of gws) {
     const io = payload?.series?.tokens_io?.[g]
     if (Array.isArray(io)) {
       for (let i = 0; i < Math.min(len, io.length); i++) {
@@ -74,8 +74,6 @@ export function computeHistoricEfficiency(payload, valuePayload, gws, view) {
         if (sh[i] != null) tokShown[i] = (tokShown[i] || 0) + sh[i]
       }
     }
-  }
-  for (const g of gws) {
     const pc = counts(payload, cardMetric, g, false)
     if (Array.isArray(pc)) {
       for (let i = 0; i < Math.min(len, pc.length); i++) {
@@ -156,8 +154,7 @@ export function computeWindowScorecard(payload, valuePayload, gws, view, eff = c
     if (eff.tokIo[i] != null) { totalTokIo += eff.tokIo[i]; hasTokIo = true }
     if (eff.tokShown[i] != null) { totalTokShown += eff.tokShown[i]; hasTokShown = true; sampledTokS += bs }
   }
-  const observedTokRates = eff.tokRateTotal.filter((v) => v != null && Number.isFinite(v))
-  const peakTokRate = observedTokRates.length ? Math.max(...observedTokRates) : null
+  const peakTokRate = Math.max(0, ...eff.tokRateTotal.map((v) => v || 0))
   const avgTokRate = hasTokShown && sampledTokS > 0 ? (totalTokShown / sampledTokS) * UNIT_S[view.unit] : null
 
   const totalProdCards = eff.prodOut.reduce((a, b) => a + b, 0)
@@ -181,10 +178,9 @@ export function computeWindowScorecard(payload, valuePayload, gws, view, eff = c
     ? valueRateInUnit(vs.rate_per_min, view.unit)
     : (eff.hasValue ? (totalValNet / spanS) * UNIT_S[view.unit] : null)
 
-  // Missing canonical pool telemetry must not resurrect the legacy gateway denominator.
   const valPerMtok = eff.hasValue && hasTokIo && totalTokIo > 0
     ? totalValNet / (totalTokIo / 1e6)
-    : null
+    : (unfiltered && typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : null)
   const cardsPerMtok = hasTokIo && totalTokIo > 0 ? totalProdCards / (totalTokIo / 1e6) : null
 
   // Half-over-half comparison across [0..mid) vs [mid..len).
@@ -288,17 +284,17 @@ export function computeModelBreakdown(modelPayload, view) {
   const bs = modelPayload.bucket_s || 60
   const rows = modelPayload.models.map((model) => {
     const arr = counts(modelPayload, 'tokens', model, view.cache)
-    const tokens = Array.isArray(arr) && arr.some((v) => v != null) ? arr.reduce((a, b) => a + (b || 0), 0) : null
-    const sec = sampledSeconds(modelPayload, 'tokens', model, view.cache) ?? bs
+    const tokens = Array.isArray(arr) && arr.some((v) => v != null) ? arr.reduce((a, b) => a + (b || 0), 0) : 0
+    const sec = sampledSeconds(modelPayload, 'tokens', model) ?? bs
     const rates = Array.isArray(arr) ? toRate(arr, sec, view.unit) : []
     const validRates = rates.filter((v) => v != null)
-    const avgRate = validRates.length ? validRates.reduce((a, b) => a + b, 0) / validRates.length : null
-    const peakRate = validRates.length ? Math.max(...validRates) : null
+    const avgRate = validRates.length ? validRates.reduce((a, b) => a + b, 0) / validRates.length : 0
+    const peakRate = validRates.length ? Math.max(...validRates) : 0
     return { model, tokens, avgRate, peakRate }
   })
   const total = rows.reduce((a, r) => a + r.tokens, 0)
-  for (const r of rows) r.sharePct = r.tokens == null ? null : total > 0 ? (100 * r.tokens) / total : 0
-  return rows.sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1) || a.model.localeCompare(b.model))
+  for (const r of rows) r.sharePct = total > 0 ? (100 * r.tokens) / total : 0
+  return rows.sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model))
 }
 
 // Status badge shown on the Controls tab when pacing, burst, or pool health needs attention.

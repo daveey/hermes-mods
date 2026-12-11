@@ -75,15 +75,13 @@ def test_burst_never_lifts_a_reserve_cap_of_zero_and_100_percent_still_holds(tmp
     assert T.status(tmp_path, db, NOW)["holding"] is True
 
 
-def test_start_gate_compares_against_the_burst_scaled_governed_cap(tmp_path, pool_minutes):
+def test_start_gate_compares_against_the_burst_scaled_governed_cap(tmp_path):
     # anthropic 600/s on a 400/s budget pool: over without a burst, under 2x400 = 800 with one
     rows = [("hub", "claude-opus-5-5", END - 60, 36_000.0)]
     db = _db(tmp_path / "a", rows)
-    pool_minutes[db.resolve()] = {("anthropic", "resolved-model", "io"): {END - 60: 36_000.0}}
     _auto(tmp_path / "a", pools={"anthropic": 400.0})
     assert _gate(tmp_path / "a", db).start_gate(**CARD) == {"hold": True, "reason": "token_throttle"}
     db = _db(tmp_path / "b", rows)
-    pool_minutes[db.resolve()] = {("anthropic", "resolved-model", "io"): {END - 60: 36_000.0}}
     _auto(tmp_path / "b", pools={"anthropic": 400.0}, burst=_burst(factor=2.0))
     out = T.status(tmp_path / "b", db, NOW)
     assert out["budget"]["governed_cap_per_s"] == pytest.approx(800.0) and out["holding"] is False
