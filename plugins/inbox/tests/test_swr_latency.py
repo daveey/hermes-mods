@@ -33,6 +33,10 @@ def test_items_swr_latency_and_generation_guard(tmp_path, monkeypatch):
     # Prevent background file watcher thread from starting during unit test
     fake_watcher = SimpleNamespace(thread=object(), start=lambda: None, check=lambda: False)
     monkeypatch.setattr(api, "_watch", lambda: fake_watcher)
+    # The SWR push is not under test here. The real emit imports core's tui_gateway while the
+    # refresh still holds its _ITEMS_REFRESHING slot; on a full core that import can outlast the
+    # waits below, so step 4's stale read would never schedule its gated refresh.
+    monkeypatch.setattr(api, "_emit", lambda payload: None)
 
     calls = 0
     bg_entered = threading.Event()
