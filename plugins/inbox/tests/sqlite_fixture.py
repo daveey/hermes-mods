@@ -111,7 +111,7 @@ def install(module, monkeypatch):
     if path == Path(__file__).resolve().parents[1] / 'dashboard/plugin_api.py':
         remote_config = module._stream_config
         monkeypatch.setattr(module, '_stream_config', lambda: None if local_allowed(
-            module._store().Inbox._pg_bridge(), module._store()._home()) else remote_config())
+            module._store().Inbox()._pg_bridge(), module._store()._home()) else remote_config())
         return
     if path.parent != Path(__file__).resolve().parents[1]:
         return

@@ -173,6 +173,7 @@ def test_sse_failed_delivery_does_not_commit_cursor(live, monkeypatch):
     import io
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     spec = importlib.util.spec_from_file_location('_pg_inbox_failed_push', HERE / 'dashboard/plugin_api.py')
+    assert spec is not None and spec.loader is not None
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     def fail(payload):

@@ -294,7 +294,8 @@ def _asks_payload_fingerprint(asks: Any) -> tuple:
 
 
 def _stream_config():
-    return _store().Inbox._pg_bridge().config(_store()._home())
+    inbox = _store().Inbox()
+    return inbox._pg_bridge().config(inbox.home)
 
 
 def _event_stream(config, callback):
@@ -320,13 +321,12 @@ def _emit(payload: Dict[str, Any]) -> None:
 
 
 class _Watch:
-    """Push `plugin.inbox.changed` when the sidecar signature moves. `check()` is also called right after a
-    write through this API, so the Desktop does not wait for the next tick.
+    """One CP stream per home, or local-only file observer.
 
-    The sidecar paths depend on the active profile (HERMES_HOME), a context variable of the request. `start()`
-    captures the first /items request's context and every check (the thread's ticks and later requests, whatever
-    profile they are scoped to) resolves the paths in a copy of it, so they always watch the same files: a tick
-    never sees "different files" as a change."""
+    Capture the first request context and copy it for callbacks: a root and a
+    named feed must never borrow the context of another request/thread.
+    ``check`` remains the post-write hook and the local observer's tick.
+    """
 
     def __init__(self, paths=_sidecar_paths, emit=None):
         self._paths, self._emit = paths, emit
