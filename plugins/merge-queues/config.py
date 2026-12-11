@@ -10,7 +10,6 @@ repos:
     mode: auto                  # auto | native_mq | merge_train | pr_queue
     train_branch_prefix: mq/train-
     main_health_workflow: main-health.yml   # optional workflow file name
-    local_train_dir: /path/to/trains        # optional, read-only JSON files
     train_comment_marker: queue-status     # optional: paired with train_bot_login
     train_bot_login: queue-bot[bot]
     pr_queue_max_age_hours: 48  # pr_queue: non-auto-merge PRs older than this are not "queued"
@@ -52,7 +51,6 @@ class RepoConfig:
     mode: str = 'auto'
     train_branch_prefix: str = 'mq/train-'
     main_health_workflow: Optional[str] = None
-    local_train_dir: Optional[str] = None
     pr_queue_max_age_hours: float = 48.0
     train_comment_marker: Optional[str] = None
     train_bot_login: Optional[str] = None
@@ -125,9 +123,6 @@ def _repo(entry) -> RepoConfig:
         wf = str(wf).strip()
         if not WORKFLOW_RE.match(wf):
             raise ConfigError(f'invalid main_health_workflow for {repo} (want a workflow file name)')
-    train_dir = entry.get('local_train_dir')
-    if train_dir is not None:
-        train_dir = str(Path(str(train_dir)).expanduser())
     age = entry.get('pr_queue_max_age_hours', 48)
     if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 < age <= 24 * 90:
         raise ConfigError(f'invalid pr_queue_max_age_hours for {repo}')
@@ -147,7 +142,7 @@ def _repo(entry) -> RepoConfig:
         raise ConfigError(f'required_contexts is not supported with mode=native_mq for {repo}')
     return RepoConfig(repo=repo, branch=branch, mode=mode, train_branch_prefix=prefix,
                       train_comment_marker=marker, train_bot_login=bot,
-                      main_health_workflow=wf or None, local_train_dir=train_dir,
+                      main_health_workflow=wf or None,
                       pr_queue_max_age_hours=float(age), required_contexts=req_ctx)
 
 

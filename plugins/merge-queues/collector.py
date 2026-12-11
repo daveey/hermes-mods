@@ -16,7 +16,6 @@ import json
 import re
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:  # package-relative inside the plugin; flat when tests import modules directly
@@ -33,8 +32,6 @@ MAX_OPEN = 20
 MAX_CONTEXTS = 100
 MAX_JOB_RUNS = 8
 MAX_DONE_RUNS = 4
-MAX_TRAIN_FILES = 50
-MAX_TRAIN_FILE_BYTES = 64 * 1024
 MERGED_WINDOW_S = 7 * 86400
 MERGED_OVERLAP_S = 3600
 STALL_S = 600
@@ -298,7 +295,7 @@ def entries_for(r, mode, node, now) -> List[Dict]:
                        parse_ts(p.get('createdAt')), checks, now, position=i + 1)
             e['candidates'] = sorted({int(x) for x in PR_REF.findall(p.get('body') or '')} - {p.get('number')})[:20]
             out.append(e)
-        return merge_local_trains(r, out, now)
+        return out
     # pr_queue: ready PRs; auto-merge ones (or young ones) are queued and alarm on long waits
     max_age = r.pr_queue_max_age_hours * 3600
     for p in prs:
@@ -341,39 +338,6 @@ def backlog_entries(r, prs, now):
     out.sort(key=lambda e: (e['lane'] or '', e['lane_position'] if e['lane_position'] is not None else
                             (-1 if e['train_state'] == 'testing' else 10**9), e['enqueued_at'] or now, e['number']))
     return out
-
-
-def merge_local_trains(r, entries, now):
-    """Optional read-only JSON train descriptions (``local_train_dir``): ``{head_ref?, prs: [n], state?, created_at?}``."""
-    if not r.local_train_dir:
-        return entries
-    d = Path(r.local_train_dir)
-    try:
-        files = sorted(d.glob('*.json'))[:MAX_TRAIN_FILES]
-    except OSError:
-        return entries
-    by_ref = {e['head_ref']: e for e in entries}
-    for f in files:
-        try:
-            if f.stat().st_size > MAX_TRAIN_FILE_BYTES:
-                continue
-            doc = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        prs = sorted({int(x) for x in doc.get('prs') or [] if isinstance(x, int) or str(x).isdigit()})[:20]
-        ref = doc.get('head_ref')
-        if isinstance(ref, str) and ref in by_ref:
-            by_ref[ref]['candidates'] = sorted(set(by_ref[ref]['candidates']) | set(prs))
-            continue
-        state = str(doc.get('state') or 'QUEUED').upper()
-        created = parse_ts(doc.get('created_at')) if isinstance(doc.get('created_at'), str) else None
-        e = _entry(None, str(doc.get('title') or f'train {f.stem}'), None, ref if isinstance(ref, str) else None, None,
-                   state, created, parse_checks(None), now, position=len(entries) + 1)
-        e['candidates'] = prs
-        entries.append(e)
-    return entries
 
 
 def _job(j, now) -> Dict:

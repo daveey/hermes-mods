@@ -595,7 +595,7 @@ function renderLaneFleet({ rows, store }) {
         style: { display: 'flex', flexDirection: 'column', gap: 7, padding: 12 },
         children: rows.map(r => {
           const statusCol = r.needsYou > 0 ? '#ef4444' : (r.isThrottled || r.isPaused ? '#f59e0b' : (r.running > 0 ? '#22c55e' : C.muted))
-          const statusLbl = r.isPaused ? 'PAUSED' : (r.isThrottled ? 'THROTTLED' : (r.isBurstActive ? 'BURST' : (r.running > 0 ? 'RUNNING' : 'IDLE')))
+          const statusLbl = r.isPaused ? 'PAUSED' : (r.isThrottled ? 'THROTTLED' : (r.running > 0 ? 'RUNNING' : 'IDLE'))
           return jsxs('button', {
             type: 'button',
             'data-slot': 'lane-deck-portfolio-card',

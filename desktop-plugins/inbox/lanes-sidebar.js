@@ -506,9 +506,7 @@ export function LanesSidebarSection({ store }) {
                         'data-slot': 'lane-col-max',
                         style: row.isThrottled
                           ? cellNumStyle('#f59e0b', 700, 1)
-                          : row.isBurstActive
-                            ? cellNumStyle('#06b6d4', 700, 1)
-                            : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
+                          : cellNumStyle(C.muted, 400, row.maxSlots != null ? 0.85 : 0.4),
                         children: row.maxSlots != null ? String(row.maxSlots) : '—'
                       }),
                       jsx('span', {
