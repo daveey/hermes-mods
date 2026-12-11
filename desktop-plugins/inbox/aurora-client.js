@@ -305,7 +305,6 @@ export function createStore(ctx) {
   })
 
   const {
-    acknowledgeLaneControl,
     beginLaneControl,
     fetchLoopView,
     fetchLoops,
