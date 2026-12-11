@@ -42,7 +42,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         self.assertEqual(calls[0][2]["body"], {"actor": "operator:desktop", "reason": "canary pause"})
 
 
-    def test_update_lane_governor_forwards_explicit_clear_and_pause(self) -> None:
+    def test_update_lane_governor_requires_separate_clear_and_pause(self) -> None:
         calls = []
 
         row = {"name": "alpha", "max_concurrent_runs": 4, "paused": False, "pause_epoch": 3}
@@ -65,9 +65,16 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), request_json=request)
         with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
             for paused in (True, False):
-                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {
-                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                before = len(calls)
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                        "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                    })
+                self.assertEqual(len(calls), before)
+                self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True,
                 })
+                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": paused})
                 self.assertIsNone(out["lane"]["max_concurrent_runs"])
                 self.assertEqual(out["lane"]["paused"], paused)
                 self.assertEqual(calls[-1][:2], ("GET", "/v1/lanes"))
