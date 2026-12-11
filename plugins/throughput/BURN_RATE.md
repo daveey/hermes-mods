@@ -6,7 +6,9 @@ The gateway proxies CP `GET /v1/usage/spend` through `GET /api/plugins/throughpu
 
 The window is five minutes. Historical cumulative baselines are excluded. `known_usd_per_hour` is the observed lower bound when the complete rate is unknown. Model attribution is never inferred from token weights.
 
-Total and per-lane IO tok/min read the existing authenticated pool-llm `/v1/usage/minutes` export through `/v1/burn-tokens`, independently of CP spend availability. The last complete minute is summed once per snapshot, excluding cache and provisional current-minute rows. A process that started after that minute, malformed/oversized/failed reads, and missing lane attribution remain unknown; a fully observed empty pool minute is known zero. No collector, CP token-rate fallback, token-to-money allocation or historical interpolation is added. Monetary and token responses older than 90 seconds or from the future expire to unknown.
+IO token observations now read only existing Aurora CP stored minutes through `/v1/burn-tokens`, using the same authenticated, namespaced throughput-store transport as the existing sampler. No pool endpoint, pool counter, new collector, token-to-money allocation, or client-side historical interpolation is used. The last complete minute excludes cache and provisional current-minute rows. Empty, missing, null, malformed, failed or stale reads remain unknown; an explicit stored zero remains an observed zero.
+
+The existing CP minute response has gateway attribution but no lane attribution or fleet coverage receipt. It therefore supplies only a separately labeled `CP sampled subtotal` (an existing stored-minute aggregate, not a complete fleet measurement). Fleet total and named lane token rates stay unknown rather than treating omitted reporters as idle. CP `/v1/lanes` supplies the lane inventory only: its rolling token estimate is not substituted for measured coverage. This limitation must be resolved before claiming full numeric fleet/per-lane delivery. Monetary and token responses older than 90 seconds or from the future expire to unknown.
 
 Tests:
 

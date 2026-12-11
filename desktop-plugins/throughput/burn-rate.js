@@ -1,9 +1,9 @@
 import { createElement as h } from 'react'
 import { fmt } from './series.js'
 
-// IO only, directly from the existing pool export, independent of spend.
+// CP observations only. Spend coverage never establishes token coverage.
 export function burnTokenRates(payload) {
-  return payload?.source === 'pool_llm' ? payload : { total: null, lanes: {} }
+  return payload?.source === 'cp_minutes' ? payload : { total: null, lanes: {} }
 }
 
 export function freshSpend(payload, now = Date.now()) {
@@ -16,12 +16,13 @@ export function BurnRateStrip({ spend, tokens = null }) {
   for (const lane of Object.keys(tokens?.lanes || {})) if (!lanes.has(lane)) lanes.set(lane, { lane })
   const rows = [{ ...spend?.total, lane: 'total' }, ...lanes.values()]
   return h('div', { 'data-burn-strip': '', style: { display: 'flex', flexWrap: 'wrap', gap: '4px 12px', padding: '6px 10px', fontSize: 11 } },
+    Number.isFinite(tokens?.observed_total) && h('span', { 'data-burn-observed': '' }, `CP sampled subtotal: ${fmt(tokens.observed_total)} tok/min (fleet coverage unknown)`),
     ...rows.map((row) => {
       const dollar = row.coverage === 'complete' && Number.isFinite(row.usd_per_hour) && row.usd_per_hour >= 0 ? `$${row.usd_per_hour.toFixed(2)}/hr` : '$/hr unknown'
       const rate = row.lane === 'total' ? tokens?.total : tokens?.lanes?.[row.lane]
       const prefix = ''
       const model = row.top_model || 'unknown'
-      return h('span', { key: row.lane, 'data-burn-lane': row.lane, title: 'Tokens: pool-llm IO in the last complete minute; missing lanes unknown. Spend: attributed 5-minute window; unknown is not zero.' },
+      return h('span', { key: row.lane, 'data-burn-lane': row.lane, title: 'Tokens: CP observations only; fleet/lane coverage unavailable is unknown. Spend: attributed 5-minute window; unknown is not zero.' },
         `${row.lane}: ${Number.isFinite(rate) && rate >= 0 ? prefix + fmt(rate) : '–'} tok/min · ${dollar} · `,
         row.top_card ? `${row.top_card} / ` : '',
         h('span', { 'data-burn-model': model, style: model === 'unknown' || row.unknown_model ? { color: 'var(--color-red-500, #ef4444)' } : undefined }, model))
