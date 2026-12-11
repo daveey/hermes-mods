@@ -226,6 +226,33 @@ def _no_workers(api, monkeypatch):
     monkeypatch.setattr(api._GENERATIONS, 'compile_module', prepare)
 
 
+def test_handoff_starts_successor_aurora_after_publication(isolated, monkeypatch):
+    api, core, old = _held(isolated)
+    compile_module = api._GENERATIONS.compile_module
+    started = []
+    def prepare(*args, **kwargs):
+        module = compile_module(*args, **kwargs)
+        if args[0].endswith('_api'):
+            module.CoreReaders = lambda: types.SimpleNamespace(release=lambda: None)
+            module._run = module._run_decisions = module._run_board = lambda *args: None
+            def start(f):
+                assert sys.modules['_session_panel_feed_core'].PROCESS_FEED is f
+                assert old.stopped.is_set() and old._successor is f
+                assert not module._HANDOFF_PREPARING
+                started.append(f)
+            module._start_aurora = start
+        return module
+    monkeypatch.setattr(api._GENERATIONS, 'compile_module', prepare)
+    core.API_SHA = 'changed'
+    successor_api = api._GENERATIONS.replace(isolated / 'dashboard/plugin_api.py')
+    successor = sys.modules['_session_panel_feed_core'].PROCESS_FEED
+    assert started == [successor]
+    assert successor is not old and not successor.stopped.is_set()
+    # Re-registering unchanged bytes must not acquire a second owner.
+    assert api._GENERATIONS.replace(isolated / 'dashboard/plugin_api.py') is successor_api
+    assert started == [successor]
+
+
 def test_resume_failure_does_not_publish_hooks_or_readers(isolated, monkeypatch):
     api, core, old = _held(isolated)
     compile_module = api._GENERATIONS.compile_module

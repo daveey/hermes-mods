@@ -89,7 +89,12 @@ export function createFeedStore({
     }
   }
 
-  const refresh = () => {
+  const refresh = async ({ force = false, afterInflight = false, signal = null } = {}) => {
+    if (signal?.aborted) return
+    if (afterInflight && inflight) {
+      await inflight
+      return refresh({ force, afterInflight, signal })
+    }
     if (inflight) {
       again = true
       return inflight
@@ -101,6 +106,7 @@ export function createFeedStore({
     const timeoutMs = Number(ctx.refreshTimeoutMs ?? 8500)
 
     const commitPartial = () => {
+      if (signal?.aborted) return
       const partial = []
       const nextHealth = { ...$asksHealthy.get() }
       for (const gw of gws) {
@@ -126,7 +132,7 @@ export function createFeedStore({
     inflight = Promise.all(
       gws.map(gateway => {
         const isPrimary = gateway === routed
-        const itemsPath = isPrimary ? '/items' : '/items?include_asks=0'
+        const itemsPath = isPrimary ? (force ? '/items?refresh=1' : '/items') : '/items?include_asks=0'
         return restWithTimeout(
           ctx.rest(itemsPath, isPrimary ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }),
           timeoutMs
@@ -165,6 +171,7 @@ export function createFeedStore({
       })
     )
       .then(answers => {
+        if (signal?.aborted) return
         const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
           if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway)
@@ -172,6 +179,7 @@ export function createFeedStore({
           return a
         })
         const finalize = (finalAnswers, authAns, fallbackFailed = false) => {
+          if (signal?.aborted) return
           const nextHealth = { ...curHealth }
           const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
           let discChanged = false
@@ -217,7 +225,7 @@ export function createFeedStore({
             const idx = answers.findIndex(x => x.gateway === a.gateway)
             try {
               const fb = await restWithTimeout(
-                ctx.rest('/items', { connectionId: a.gateway, timeoutMs: 8000 }),
+                ctx.rest(force ? '/items?refresh=1' : '/items', { connectionId: a.gateway, timeoutMs: 8000 }),
                 timeoutMs
               )
               noteFeed(a.gateway, fb && fb.feed)
