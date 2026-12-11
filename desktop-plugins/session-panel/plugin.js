@@ -1913,12 +1913,13 @@ async function refreshDecisionPanel(intent, call, timing = null) {
   const ownReceipt = (id, p) => id === timing?.operationId &&
     routeKey(p.sourceRoute) === routeKey(route) &&
     p.key === intent.key
+  // Mutation has already been acknowledged; global reconciliation must not
+  // depend on availability or revision admission of the scoped model read.
+  void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
   try {
     const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
     // A late refresh must not clear the receipt for a newer canonical revision.
     if (!applyDecisionRefresh(route, data)) throw Error('Panel refresh superseded; check status')
-    // The global list has its own authority/reducer; a scoped model is not its replacement.
-    void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
     for (const [id, p] of provisionalDecisions) if (ownReceipt(id, p)) provisionalDecisions.delete(id)
     modelChanged()
     feedLog(`decision model-applied refresh_ms=${(performance.now()-started).toFixed(1)} rev=${data.rev}`)

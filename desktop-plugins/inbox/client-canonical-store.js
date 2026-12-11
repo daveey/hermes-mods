@@ -18,7 +18,7 @@ export function linkCanonicalStore(store, { subscribe, window: win = globalThis.
   document: doc = globalThis.document, setInterval: every = globalThis.setInterval,
   clearInterval: clear = globalThis.clearInterval } = {}) {
   let current = null, stop = null, disposed = false
-  const slice = { id: 'inbox', state: store, refresh: store.refreshCommitted || store.refresh,
+  const slice = { id: 'inbox', state: store, refresh: store.refresh, reconcile: store.refreshCommitted || store.refresh,
     changed: store.onPanelChanged, show: store.onShow, interval: POLL_MS }
   const standalone = () => {
     const off = subscribe?.(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged)

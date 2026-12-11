@@ -82,6 +82,8 @@ test('chooseModelOption routes target=aurora directly to /session-panel/decide +
       },
     ],
   }
+  let invalidations = 0
+  window.__sessionPanel = { projection: { invalidate: async id => { assert.equal(id, 'inbox'); invalidations++ } } }
   const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-1' }
   const call = async (path, opts) => {
     calls.push({ path, opts })
@@ -117,6 +119,16 @@ test('chooseModelOption routes target=aurora directly to /session-panel/decide +
   assert.equal(refreshCall.opts.body.session, 'sess-1')
 
   assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+  storage.clear()
+  const secondRow = { ...row, request_revision: 2, actions: row.actions.map(a => ({ ...a, revision: 2 })) }
+  invalidations = 0
+  await panel.chooseModelOption(secondRow, row.options[0], sourceRoute, { call: async (path, opts) => {
+    if (path.endsWith('/decision-refresh')) throw Error('scoped refresh unavailable')
+    return call(path, opts)
+  } })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(invalidations, 1, 'acknowledged mutation reconciles Inbox even when scoped refresh fails')
+  delete window.__sessionPanel
 })
 
 test('chooseModelOption routes card_id action without explicit target directly to Aurora decide and checkModelDecision polls /asks', async () => {

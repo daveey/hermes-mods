@@ -78,6 +78,34 @@ test('both consumers share actual global ingestion and scoped model reads withou
   }
 })
 
+test('direct and canonical ordinary reads share one request and ingestion in either order', async () => {
+  for (const canonicalFirst of [false, true]) {
+    const previous = globalThis.window
+    const win = globalThis.window = new EventTarget()
+    const env = { window: win, setInterval: () => 1, clearInterval: () => {} }
+    const service = createCanonicalStore(env)
+    win.__sessionPanel = { projection: service }
+    let requests = 0, reductions = 0, release
+    const store = createStore({ rest: async () => {
+      requests++
+      await new Promise(resolve => { release = resolve })
+      return { items: [], asks: [], asks_ok: true, asks_configured: true }
+    } })
+    const off = store.$items.listen(() => reductions++)
+    const detach = linkCanonicalStore(store, env)
+    try {
+      const first = canonicalFirst ? service.read('inbox') : store.refresh()
+      await tick()
+      const second = canonicalFirst ? store.refresh() : service.read('inbox')
+      await tick()
+      release(); await first; await tick()
+      assert.equal(requests, 1)
+      await second
+      assert.equal(reductions, 1)
+    } finally { detach(); service.dispose(); store.dispose(); off(); globalThis.window = previous }
+  }
+})
+
 test('post-write invalidation waits for pre-write ingestion and coalesces trailing reads', async () => {
   const service = createCanonicalStore({ setInterval: () => 1, clearInterval: () => {} })
   let reads = 0, reductions = 0
@@ -110,7 +138,7 @@ test('canonical global reconciliation cannot join a direct pre-write Inbox read'
     if (pass === 1) await new Promise(resolve => { release = resolve })
     return { items: [{ session_id: 'S', updated_at: pass }], asks: [], asks_ok: true, asks_configured: true }
   } })
-  const detach = service.attach({ id: 'inbox', state: store, refresh: store.refreshCommitted, interval: 60000 })
+  const detach = service.attach({ id: 'inbox', state: store, refresh: store.refresh, reconcile: store.refreshCommitted, interval: 60000 })
   try {
     const beforeWrite = store.refresh()
     const afterWrite = service.invalidate('inbox')

@@ -90,10 +90,7 @@ export function createFeedStore({
   }
 
   const refresh = () => {
-    if (inflight) {
-      again = true
-      return inflight
-    }
+    if (inflight) return inflight
     const routed = routedGateway()
     const gws = gatewayIds()
     const pass = ++readGen
@@ -325,7 +322,7 @@ export function createFeedStore({
     const ids = [...dirty]
     dirtyAll = false
     dirty.clear()
-    if (all) return void refresh()
+    if (all) return void refreshCommitted()
     for (const id of ids) void refreshGateway(id)
   }
 
@@ -369,6 +366,11 @@ export function createFeedStore({
     }
   }
 
+  const refreshCommitted = async () => {
+    while (inflight) await inflight
+    return refresh()
+  }
+
   return {
     clearFeedTimer,
     getReadGeneration,
@@ -379,11 +381,8 @@ export function createFeedStore({
     pendingAskDismissals,
     refresh,
     // Canonical cross-consumer writes require a read started after any old pass.
-    // Existing refresh callers retain their coalesced/trailing-pass semantics.
-    refreshCommitted: async () => {
-      while (inflight) await inflight
-      return refresh()
-    },
+    // Ordinary readers join ingestion; writes/events require a newer pass.
+    refreshCommitted,
     refreshGateway
   }
 }

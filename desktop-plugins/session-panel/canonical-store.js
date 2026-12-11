@@ -7,7 +7,7 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
   // Flights include ingestion, not just HTTP: every consumer awaits the same
   // committed typed projection. Never merge global asks into scoped models.
   const flights = new Map()
-  const read = id => {
+  const read = (id, committed = false) => {
     if (disposed) return Promise.resolve(false)
     const slice = slices.get(id)
     if (!slice) return Promise.resolve(false)
@@ -15,7 +15,7 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
     if (prior) return prior
     const p = Promise.resolve().then(() => {
       if (disposed || slices.get(id) !== slice) return false
-      return slice.refresh?.()
+      return (committed ? slice.reconcile || slice.refresh : slice.refresh)?.()
     }).finally(() => {
       if (flights.get(slice) === p) flights.delete(slice)
     })
@@ -35,7 +35,7 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
       await Promise.resolve(flights.get(slice)).catch(() => {})
       while (entry.dirty && !disposed && slices.get(id) === slice) {
         entry.dirty = false
-        await read(id)
+        await read(id, true)
       }
     })().finally(() => { if (invalidations.get(slice) === entry) invalidations.delete(slice) })
     invalidations.set(slice, entry)
@@ -62,11 +62,11 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
     invalidate,
     // Identity, not a copied snapshot: all consumer doors see the same atoms/cache.
     get: id => slices.get(id)?.state || null,
-    attach({ id, state, refresh, changed, show, interval }) {
+    attach({ id, state, refresh, reconcile, changed, show, interval }) {
       if (disposed) throw Error('Canonical store retired')
       const prior = slices.get(id)
       if (prior) throw Error(`Canonical slice already attached: ${id}`)
-      const slice = { id, state, refresh, changed, show }
+      const slice = { id, state, refresh, reconcile, changed, show }
       slice.timer = every(() => { if (visible() && slices.get(id) === slice) call(() => read(id)) }, interval)
       slices.set(id, slice)
       return () => detach(slice)
