@@ -11,6 +11,7 @@ import {
 
 import {
   ATTENTION_PATH,
+  AURORA_EVENT,
   CHANGED_EVENT,
   ID,
   INBOX_REFRESH_EVENT,
@@ -87,6 +88,8 @@ export default {
       clearInterval: off => { if (typeof off === 'function') off() } })
     facade.disposeCanonical = offCanonical
     ctx.onDispose?.(offCanonical)
+    const offAurora = typeof subscribe === 'function' ? subscribe(AURORA_EVENT, store.onAuroraChanged) : null
+    if (typeof offAurora === 'function') ctx.onDispose?.(offAurora)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
     let loopsOffRouteTicks = 0
@@ -97,13 +100,14 @@ export default {
         const deckActive = Boolean(store.$laneDeckOpen.get() && !store.$laneDeckAutoHidden.get())
         if (currentHashPath() === LOOPS_PATH || deckActive) {
           loopsOffRouteTicks = 0
+          if (!store.shouldPollLoops()) return
           void store.fetchLoops({ silent: true })
           const selLane = str(store.$selectedLoopLane.get() || '').trim()
           if (deckActive && selLane) void store.fetchLoopView(selLane, { silent: true, coalesce: true })
           return
         }
         loopsOffRouteTicks = (loopsOffRouteTicks + 1) % 3
-        if (loopsOffRouteTicks === 0) void store.fetchLoops({ silent: true })
+        if (loopsOffRouteTicks === 0 && store.shouldPollLoops()) void store.fetchLoops({ silent: true })
       },
       LOOPS_POLL_MS,
       () => {
@@ -359,6 +363,7 @@ export default {
 
 export {
   CHANGED_EVENT,
+  AURORA_EVENT,
   SESSION_PANEL_CHANGED_EVENT,
   ROUTES_AREA,
   TITLEBAR_CENTER_AREA,

@@ -1907,6 +1907,13 @@ function decisionFailed(key, e, admission = false, operationId = null) {
   })
   modelChanged()
 }
+function reconcileInboxAfterWrite() {
+  const projection = window.__sessionPanel?.projection
+  const inbox = projection?.get?.('inbox') || window.__inbox?.store
+  void Promise.resolve(projection?.invalidate?.('inbox')).then(done => {
+    if (done === false || !projection) return inbox?.refreshCommitted?.()
+  }).catch(() => {})
+}
 async function refreshDecisionPanel(intent, call, timing = null) {
   const route = intent.sourceRoute || intent.route
   const started = performance.now()
@@ -1917,7 +1924,7 @@ async function refreshDecisionPanel(intent, call, timing = null) {
     p.key === intent.key
   // Mutation has already been acknowledged; global reconciliation must not
   // depend on availability or revision admission of the scoped model read.
-  void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
+  reconcileInboxAfterWrite()
   try {
     const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
     // A late refresh must not clear the receipt for a newer canonical revision.
@@ -2269,7 +2276,7 @@ export function Panel() {
         void runAction.then(() => {
           host.notify?.({ kind: 'success', message: `${verb} ${t.id}` })
           void feedReconcile(route)
-          void window.__sessionPanel?.projection?.invalidate?.('inbox')?.catch(() => {})
+          reconcileInboxAfterWrite()
         }).catch(e => {
           host.notify?.({ kind: 'error', message: panelErrorMessage(e) })
         })

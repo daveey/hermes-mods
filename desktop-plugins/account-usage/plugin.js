@@ -1,34 +1,9 @@
 /**
- * Account Usage — status-bar chips showing every pooled Claude / ChatGPT (Codex)
- * subscription pool: a 7-day weekly-quota forecast sparkline (red where it runs dry), ready count and a
- * verdict. Click a provider for a popover: the 4-provider forecast table with
- * that provider highlighted, then its accounts with 5-hour session + weekly bars and reset times.
- * Forecast: REST POST /forecast (plugins/account-usage/forecast.py) from the weekly windows below plus
- * the backend's usage history; an older backend without it just shows no forecast.
- * The popover is a plain table of visual cues; why an account is limited and status
- * hints open from the row's chevron. Auth problems stay visible on the collapsed row and as a bar
- * aggregate, worded by what is known: "disconnected" (auth-benched, Reconnect may renew it) vs
- * "sign-in needed" (grant confirmed dead). Sign-in launches the provider's supported flow.
- *
- * Data: gateway JSON-RPC `model.options` (same payload the model picker uses).
- * Pooled providers carry `usage.accounts[]` = {label, state, windows[], resets_at} plus the
- * sanitized cause fields {limit_kind: quota|cooldown, reason, cooldown_until, model_cooldowns[]}.
- * Red = out of quota (waits for the provider reset); amber = a temporary pool cooldown. Both
- * stay unselectable; an older backend without limit_kind stays red (never masked as green).
- * Read-only: the call serves cached snapshots and kicks a background refresh,
- * so reading it never blocks a turn or rotates a credential.
- * Cadence: that background provider-usage fetch is started by core's model.options handler
- * (hermes_cli/inventory.py _apply_usage, itself throttled to one fetch per provider per 120 s), not by
- * this plugin, so every read here can cost provider traffic. Reads happen on load (+8 s, to pick up
- * that fetch), when the gateway pushes `plugin.account-usage.changed` (the plugin's post_api_request
- * hook: quota was just spent; at most one per provider per 60 s there, and at most one read per
- * EVENT_GAP_MS here; pushes from a connection other than the active one are ignored; a push or show read
- * gets one follow-up read FOLLOWUP_MS later to show the fetch it started), every 5 minutes as a safety net, and when the window is shown again (if a push
- * came while hidden or the last read is older than EVENT_GAP_MS).
- * Nothing is read while the window is hidden. Was: model.options + /last + /disabled + /selection
- * every 30 s, hidden or not.
- * Disable/Enable (row details) = `hermes auth disable|enable` for every pooled row of that account
- * (REST /disabled); a disabled account is grey, never counted ready and never selectable.
+ * Account Usage — status-bar chips + popover for hermes-llm Account Vault (with clean model.options fallback).
+ * - Reads `/vault/accounts` standalone (zero legacy `/last`, `/disabled`, `/forecast`, `/selection` polls).
+ * - Exposes inline Pause (2h / indefinite), Resume, Remove, and Add account controls backed by `hermes-llm`,
+ *   falling back cleanly to `model.options` rendering only when `/vault/accounts` is unavailable.
+ * - Push-driven (`plugin.account-usage.changed`, debounced by EVENT_GAP_MS + FOLLOWUP_MS), idle while hidden.
  */
 
 import { atom, cn, host, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, useValue } from '@hermes/plugin-sdk'
@@ -191,9 +166,9 @@ export function fmtReset(iso, now = Date.now()) {
   return new Date(Math.round(t / 60_000) * 60_000).toLocaleString(undefined, { weekday: 'short', hour: 'numeric' })
 }
 
-// One line on why an account is not ready, from sanitized fields only (codes + timestamps).
 export function describe(account, now = Date.now()) {
   if (!account) return ''
+  if (account.paused) return `paused · ${account.pausedUntil ? `back ${fmtReset(account.pausedUntil, now)}` : 'until resumed'}`
   if (account.disabled) return 'disabled · not used until you enable it'
   const parts = []
   if (account.state === 'limited' && account.status_bad) {
@@ -284,9 +259,8 @@ export function statusLabel(g, a) {
   return 'not checked'
 }
 
-// Whether a row has anything behind its disclosure chevron. Ready rows with nothing to say have none.
 export function hasDetails(g, a) {
-  return !!g.statusOnly || !!g.canDisable || !!describe(a) || needsReconnect(a, g.slug)
+  return !!g.statusOnly || !!g.canDisable || !!a?.vaultId || !!describe(a) || needsReconnect(a, g.slug)
 }
 
 export function statusHint(g, a) {
@@ -296,22 +270,53 @@ export function statusHint(g, a) {
   return 'not checked yet · rechecks in a few seconds'
 }
 
-// `disabled` = the /disabled reply {supported, accounts: {provider: [account_id]}}; absent = unsupported.
-export function summarize(payload, last = {}, now = Date.now(), disabled = null) {
+export function vaultToAccount(v, existing = null) {
+  const q = (v && v.quota_snapshot) || {}
+  const qWins = []
+  if (q.remaining_5h_pct != null) qWins.push({ label: '5h session', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_5h_pct))), resets_at: q.resets_5h_at || null })
+  if (q.remaining_7d_pct != null) qWins.push({ label: 'Weekly', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_7d_pct))), resets_at: q.resets_7d_at || null })
+  const windows = qWins.length ? qWins : (existing?.windows || [])
+  const paused = v.status === 'paused', spentWins = windows.filter(w => poolWindow(w) && Number(w.used_percent) >= 100)
+  const spent = spentWins.length > 0, spentResets = spentWins.map(w => w.resets_at).filter(Boolean)
+  const resets_at = spentResets.length ? spentResets.reduce((a, b) => ((Date.parse(a) || 0) >= (Date.parse(b) || 0) ? a : b))
+    : (v.status === 'cooldown' ? (v.cooldown_until || existing?.resets_at || null) : (existing?.resets_at || null))
+  const state = v.status === 'needs_reauth' ? 'unavailable' : (v.status === 'cooldown' || spent) ? 'limited' : (existing?.state && existing.state !== 'unknown' && !qWins.length ? existing.state : 'ready')
+  const limit_kind = v.status === 'cooldown' ? 'cooldown' : spent ? 'quota' : (state === 'limited' ? existing?.limit_kind || 'quota' : null)
+  const reason = v.status === 'needs_reauth' ? 'auth' : v.status === 'cooldown' ? 'cooldown' : spent ? 'quota_window' : (existing?.reason || null)
+  return { ...(existing || {}), id: existing?.id || v.id, vaultId: v.id, vaultStatus: v.status, hasPoolRow: !!existing, selectable: existing ? existing.selectable !== false : false,
+    label: v.label || existing?.label || v.id, windows, state, disabled: paused || !!existing?.disabled, paused, pausedUntil: v.paused_until || null, pauseReason: v.pause_reason || '',
+    limit_kind, reason, cooldown_until: v.cooldown_until || existing?.cooldown_until || null, resets_at, tokPerMin: v.tok_per_min || 0, activeStreams: v.active_streams || 0 }
+}
+
+export function summarize(payload, last = {}, now = Date.now(), disabled = null, vault = null) {
   const rows = (payload && payload.providers) || []
   const off = (disabled && disabled.supported && disabled.accounts) || {}
   return PROVIDERS.map(p => {
     const row = rows.find(r => r && r.slug === p.slug)
     let accounts = row && row.usage && Array.isArray(row.usage.accounts) ? row.usage.accounts : null
-    // Single-account provider: legacy gauge shape `usage.windows`.
     if (!accounts && row && row.usage && Array.isArray(row.usage.windows)) {
       const limited = row.usage.windows.some(w => poolWindow(w) && Number(w.used_percent) >= 100)
-      // Status-only providers (xAI): 100% means "API blocked (no credits)", not a spent quota window.
       const reason = limited ? (p.statusBad ? 'auth' : p.statusOnly ? 'billing' : 'quota_window') : null
       accounts = [{ id: p.slug, selectable: false, label: row.name || p.title, windows: row.usage.windows, state: limited ? 'limited' : 'ready', resets_at: null, limit_kind: limited ? 'quota' : null, reason, ...(limited && p.statusBad ? { status_bad: p.statusBad } : {}) }]
     }
+    const vRows = Array.isArray(vault) ? vault.filter(v => v && v.provider === p.slug && v.status !== 'archived') : null
+    if (vRows && vRows.length) {
+      const prev = accounts || [], used = new Set(), vCounts = new Map(), byId = new Map()
+      for (const v of vRows) if (v.label) vCounts.set(v.label, (vCounts.get(v.label) || 0) + 1)
+      for (const v of vRows) {
+        const exact = prev.find(a => a && !used.has(a) && a.id === v.id)
+        if (exact) { used.add(exact); byId.set(v, exact) }
+      }
+      accounts = vRows.map(v => {
+        let hit = byId.get(v) || null
+        if (!hit && v.label && vCounts.get(v.label) === 1) {
+          const cands = prev.filter(a => a && !used.has(a) && a.label === v.label)
+          if (cands.length === 1) { hit = cands[0]; used.add(hit) }
+        }
+        return vaultToAccount(v, hit)
+      })
+    }
     if (!accounts || !accounts.length) return null
-    // Status-only providers with their own wording (Gemini): a rejected key is not "out of quota".
     if (p.statusBad) accounts = accounts.map(a => (a.state === 'limited' ? { ...a, reason: 'auth', status_bad: p.statusBad } : a))
     const offIds = new Set(Array.isArray(off[p.slug]) ? off[p.slug] : [])
     if (offIds.size) accounts = accounts.map(a => (offIds.has(a.id) ? { ...a, disabled: true } : a))
@@ -320,39 +325,27 @@ export function summarize(payload, last = {}, now = Date.now(), disabled = null)
     const off_ = accounts.filter(a => a.disabled).length
     const cooling = accounts.filter(a => tone(a) === 'cooldown').length
     const limited = accounts.filter(a => tone(a) === 'limited').length
-    const nextBack = accounts
-      .filter(a => a.state === 'limited' && !a.disabled && a.resets_at)
-      .map(a => a.resets_at)
-      .sort()[0] || null
-    const rec = last && last[p.slug]
-    let markId = null
-    let mark = null
-    // The backend names the account id that served the call. A label is not an identity: an older
-    // backend's label-only record marks a row only when exactly one row carries that label.
+    const nextBack = accounts.filter(a => a.state === 'limited' && !a.disabled && a.resets_at).map(a => a.resets_at).sort()[0] || null
+    let rec = last && last[p.slug]
+    if (!rec && vRows && vRows.length) {
+      const live = vRows.filter(v => v.active_streams > 0 || v.last_used_at).sort((a, b) => (b.active_streams - a.active_streams) || ((Date.parse(b.last_used_at) || 0) - (Date.parse(a.last_used_at) || 0)))[0]
+      if (live) { const ts = live.active_streams > 0 ? now : Date.parse(live.last_used_at); if (Number.isFinite(ts)) rec = { account_id: live.id, label: live.label, at: ts / 1000 } }
+    }
+    let markId = null, mark = null
     const named = rec && typeof rec.account_id === 'string' && rec.account_id ? rec.account_id : null
     if (rec && (named || rec.label)) {
-      const same = named ? accounts.filter(a => a.id === named) : accounts.filter(a => a.label === rec.label)
+      const same = named ? accounts.filter(a => a.id === named || a.vaultId === named) : accounts.filter(a => a.label === rec.label)
       const hit = same.length === 1 ? same[0] : null
-      if (hit) {
-        markId = hit.id
-        mark = now - rec.at * 1000 < ACTIVE_MS ? 'active' : 'last'
-      }
+      if (hit) { markId = hit.id; mark = now - rec.at * 1000 < ACTIVE_MS ? 'active' : 'last' }
     }
     return { ...p, accounts, ready, cooling, limited, disabled: off_, canDisable, total: accounts.length, nextBack, markId, mark, markAt: rec ? rec.at * 1000 : null }
   }).filter(Boolean)
 }
 
-// Providers the backend can reconnect (plugin_api RECONNECT_PROVIDERS). A rejected Gemini key or an
-// xAI block also carries reason 'auth' but is not a sign-in the panel can renew.
 const RECONNECT_SLUGS = new Set(['anthropic', 'openai-codex'])
-// Core forbids a dashboard Anthropic login (web_routers/oauth.py: flow 'external'): its sign-in is
-// the interactive `hermes auth reauth` CLI. Desktop runs exactly that command for one stored row,
-// on the gateway that owns it (window.hermesDesktop.terminal.startRecovery); the panel shows its
-// prompts and passes the user's answers straight to it. Never Settings, never a pasted command.
 const TERMINAL_SLUGS = new Set(['anthropic'])
 const OUTPUT_KEEP = 6000
 
-// PTY output as plain text for the panel: escape sequences and control bytes dropped, bounded.
 export function appendOutput(text, chunk) {
   const clean = String(chunk || '')
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
@@ -363,14 +356,11 @@ export function appendOutput(text, chunk) {
   return (String(text || '') + clean).slice(-OUTPUT_KEEP)
 }
 
-// The sign-in page the CLI printed, if any: only an https URL is ever opened.
 export function signInUrl(text) {
   const m = /https:\/\/[^\s<>"']+/.exec(String(text || ''))
   return m ? m[0] : null
 }
 
-// Why Desktop started nothing, in words. A gateway without a terminal is said so; nothing is run
-// on another machine in its place.
 export function recoveryRefusal(reason) {
   if (reason === 'no-shell') return 'This gateway has no terminal connection from Desktop — connect to it over SSH (Settings › Gateway) to sign in from here'
   if (reason === 'missing') return 'This gateway is no longer configured in Desktop'
@@ -379,52 +369,33 @@ export function recoveryRefusal(reason) {
   return 'Sign-in could not start for this account'
 }
 
-// A disconnected account: dead grant, or benched for an auth error. These get a Reconnect/sign-in action.
-// `slug` (when given) keeps providers the backend cannot reconnect out.
 export function needsReconnect(account, slug) {
   if (slug !== undefined && !RECONNECT_SLUGS.has(slug)) return false
   return !!account && !account.disabled && (account.state === 'unavailable' || account.reason === 'auth')
 }
 
-// Sign-in is CONFIRMED needed only when something established the grant is dead: core marked the row
-// DEAD (wire state 'unavailable'), core dropped it (signedOut), or a reconnect attempt came back
-// needs_sign_in (`st`). An auth-benched row (limited + reason auth) may still renew by plain refresh:
-// that one is only "disconnected".
 export function signInConfirmed(account, st, slug) {
   if (deadFollowed(st, account, slug)) return true
   if (!needsReconnect(account, slug)) return false
-  // The backend answered for this row that it is out of quota or disabled, not signed out.
   if (settledFor(st, account)) return false
-  // An unconfirmed sign-in counts only on the row it was asked from, not on a row it followed to.
   return account.state === 'unavailable' || !!account.signedOut || !!(st && st.needsSignIn && (!st.id || st.id === account.id))
 }
 
 const reconnectKey = (provider, id) => `${provider}\u0000${id}`
 
-// Gateway + profile a reconnect state belongs to. Account ids are only meaningful on the gateway
-// that listed them, so state from one never shows, or acts, on another.
 export const scopeOf = route => `${route?.connectionId ?? ''}\u0000${route?.profile ?? ''}`
 export function scopedFix(reconnectState, route = ownerRoute()) {
   const scope = scopeOf(route)
   return Object.fromEntries(Object.entries(reconnectState || {}).filter(([, st]) => st && st.scope === scope))
 }
 
-// The reconnect state shown on a row. An Anthropic id is a token fingerprint, so a renewed or
-// re-signed-in account comes back under a new id: an answer about the stored row (finished, settled
-// as quota/disabled, or unconfirmed) follows it only to the exact account id the backend named
-// (resolvedId), never to any row that merely shares the label.
 export function rowFix(reconnectState, slug, a) {
   const own = reconnectState[reconnectKey(slug, a.id)]
   if (own) return own
-  // Several stored rows can name one account id: the most recent answer (`seq`) is the one shown.
-  // An in-flight re-check or sign-in of the stored row keeps following (see `followOf`).
   return Object.values(reconnectState).filter(st => st && st.provider === slug && st.resolvedId && st.resolvedId === a.id)
     .reduce((best, st) => !best || (st.seq || 0) > (best.seq || 0) ? st : best, null) || {}
 }
 
-// The backend said the stored row is still signed out (`rowDead`), and usage lists that row under
-// another account id, the one this answer followed to. Usage may show that id as ready (it is
-// behind): the row is still labelled, counted and offered sign-in as signed out.
 export function deadFollowed(st, a, slug) {
   if (slug !== undefined && !RECONNECT_SLUGS.has(slug)) return false
   return !!(st && a && !a.disabled && st.rowDead && st.resolvedId && st.resolvedId === a.id && st.id !== a.id)
@@ -545,16 +516,6 @@ export function unavailableLabel(error) {
 
 const VERDICT_COLOR = { ok: COLORS.ready, tight: COLORS.warn, short: COLORS.limited }
 
-// What the backend's /forecast needs per account: weekly used % and its reset, plus the spent account's back-time.
-export function forecastRequest(groups) {
-  return { providers: groups.filter(g => !g.statusOnly).map(g => ({ slug: g.slug, accounts: g.accounts.map(a => {
-    const w = pickWindow(a.windows, 'week')
-    return { id: String(a.id || ''), label: String(a.label || ''), state: a.state, disabled: !!a.disabled,
-      week_used: w && Number.isFinite(Number(w.used_percent)) ? Number(w.used_percent) : null,
-      week_resets_at: (w && w.resets_at) || null, resets_at: a.resets_at || null }
-  }) })) }
-}
-
 export function fmtHours(h) {
   if (h < 1) return `${Math.max(1, Math.round(h * 60))}m`
   if (h < 48) return `${Math.round(h)}h`
@@ -674,49 +635,45 @@ function ForecastTable({ groups, hl, onPick }) {
 
 // ── state ─────────────────────────────────────────────────────────────────
 
-// Provider-global observation, scoped to the ambient gateway/profile. Never fall
-// back to a fixed local file: that would leak the default profile onto remotes.
-async function readLast(ctx) {
-  try { return await ctx.rest('/last') || {} } catch { return {} }
+export function vaultForecast(g) {
+  if (!g || g.statusOnly) return null
+  const enabled = (g.accounts || []).filter(a => !a.disabled)
+  if (!enabled.length) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
+  let left = 0, counted = 0
+  for (const a of enabled) {
+    const w = pickWindow(a.windows, 'week')
+    if (w && Number.isFinite(Number(w.used_percent))) { left += Math.max(0, 100 - Number(w.used_percent)); counted++ }
+    else if (a.state === 'ready') { left += 100; counted++ }
+  }
+  if (!counted) return null
+  if (g.ready === 0 || left <= 0) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
+  return { verdict: left / enabled.length < 20 ? 'tight' : 'ok', left }
 }
-
-// Older plugin backends / cores have no /disabled: treat as unsupported (no toggle shown).
-async function readDisabled(ctx) {
-  try { return await ctx.rest('/disabled') || null } catch { return null }
-}
-
-// Older plugin backends have no /forecast: no forecast is shown (never a guessed one).
-export async function attachForecast(ctx, groups) {
-  const req = forecastRequest(groups)
-  if (!req.providers.length) return groups
-  let out = null
-  try { out = await ctx.rest('/forecast', { method: 'POST', body: req }) } catch { out = null }
-  return groups.map(g => ({ ...g, forecast: (out && out[g.slug]) || null }))
+const attachVaultForecast = groups => (groups || []).map(g => ({ ...g, forecast: g.forecast || vaultForecast(g) }))
+async function readVault(ctx) {
+  try { const r = await ctx.rest('/vault/accounts'); return r && Array.isArray(r.accounts) ? r.accounts : null } catch { return null }
 }
 
 export function createStore(ctx) {
-  const empty = () => ({ groups: [], fetchedAt: 0, loading: false, error: null })
-  const $state = atom(empty())
-  const key = () => JSON.stringify([host.state.connectionId?.get(), host.state.profile.get()])
+  const empty = () => ({ groups: [], vaultAvailable: false, fetchedAt: 0, loading: false, error: null })
+  const $state = atom(empty()), key = () => JSON.stringify([host.state.connectionId?.get(), host.state.profile.get()])
   let scope = key(), epoch = 0, inflight = null, disposed = false
-  const sync = () => {
-    if (key() !== scope) { scope = key(); epoch++; inflight = null; $state.set(empty()) }
-  }
-  for (const name of ['connectionId', 'profile']) {
-    const unsub = host.state[name]?.subscribe(sync)
-    if (unsub) ctx.onDispose(unsub)
-  }
+  const sync = () => { if (key() !== scope) { scope = key(); epoch++; inflight = null; $state.set(empty()) } }
+  for (const name of ['connectionId', 'profile']) { const u = host.state[name]?.subscribe(sync); if (u) ctx.onDispose(u) }
   ctx.onDispose(() => { disposed = true; epoch++ })
   const refresh = () => {
     sync()
     if (disposed) return
     if (inflight) return inflight
-    const e = epoch
-    const current = () => { sync(); return !disposed && epoch === e }
+    const e = epoch, current = () => { sync(); return !disposed && epoch === e }
     $state.set({ ...$state.get(), loading: true })
-    inflight = Promise.all([host.request('model.options', {}, 30_000), readLast(ctx), readDisabled(ctx)])
-      .then(([payload, last, disabled]) => attachForecast(ctx, summarize(payload, last || {}, Date.now(), disabled)))
-      .then(groups => { if (current()) $state.set({ groups, fetchedAt: Date.now(), loading: false, error: null }) })
+    inflight = readVault(ctx)
+      .then(async vault => {
+        if (vault !== null) return { groups: attachVaultForecast(summarize({}, {}, Date.now(), null, vault)), vaultAvailable: true }
+        const payload = await host.request('model.options', {}, 30_000)
+        return { groups: attachVaultForecast(summarize(payload || {}, {}, Date.now(), null, null)), vaultAvailable: false }
+      })
+      .then(({ groups, vaultAvailable }) => { if (current()) $state.set({ groups, vaultAvailable, fetchedAt: Date.now(), loading: false, error: null }) })
       .catch(err => { if (current()) $state.set({ ...$state.get(), loading: false, error: String(err?.message || err) }) })
       .finally(() => { if (current()) inflight = null })
     return inflight
@@ -847,10 +804,6 @@ const HEALTH = {
 }
 const POLL_GAP_MS = 500
 
-// What an in-flight action on a stored row keeps from the last answer about it: the account id
-// that answer is shown on, and what it said (still signed out / quota or disabled). A re-check or
-// a sign-in that is running, fails to reach the backend, or cannot start has learned nothing new,
-// so the visible row keeps its label, count and re-check until a newer answer replaces them.
 export function followOf(prior, accountId) {
   if (!prior) return {}
   return { ...(prior.resolvedId && prior.resolvedId !== accountId ? { resolvedId: prior.resolvedId } : {}),
@@ -860,8 +813,7 @@ export function followOf(prior, accountId) {
 export function createReconnectStore(ctx, onDone = () => {}) {
   const $state = atom({})
   const key = reconnectKey
-  const who = new Map() // key -> {provider, id, label}: lets a row core removed stay on the panel
-  const flows = new Map() // key -> token of the one live sign-in flow; a superseded flow never writes state
+  const who = new Map(), flows = new Map()
   const track = (provider, account) => {
     const k = key(provider, account.id)
     who.set(k, { provider, id: account.id, label: account.label || '' })
@@ -870,24 +822,16 @@ export function createReconnectStore(ctx, onDone = () => {}) {
   const restOpts = route => route?.connectionId ? { connectionId: route.connectionId, profile: route.profile } : {}
   const desktopApi = () => (typeof window !== 'undefined' && window.hermesDesktop?.api) || ctx.api
   const drop = async (api, sessionId, route) => {
-    try {
-      await api({ path: `/api/providers/oauth/sessions/${encodeURIComponent(sessionId)}`, method: 'DELETE',
-        connectionId: route?.connectionId, profile: route?.profile })
-    } catch { /* cancelling a server session is best-effort */ }
+    try { await api({ path: `/api/providers/oauth/sessions/${encodeURIComponent(sessionId)}`, method: 'DELETE', connectionId: route?.connectionId, profile: route?.profile }) } catch { /* best-effort */ }
   }
-  let seq = 0 // order of answers, for rowFix
-  const owners = new Map() // key -> {scope, route}: the gateway + profile whose actions own the key's state
-  // The state of `k` as seen from `route`: another gateway's entry under the same id is not ours.
+  let seq = 0
+  const owners = new Map()
   const cur = (k, route = ownerRoute()) => {
     const st = $state.get()[k]
     return st && st.scope === scopeOf(route) ? st : null
   }
-  // Start an action on `route`. Taking the key over from another gateway retires that gateway's
-  // flow, deletes its server sign-in session and clears its state.
   const begin = (provider, account, route) => {
-    const k = track(provider, account)
-    const scope = scopeOf(route)
-    const prev = owners.get(k)
+    const k = track(provider, account), scope = scopeOf(route), prev = owners.get(k)
     if (!prev || prev.scope !== scope) {
       const { [k]: old, ...rest } = $state.get()
       flows.delete(k)
@@ -898,15 +842,11 @@ export function createReconnectStore(ctx, onDone = () => {}) {
     }
     return k
   }
-  // A writer bound to the key's owner at the time the action started: once another gateway takes
-  // the key over, a late result from this action is dropped instead of landing in that gateway's state.
   const writer = k => {
     const me = owners.get(k)
     const put = v => {
       if (owners.get(k) !== me) return
       const prev = $state.get()[k]
-      // A row core removed cannot be asked about again (its id is gone from the pool): it keeps
-      // both its place on the panel and the backend's answer about where its sign-in belongs.
       $state.set({ ...$state.get(), [k]: { ...who.get(k), scope: me.scope, seq: ++seq,
         ...(prev?.removed ? { removed: true, ...(prev.signInRoute ? { signInRoute: prev.signInRoute } : {}) } : {}), ...v } })
     }
@@ -1267,6 +1207,42 @@ export function createDisableStore(ctx, onDone = () => {}) {
   return { $state, key, toggle }
 }
 
+export function createVaultStore(ctx, onDone = () => {}) {
+  const $state = atom({})
+  const key = () => scopeOf(ownerRoute())
+  let scope = key(), epoch = 0
+  const sync = () => { if (key() !== scope) { scope = key(); epoch++; $state.set({}) } }
+  for (const name of ['connectionId', 'profile']) {
+    const unsub = host.state?.[name]?.subscribe?.(sync)
+    if (unsub) ctx?.onDispose?.(unsub)
+  }
+  const put = (e, k, v) => { sync(); if (e === epoch) $state.set({ ...$state.get(), [k]: v }) }
+  const act = async (k, path, opts, message) => {
+    sync()
+    if (!k || $state.get()[k]?.busy) return false
+    const e = epoch
+    put(e, k, { busy: true })
+    try { await ctx.rest(path, opts); put(e, k, { message }); if (e === epoch) await onDone(); return true }
+    catch (err) { put(e, k, { error: true, message: String(err?.message || err) }); return false }
+  }
+  const add = async ({ id, provider, label, authKind, secret, refreshSecret }) => {
+    sync()
+    const tok = String(secret || '').trim(), prov = String(provider || 'anthropic').trim()
+    if (!tok) { put(epoch, '_add', { error: true, message: 'Credential token or API key is required' }); return false }
+    const acctId = String(id || label || '').trim().replace(/[^A-Za-z0-9._:@-]+/g, '-') || `${prov}-${Date.now()}`
+    const kind = authKind || (prov === 'gemini' ? 'api_key' : 'oauth')
+    const credentials = kind === 'api_key' ? { api_key: tok } : { access_token: tok, ...(String(refreshSecret || '').trim() ? { refresh_token: String(refreshSecret).trim() } : {}) }
+    return act('_add', '/vault/accounts', { method: 'POST', body: { id: acctId, provider: prov, auth_kind: kind, label: String(label || acctId).trim(), credentials } }, `Added ${label || acctId}`)
+  }
+  return {
+    $state,
+    pause: (id, sec = null) => act(id, `/vault/accounts/${encodeURIComponent(id)}/pause`, { method: 'POST', body: sec ? { duration_sec: sec } : {} }, sec ? `Paused ${Math.round(sec / 3600)}h` : 'Paused'),
+    resume: id => act(id, `/vault/accounts/${encodeURIComponent(id)}/resume`, { method: 'POST', body: {} }, 'Resumed'),
+    remove: id => act(id, `/vault/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }, 'Removed'),
+    add
+  }
+}
+
 // ── UI ────────────────────────────────────────────────────────────────────
 
 function Dot({ t, size = 7, mark = null }) {
@@ -1311,7 +1287,7 @@ const gridFor = g => (fableColumn(g) ? GRID_FABLE : GRID)
 const PANEL_STYLE = { width: 'min(460px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(80vh, 680px)', overflowY: 'auto', overflowX: 'hidden', userSelect: 'text', WebkitUserSelect: 'text' }
 
 function DisableLine({ g, a, disableStore, disableState }) {
-  if (!g.canDisable || !disableStore) return null
+  if (!g.canDisable || !disableStore || a.paused || (a.vaultId && !a.hasPoolRow)) return null
   const st = disableState[disableStore.key(g.slug, a.id)] || {}
   const name = a.label || a.id
   return jsxs('div', { className: 'hermes-au-fix', children: [
@@ -1324,25 +1300,18 @@ function DisableLine({ g, a, disableStore, disableState }) {
 
 export function ReconnectLine({ g, a, reconnectStore, reconnectState }) {
   const seen = rowFix(reconnectState, g.slug, a)
-  // The backend said the stored row behind this account id is still signed out.
   const dead = deadFollowed(seen, a, g.slug)
   const wanted = needsReconnect(a, g.slug) || dead
-  // A finished result is spent once the row needs action again (the grant died later in the session).
-  // A settled answer (the backend said this row is out of quota or disabled) is not spent by a
-  // usage panel that still lists the row as signed out: it shows that answer and a re-check.
-  // An answer followed here from the row's earlier account id is spent the same way.
   const settled = settledFor(seen, a)
   const followed = !!seen.id && seen.id !== a.id
   const st = wanted && !dead && !settled && (seen.done || seen.settled || followed) ? {} : seen
   if (!wanted && !st.message) return null
   const route = ownerRoute()
   const name = a.label || a.id
-  // A re-check of a followed answer asks about the stored row it was given for.
   const asked = followed ? { id: seen.id, label: seen.label || a.label } : a
   const children = []
   const say = (text, color) => children.push(jsx('span', { className: 'hermes-au-fixmsg', style: color ? { color } : undefined, children: text }))
   if (st.terminal) {
-    // The recovery command's own prompts, and one masked field for the answers it asks for.
     const url = signInUrl(st.output)
     const send = input => { if (!input) return; const value = input.value; input.value = ''; void reconnectStore.sendInput(g.slug, asked, value) }
     children.push(jsx('button', { type: 'button', 'aria-label': `Cancel sign-in for ${name}`,
@@ -1406,22 +1375,62 @@ function FableCell({ a }) {
     children: c.text })
 }
 
-// Quota/cooldown reasons stay behind the chevron. A confirmed sign-in-needed warning is visible
-// even when the row is collapsed, and the reconnect action is shown with it.
-export function AccountRow({ g, a, open, onToggle, selectionStore, selectionState, reconnectStore, reconnectState, disableStore = null, disableState = {} }) {
-  const t = tone(a)
-  const name = a.label || a.id
-  const why = describe(a)
-  // Backend says manual choice is refused (managed model routing); keep the row as a read-only status line.
-  const refused = a.disabled ? 'disabled' : typeof selectionState.selection?.unavailable === 'string' ? selectionState.selection.unavailable : ''
-  const fix = rowFix(reconnectState, g.slug, a)
-  const details = hasDetails(g, a)
+export function VaultLine({ a, vaultStore, vaultState = {} }) {
+  if (!a?.vaultId || !vaultStore) return null
+  const st = vaultState[a.vaultId] || {}, name = a.label || a.vaultId
+  return jsxs('div', { className: 'hermes-au-fix', 'data-vault-id': a.vaultId, children: [
+    a.paused
+      ? jsx('button', { type: 'button', 'aria-label': `Resume ${name}`, disabled: !!st.busy, onClick: () => vaultStore.resume(a.vaultId), children: st.busy ? 'Saving…' : 'Resume' })
+      : jsx('button', { type: 'button', 'aria-label': `Pause ${name} for 2h`, disabled: !!st.busy, onClick: () => vaultStore.pause(a.vaultId, 7200), children: 'Pause 2h' }),
+    a.paused ? null : jsx('button', { type: 'button', 'aria-label': `Pause ${name}`, disabled: !!st.busy, onClick: () => vaultStore.pause(a.vaultId, null), children: 'Pause' }),
+    jsx('button', { type: 'button', 'aria-label': `Remove ${name}`, disabled: !!st.busy, onClick: () => vaultStore.remove(a.vaultId), children: 'Remove' }),
+    st.message ? jsx('span', { style: { color: st.error ? COLORS.limited : undefined, opacity: st.error ? 1 : 0.8 }, children: st.message }) : null
+  ] })
+}
+
+export function VaultAdd({ defaultProvider = 'anthropic', vaultStore, vaultState = {} }) {
+  const [open, setOpen] = useState(false)
+  const [provider, setProvider] = useState(defaultProvider)
+  const [authKind, setAuthKind] = useState(defaultProvider === 'gemini' ? 'api_key' : 'oauth')
+  const [label, setLabel] = useState('')
+  const [secret, setSecret] = useState('')
+  const [refreshSecret, setRefreshSecret] = useState('')
+  if (!vaultStore) return null
+  const st = vaultState._add || {}
+  const inp = { font: 'inherit', fontSize: 10.5, padding: '2px 5px', color: 'inherit', background: 'transparent', border: '1px solid var(--border)', borderRadius: 3 }
+  if (!open) return jsxs('div', { className: 'hermes-au-fix', style: { padding: 0 }, children: [
+    jsx('button', { type: 'button', 'aria-label': 'Add vault account', onClick: () => { setProvider(defaultProvider); setAuthKind(defaultProvider === 'gemini' ? 'api_key' : 'oauth'); setOpen(true) }, children: '+ Add account' }),
+    st.message && !st.error ? jsx('span', { style: { opacity: 0.8 }, children: st.message }) : null
+  ] })
+  const submit = async () => {
+    if (await vaultStore.add({ provider, authKind, label, secret, refreshSecret })) { setLabel(''); setSecret(''); setRefreshSecret(''); setOpen(false) }
+  }
+  return jsxs('div', { className: 'hermes-au-details', style: { margin: 0 }, children: [
+    jsxs('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' }, children: [
+      jsx('select', { 'aria-label': 'Vault provider', value: provider, style: inp, onChange: e => { const p = e.target.value; setProvider(p); setAuthKind(p === 'gemini' ? 'api_key' : 'oauth') },
+        children: PROVIDERS.map(p => jsx('option', { key: p.slug, value: p.slug, children: p.name })) }),
+      jsx('select', { 'aria-label': 'Auth kind', value: authKind, style: inp, onChange: e => setAuthKind(e.target.value),
+        children: [jsx('option', { key: 'oauth', value: 'oauth', children: 'OAuth' }), jsx('option', { key: 'api_key', value: 'api_key', children: 'API key' })] }),
+      jsx('input', { type: 'text', 'aria-label': 'Account label', placeholder: 'Label / ID', value: label, style: { ...inp, flex: 1, minWidth: 90 }, onChange: e => setLabel(e.target.value) })
+    ] }),
+    jsx('input', { type: 'password', autoComplete: 'off', 'aria-label': 'Credential token or API key', placeholder: authKind === 'api_key' ? 'API key' : 'Access token', value: secret, style: inp, onChange: e => setSecret(e.target.value) }),
+    authKind === 'oauth' ? jsx('input', { type: 'password', autoComplete: 'off', 'aria-label': 'Refresh token (optional)', placeholder: 'Refresh token (optional)', value: refreshSecret, style: inp, onChange: e => setRefreshSecret(e.target.value) }) : null,
+    jsxs('div', { className: 'hermes-au-fix', style: { padding: 0 }, children: [
+      jsx('button', { type: 'button', disabled: !!st.busy, onClick: submit, children: st.busy ? 'Adding…' : 'Add' }),
+      jsx('button', { type: 'button', disabled: !!st.busy, onClick: () => setOpen(false), children: 'Cancel' }),
+      st.message ? jsx('span', { style: { color: st.error ? COLORS.limited : undefined }, children: st.message }) : null
+    ] })
+  ] })
+}
+
+export function AccountRow({ g, a, open, onToggle, selectionStore, selectionState, reconnectStore, reconnectState, disableStore = null, disableState = {}, vaultStore = null, vaultState = {} }) {
+  const t = tone(a), name = a.label || a.id, why = describe(a), poolBacked = !a.vaultId || !!a.hasPoolRow
+  const refused = a.disabled ? (a.paused ? 'paused' : 'disabled') : typeof selectionState.selection?.unavailable === 'string' ? selectionState.selection.unavailable : (a.vaultId && a.selectable === false ? 'managed by vault' : '')
+  const fix = rowFix(reconnectState, g.slug, a), details = hasDetails(g, a)
   const signIn = needsReconnect(a, g.slug) || deadFollowed(fix, a, g.slug)
-  // The backend answered for this exact row (quota or disabled, not signed out): a usage panel that
-  // still lists it as signed out must not label it so.
-  const settled = settledFor(fix, a)
-  const confirmed = signInConfirmed(a, fix, g.slug)
-  const shown = (details && (open || signIn)) || !!fix.message || !!(disableStore && disableState[disableStore.key(g.slug, a.id)]?.message)
+  const settled = settledFor(fix, a), confirmed = signInConfirmed(a, fix, g.slug)
+  const vMsg = a.vaultId && vaultState[a.vaultId]?.message
+  const shown = (details && (open || (signIn && poolBacked))) || !!fix.message || !!vMsg || !!(poolBacked && !a.paused && disableStore && disableState[disableStore.key(g.slug, a.id)]?.message)
   const cue = t === 'ready' || t === 'unknown' ? undefined : COLORS[t]
   return jsxs('div', { children: [
     jsxs('div', { className: 'hermes-au-line', children: [
@@ -1452,17 +1461,17 @@ export function AccountRow({ g, a, open, onToggle, selectionStore, selectionStat
     shown ? jsxs('div', { className: 'hermes-au-details', 'data-account': name, style: { '--au-c': cue }, children: [
       why && !settled ? jsx('span', { className: 'hermes-au-why', 'data-tone': t, style: { color: cue }, children: why }) : null,
       g.statusOnly ? jsx('span', { style: { opacity: 0.8 }, children: statusHint(g, a) }) : null,
-      a.disabled ? null : jsx(ReconnectLine, { g, a, reconnectStore, reconnectState }),
-      a.signedOut ? null : jsx(DisableLine, { g, a, disableStore, disableState })
+      !a.disabled && poolBacked ? jsx(ReconnectLine, { g, a, reconnectStore, reconnectState }) : null,
+      jsx(VaultLine, { a, vaultStore, vaultState }),
+      !a.signedOut && !a.paused && poolBacked ? jsx(DisableLine, { g, a, disableStore, disableState }) : null
     ] }) : null
   ] })
 }
 
-function GroupPanel({ g, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState }) {
+function GroupPanel({ g, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState, vaultStore, vaultState }) {
   const [open, setOpen] = useState(() => new Set())
   const toggle = id => setOpen(prev => { const next = new Set(prev); next.has(id) ? next.delete(id) : next.add(id); return next })
-  const limited = g.limited, cooling = g.cooling
-  const off = g.disabled || 0
+  const limited = g.limited, cooling = g.cooling, off = g.disabled || 0
   const unknown = g.total - g.ready - limited - cooling - off
   const parts = [`${g.ready} ready`, limited && `${limited} ${g.statusBad || 'out of quota'}`, cooling && `${cooling} cooling down`, off && `${off} disabled`, unknown && `${unknown} unknown`].filter(Boolean)
   if (fableColumn(g) && g.accounts.length) parts.push(fableHeader(g))
@@ -1476,7 +1485,7 @@ function GroupPanel({ g, selectionStore, selectionState, reconnectStore, reconne
         ...(fableColumn(g) ? [jsx('span', { children: 'Fable' })] : [])] }),
       jsx('span', { className: 'hermes-au-gap' })
     ] }),
-    ...g.accounts.map(a => jsx(AccountRow, { key: a.id, g, a, open: open.has(a.id), onToggle: () => toggle(a.id), selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState }))
+    ...g.accounts.map(a => jsx(AccountRow, { key: a.id, g, a, open: open.has(a.id), onToggle: () => toggle(a.id), selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState, vaultStore, vaultState }))
   ] })
 }
 
@@ -1486,91 +1495,73 @@ function ago(ts) {
   return s < 60 ? `${s}s ago` : `${Math.round(s / 60)}m ago`
 }
 
-function UsageBar({ store, selectionStore, reconnectStore, disableStore }) {
-  const { groups: polled, fetchedAt, loading, error } = useValue(store.$state)
-  // Only this gateway + profile's reconnect state: another gateway's must not show or act here.
+function UsageBar({ store, selectionStore, reconnectStore, disableStore, vaultStore = null }) {
+  const { groups: polled, vaultAvailable, fetchedAt, loading, error } = useValue(store.$state)
   const reconnectState = scopedFix(useValue(reconnectStore.$state))
-  // An account core dropped for a dead grant stays listed until its sign-in is verified.
   const groups = withSignedOut(polled, reconnectState)
   const disableState = useValue(disableStore.$state)
+  const vaultState = vaultStore ? useValue(vaultStore.$state) : {}
   const selectionState = useValue(selectionStore.$state)
-  // Subscriptions invalidate immediately; effect hydrates the newly focused route.
   const focused = useValue(host.state.focusedSessionId)
   const owner = useValue(host.state.focusedSessionOwner || host.state.profile)
   const connection = useValue(host.state.connectionId || host.state.profile)
   const profile = useValue(host.state.profile)
   const model = useValue(host.state.model)
   const [open, setOpen] = useState(false)
-  // Opens on click (or Enter/Space/arrows); stays until Esc, an outside click, or clicking the same provider again.
   const [hl, setHl] = useState(null)
   useEffect(() => { store.refresh() }, [connection, profile, store])
-  useEffect(() => { if (open) selectionStore.refresh() }, [open, focused, owner, connection, profile, model, selectionStore])
-  if (!groups.length) {
+  useEffect(() => { if (open && !vaultAvailable) selectionStore.refresh() }, [open, vaultAvailable, focused, owner, connection, profile, model, selectionStore])
+  if (!groups.length && !vaultAvailable) {
     if (!error) return null
     const { label, title } = unavailableLabel(error)
     return jsx('span', { className: BAR_CLASS, title, children: label })
   }
-  const shown = groups.find(g => g.slug === hl) || groups[0]
-  const show = slug => {
-    if (slug) setHl(slug)
-    if (!open) { setOpen(true); store.refresh() }
-  }
+  const shown = groups.find(g => g.slug === hl) || groups[0] || { ...PROVIDERS[0], accounts: [], ready: 0, total: 0, limited: 0, cooling: 0, disabled: 0 }
+  const show = slug => { if (slug) setHl(slug); if (!open) { setOpen(true); store.refresh() } }
   const close = () => setOpen(false)
-  const step = d => { const i = groups.findIndex(g => g.slug === shown.slug); setHl(groups[(i + d + groups.length) % groups.length].slug) }
+  const step = d => { if (!groups.length) return; const i = groups.findIndex(g => g.slug === shown.slug); setHl(groups[(i + d + groups.length) % groups.length].slug) }
   return jsxs(Popover, { open, onOpenChange: v => { if (v) show(null); else close() }, children: [
     jsx(PopoverTrigger, { asChild: true, children: jsx('button', { type: 'button', className: cn(BAR_CLASS, open && 'text-foreground'), 'aria-label': 'Account usage',
       'aria-expanded': open,
-      // Click opens on the clicked provider; any click on the bar while open closes. Radix skips its
-      // own toggle when the click is default-prevented.
-      onClick: e => {
-        e.preventDefault()
-        if (open) close(); else show(e.target.closest?.('.hermes-au-chip')?.dataset.provider || null)
-      },
+      onClick: e => { e.preventDefault(); if (open) close(); else show(e.target.closest?.('.hermes-au-chip')?.dataset.provider || null) },
       onKeyDown: e => {
         if (e.key === 'Escape' && open) { e.preventDefault(); close() }
         else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); if (!open) show(null); step(e.key === 'ArrowRight' ? 1 : -1) }
       },
-      children:
-      groups.filter(chipVisible).map(g => {
-        const f = g.forecast
-        const auth = authCounts(g, reconnectState)
-        const authText = authLabel(auth)
+      children: groups.length ? groups.filter(chipVisible).map(g => {
+        const f = g.forecast, auth = authCounts(g, reconnectState), authText = authLabel(auth)
         const tip = `${g.title}: ${g.ready} of ${g.total} ready${auth.signIn ? ` · ${auth.signIn} need sign-in (click to sign in)` : ''}${auth.disconnected ? ` · ${auth.disconnected} disconnected (click to reconnect)` : ''}${g.limited ? ` · ${g.limited} ${g.statusBad || 'out of quota'}` : ''}${g.cooling ? ` · ${g.cooling} cooling down` : ''}${g.disabled ? ` · ${g.disabled} disabled` : ''}${f && !g.statusOnly ? ` · ${leftText(f)} left · ${forecastText(f)}` : ''}${g.markId ? ` · ${g.mark === 'active' ? 'in use' : 'last used'}: ${(g.accounts.find(a => a.id === g.markId) || {}).label} (${since(g.markAt)})` : ''}${g.nextBack ? ` · next back ${fmtReset(g.nextBack)}` : ''}`
         return jsxs('span', { key: g.slug, className: 'hermes-au-chip', 'data-provider': g.slug, 'data-hl': open && g.slug === shown.slug ? 'true' : undefined,
           title: open ? undefined : tip, children: [
-          // Compact provider tag in the bar; the popover table keeps the full name.
           jsx('b', { className: 'hermes-au-tag', 'aria-label': g.name, children: g.tag || g.name }),
           f && !g.statusOnly ? jsx(Sparkline, { f })
-            // No forecast (status-only provider, or a backend without /forecast): the per-account dots.
             : jsx('span', { style: { display: 'inline-flex', gap: 2.5 }, children: g.accounts.map(a => jsx(Dot, { key: a.id, t: tone(a), size: 6, mark: a.id === g.markId ? g.mark : null })) }),
           jsx('span', { style: { color: countColor(g) }, children: `${g.ready}/${g.total}` }),
           authText ? jsx('span', { className: 'hermes-au-vb', 'data-signin': auth.signIn ? 'true' : undefined, 'data-disconnected': auth.disconnected ? 'true' : undefined,
             style: { color: auth.signIn ? COLORS.limited : COLORS.warn }, children: authText })
             : (f && !g.statusOnly && verdictText(f) ? jsx('span', { className: 'hermes-au-vb', style: { color: VERDICT_COLOR[f.verdict], opacity: VERDICT_COLOR[f.verdict] ? 1 : 0.6 }, children: verdictText(f) }) : null)
         ] })
-      })
+      }) : jsx('span', { className: 'hermes-au-chip', children: 'Vault 0/0' })
     }) }),
     jsx(PopoverContent, { side: 'top', align: 'end', className: 'w-[480px]', 'data-selectable-text': 'true', style: PANEL_STYLE,
-      // Never steal focus from the composer on open; closing never refocuses the bar.
-      onOpenAutoFocus: e => e.preventDefault(), onCloseAutoFocus: e => e.preventDefault(),
-      // Focus moving elsewhere (e.g. back to the composer) never closes it: only a click (bar or outside) or Esc.
-      onFocusOutside: e => e.preventDefault(),
+      onOpenAutoFocus: e => e.preventDefault(), onCloseAutoFocus: e => e.preventDefault(), onFocusOutside: e => e.preventDefault(),
       children:
       jsxs('div', { 'data-selectable-text': 'true', style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 4, fontSize: 12, userSelect: 'text', WebkitUserSelect: 'text' }, children: [
         jsx(GrafanaLink, {}),
-        jsx(ForecastTable, { groups, hl: shown.slug, onPick: setHl }),
+        groups.length ? jsx(ForecastTable, { groups, hl: shown.slug, onPick: setHl }) : null,
         jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
-        jsx(GroupPanel, { key: shown.slug, g: shown, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState }),
-        jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
-        jsxs('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 10.5, opacity: 0.75 },
+        jsx(GroupPanel, { key: shown.slug, g: shown, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState, vaultStore, vaultState }),
+        vaultAvailable ? jsx(VaultAdd, { defaultProvider: shown.slug, vaultStore, vaultState }) : null,
+        vaultAvailable ? null : jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
+        vaultAvailable ? null : jsxs('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 10.5, opacity: 0.75 },
           title: 'Click an account for this chat’s next request only. Provider and model stay unchanged; other chats and global priority are unaffected. In use / last used is a provider-global observation, not this chat’s queued account.', children: [
           selectionState.busy ? 'Saving selection…' : selectionState.loading ? 'Loading selection…' : selectionState.selection ? `${selectionState.selection.provider} · ${selectionState.selection.model}` : (selectionState.notice || 'Selection not loaded.'),
           selectionState.selection?.state === 'pending' ? jsx('button', { type: 'button', 'aria-label': 'Cancel next account', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.cancel(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Cancel next account' }) : null,
           jsx('button', { type: 'button', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.refresh(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Refresh selection' })
         ] }),
-        selectionState.error ? jsx('div', { role: 'alert', style: { color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', padding: 7, overflowWrap: 'anywhere' }, children: selectionState.error }) : null,
+        !vaultAvailable && selectionState.error ? jsx('div', { role: 'alert', style: { color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', padding: 7, overflowWrap: 'anywhere' }, children: selectionState.error }) : null,
         jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 10.5, opacity: 0.7 }, children: [
-          jsx('span', { children: error ? `Refresh failed: ${error}` : `Updated ${ago(fetchedAt)} · forecast = weekly quota at the last-24h pace` }),
+          jsx('span', { children: error ? `Refresh failed: ${error}` : `Updated ${ago(fetchedAt)}${vaultAvailable ? ' · hermes-llm Account Vault' : ' · forecast = weekly quota at the last-24h pace'}` }),
           jsx('button', { type: 'button', onClick: () => store.refresh(), style: { color: 'var(--accent)', cursor: 'pointer', whiteSpace: 'nowrap' }, children: loading ? 'Refreshing…' : '↻ Refresh' })
         ] })
       ] })
@@ -1646,12 +1637,12 @@ export default {
       if (now.error) throw new Error(now.error)
       return now.groups
     })
-    // Twice: a poll already in flight resolves with the pre-toggle state; the second read is fresh.
     const disableStore = createDisableStore(ctx, async () => { await store.refresh(); await store.refresh() })
+    const vaultStore = createVaultStore(ctx, async () => { await store.refresh(); await store.refresh() })
     store.refresh()
     // Second read shortly after: the first call kicks background usage fetches.
     ctx.setTimeout(() => store.refresh(), 8_000)
-    const refresher = createRefresher(() => { store.refresh(); selectionStore.refresh() })
+    const refresher = createRefresher(() => { store.refresh(); if (!store.$state.get().vaultAvailable) selectionStore.refresh() })
     ctx.onDispose(refresher.dispose)
     ctx.setInterval(refresher.tick, POLL_MS)
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
@@ -1662,6 +1653,6 @@ export default {
       document.addEventListener('visibilitychange', refresher.onShow)
       ctx.onDispose(() => document.removeEventListener('visibilitychange', refresher.onShow))
     }
-    ctx.register({ id: 'chips', area: STATUSBAR_AREAS.right, order: 5, render: () => jsx(UsageBar, { store, selectionStore, reconnectStore, disableStore }) })
+    ctx.register({ id: 'chips', area: STATUSBAR_AREAS.right, order: 5, render: () => jsx(UsageBar, { store, selectionStore, reconnectStore, disableStore, vaultStore }) })
   }
 }

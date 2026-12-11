@@ -295,38 +295,18 @@ def test_items_swr_background_refresh_pushes_when_asks_change(tmp_path, monkeypa
     api._invalidate_items_cache()
 
 
-def test_watch_detects_external_aurora_ask_resolution(tmp_path, monkeypatch):
+def test_sse_invalidates_warm_asks_without_polling(tmp_path, monkeypatch):
+    import io
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_INBOX_ENABLE_AURORA_IN_TESTS", "1")
     api = _load_api("_inbox_watch_asks")
-    monkeypatch.setattr(api, "ASKS_WATCH_INTERVAL_S", 0.0)
-
-    db_path = tmp_path / "inbox" / "inbox.db"
-    db_path.parent.mkdir(parents=True)
-    db_path.write_bytes(b"")
-
-    fake_bridge = SimpleNamespace(config=lambda home: None)
-    monkeypatch.setattr(api, "_store", lambda: SimpleNamespace(_home=lambda: tmp_path, Inbox=SimpleNamespace(_pg_bridge=lambda: fake_bridge)))
-
-    open_asks = [[{"id": "ask-1", "card_id": "t_1", "state": "open", "updated_at": "2026-12-09T12:00:00Z"}]]
-    fake_aa = SimpleNamespace(
-        is_configured=lambda home=None: True,
-        list_open_asks=lambda profile="default", home=None: list(open_asks[0]),
-    )
-    monkeypatch.setattr(api, "_aurora_asks", lambda: fake_aa)
-
-    pushed: list[dict] = []
-    watcher = api._Watch(paths=lambda: [db_path], emit=lambda payload: pushed.append(dict(payload)))
-
-    # Baseline establishes 1 open ask
-    assert watcher.check(settle=False) is False
-    assert pushed == []
-
-    # Ask is resolved externally via CLI (sidecar db untouched)
-    open_asks[0] = []
-    # First settle tick holds change; second tick invalidates cache and pushes
-    assert watcher.check(settle=True) is False
-    assert watcher.check(settle=True) is True
-    assert len(pushed) == 1
-    assert pushed[0]["seq"] == 1
-
+    pushed = []
+    watcher = api._Watch(emit=pushed.append)
+    key = (str(tmp_path), "default")
+    api._ITEMS_CACHE[key] = (time.monotonic(), {"asks": [{"id": "ask-1"}]})
+    stream = api._event_stream(('http://127.0.0.1:1', 'fixture-token'), watcher.notify)
+    monkeypatch.setattr(api, '_all_asks', lambda *args: pytest.fail('polling asks'))
+    # An external CLI resolution commits a cards invalidation, without an
+    # Inbox sidecar change. The next Desktop read must not reuse warm asks.
+    stream.consume(io.BytesIO(b'event: change\nid: 1\ndata: {"topic":"cards"}\n\n'))
+    assert key not in api._ITEMS_CACHE
+    assert pushed == [{"feed": api.FEED_ID, "seq": 1}]

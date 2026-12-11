@@ -30,8 +30,6 @@ LOAD_BEARING_PLUGINS = (
     "runners",
     "throughput",
     "hub-status",
-    "pool-llm",
-    "llm-split",
 )
 
 ALL_ENABLED_MODS_PLUGINS = (
@@ -41,10 +39,7 @@ ALL_ENABLED_MODS_PLUGINS = (
     "hub-status",
     "inbox",
     "live-checkout-guard",
-    "llm-split",
     "mac-ops",
-    "oauth-keepalive",
-    "pool-llm",
     "remote-screen",
     "runners",
     "session-mentions",

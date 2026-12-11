@@ -1,9 +1,12 @@
 // Public client exports and per-store composition.
 import { atom } from '@hermes/plugin-sdk'
 export { linkCanonicalStore } from './client-canonical-store.js'
+import { str } from './client-shared.js'
 import { currentHashPath } from './client-desktop-layout.js'
 import { createAttentionState } from './client-attention-state.js'
 import { createFeedStore } from './client-feed-store.js'
+import { createAuroraInvalidation } from './client-aurora-invalidation.js'
+export { AURORA_EVENT } from './client-aurora-invalidation.js'
 import { createNavigation } from './client-navigation.js'
 import { createLoopReads } from './client-loop-reads.js'
 import { createLaneSessions } from './client-lane-sessions.js'
@@ -197,7 +200,6 @@ export function createStore(ctx) {
   const $laneDeckMode = atom('detail') // 'detail' | 'portfolio'
   // Right-pane sections are independent collapsible panels (no tabs). Burndown open by default.
   const $laneDeckSections = atom(normalizeLaneDeckSections(ctx.storage?.get?.('laneDeckSections', null)))
-  const $throttleDrawerOpen = atom(false)
   const $laneDeckWaitingScope = atom('lane') // 'lane' | 'all'
   const $laneSessionsByLane = atom({})
   const $laneSessionsHydrated = atom(false)
@@ -271,7 +273,7 @@ export function createStore(ctx) {
     markRead,
     onChanged,
     onPanelChanged,
-    onShow,
+    onShow: showFeed,
     pendingAskDismissals,
     refresh,
     refreshCommitted,
@@ -308,7 +310,6 @@ export function createStore(ctx) {
   })
 
   const {
-    acknowledgeLaneControl,
     beginLaneControl,
     fetchLoopView,
     fetchLoops,
@@ -447,9 +448,6 @@ export function createStore(ctx) {
   })
 
   const {
-    cancelThrottleSlider,
-    clearThrottleSliders,
-    scheduleThrottleSlider,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy
@@ -468,8 +466,7 @@ export function createStore(ctx) {
     nextThrottleOverrideToken,
     updateLoopGovernor,
     laneWriteTokens,
-    beginLaneControl,
-    acknowledgeLaneControl
+    beginLaneControl
   })
 
   const {
@@ -610,9 +607,20 @@ export function createStore(ctx) {
 
   const { fetchCardVetting, toggleCardVettingExpanded } = createVettingStore({ ctx, $cardVettingCache, $cardVettingExpanded })
 
+  const auroraInvalidation = createAuroraInvalidation({
+    refresh, fetchLoops, fetchLoopView,
+    loopsGateway: () => $loopsGateway.get(),
+    selectedLane: () => str($selectedLoopLane.get()).trim(),
+    selectedCampaign: () => $selectedLoopCampaign.get()
+  })
+  const onShow = () => {
+    auroraInvalidation.onShow()
+    return showFeed()
+  }
+
   const dispose = () => {
+    auroraInvalidation.dispose()
     disableSpecRefresh()
-    clearThrottleSliders()
     clearFeedTimer()
     clearUndoTimers()
     clearVerifyTimers()
@@ -653,7 +661,6 @@ export function createStore(ctx) {
     $laneDeckSections,
     setLaneDeckSection,
     toggleLaneDeckSection,
-    $throttleDrawerOpen,
     $laneDeckWaitingScope,
     $laneSessionsByLane,
     $roleLogInspector,
@@ -687,6 +694,8 @@ export function createStore(ctx) {
     refreshGateway,
     onChanged,
     onPanelChanged,
+    onAuroraChanged: auroraInvalidation.onEvent,
+    shouldPollLoops: auroraInvalidation.shouldPollLoops,
     onGatewayEvent,
     onShow,
     open,
@@ -732,8 +741,6 @@ export function createStore(ctx) {
     toggleLaneDeck,
     setLaneRoleFrequency,
     setLaneThrottle,
-    scheduleThrottleSlider,
-    cancelThrottleSlider,
     triggerLaneRole,
     openRoleSessionLogs,
     selectRoleSessionRun,

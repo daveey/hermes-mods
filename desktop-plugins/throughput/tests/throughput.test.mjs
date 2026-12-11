@@ -322,7 +322,7 @@ test('model toggle fetches separately, persists, and model legend never filters 
   const ui = await mount(React.createElement(P.Throughput, { ctx }), { gcTime: 60000 })
   const paths = (chart) => [...document.querySelectorAll(`[data-chart="${chart}"] path`)].map((e) => e.dataset.gw)
   try {
-    assert.equal(ctx.calls.length, 1, 'gateway default does not request model data')
+    assert.equal(ctx.calls.filter(([path]) => path.startsWith('/v1/series')).length, 1, 'gateway default does not request model data')
     await ui.click(button('Show throughput'))
     const chip = button('Show throughput').textContent
     await ui.click(button('model'))

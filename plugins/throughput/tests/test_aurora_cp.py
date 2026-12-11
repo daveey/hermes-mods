@@ -230,7 +230,7 @@ def test_request_json_etag_304_roundtrip():
 
 def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses_summary_view(tmp_path, monkeypatch, sqlite_stores):
     import sqlite3
-    from throughput_under_test import sampler, value_scorer, value_series, value_store
+    from throughput_under_test import store, value_scorer, value_series, value_store
 
     monkeypatch.delenv("HERMES_AURORA_VALUE", raising=False)
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
@@ -239,7 +239,7 @@ def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses
 
     # Seed a local state.db to ensure Aurora-primary scoring ignores local files.
     (tmp_path / "state.db").touch()
-    assert not hasattr(sampler, "ro_connect") and not hasattr(sampler, "state_dbs")
+    assert not hasattr(store, "ro_connect") and not hasattr(store, "state_dbs")
 
     seen_params: list[dict] = []
 

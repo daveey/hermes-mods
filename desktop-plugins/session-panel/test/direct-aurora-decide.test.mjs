@@ -82,8 +82,16 @@ test('chooseModelOption routes target=aurora directly to /session-panel/decide +
       },
     ],
   }
-  let invalidations = 0
-  window.__sessionPanel = { projection: { invalidate: async id => { assert.equal(id, 'inbox'); invalidations++ } } }
+  let invalidations = 0, reconciliations = 0
+  const inbox = { refreshCommitted: async () => { reconciliations++ } }
+  window.__sessionPanel = { projection: {
+    get: id => id === 'inbox' ? inbox : null,
+    invalidate: async id => {
+      assert.equal(id, 'inbox'); invalidations++
+      delete window.__sessionPanel
+      return false // Provider retired before its queued committed read ran.
+    }
+  } }
   const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-1' }
   const call = async (path, opts) => {
     calls.push({ path, opts })
@@ -105,6 +113,7 @@ test('chooseModelOption routes target=aurora directly to /session-panel/decide +
   await new Promise(r => setTimeout(r, 20))
 
   assert.equal(calls.filter(c => c.path.includes('user-steps')).length, 0, 'must make zero user-steps calls')
+  assert.equal(reconciliations, 1, 'retired provider forwards reconciliation to surviving Inbox store')
   const decideCall = calls.find(c => c.path === '/api/plugins/session-panel/decide')
   assert.ok(decideCall, 'must POST /api/plugins/session-panel/decide')
   assert.equal(decideCall.opts.method, 'POST')
@@ -122,6 +131,7 @@ test('chooseModelOption routes target=aurora directly to /session-panel/decide +
   storage.clear()
   const secondRow = { ...row, request_revision: 2, actions: row.actions.map(a => ({ ...a, revision: 2 })) }
   invalidations = 0
+  window.__sessionPanel = { projection: { invalidate: async () => { invalidations++ } } }
   await panel.chooseModelOption(secondRow, row.options[0], sourceRoute, { call: async (path, opts) => {
     if (path.endsWith('/decision-refresh')) throw Error('scoped refresh unavailable')
     return call(path, opts)

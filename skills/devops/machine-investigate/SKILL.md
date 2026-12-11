@@ -77,6 +77,8 @@ That alarm reads legacy Board-registry metrics, which only the Kanban sync watch
 agent.log/gateway.log and the Aurora CP `GET /v1/workers` metrics before treating it as a real stall. A
 `courier_card ... request_id_conflict` every tick after a successful filing is a ledger-record defect, not a new incident.
 
+For `Board unreachable` with `Aurora current-instance telemetry unavailable`, distinguish transport failure from rejected sample shape. The scaler's Aurora overlay requires both CP `active_slots` and sample `active_card_runs` to be explicit nonnegative integers before accepting metrics. Fresh `preserving_capacity` host load/disk observations can legitimately omit the native count when readiness epoch is absent or mismatched; a CPU/memory-only repair will not clear that gate. Trace the preserving writer and actual loaded sender, coordinate the existing producer owner, and preserve count/readiness UNKNOWN rather than filling it with zero or CP occupancy. Do not weaken the global safety freeze or restart an unqualified daemon just to clear the alarm.
+
 ## Live gateway stacks and restarts
 
 Never signal a live Hermes gateway, its launcher/wrapper, or a Desktop serve/dashboard backend,

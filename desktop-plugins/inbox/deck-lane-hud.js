@@ -3,15 +3,14 @@ import {
   ACCENT,
   BTN,
   C,
-  fmtLaneTokensPerMin,
-  str
+  fmtLaneTokensPerMin
 } from './aurora-client.js'
 
 export function renderLaneHud({
   store,
   row,
   statusBadge,
-  throttleOpen,
+  effectivePaused,
   isCiRed,
   effectiveCap,
   setQuickIdeaOpen,
@@ -29,7 +28,6 @@ export function renderLaneHud({
   settledPct,
   inCiMq,
   healthAlerts,
-  hasThrottleAlert,
   totalCards,
   settled
 }) {
@@ -85,20 +83,21 @@ export function renderLaneHud({
               jsx('button', {
                 type: 'button',
                 className: BTN,
-                'data-slot': 'lane-deck-throttle-btn',
-                'data-action': 'toggle-throttle-drawer',
-                'aria-expanded': throttleOpen ? 'true' : 'false',
-                onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
-                style: {
-                  height: 22,
-                  padding: '0 7px',
-                  fontSize: '0.67rem',
-                  fontWeight: 650,
-                  borderColor: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined,
-                  color: throttleOpen || row.isThrottled || isCiRed ? '#f59e0b' : undefined
-                },
-                children: `⚡ ${effectiveCap != null ? `${row.running}/${effectiveCap}` : 'Cap'}`
+                'data-action': 'toggle-lane-pause',
+                disabled: Boolean(actionBusy),
+                onClick: () => void store.setLaneThrottle?.(laneKey, { mode: effectivePaused ? 'resume' : 'pause' }),
+                style: { height: 22, padding: '0 7px', fontSize: '0.67rem' },
+                children: effectivePaused ? '▶ Resume' : '⏸ Pause'
               }),
+              effectiveCap != null
+                ? jsx('button', {
+                    type: 'button', className: BTN,
+                    'data-action': 'clear-lane-cap',
+                    disabled: Boolean(actionBusy),
+                    onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'auto', paused: effectivePaused }),
+                    children: 'Clear legacy cap'
+                  })
+                : null,
               jsx('button', {
                 type: 'button',
                 className: BTN,
@@ -188,11 +187,10 @@ export function renderLaneHud({
         children: [
           jsxs('div', {
             'data-slot': 'lane-kpi-running',
-            onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
-            style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)', cursor: 'pointer' },
+            style: { padding: '6px 7px', borderRadius: 7, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)' },
             children: [
               jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Running' }),
-              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: `${row.running}/${effectiveCap ?? '∞'}` }),
+              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: row.running > 0 ? '#22c55e' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums' }, children: String(row.running) }),
               jsx('div', { style: { fontSize: '0.6rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: noTasksActive ? '0 scheduled' : ((row.scheduled || 0) > 0 ? `${row.ready} ready · ${row.scheduled} sched` : `${row.ready} ready`) })
             ]
           }),
@@ -256,16 +254,6 @@ export function renderLaneHud({
                 style: { color: healthAlerts[0].tone, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                 children: `⚠ ${healthAlerts.map(a => a.text).join(' · ')}`
               }),
-              hasThrottleAlert
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'lane-health-adjust',
-                    onClick: () => store.$throttleDrawerOpen.set(!throttleOpen),
-                    style: { height: 19, padding: '0 6px', fontSize: '0.62rem', flexShrink: 0 },
-                    children: throttleOpen ? 'Hide' : 'Adjust'
-                  })
-                : null
             ]
           })
         : jsx('div', {
@@ -276,165 +264,6 @@ export function renderLaneHud({
               totalCards > 0 ? jsx('span', { style: { fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${totalCards} cards settled` }, 'settled') : null
             ]
           })
-    ]
-  })
-}
-
-export function renderThrottleDrawer({
-  effectiveCap,
-  concAttr,
-  effectivePaused,
-  isUnlimited,
-  actionBusy,
-  setCapDraft,
-  store,
-  laneKey,
-  limitEditorOpen,
-  isCiRed,
-  applyCapDraft,
-  capDraft,
-  setPinTtl,
-  pinTtl,
-  parsedCapDraft
-}) {
-  return jsxs('div', {
-    'data-slot': 'lane-deck-throttle-drawer',
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 8,
-      margin: '10px 12px 0',
-      padding: 10,
-      borderRadius: 9,
-      border: '1px solid color-mix(in srgb, #f59e0b 45%, var(--border))',
-      background: 'color-mix(in srgb, #f59e0b 6%, transparent)'
-    },
-    children: [
-      jsxs('div', {
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
-        children: [
-          jsx('strong', { style: { fontSize: '0.76rem' }, children: '⚡ Concurrency' }),
-          jsx('span', { style: { fontSize: '0.64rem', color: C.muted }, children: effectiveCap != null ? (concAttr.badgeLabel || `Limit ${effectiveCap}`) : 'Unlimited' })
-        ]
-      }),
-      concAttr.tooltip
-        ? jsx('div', { style: { fontSize: '0.66rem', color: C.muted, lineHeight: 1.35 }, children: concAttr.tooltip })
-        : null,
-      jsxs('div', {
-        'data-slot': 'lane-throttle-state',
-        style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
-        children: [
-          jsx('span', {
-            style: { fontWeight: 600, marginRight: 'auto', fontVariantNumeric: 'tabular-nums' },
-            children: effectivePaused ? 'Paused · no new runs' : (isUnlimited ? 'Unlimited concurrency' : `Limited to ${effectiveCap} concurrent`)
-          }),
-          !isUnlimited && !effectivePaused
-            ? jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'throttle-mode-auto',
-                disabled: Boolean(actionBusy),
-                onClick: () => {
-                  setCapDraft(null)
-                  void store.setLaneThrottle?.(laneKey, { mode: 'auto' })
-                },
-                style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
-                children: 'Remove limit'
-              })
-            : null,
-          !limitEditorOpen && !effectivePaused
-            ? jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'throttle-limit-open',
-                disabled: Boolean(actionBusy),
-                onClick: () => setCapDraft(effectiveCap != null ? String(effectiveCap) : ''),
-                style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: C.muted },
-                children: isUnlimited ? 'Limit lane…' : 'Change limit…'
-              })
-            : null,
-          jsx('button', {
-            type: 'button',
-            className: BTN,
-            'data-action': 'throttle-mode-pause',
-            disabled: Boolean(actionBusy),
-            onClick: () => void store.setLaneThrottle?.(
-              laneKey,
-              effectivePaused ? { mode: 'resume', paused: false } : { mode: 'pause', paused: true }
-            ),
-            style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#f59e0b' },
-            children: effectivePaused ? '▶ Resume' : '⏸ Pause'
-          }),
-          isCiRed && !isUnlimited
-            ? jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'throttle-override-ci',
-                disabled: Boolean(actionBusy),
-                onClick: () => void store.setLaneThrottle?.(laneKey, { mode: 'override_ci', restoreCap: concAttr.restoreCap || 12, ttlSeconds: 7200 }),
-                style: { height: 22, padding: '0 8px', fontSize: '0.67rem', color: '#ef4444', borderColor: '#ef4444' },
-                children: `Override CI Guard → Restore ${concAttr.restoreCap || 12}`
-              })
-            : null
-        ]
-      }),
-      limitEditorOpen
-        ? jsxs('form', {
-            'data-slot': 'lane-throttle-limit-editor',
-            onSubmit: e => { e?.preventDefault?.(); applyCapDraft() },
-            style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: '0.67rem' },
-            children: [
-              jsx('label', { htmlFor: `lane-cap-${laneKey}`, children: 'Max concurrent runs' }),
-              jsx('input', {
-                id: `lane-cap-${laneKey}`,
-                type: 'number',
-                inputMode: 'numeric',
-                'data-slot': 'lane-throttle-cap-input',
-                min: 1,
-                step: 1,
-                autoFocus: true,
-                placeholder: 'e.g. 8',
-                value: capDraft,
-                onChange: e => setCapDraft(str(e?.target?.value)),
-                onKeyDown: e => { if (e?.key === 'Escape') setCapDraft(null) },
-                style: { width: 64, height: 22, padding: '0 6px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.7rem', fontVariantNumeric: 'tabular-nums' }
-              }),
-              jsx('span', { style: { color: C.muted, fontSize: '0.62rem' }, children: 'for' }),
-              ...[['7200', '2h'], ['21600', '6h'], ['86400', '24h'], ['', 'Always']].map(([sec, lbl]) =>
-                jsx('button', {
-                  type: 'button',
-                  onClick: () => setPinTtl(sec),
-                  style: {
-                    padding: '1px 5px',
-                    borderRadius: 4,
-                    border: `1px solid ${pinTtl === sec ? 'var(--accent)' : C.border}`,
-                    background: pinTtl === sec ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
-                    color: pinTtl === sec ? 'var(--foreground)' : C.muted,
-                    fontSize: '0.61rem',
-                    cursor: 'pointer'
-                  },
-                  children: lbl
-                }, sec || 'always')
-              ),
-              jsx('button', {
-                type: 'submit',
-                className: BTN,
-                'data-action': 'throttle-mode-pin',
-                disabled: Boolean(actionBusy) || parsedCapDraft == null,
-                style: { height: 22, padding: '0 8px', fontSize: '0.67rem', ...ACCENT },
-                children: 'Apply limit'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'throttle-limit-cancel',
-                onClick: () => setCapDraft(null),
-                style: { height: 22, padding: '0 8px', fontSize: '0.67rem' },
-                children: 'Cancel'
-              })
-            ]
-          })
-        : null
     ]
   })
 }

@@ -60,6 +60,9 @@ serial reduction/publication, rather than warming only the first UI chunk.
 Current core panel translators share a reader-lifetime eight-request raw I/O cap,
 plus one separate translation lane for core enrichment's hidden I/O (at most nine
 concurrent requests total). Translation followers never consume raw I/O slots.
+Speculative prefetch followers skip membership/detail reads already admitted in
+this pass instead of occupying every coordinator behind one shared ancestor;
+foreground consumers still wait for the authoritative singleflight result.
 A single 850 ms monotonic hydration budget covers admission and Future waits
 across all chunks, nested parent reads and CI/deploy history enrichment. Late responses never publish bundles;
 failed hydration stays stale and uses the existing finite retry lane. Hung

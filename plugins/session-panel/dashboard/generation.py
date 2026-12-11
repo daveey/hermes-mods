@@ -156,6 +156,9 @@ def replace(path, timeout=25.0):
                     successor._feed_thread.start()
                     successor._decision_thread.start()
                     successor._board_thread.start()
+                    # replace() launches workers directly, bypassing feed()'s
+                    # startup path. Transfer the push owner to this generation too.
+                    api._start_aurora(successor)
                 except BaseException:
                     # Thread creation failure is not a reason to reset the epoch
                     # or revive predecessor authority. Retain committed custody.

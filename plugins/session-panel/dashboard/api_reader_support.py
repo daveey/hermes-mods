@@ -113,6 +113,7 @@ class _AuroraPassReads:
         self._lock = threading.Lock()
         self._reads = {}
         self._warming = set()
+        self._warming_reads = set()
         self._stopped = threading.Event()
         self._pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                         thread_name_prefix='panel-aurora-read')
@@ -120,7 +121,7 @@ class _AuroraPassReads:
     def __getattr__(self, name):
         return getattr(self.client, name)
 
-    def _read(self, key, fetch, *, cacheable=lambda value: True):
+    def _read(self, key, fetch, *, cacheable=lambda value: True, copy_result=True):
         from concurrent.futures import Future
         with self._lock:
             future = self._reads.get(key)
@@ -143,7 +144,8 @@ class _AuroraPassReads:
                 with self._lock:
                     if self._reads.get(key) is future:
                         del self._reads[key]  # an outage/404 is never a successful empty read
-        return copy.deepcopy(future.result(timeout=max(0.0, self.deadline - time.monotonic())))
+        result = future.result(timeout=max(0.0, self.deadline - time.monotonic()))
+        return copy.deepcopy(result) if copy_result else result
 
     def translate(self, fn, *args, **kwargs):
         # Core enrichment can do I/O outside the injected client (wait history).
@@ -198,15 +200,34 @@ class _AuroraPassReads:
                 self._warming.add(ids)
                 self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
 
+    def _warm_once(self, key, fetch):
+        # A speculative follower need not wait for the owner's result. Otherwise
+        # every coordinator can queue behind one shared ancestor while unrelated
+        # lineages and raw HTTP slots sit idle. Foreground consumers still join
+        # _read's Future, including errors; this is only prefetch admission.
+        with self._lock:
+            if key in self._reads or key in self._warming_reads:
+                return
+            self._warming_reads.add(key)
+        fetch()
+
     def _warm(self, ids, statuses, card_limit):
         try:
-            opened = self.list_cards(include_terminal=False, limit=500)
+            # Internal membership filtering only reads this owned snapshot. Do not
+            # clone the entire board once per watched lineage; external consumers
+            # still receive independent deep copies through list_cards().
+            opened_kwargs = dict(include_terminal=False, limit=500)
+            opened = self._read(('list', tuple(sorted(opened_kwargs.items()))),
+                                lambda: self.client.list_cards(**opened_kwargs),
+                                copy_result=False)
             seen = set()
             for sid in ids:
                 if self._stopped.is_set():
                     return
                 # Same terminal-inclusive query as done(); keep its independent limit.
-                self.list_cards(owning_session_id=sid, include_terminal=True, limit=200)
+                kwargs = dict(owning_session_id=sid, include_terminal=True, limit=200)
+                self._warm_once(('list', tuple(sorted(kwargs.items()))),
+                                lambda: self.list_cards(**kwargs))
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
                         if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
@@ -220,7 +241,7 @@ class _AuroraPassReads:
                     if len(seen) > card_limit:
                         return
                     try:
-                        self.get_card(cid)
+                        self._warm_once(('card', cid), lambda: self.get_card(cid))
                     except Exception:
                         pass  # foreground read owns failure reporting and retry
         except Exception:

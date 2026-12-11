@@ -33,6 +33,7 @@ their own public facade. Every store is still created by registration, not at
 module scope. Sibling imports share their evaluated client module within one
 plugin graph (below the installed loader's 128-file limit).
 
+
 The Session Panel registration publishes a versioned canonical projection store
 at `window.__sessionPanel.projection`. `client-canonical-store.js` attaches the
 existing Inbox store by identity; `projection.get('inbox')` returns those exact
@@ -47,6 +48,32 @@ and hot reload transfer the same Inbox slice between standalone and shared
 transport without refetching or copying its optimistic state. Unsubscribe is
 identity-qualified and idempotent. Independent lane/loop reads remain in Inbox;
 interactive decision receipt verification retains its owner-specific endpoint.
+
+## Aurora push invalidation
+
+`plugin.session-panel.aurora` gateway notifications with payload topics `cards`,
+`lanes`, `workers`, `sessions`, or `null` (resync) invalidate Inbox items, the
+loop portfolio, and the selected lane/campaign detail. `entity_id` is a hint,
+not a reliable lane mapping: notifications refresh the aggregate rather than
+patching rows. `client-aurora-invalidation.js` coalesces bursts on a 400ms
+leading-edge timer and serializes push passes, retaining one trailing pass for
+notifications received during a read. Hidden windows defer until shown.
+Portfolio refresh uses `refresh=1` to invalidate backend portfolio/detail TTL
+caches before reading selected detail; older in-flight reads are awaited first.
+Disposal removes the subscription, cancels the timer, and fences queued reads.
+
+The 5-minute Inbox poll remains for non-CP inputs. A healthy SSE lease (renewed
+by health-only heartbeats every 10 seconds) suppresses redundant visible loop
+polls, retaining a 60-second safety read. An unhealthy signal or a lease older
+than 25 seconds restores the existing 20-second active / 60-second off-route
+fallback. A route change cannot reuse the prior route's lease. Health packets
+never enqueue reads. The Inbox backend also subscribes to the replayable CP SSE
+stream (one captured request context per profile home), invalidating its item
+cache and pushing `plugin.inbox.changed` without periodic CP watermark or asks
+reads. Reconnect/resync invalidates the cache too; API writes push immediately.
+Local-only stores retain file observation. SSE failures reconnect with bounded
+backoff; the Desktop safety/fallback reads remain available.
+
 
 Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported
@@ -63,3 +90,8 @@ rendering, and actionable stale-ask retry. Existing
 suites retain action, optimistic rollback, concurrency, routing, pane layout,
 visibility/push refresh, and disposal coverage. `desktop-plugin-tests.yml`
 collects these automatically; the fast contract suite must remain under 3s.
+
+`test/aurora-push.test.mjs` exercises all topics/resync, burst coalescing,
+selected campaign refresh, hidden/show, trailing invalidations, older poll races,
+disposal fencing, actual plugin event subscription, health-only lease renewal,
+expiry/disconnect fallback, route changes, and the 60-second safety poll.

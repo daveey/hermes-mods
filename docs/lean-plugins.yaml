@@ -25,10 +25,6 @@ load_bearing:
     role: Per-minute token/session/card throughput chip, series, and throttle controls
   - name: hub-status
     role: Gateway health state and 30-day transition log for Desktop status bar
-  - name: pool-llm
-    role: Multi-model auto-failover router over subscription pools and bounded fallback
-  - name: llm-split
-    role: Quota-vs-traffic split chip and model routing weight synchronization
 
 disabled_for_burnin:
   # Remaining reactive *-guard plugins (2)

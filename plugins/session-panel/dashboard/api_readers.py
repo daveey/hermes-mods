@@ -271,11 +271,14 @@ class CoreReaders(_CardDetailReaders):
         if not include_terminal:
             now_m = time.monotonic()
             cached = getattr(self, '_aurora_open_cards_cache', None)
-            if cached is not None and cached[0] == base_url and (now_m - cached[1]) < 3.0:
+            if (cached is not None and cached[0] == base_url and (now_m - cached[1]) < 3.0
+                    and getattr(self, '_cards_invalidation', None) == _AURORA_INVALIDATION):
                 open_cards = cached[2]
             else:
+                generation = _AURORA_INVALIDATION
                 open_cards = list(cp['list_cards'](base_url, token, include_terminal=False, limit=500, timeout=5.0))
                 self._aurora_open_cards_cache = (base_url, now_m, open_cards)
+                self._cards_invalidation = generation
             if len(open_cards) < 500:
                 sid_set = set(unique_ids)
                 cards_by_sid = {sid: [] for sid in unique_ids}
@@ -501,7 +504,7 @@ class CoreReaders(_CardDetailReaders):
         # adapter's different token precedence. Hash credentials, never retain
         # them as cache keys or expose them in a panel stamp.
         profile = self._aurora_profile_gateway()[0]
-        identity = (profile, _as.aurora_cp_url(),
+        identity = (profile, _as.aurora_cp_url(), _AURORA_INVALIDATION,
                     hashlib.sha256(self._session_credential(_as.aurora_cp_url()).encode()).digest())
         unique_ids = list(dict.fromkeys(session_ids))
         rows = {}

@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from throughput_under_test import cards, pg_bridge, sampler, sqlite_cp, store, value_scorer, value_series, value_store
+from throughput_under_test import cards, pg_bridge, store, value_scorer, value_series, value_store
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,7 +49,7 @@ import importlib
 for path in root.glob('*.py'):
     if path.stem != '__init__':
         importlib.import_module('throughput_probe.' + path.stem)
-from throughput_probe import store, value_store, sampler
+from throughput_probe import store, value_store
 home = pathlib.Path(sys.argv[2])
 for cls, filename in ((store.Store, 'series.sqlite'), (value_store.ValueStore, 'value.sqlite')):
     try:
@@ -58,8 +58,7 @@ for cls, filename in ((store.Store, 'series.sqlite'), (value_store.ValueStore, '
         pass
     else:
         raise AssertionError('missing credentials admitted')
-for retired in ('ro_connect', 'state_dbs', 'token_state_dbs', '_aurora_primary_enabled_for'):
-    assert not hasattr(sampler, retired), retired
+assert not hasattr(store.Store, '_cp')
 assert not any(n in sys.modules for n in ('sqlite3', '_sqlite3', 'pysqlite3'))
 assert not (home/'cache').exists()
 print('Aurora-only imports and missing-credential refusal verified')
@@ -83,7 +82,7 @@ def test_arbitrary_paths_refuse_even_with_force_and_credentials(tmp_path, monkey
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', flags)
     path = tmp_path / 'unowned' / relative
     with pytest.raises(RuntimeError, match='exact default/profile path'):
-        sqlite_cp.config(path, relative, 'HERMES_AURORA_THROUGHPUT')
+        pg_bridge.config(path, relative, 'HERMES_AURORA_THROUGHPUT')
     assert not path.parent.exists()
 
 
@@ -103,8 +102,7 @@ def test_credentials_and_namespace_are_mandatory_not_feature_flags(tmp_path, mon
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
     instance = store.Store(path)
     assert instance._aurora == ('http://127.0.0.1:1', 'fixture', 'default' if profile is None else 'profile:example')
-    with pytest.raises((OSError, RuntimeError)):
-        instance.get_meta('key')
+    assert not hasattr(instance, '_cp') and not hasattr(instance, 'get_meta')
     with pytest.raises(RuntimeError):
         value_store.ValueStore(home / 'cache/throughput/value.sqlite')
     assert not path.parent.exists()

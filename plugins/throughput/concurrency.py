@@ -1,32 +1,26 @@
-"""Fleet concurrency guidance tied to live ``pool-llm`` headroom + net positive ``val/Mtok``.
+"""Fleet concurrency guidance tied to live `hermes-llm` headroom + net positive `val/Mtok`.
 
-Replaces ad-hoc manual slot oscillation (4 <-> 16 slots by feel) with a deterministic,
-hysteresis-damped ``recommended_max_in_progress`` target driven by:
-1. Live ``pool-llm`` subscription headroom & route cooldown state (from local ``pool-llm``
-   ``/v1/router/status``, ``llm_pacing.json`` v2/runway snapshots, and optional Aurora
-   ``/v1/routes/cooldowns``).
-2. Trailing Net Product Value per million tokens (``val_per_mtok``) from ``value_series``.
-3. Hermes/meta overhead ratio (``overhead_ratio_pct``) so the fleet never scales up to
-   churn review/replan/probe/alarm ceremony.
-4. Active token throttle & ``slotgate`` allowances.
-
-State is persisted to ``<root>/cache/throughput/concurrency-guidance.json`` on sampler
-ticks (``persist=True``) so step damping and deadband hysteresis prevent 4 <-> 16 flapping,
-while dashboard API reads pass ``persist=False`` so UI refreshes never accelerate stepping.
+Computes a hysteresis-damped `recommended_max_in_progress` target driven by:
+1. Live `hermes-llm` subscription headroom & account/provider route health (`/admin/v1/accounts`,
+   `/v1/router/status`, `/healthz` via `store._hermes_llm_request`), preserving the
+   `pool_llm_headroom` wire dict keys `{headroom_pct, healthy_routes, cooled_down_routes, total_routes, source}`
+   expected by `desktop-plugins/throughput/breakdowns.js`.
+2. Trailing Net Product Value per million tokens (`val_per_mtok`) from `value_series`.
+3. Hermes/meta overhead ratio (`overhead_ratio_pct`).
+4. Active pacing cap & slotgate allowances.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import math
 import os
-import time
-from datetime import datetime, timezone
 from pathlib import Path
+import tempfile
+import time
 from typing import Any, Mapping, Optional
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
-from . import runway, throttle
+from . import store as store_mod
 from .store import _load_helper_vars
 
 _AURORA_CP_CACHE: Optional[dict[str, Any]] = None
@@ -40,9 +34,9 @@ DEFAULT_BASE_SLOTS = 6
 DEFAULT_MAX_SLOTS = 16
 
 CRITICAL_HEADROOM_PCT = 15.0
-LOW_HEADROOM_PCT = 30.0       # aligns with pool-llm BACKGROUND_SHED_THRESHOLD (30%)
+LOW_HEADROOM_PCT = 30.0
 EXPAND_HEADROOM_PCT = 40.0
-INTERACTIVE_FLOOR_PCT = 20.0  # aligns with pool-llm INTERACTIVE_FLOOR (20%)
+INTERACTIVE_FLOOR_PCT = 20.0
 HIGH_OVERHEAD_PCT = 75.0
 SEVERE_OVERHEAD_PCT = 85.0
 MODERATE_OVERHEAD_PCT = 50.0
@@ -54,7 +48,7 @@ MAX_STEP_DOWN_CRITICAL = 4
 DEADBAND_SLOTS = 1
 HYSTERESIS_EXPIRE_S = 1800.0
 PACING_STALE_S = 1800.0
-HTTP_TIMEOUT_S = 0.5
+HTTP_TIMEOUT_S = 0.75
 
 
 def guidance_path(root: Path) -> Path:
@@ -68,6 +62,11 @@ def _finite(val: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _positive_int(val: Any, default: int = 1) -> int:
+    num = _finite(val)
+    return default if num is None else max(1, int(num))
+
+
 def _env_int(name: str, default: int, *, lo: int = 0, hi: int = 64) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -77,345 +76,6 @@ def _env_int(name: str, default: int, *, lo: int = 0, hi: int = 64) -> int:
     except ValueError:
         return default
     return max(lo, min(hi, v))
-
-
-def _probe_pool_llm_http(root: Path, timeout: float = HTTP_TIMEOUT_S) -> Optional[dict[str, Any]]:
-    """Query local ``pool-llm`` ``GET /v1/router/status`` when explicitly configured or token exists."""
-    base_url = os.environ.get("HERMES_POOL_LLM_URL", "").strip().rstrip("/")
-    token_path = Path(root) / "pool-llm" / "serve.token"
-    if not base_url and not token_path.is_file():
-        return None
-    if not base_url:
-        port = os.environ.get("HERMES_POOL_LLM_PORT", "8765").strip() or "8765"
-        base_url = f"http://127.0.0.1:{port}"
-    token = os.environ.get("HERMES_POOL_LLM_TOKEN", "").strip()
-    if not token and token_path.is_file():
-        try:
-            token = token_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            token = ""
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["x-api-key"] = token
-    for path in ("/v1/router/status", "/status"):
-        try:
-            req = Request(base_url + path, headers=headers)
-            with urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if isinstance(data, dict) and isinstance(data.get("pools"), dict):
-                    return data
-        except HTTPError as exc:
-            if exc.code == 404:
-                continue
-            break
-        except Exception:
-            break
-    return None
-
-
-def _load_aurora_cp() -> Optional[dict[str, Any]]:
-    global _AURORA_CP_CACHE, _AURORA_CP_CHECKED
-    if not _AURORA_CP_CHECKED:
-        _AURORA_CP_CHECKED = True
-        cp_file = Path(__file__).resolve().parents[1] / "aurora_cp.py"
-        if cp_file.is_file():
-            try:
-                _AURORA_CP_CACHE = _load_helper_vars(str(cp_file))
-            except Exception:
-                _AURORA_CP_CACHE = None
-    return _AURORA_CP_CACHE
-
-
-def _probe_aurora_cooldowns(root: Path, timeout: float = HTTP_TIMEOUT_S) -> Optional[dict[str, Any]]:
-    """Optionally read Aurora Control Plane ``/v1/routes/cooldowns`` if Aurora is enabled."""
-    if os.environ.get("HERMES_AURORA_COOLDOWNS", "1").strip().lower() in ("0", "false", "no", "off"):
-        return None
-    cp = _load_aurora_cp()
-    if cp is None:
-        return None
-    try:
-        cfg = cp["config"](root)
-        if cfg is None:
-            return None
-        return cp["get"](cfg[0], cfg[1], "/v1/routes/cooldowns", timeout=timeout)
-    except Exception:
-        return None
-
-
-def _parse_pacing_v2(raw: dict[str, Any], now: float) -> Optional[dict[str, Any]]:
-    """Compute per-provider headroom from ``llm_pacing.json`` using ``router_v2``'s exact formula."""
-    v2 = raw.get("v2") if isinstance(raw.get("v2"), dict) else {}
-    v2_pools = v2.get("pools") if isinstance(v2.get("pools"), dict) else {}
-    if not v2_pools:
-        return None
-    providers_out: dict[str, dict[str, Any]] = {}
-    weighted_sum = 0.0
-    weight_total = 0.0
-    healthy = 0
-    cooled = 0
-    total = 0
-
-    provider_names = list(dict.fromkeys((*SUBSCRIPTION_PROVIDERS, *sorted(v2_pools.keys()))))
-    for prov in provider_names:
-        v2_entry = v2_pools.get(prov)
-        if not isinstance(v2_entry, dict):
-            continue
-        legacy_entry = raw.get(prov) if isinstance(raw.get(prov), dict) else {}
-        pace_dict = legacy_entry.get("pace") if isinstance(legacy_entry.get("pace"), dict) else {}
-        pace_state = str(pace_dict.get("state") or "unknown").lower()
-
-        read_at = _finite(v2_entry.get("read_at"))
-        if read_at is None:
-            read_at = _finite(v2.get("computed_at"))
-        if read_at is None:
-            read_at = _finite(legacy_entry.get("read_at"))
-        stale = read_at is None or (now - read_at > PACING_STALE_S)
-        if stale:
-            continue
-
-        acct_windows: dict[str, dict[str, float]] = {}
-        for row in v2_entry.get("accounts") or ():
-            if not isinstance(row, dict):
-                continue
-            aid = str(row.get("id") or "").strip()
-            kind = str(row.get("kind") or "").strip()
-            used = _finite(row.get("used"))
-            if not aid or kind not in ("five_hour", "seven_day") or used is None:
-                continue
-            acct_windows.setdefault(aid, {})[kind] = max(0.0, min(100.0, used))
-
-        at_reserve = bool(v2_entry.get("at_reserve")) or pace_state == "held"
-        if acct_windows:
-            scores = [
-                (1.0 - w.get("seven_day", 0.0) / 100.0) * (1.0 - w.get("five_hour", 0.0) / 100.0) * 100.0
-                for w in acct_windows.values()
-            ]
-            hr_pct = sum(scores) / len(scores)
-            if at_reserve:
-                hr_pct = min(hr_pct, INTERACTIVE_FLOOR_PCT)
-            weight = float(len(acct_windows))
-        elif at_reserve:
-            hr_pct = 0.0
-            weight = 1.0
-        else:
-            continue
-
-        total += 1
-        is_cooled = at_reserve or pace_state == "held" or hr_pct <= 0.0
-        if is_cooled:
-            cooled += 1
-        else:
-            healthy += 1
-        weighted_sum += hr_pct * weight
-        weight_total += weight
-        providers_out[prov] = {
-            "headroom_pct": round(hr_pct, 1),
-            "accounts": len(acct_windows),
-            "at_reserve": at_reserve,
-            "pace_state": pace_state,
-            "cooled_down": is_cooled,
-        }
-
-    if total == 0:
-        return None
-    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
-    return {
-        "headroom_pct": fleet_hr,
-        "healthy_routes": healthy,
-        "cooled_down_routes": cooled,
-        "total_routes": total,
-        "providers": providers_out,
-        "source": "llm_pacing_v2",
-    }
-
-
-def _parse_runway_pools(pacing_file: Path, now: float) -> Optional[dict[str, Any]]:
-    """Fallback headroom reader using ``runway.pools`` (weekly remaining % across accounts)."""
-    plist = runway.pools(pacing_file, now)
-    if not plist:
-        return None
-    providers_out: dict[str, dict[str, Any]] = {}
-    weighted_sum = 0.0
-    weight_total = 0.0
-    healthy = 0
-    cooled = 0
-    total = 0
-
-    for p in plist:
-        prov = str(p.get("provider") or "")
-        accounts = int(p.get("accounts") or 0)
-        rem = _finite(p.get("remaining_pct"))
-        if not prov or accounts <= 0 or rem is None:
-            continue
-        hr_pct = max(0.0, min(100.0, rem / float(accounts)))
-        pace_state = str(p.get("pacing") or "unknown").lower()
-        exhausted = int(p.get("exhausted") or 0)
-        all_exhausted = exhausted >= accounts
-        is_cooled = all_exhausted or pace_state == "held" or hr_pct <= 0.0
-        if is_cooled:
-            hr_pct = min(hr_pct, 0.0 if all_exhausted else INTERACTIVE_FLOOR_PCT)
-            cooled += 1
-        else:
-            healthy += 1
-        total += 1
-        weighted_sum += hr_pct * accounts
-        weight_total += accounts
-        providers_out[prov] = {
-            "headroom_pct": round(hr_pct, 1),
-            "accounts": accounts,
-            "exhausted": exhausted,
-            "pace_state": pace_state,
-            "cooled_down": is_cooled,
-        }
-
-    if total == 0:
-        return None
-    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
-    return {
-        "headroom_pct": fleet_hr,
-        "healthy_routes": healthy,
-        "cooled_down_routes": cooled,
-        "total_routes": total,
-        "providers": providers_out,
-        "source": "llm_pacing_runway",
-    }
-
-
-def _parse_pool_llm_status(data: dict[str, Any]) -> Optional[dict[str, Any]]:
-    pools = data.get("pools")
-    if not isinstance(pools, dict) or not pools:
-        return None
-    breakers = data.get("circuit_breaker") if isinstance(data.get("circuit_breaker"), dict) else {}
-    open_breaker_provs = {
-        str(k).split(":", 1)[0]
-        for k, v in breakers.items()
-        if isinstance(v, dict) and v.get("open") is True
-    }
-    providers_out: dict[str, dict[str, Any]] = {}
-    weighted_sum = 0.0
-    weight_total = 0.0
-    healthy = 0
-    cooled = 0
-    total = 0
-
-    for prov, info in sorted(pools.items()):
-        if not isinstance(info, dict):
-            continue
-        if info.get("stale") is True:
-            continue
-        hr_pct = _finite(info.get("headroom_pct"))
-        if hr_pct is None:
-            hr_frac = _finite(info.get("headroom"))
-            hr_pct = None if hr_frac is None else hr_frac * 100.0
-        if hr_pct is None:
-            continue
-        hr_pct = max(0.0, min(100.0, hr_pct))
-        accounts = max(1, int(info.get("accounts") or 1))
-        at_reserve = bool(info.get("at_reserve"))
-        pace_state = str(info.get("pace_state") or "unknown").lower()
-        breaker_open = prov in open_breaker_provs
-        is_cooled = breaker_open or at_reserve or pace_state == "held" or hr_pct <= 0.0
-        eff_hr = 0.0 if breaker_open else (min(hr_pct, INTERACTIVE_FLOOR_PCT) if at_reserve else hr_pct)
-        total += 1
-        if is_cooled:
-            cooled += 1
-        else:
-            healthy += 1
-        weighted_sum += eff_hr * accounts
-        weight_total += accounts
-        providers_out[prov] = {
-            "headroom_pct": round(eff_hr, 1),
-            "accounts": accounts,
-            "at_reserve": at_reserve,
-            "pace_state": pace_state,
-            "breaker_open": breaker_open,
-            "cooled_down": is_cooled,
-        }
-
-    if total == 0:
-        return None
-    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
-    return {
-        "headroom_pct": fleet_hr,
-        "healthy_routes": healthy,
-        "cooled_down_routes": cooled,
-        "total_routes": total,
-        "providers": providers_out,
-        "source": "pool_llm_http",
-    }
-
-
-def _positive_int(val: Any, default: int = 1) -> int:
-    num = _finite(val)
-    if num is None:
-        return default
-    return max(1, int(num))
-
-
-def _parse_pool_llm_live_availability(data: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Fallback when ``pool-llm`` HTTP is live with ``stale=true`` pacing but exposes ``live_availability``."""
-    pools = data.get("pools")
-    if not isinstance(pools, dict) or not pools:
-        return None
-    breakers = data.get("circuit_breaker") if isinstance(data.get("circuit_breaker"), dict) else {}
-    open_breaker_provs = {
-        str(k).split(":", 1)[0]
-        for k, v in breakers.items()
-        if isinstance(v, dict) and v.get("open") is True
-    }
-    providers_out: dict[str, dict[str, Any]] = {}
-    weighted_sum = 0.0
-    weight_total = 0.0
-    healthy = 0
-    cooled = 0
-    total = 0
-
-    for prov, info in sorted(pools.items()):
-        if not isinstance(info, dict):
-            continue
-        avail = _finite(info.get("live_availability"))
-        if avail is None:
-            continue
-        hr_pct = max(0.0, min(100.0, avail * 100.0 if avail <= 1.0 else avail))
-        accounts = _positive_int(info.get("accounts"), default=1)
-        at_reserve = bool(info.get("at_reserve"))
-        pace_state = str(info.get("pace_state") or "unknown").lower()
-        breaker_open = prov in open_breaker_provs
-        is_cooled = breaker_open or at_reserve or pace_state == "held" or hr_pct <= 0.0
-        eff_hr = (
-            0.0
-            if breaker_open
-            else (min(hr_pct, INTERACTIVE_FLOOR_PCT) if (at_reserve or pace_state == "held") else hr_pct)
-        )
-        total += 1
-        if is_cooled:
-            cooled += 1
-        else:
-            healthy += 1
-        weighted_sum += eff_hr * accounts
-        weight_total += accounts
-        providers_out[prov] = {
-            "headroom_pct": round(eff_hr, 1),
-            "accounts": accounts,
-            "at_reserve": at_reserve,
-            "pace_state": pace_state,
-            "breaker_open": breaker_open,
-            "cooled_down": is_cooled,
-            "stale": bool(info.get("stale")),
-        }
-
-    if total == 0:
-        return None
-    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
-    return {
-        "headroom_pct": fleet_hr,
-        "healthy_routes": healthy,
-        "cooled_down_routes": cooled,
-        "total_routes": total,
-        "providers": providers_out,
-        "source": "pool_llm_live_availability",
-    }
 
 
 def _parse_iso_ts(val: Any) -> Optional[float]:
@@ -432,8 +92,221 @@ def _parse_iso_ts(val: Any) -> Optional[float]:
         return None
 
 
+def _load_aurora_cp() -> Optional[dict[str, Any]]:
+    global _AURORA_CP_CACHE, _AURORA_CP_CHECKED
+    if not _AURORA_CP_CHECKED:
+        _AURORA_CP_CHECKED = True
+        cp_file = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+        if cp_file.is_file():
+            try:
+                _AURORA_CP_CACHE = _load_helper_vars(str(cp_file))
+            except Exception:
+                _AURORA_CP_CACHE = None
+    return _AURORA_CP_CACHE
+
+
+def _probe_aurora_cooldowns(root: Path, timeout: float = HTTP_TIMEOUT_S) -> Optional[dict[str, Any]]:
+    if os.environ.get("HERMES_AURORA_COOLDOWNS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    cp = _load_aurora_cp()
+    if cp is None:
+        return None
+    try:
+        cfg = cp["config"](root)
+        if cfg is None:
+            return None
+        return cp["get"](cfg[0], cfg[1], "/v1/routes/cooldowns", timeout=timeout)
+    except Exception:
+        return None
+
+
+def _parse_hermes_llm_accounts(accounts: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Compute fleet headroom across subscription accounts from `hermes-llm` `/admin/v1/accounts`."""
+    by_prov: dict[str, list[dict[str, Any]]] = {}
+    for acct in accounts:
+        if not isinstance(acct, dict) or acct.get("status") == "archived":
+            continue
+        prov = str(acct.get("provider") or "").strip().lower()
+        if not prov:
+            continue
+        if acct.get("billing_kind") == "metered" and prov not in SUBSCRIPTION_PROVIDERS:
+            continue
+        by_prov.setdefault(prov, []).append(acct)
+    if not by_prov:
+        return None
+
+    providers_out: dict[str, dict[str, Any]] = {}
+    weighted_sum = 0.0
+    weight_total = 0.0
+    healthy = 0
+    cooled = 0
+    total = 0
+
+    for prov in sorted(by_prov):
+        rows = by_prov[prov]
+        enabled = [a for a in rows if a.get("status") != "paused"]
+        if not enabled:
+            continue
+        scores: list[float] = []
+        active_count = 0
+        for a in enabled:
+            st = str(a.get("status") or "active")
+            if st != "active":
+                scores.append(0.0)
+                continue
+            hs = _finite(a.get("headroom_score"))
+            if hs is not None:
+                pct = max(0.0, min(100.0, hs * 100.0 if hs <= 1.0 else hs))
+            else:
+                q = a.get("quota_snapshot") if isinstance(a.get("quota_snapshot"), dict) else {}
+                r5 = _finite(q.get("remaining_5h_pct"))
+                r7 = _finite(q.get("remaining_7d_pct"))
+                if r5 is None and r7 is None:
+                    pct = 85.0
+                else:
+                    f5 = max(0.0, min(1.0, (100.0 if r5 is None else r5) / 100.0))
+                    f7 = max(0.0, min(1.0, (100.0 if r7 is None else r7) / 100.0))
+                    pct = f5 * f7 * 100.0
+            if pct > 0.0:
+                active_count += 1
+            scores.append(pct)
+
+        hr_pct = sum(scores) / len(scores) if scores else 0.0
+        is_cooled = active_count == 0 or hr_pct <= 0.0
+        total += 1
+        if is_cooled:
+            cooled += 1
+        else:
+            healthy += 1
+        weight = float(len(enabled))
+        weighted_sum += hr_pct * weight
+        weight_total += weight
+        providers_out[prov] = {
+            "headroom_pct": round(hr_pct, 1),
+            "accounts": len(enabled),
+            "active_accounts": active_count,
+            "cooled_down": is_cooled,
+        }
+
+    if total == 0:
+        return None
+    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
+    return {
+        "headroom_pct": fleet_hr,
+        "healthy_routes": healthy,
+        "cooled_down_routes": cooled,
+        "total_routes": total,
+        "providers": providers_out,
+        "source": "hermes_llm_vault",
+    }
+
+
+def _parse_hermes_llm_router_status(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Compute fleet headroom from `hermes-llm` `GET /v1/router/status`."""
+    provs = data.get("providers")
+    if not isinstance(provs, dict) or not provs:
+        return None
+    pacing = data.get("pacing") if isinstance(data.get("pacing"), dict) else {}
+    paused_bg = pacing.get("mode") == "pause_background"
+
+    providers_out: dict[str, dict[str, Any]] = {}
+    weighted_sum = 0.0
+    weight_total = 0.0
+    healthy = 0
+    cooled = 0
+    total = 0
+
+    for prov, info in sorted(provs.items()):
+        if not isinstance(info, dict):
+            continue
+        p_name = str(prov).strip().lower()
+        if p_name not in SUBSCRIPTION_PROVIDERS and len(provs) > len(SUBSCRIPTION_PROVIDERS):
+            # Prefer subscription pools for subscription headroom when both subscription and metered exist.
+            if any(sp in provs for sp in SUBSCRIPTION_PROVIDERS):
+                continue
+        tot_accts = int(info.get("total") or 0)
+        if tot_accts <= 0:
+            continue
+        act_accts = int(info.get("active") or 0)
+        max_hr = _finite(info.get("max_headroom"))
+        hr_pct = 0.0 if act_accts <= 0 else (85.0 if max_hr is None else max(0.0, min(100.0, max_hr * 100.0 if max_hr <= 1.0 else max_hr)))
+        if paused_bg:
+            hr_pct = min(hr_pct, INTERACTIVE_FLOOR_PCT)
+        is_cooled = act_accts <= 0 or hr_pct <= 0.0
+        total += 1
+        if is_cooled:
+            cooled += 1
+        else:
+            healthy += 1
+        weighted_sum += hr_pct * tot_accts
+        weight_total += tot_accts
+        providers_out[p_name] = {
+            "headroom_pct": round(hr_pct, 1),
+            "accounts": tot_accts,
+            "active_accounts": act_accts,
+            "cooled_down": is_cooled,
+        }
+
+    if total == 0:
+        return None
+    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
+    return {
+        "headroom_pct": fleet_hr,
+        "healthy_routes": healthy,
+        "cooled_down_routes": cooled,
+        "total_routes": total,
+        "providers": providers_out,
+        "source": "hermes_llm",
+    }
+
+
+def _parse_hermes_llm_healthz(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    tot = int(data.get("total_accounts") or 0)
+    if tot <= 0 or not data.get("ok"):
+        return None
+    act = max(0, min(tot, int(data.get("active_accounts") or 0)))
+    cooled = max(0, tot - act)
+    hr_pct = round(100.0 * act / tot, 1)
+    return {
+        "headroom_pct": hr_pct,
+        "healthy_routes": act,
+        "cooled_down_routes": cooled,
+        "total_routes": tot,
+        "providers": {},
+        "source": "hermes_llm_healthz",
+    }
+
+
+def _probe_hermes_llm_headroom(timeout: float = HTTP_TIMEOUT_S) -> Optional[dict[str, Any]]:
+    url = store_mod.active_hermes_llm_url()
+    if url is None:
+        return None
+    try:
+        accts_res = store_mod._hermes_llm_request(url, "GET", "/admin/v1/accounts", timeout=timeout)
+        if isinstance(accts_res, dict) and isinstance(accts_res.get("accounts"), list):
+            parsed = _parse_hermes_llm_accounts(accts_res["accounts"])
+            if parsed is not None:
+                return parsed
+    except Exception:
+        pass
+    try:
+        st_res = store_mod._hermes_llm_request(url, "GET", "/v1/router/status", timeout=timeout)
+        if isinstance(st_res, dict):
+            parsed = _parse_hermes_llm_router_status(st_res)
+            if parsed is not None:
+                return parsed
+    except Exception:
+        pass
+    try:
+        hz_res = store_mod._hermes_llm_request(url, "GET", "/healthz", timeout=timeout)
+        if isinstance(hz_res, dict):
+            return _parse_hermes_llm_healthz(hz_res)
+    except Exception:
+        pass
+    return None
+
+
 def _parse_aurora_headroom(cooldown_payload: dict[str, Any], now: float) -> Optional[dict[str, Any]]:
-    """Parse fleet headroom published to Aurora ``/v1/routes/cooldowns`` (``headroom`` array)."""
     rows = cooldown_payload.get("headroom")
     if not isinstance(rows, list) or not rows:
         return None
@@ -551,45 +424,17 @@ def read_pool_llm_headroom(
     probe_http: bool = True,
     pacing_file: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Read live ``pool-llm`` headroom with fast timeout & graceful fallback."""
+    """Read live `hermes-llm` headroom, preserving the `pool_llm_headroom` wire dict keys."""
+    _ = pacing_file
     cur_now = time.time() if now is None else float(now)
     result: Optional[dict[str, Any]] = None
-    http_data: Optional[dict[str, Any]] = None
-
-    if probe_http:
-        http_data = _probe_pool_llm_http(Path(root))
-        if http_data is not None:
-            result = _parse_pool_llm_status(http_data)
-
-    if result is None:
-        candidates = [Path(pacing_file)] if pacing_file is not None else [
-            Path(root) / "llm_pacing.json",
-            runway.pacing_path(Path(root)),
-        ]
-        seen: set[Path] = set()
-        for path in candidates:
-            if path in seen or not path.is_file():
-                continue
-            seen.add(path)
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                raw = None
-            if isinstance(raw, dict):
-                result = _parse_pacing_v2(raw, cur_now)
-            if result is None:
-                result = _parse_runway_pools(path, cur_now)
-            if result is not None:
-                break
-
     cd: Optional[dict[str, Any]] = None
+
     if probe_http:
+        result = _probe_hermes_llm_headroom()
         cd = _probe_aurora_cooldowns(Path(root))
         if result is None and cd is not None:
             result = _parse_aurora_headroom(cd, cur_now)
-
-    if result is None and http_data is not None:
-        result = _parse_pool_llm_live_availability(http_data)
 
     if result is None:
         result = {
@@ -624,7 +469,19 @@ def read_previous_guidance(root: Path, now: float) -> Optional[dict[str, Any]]:
 
 
 def write_guidance_state(root: Path, state: dict[str, Any]) -> None:
-    throttle._write_json(guidance_path(root), state)
+    target = guidance_path(root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".guidance.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def compute_guidance(
@@ -658,7 +515,6 @@ def compute_guidance(
 
     all_cooled = total_routes > 0 and healthy_routes == 0 and cooled_routes > 0
 
-    # 1. Determine raw target and policy regime.
     if cap is not None and cap <= 0.0:
         raw_target = 0
         state = "hold_zero_cap"
@@ -722,12 +578,10 @@ def compute_guidance(
         else:
             reason = f"marginal net value ({vpm:+.2f} val/Mtok <= +{POSITIVE_VAL_PER_MTOK:.1f}) — steady at base ({raw_target})"
 
-    # 2. Respect active slotgate allowance cap.
     if sg_cap is not None and raw_target > sg_cap:
         raw_target = sg_cap
         reason = f"{reason}; capped by slotgate allowance ({sg_cap})"
 
-    # 3. Anti-oscillation hysteresis + step damping against fresh prior recommendation.
     prev_rec: Optional[int] = None
     if isinstance(prev_state, Mapping):
         pr = prev_state.get("recommended")
@@ -775,19 +629,12 @@ def compute_guidance(
 
 
 def _read_value_signals(root: Path, series_db: Optional[Path], now: float) -> tuple[Optional[float], Optional[float]]:
-    """Read trailing ``(val_per_mtok, overhead_ratio_pct)`` from ``value.sqlite`` + ``series.sqlite``."""
     try:
-        from . import store as store_mod
         from . import value_series, value_store
 
         vpath = value_store.value_path(root)
-        if not vpath.is_file():
-            return None, None
         vs = value_store.ValueStore(vpath)
-        has_ts = series_db is not None and (
-            store_mod._aurora_throughput_config(Path(series_db)) is not None or Path(series_db).is_file()
-        )
-        ts = store_mod.Store(series_db) if has_ts else None
+        ts = store_mod.Store(series_db) if series_db is not None else store_mod.Store(store_mod.series_path(root))
         chip = value_series.chip_summary(vs, token_store=ts, now=now)
         return chip.get("val_per_mtok"), chip.get("overhead_ratio_pct")
     except Exception:
@@ -811,15 +658,10 @@ def evaluate(
     base_slots: Optional[int] = None,
     max_slots: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Evaluate live fleet concurrency guidance for ``root``."""
+    """Evaluate live fleet concurrency guidance for `root`."""
+    _ = hub_db
     cur_now = time.time() if now is None else float(now)
     root_p = Path(root)
-
-    if throttle_status is None and series_db is not None:
-        try:
-            throttle_status = throttle.status(root_p, Path(series_db), cur_now, hub_db)
-        except Exception:
-            throttle_status = {}
     st = throttle_status or {}
 
     val_per_mtok: Optional[float] = None
