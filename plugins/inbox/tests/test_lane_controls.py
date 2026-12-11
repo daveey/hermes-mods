@@ -128,6 +128,17 @@ def test_governor_lifecycle_and_authoritative_readback(env, paused, expected):
     assert all(c.args[2] != "PUT" for c in calls)
 
 
+@pytest.mark.parametrize("paused", [True, False])
+@pytest.mark.parametrize("clear_field", ["max_concurrent_runs", "clear_max_concurrent_runs"])
+def test_governor_rejects_combined_policy_and_lifecycle_before_write(env, paused, clear_field):
+    bridge, home = env
+    payload = {"paused": paused, "expected_epoch": 3,
+               clear_field: None if clear_field == "max_concurrent_runs" else True}
+    with pytest.raises(ValueError, match="separate"):
+        bridge.update_lane_governor(home, "a", payload)
+    bridge._cp_request.assert_not_called()
+
+
 def test_governor_clear_uses_policy_not_legacy_put(env):
     bridge, home = env
     out = bridge.update_lane_governor(home, "a", {"max_concurrent_runs": None})

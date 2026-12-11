@@ -154,6 +154,8 @@ def governor(bridge, home, lane, payload):
     if "paused" in payload and type(payload["paused"]) is not bool:
         raise ValueError("paused must be a boolean")
     clear = "max_concurrent_runs" in payload or payload.get("clear_max_concurrent_runs") is True
+    if clear and "paused" in payload:
+        raise ValueError("clear legacy caps and pause/resume in separate requests")
     if not clear and "paused" not in payload:
         raise ValueError("paused or clearing a legacy cap is required")
     epoch = payload.get("expected_epoch")
