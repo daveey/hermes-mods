@@ -199,3 +199,27 @@ def test_real_merge_queues_sort_before_manual_pr_queues(api):
     st2 = svc.status('24h')
     train_repo = next(r for r in st2['repos'] if r['repo'] == 'acme/real-train')
     assert train_repo['severity'] == 'active'
+
+
+def test_poll_once_records_upcoming_poll_interval_before_sleep(api, monkeypatch):
+    api.home.mkdir(parents=True, exist_ok=True)
+    (api.home / 'merge-queues.yaml').write_text('repos:\n  - repo: acme/widgets\n    mode: pr_queue\n')
+    svc = api.mod.service()
+
+    class FakeRate:
+        def lowest(self):
+            return 500  # below RATE_SLOW (1000) -> upcoming sleep is 180s
+
+    class FakeCollector:
+        gh = type('GH', (), {'rate': FakeRate()})()
+
+        def collect(self, cfg):
+            return dict(generated_at=svc.clock(), repos=[dict(repo='acme/widgets', branch='main', mode='pr_queue',
+                                                              depth=1, entries=[])],
+                        bottlenecks=[], merged=[], jobs_done=[], rate_limit={}, calls={})
+
+    svc.collector = FakeCollector()
+    assert svc.interval_s is None
+    svc.poll_once()
+    assert svc.interval_s == 180
+    assert svc.status('24h')['poll_interval_s'] == 180
