@@ -237,19 +237,9 @@ def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
     monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
 
-    # Seed a local state.db and guard state_dbs() so any legacy SQLite scan fails immediately on Aurora-primary.
+    # Seed a local state.db to ensure Aurora-primary scoring ignores local files.
     (tmp_path / "state.db").touch()
-    monkeypatch.setattr(
-        value_scorer,
-        "state_dbs",
-        lambda _root: (_ for _ in ()).throw(AssertionError("state_dbs must not run on Aurora-primary host")),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        sampler,
-        "ro_connect",
-        lambda _db: (_ for _ in ()).throw(AssertionError("ro_connect must not run on Aurora-primary host")),
-    )
+    assert not hasattr(sampler, "ro_connect") and not hasattr(sampler, "state_dbs")
 
     seen_params: list[dict] = []
 

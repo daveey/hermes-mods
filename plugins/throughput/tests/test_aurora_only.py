@@ -58,12 +58,8 @@ for cls, filename in ((store.Store, 'series.sqlite'), (value_store.ValueStore, '
         pass
     else:
         raise AssertionError('missing credentials admitted')
-try:
-    sampler.ro_connect(home/'state.db')
-except RuntimeError:
-    pass
-else:
-    raise AssertionError('local read admitted')
+for retired in ('ro_connect', 'state_dbs', 'token_state_dbs', '_aurora_primary_enabled_for'):
+    assert not hasattr(sampler, retired), retired
 assert not any(n in sys.modules for n in ('sqlite3', '_sqlite3', 'pysqlite3'))
 assert not (home/'cache').exists()
 print('Aurora-only imports and missing-credential refusal verified')

@@ -1,17 +1,9 @@
-"""Background sampler: per-minute token and session counts for every gateway.
+"""Background sampler: per-minute token and session counts for every gateway from Aurora CP.
 
-Two sources, one store (see store.py):
-
-* **Board registry** (``hermes_cli.kanban_worker_node.registry()``): each machine's ``metrics`` may carry the
-  cumulative counters ``tokens_io_total``, ``tokens_cache_total``, ``sessions_started_total`` and
-  ``sessions_ended_total``. Each minute the sampler stores their deltas. A machine without them stores nothing,
-  so the API reports its series as ``null`` (not 0).
-* **This gateway's own state.db files** (root + ``profiles/*``), with the same definitions as those counters
-  (io = input + output tokens, cache = cache read + cache write), so the local gateway has data before every
-  machine reports them. Tokens are diffed per session: a session deleted between two samples contributes
-  nothing (it never makes the total go negative), a new one contributes everything it has used.
-  Sessions started/ended per minute are counted straight from ``sessions.started_at/ended_at``, which also
-  backfills the retention window on first start.
+* **Fleet workers** (``GET /v1/workers/usage``): cumulative per-worker ``tokens_io_total``, ``tokens_cache_total``,
+  ``tokens_by_model``, ``runs_started_total``, and ``runs_ended_total`` sampled on the designated Aurora owner.
+* **Aurora session store** (``GET /v1/usage/counters``): cumulative non-worker session token and session counters
+  sampled on the gateway owning ``throughput-aurora-source.json``.
 
 One sampler per Hermes root: a non-blocking ``flock`` on ``cache/throughput/sampler.lock`` lets whichever
 long-lived process (gateway, Desktop serve, dashboard) grabs it first do the work.
@@ -43,26 +35,6 @@ REGISTRY_COUNTERS = {
     "sessions_ended_total": "sess_out",
 }
 THREAD_NAME = "throughput-sampler"
-
-
-def _aurora_primary_enabled_for(root: Path) -> bool:
-    """Compatibility predicate: throughput is permanently Aurora-only."""
-    return True
-
-
-def ro_connect(path: str | Path):
-    """Retired compatibility entry point; never opens a local database."""
-    raise RuntimeError("Local database reads are retired; Aurora is required")
-
-
-def state_dbs(root: Path) -> list[Path]:
-    """No local session stores are eligible after cutover."""
-    return []
-
-
-def token_state_dbs(root: Path) -> list[Path]:
-    """Neither persistent nor ephemeral SQLite stores are eligible."""
-    return []
 
 
 def hermes_root() -> Path:
@@ -190,11 +162,7 @@ def _aurora_workers_registry(root: Optional[Path]) -> Optional[Mapping]:
 
 
 def default_registry(root: Optional[Path] = None) -> Optional[Mapping]:
-    try:
-        from hermes_cli import kanban_worker_node
-    except ImportError:
-        return _aurora_workers_registry(root)
-    return kanban_worker_node.registry()
+    return _aurora_workers_registry(root)
 
 
 def local_name(store, reg: Optional[Mapping]) -> str:
@@ -212,11 +180,6 @@ class Sampler:
         self.store = store or Store(series_path(self.root))
         self.registry = (lambda: default_registry(self.root)) if registry is default_registry else registry
         self.clock = clock
-        self._snap: Optional[dict[str, dict[str, tuple[int, int]]]] = None  # {db: {sid: (io, cache)}}
-        self._snap_minute: Optional[int] = None
-        self._snap_dbs: set[str] = set()
-        self._msnap: dict[str, dict[str, dict[str, tuple[int, int]]]] = {}  # {db: {sid: {model: (io, cache)}}}
-        self._msnap_dbs: set[str] = set()
         self._last_prune = 0.0
 
     def me(self, reg: Optional[Mapping]) -> str:

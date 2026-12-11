@@ -122,53 +122,15 @@ def _services():
         else:
             if "value_store" not in _state and "root" in _state:
                 _state["value_store"] = value_store_mod.ValueStore(value_store_mod.value_path(_state["root"]))
-            # Upgrade a pre-cutover SQLite Store in place if aurora-cp.env/.env subsequently enabled Aurora.
-            cur_store = _state.get("store")
-            root = _state.get("root")
-            if cur_store is not None and root is not None and getattr(cur_store, "_aurora", None) is None:
-                if store_mod._aurora_throughput_config(sampler.series_path(root)) is not None:
-                    _state["store"] = store_mod.Store(sampler.series_path(root))
-                    _state.pop("cp", None)
     return sampler, series
 
 
 def _registry():
-    try:
-        from hermes_cli import kanban_worker_node
-        return kanban_worker_node.registry()
-    except Exception:
-        return None
+    return None
 
 
 _workers_lock = threading.Lock()
 _workers_cache = None  # (monotonic at, names or None)
-
-
-def _load_helper_vars(path):
-    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
-
-    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
-    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
-    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
-    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
-    """
-    import importlib.util
-    import os
-    import sys
-    import uuid
-
-    path = os.fspath(path)
-    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load helper %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.modules.pop(name, None)
-    return vars(module)
 
 
 def _aurora_workers():
@@ -189,7 +151,8 @@ def _aurora_workers():
                 if aurora_kanban.is_primary() or aurora_kanban.is_enabled():
                     workers = aurora_kanban.AuroraKanbanClient().list_workers()
             except ImportError:
-                cp = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))
+                store_mod = importlib.import_module(pkg().__name__ + '.store')
+                cp = store_mod._load_helper_vars(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))
                 root = _state.get("root") or Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
                 cfg = cp["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *cp["DEFAULT_ENABLE_KEYS"]))
                 if cfg is not None:

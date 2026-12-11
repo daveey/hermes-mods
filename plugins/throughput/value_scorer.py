@@ -1809,14 +1809,6 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     return
 
         def _local_gw() -> str:
-            try:
-                from hermes_cli import kanban_worker_node
-                reg = kanban_worker_node.registry()
-                me = (reg or {}).get("me")
-                if me:
-                    return str(me)
-            except Exception:
-                pass
             import socket
             host = socket.gethostname().split(".")[0]
             if host.startswith("hermes-"):
@@ -1826,14 +1818,6 @@ def _loop(stop: threading.Event, root: Path) -> None:
         _known_cache: list[Any] = [0.0, None]
 
         def _known() -> Optional[set[str]]:
-            try:
-                from hermes_cli import kanban_worker_node
-                reg = kanban_worker_node.registry()
-                names = set(((reg or {}).get("machines") or {}).keys())
-                if names:
-                    return names
-            except Exception:
-                pass
             now_m = time.monotonic()
             if _known_cache[1] is not None and (now_m - _known_cache[0]) < 60.0:
                 return set(_known_cache[1])

@@ -90,8 +90,6 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     assert store_mod._aurora_throughput_config(hub_series) == ("http://127.0.0.1:18780", "tok-hub", "default")
     assert cards_mod._aurora_cards_config(hub_root) == ("http://127.0.0.1:18780", "tok-hub")
     assert value_scorer.aurora_config(hub_root) == ("http://127.0.0.1:18780", "tok-hub")
-    assert sampler_mod._aurora_primary_enabled_for(hub_root) is True
-    assert sampler_mod.state_dbs(hub_root) == []
     hub_store = store_mod.Store(hub_series)
     assert hub_store._aurora == ("http://127.0.0.1:18780", "tok-hub", "default")
     assert api.check_storage_consistency(hub_root, hub_store) is True
@@ -126,10 +124,6 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     assert store_mod._aurora_throughput_config(mac_series) == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert cards_mod._aurora_cards_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
     assert value_scorer.aurora_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
-    # Legacy flags cannot restore local session sampling after cutover.
-    assert sampler_mod._aurora_primary_enabled_for(mac_root) is True
-    assert sampler_mod.state_dbs(mac_root) == []
-    assert sampler_mod.token_state_dbs(mac_root) == []
     mac_store = store_mod.Store(mac_series)
     assert mac_store._aurora == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert api.check_storage_consistency(mac_root, mac_store) is True
@@ -260,26 +254,6 @@ def test_ephemeral_worker_force_never_leaks_host_default_hermes_env(tmp_path: Pa
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
     with pytest.raises(RuntimeError, match="token is missing"):
         store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home))
-
-def test_sampler_aurora_primary_blocks_protected_default_home_under_pytest(tmp_path: Path, monkeypatch):
-    """P1 regression: sampler._aurora_primary_enabled_for must respect pytest env-file guard on ~/.hermes."""
-    _scrub_aurora_env(monkeypatch)
-    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
-    host_user = tmp_path / "sampler_host_user"
-    host_hermes = host_user / ".hermes"
-    host_hermes.mkdir(parents=True)
-    _make_local_state_db(host_hermes / "state.db")
-    for fname in ("aurora-cp.env", ".env"):
-        (host_hermes / fname).write_text(
-            "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_SESSIONS=1\n",
-            encoding="utf-8",
-        )
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_user))
-    monkeypatch.setattr(sampler_mod, "hermes_root", lambda: host_hermes)
-
-    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is True
-    monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
-    assert sampler_mod._aurora_primary_enabled_for(host_hermes) is True
 
 
 def test_storage_construction_refuses_missing_token_before_divergence(tmp_path, monkeypatch):

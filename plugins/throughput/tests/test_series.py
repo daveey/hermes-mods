@@ -115,6 +115,20 @@ def test_build_7d_hourly(tmp_path):
     assert p["bucket_s"] == 3600 and len(p["series"]["cards_in"]["hub"]) == 168
     assert sum(p["series"]["cards_in"]["hub"]) == 1
 
+
+def test_gateway_view_keys_tokens_strictly_by_gateways_for_desktop_wire_compat(tmp_path):
+    """Regression guard (#1049/#1061): Desktop chipNumbers/scorecard iterate payload['gateways'], so by='gateway'
+    token series/recent/sampled must never key under disjoint synthetic groups (e.g. 'pool')."""
+    st = Store(tmp_path / "s.sqlite")
+    st.put("worker-a2", "tokens_io", [(END - 60, 250000.0)])
+    st.put("worker-a2", "tokens_cache", [(END - 60, 3000000.0)])
+    p = SE.build(st, {}, ["hub", "worker-a2"], "hub", "6h", now=NOW, by="gateway")
+    gw_set = set(p["gateways"])
+    for container in (p["series"], p["recent"], p["sampled"]):
+        for metric in ("tokens_io", "tokens_cache"):
+            assert set(container[metric]).issubset(gw_set)
+    assert p["recent"]["tokens_io"]["worker-a2"][-1] == 250000.0
+
 # Consumer tests inject an explicit reference CP backend; production is Aurora-only.
 import pytest as _pytest
 pytestmark = _pytest.mark.usefixtures("sqlite_stores")
