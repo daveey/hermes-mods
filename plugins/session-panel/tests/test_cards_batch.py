@@ -7,6 +7,7 @@ import time
 import collections
 import copy
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -312,6 +313,44 @@ def test_shared_prefetch_followers_do_not_starve_other_lineages(stalled):
         assert cp.calls[('card', 'shared-a')] == 1
     assert cp.calls[('list', (('include_terminal', True), ('limit', 200),
                               ('owning_session_id', 'shared')))] == 1
+
+
+def test_prefetch_does_not_clone_the_open_board_per_lineage(monkeypatch):
+    api = _load_api()
+    opened: list[dict[str, Any]] = [dict(id=f'c{i}', owning_session_id=f'S{i}', status='blocked',
+                   metadata={'nested': [{'value': i}]}) for i in range(30)]
+
+    class Client:
+        def list_cards(self, **kwargs):
+            return opened if kwargs == dict(include_terminal=False, limit=500) else []
+
+        def get_card(self, cid):
+            return {'card': {'id': cid}}
+
+    clones = []
+    original = copy.deepcopy
+
+    def tracked(value):
+        if isinstance(value, list) and len(value) == len(opened):
+            clones.append(threading.current_thread().name)
+        return original(value)
+
+    monkeypatch.setattr(api, 'copy', type('Copies', (), {'deepcopy': staticmethod(tracked)}))
+    shared = api._AuroraPassReads(Client(), deadline=time.monotonic() + 5)
+    try:
+        shared.prefetch([[f'S{i}'] for i in range(30)], {'blocked'}, 64)
+        shared._pool.shutdown(wait=True)
+        # One owned snapshot, not thirty throwaway full-board consumer copies.
+        assert len(clones) == 1, clones
+        opened[0]['metadata']['nested'][0]['value'] = -1
+        first = shared.list_cards(include_terminal=False, limit=500)
+        assert first[0]['metadata']['nested'][0]['value'] == 0
+        first[0]['metadata']['nested'][0]['value'] = 'consumer mutation'
+        second = shared.list_cards(include_terminal=False, limit=500)
+        assert second[0]['metadata']['nested'][0]['value'] == 0
+        assert len(clones) == 3
+    finally:
+        shared.close()
 
 
 def test_translation_waiting_does_not_consume_a_raw_pool_slot():

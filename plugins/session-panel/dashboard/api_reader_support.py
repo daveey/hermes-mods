@@ -121,7 +121,7 @@ class _AuroraPassReads:
     def __getattr__(self, name):
         return getattr(self.client, name)
 
-    def _read(self, key, fetch, *, cacheable=lambda value: True):
+    def _read(self, key, fetch, *, cacheable=lambda value: True, copy_result=True):
         from concurrent.futures import Future
         with self._lock:
             future = self._reads.get(key)
@@ -144,7 +144,8 @@ class _AuroraPassReads:
                 with self._lock:
                     if self._reads.get(key) is future:
                         del self._reads[key]  # an outage/404 is never a successful empty read
-        return copy.deepcopy(future.result(timeout=max(0.0, self.deadline - time.monotonic())))
+        result = future.result(timeout=max(0.0, self.deadline - time.monotonic()))
+        return copy.deepcopy(result) if copy_result else result
 
     def translate(self, fn, *args, **kwargs):
         # Core enrichment can do I/O outside the injected client (wait history).
@@ -212,7 +213,13 @@ class _AuroraPassReads:
 
     def _warm(self, ids, statuses, card_limit):
         try:
-            opened = self.list_cards(include_terminal=False, limit=500)
+            # Internal membership filtering only reads this owned snapshot. Do not
+            # clone the entire board once per watched lineage; external consumers
+            # still receive independent deep copies through list_cards().
+            opened_kwargs = dict(include_terminal=False, limit=500)
+            opened = self._read(('list', tuple(sorted(opened_kwargs.items()))),
+                                lambda: self.client.list_cards(**opened_kwargs),
+                                copy_result=False)
             seen = set()
             for sid in ids:
                 if self._stopped.is_set():
