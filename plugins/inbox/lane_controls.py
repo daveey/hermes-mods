@@ -37,14 +37,40 @@ def _connection(bridge, home, lane):
 
 
 def _write(bridge, cfg, path, body, *, lane: str | None = None):
-    result = (
-        bridge._cp_put_or_create_lane(*cfg, lane, body, timeout=WRITE_TIMEOUT_S)
-        if lane
-        else bridge._cp_request(*cfg, "PUT", path, body=body, timeout=WRITE_TIMEOUT_S)
-    )
-    if not isinstance(result, dict) or not isinstance(result.get("lane"), dict):
-        raise RuntimeError("CP did not acknowledge lane update")
-    return result
+    # CP owns validation, revision fencing and effective policy calculation.
+    # Lanes are uncapped: this compatibility adapter may clear, never set, a cap.
+    if body.get("max_concurrent_runs") is not None:
+        raise ValueError("lanes are uncapped; use pause/resume instead")
+    changes = {}
+    policy = body.get("role_policy") or {}
+    if "preset" in policy:
+        changes["roles.preset"] = policy["preset"]
+    for key, value in policy.get("dials", {}).items():
+        changes[f"roles.dials.{key}"] = value
+    for key, value in (body.get("approval_overrides") or {}).items():
+        changes[f"approvals.{key}"] = value
+    if body.get("clear_max_concurrent_runs"):
+        changes.update({"throttle.mode": "elastic", "throttle.cap": None})
+    if not changes:
+        raise ValueError("no supported lane policy changes")
+    current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+    if not isinstance(current, dict) or type(current.get("revision")) is not int:
+        raise RuntimeError("CP did not return lane policy revision")
+    request = {"actor": body.get("actor", ACTOR),
+               "reason": body.get("reason") or "desktop lane policy update",
+               "changes": changes, "expected_revision": current["revision"]}
+    if body.get("role_policy_ttl_seconds") is not None:
+        request["ttl_seconds"] = body["role_policy_ttl_seconds"]
+    result = bridge._cp_request(*cfg, "PATCH", path + "/policy",
+                                body=request, timeout=WRITE_TIMEOUT_S)
+    if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
+        raise RuntimeError("CP did not acknowledge lane policy update")
+    # Preserve the existing Desktop response shape using an authoritative read.
+    rows = bridge._cp_request(*cfg, "GET", "/v1/lanes", timeout=WRITE_TIMEOUT_S).get("lanes") or []
+    row = next((row for row in rows if row.get("name") == lane), None)
+    if not isinstance(row, dict):
+        raise RuntimeError("CP updated policy but lane readback failed")
+    return {**result, "lane": row}
 
 
 def role_frequency(bridge, home, lane, payload):
