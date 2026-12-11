@@ -212,6 +212,7 @@ export function createStore(ctx) {
   const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
+  const $lanePolicies = atom({})
   const $loopsLoading = atom(false)
   const $loopsError = atom('')
   const $loopsMode = atom('portfolio') // 'portfolio' | 'detail' | 'setup'
@@ -449,8 +450,11 @@ export function createStore(ctx) {
   const {
     setLaneRoleFrequency,
     setLaneThrottle,
+    fetchLanePolicy,
     updateLaneRolePolicy
   } = createLaneControls({
+    $lanePolicies,
+    $loopsGateway,
     ctx,
     $localRoleOverrides,
     $loopsData,
@@ -709,6 +713,8 @@ export function createStore(ctx) {
     setLoopsWindow,
     fetchLoopView,
     updateLoopGovernor,
+    $lanePolicies,
+    fetchLanePolicy,
     updateLaneRolePolicy,
     updateLaneGuardian,
     triggerLaneGuardian,

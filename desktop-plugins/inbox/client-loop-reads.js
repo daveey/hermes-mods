@@ -54,8 +54,12 @@ export function createLoopReads({
     // Detail summaries project cap metadata + paused, but not portfolio share.
     // Other surfaces have narrower shapes: compare their projected keys, including
     // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
+    if (Number.isSafeInteger(row.pause_epoch) && row.pause_epoch > ack.patch.pause_epoch) {
+      ack[surface] = false
+      return row
+    }
     const keys = Object.keys(ack.patch).filter(key => surface === 'viewPending'
-      ? ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'paused'].includes(key)
+      ? ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'paused', 'pause_epoch'].includes(key)
       : key in row)
     const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
@@ -71,7 +75,7 @@ export function createLoopReads({
     if (!row || typeof row !== 'object') return
     const patch = {}
     for (const [key, value] of Object.entries(row)) {
-      if (key.startsWith('max_concurrent_runs') || ['paused', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
+      if (key.startsWith('max_concurrent_runs') || ['paused', 'pause_epoch', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
     }
     if (!Object.keys(patch).length) return
     laneControlAcks.set(lane, { token, patch, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
@@ -289,6 +293,7 @@ export function createLoopReads({
 
   const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
     if (payload.max_concurrent_runs != null || payload.target_share_pct != null) return null
+    if (payload.paused === false && (!Number.isSafeInteger(payload.expected_epoch) || payload.expected_epoch < 0)) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const token = writeToken ?? beginLaneControl(laneKey)
@@ -300,7 +305,7 @@ export function createLoopReads({
       const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${action}`, loopsRestOpts({
         method: lifecycle ? 'POST' : 'PUT',
         timeoutMs: 12_000,
-        body: lifecycle ? {} : { mode: 'uncapped' }
+        body: action === 'resume' ? { expected_epoch: payload.expected_epoch } : lifecycle ? {} : { mode: 'uncapped' }
       }))
       acknowledgeLaneControl(laneKey, res, token)
       void Promise.allSettled([

@@ -85,6 +85,21 @@ test('fetchLoops preserves primary gateway timeout/5xx error instead of overwrit
   }
 })
 
+const dialKeys = ['build', 'accelerate', 'retro_hygiene', 'judge', 'discover']
+const policySchema = presets => ({ switches: [
+  { key: 'roles.preset', values: presets, ttl_values: [600, 21600, 86400] },
+  ...dialKeys.map(key => ({ key: `roles.dials.${key}`, values: ['off', 'low', 'med', 'high', 'future-level'], ttl_values: [600, 21600, 86400] }))
+] })
+const policySnapshot = (policy, revision = 4) => ({ revision, switches: {
+  'roles.preset': { effective: policy.preset },
+  ...Object.fromEntries(Object.entries(policy.dials).map(([key, effective]) => [`roles.dials.${key}`, { effective }]))
+} })
+const editorStore = (schema, policy, updateLaneRolePolicy) => ({
+  $loopsGateway: { get: () => '' },
+  $lanePolicies: { get: () => ({ '["","babybear"]': { schema, policy } }) },
+  updateLaneRolePolicy
+})
+
 test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and store.updateLaneRolePolicy saves via PUT', async () => {
   assert.equal(m.ROLE_COLOR_MAP.manager, '#6366f1')
   assert.equal(m.roleColor('manager'), '#6366f1')
@@ -103,7 +118,7 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   const defaultResolved = m.resolveRolePolicyState(null, cpDefault)
   assert.equal(defaultResolved.activePreset, 'balanced')
   assert.equal(defaultResolved.isCustom, false)
-  const defaultBarTree = render(m.RolePolicyControlBar({ lane: 'babybear', policy: null, effectivePolicy: cpDefault }))
+  const defaultBarTree = render(m.RolePolicyControlBar({ lane: 'babybear', store: editorStore(policySchema(Object.keys(presetMap)), policySnapshot(cpDefault)) }))
   assert.equal(slot(defaultBarTree, 'role-policy-custom-badge').length, 0)
   const defaultBalancedBtn = byAction(defaultBarTree, 'role-policy-preset').find(b => b.props['data-preset'] === 'balanced')
   assert.equal(defaultBalancedBtn.props['aria-pressed'], 'true')
@@ -117,13 +132,11 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   // Custom dials trigger Custom badge and render all 5 dials when expanded
   const customPolicy = {
     preset: 'custom',
-    dials: { build: 'high', accelerate: 'med', retro_hygiene: 'high', judge: 'low', discover: 'off' }
+    dials: { build: 'high', accelerate: 'med', retro_hygiene: 'high', judge: 'low', discover: 'future-level' }
   }
   const barTree = render(m.RolePolicyControlBar({
     lane: 'babybear',
-    policy: customPolicy,
-    effectivePolicy: customPolicy,
-    onSave,
+    store: editorStore(policySchema(Object.keys(presetMap)), policySnapshot(customPolicy), onSave),
     defaultExpanded: true
   }))
 
@@ -133,7 +146,7 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   assert.equal(slot(barTree, 'role-policy-custom-badge').length, 1)
 
   const ttlSel = slot(barTree, 'role-policy-ttl')[0]
-  assert.deepEqual(ttlSel.props.children.map(o => text(o)), ['Always', '6h', '24h', '72h'])
+  assert.deepEqual(ttlSel.props.children.map(o => text(o)), ['Always', '600s', '21600s', '86400s'])
 
   const dials = slot(barTree, 'role-policy-dial')
   assert.deepEqual(dials.map(d => d.props['data-dial']), ['build', 'accelerate', 'retro_hygiene', 'judge', 'discover'])
@@ -143,17 +156,19 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   // Clicking Blitz preset sends only preset (omits dials so Aurora CP is canonical expander)
   presetBtns[0].props.onClick()
   assert.equal(savedCalls[0].lane, 'babybear')
-  assert.deepEqual(savedCalls[0].payload, { preset: 'blitz_build' })
+  assert.deepEqual(savedCalls[0].payload, { preset: 'blitz_build', expected_revision: 4 })
 
-  // Clicking a dial level saves updated dials
+  assert.equal(byAction(barTree, 'role-policy-dial-level').find(b => b.props['data-dial'] === 'discover' && b.props['data-level'] === 'future-level').props['aria-pressed'], 'true')
+
+  // Clicking a dial level saves only that dial and the displayed revision
   const discoverHigh = all(barTree, n => n.props && n.props['data-action'] === 'role-policy-dial-level' && n.props['data-dial'] === 'discover' && n.props['data-level'] === 'high')[0]
   discoverHigh.props.onClick()
   assert.equal(savedCalls[1].lane, 'babybear')
-  assert.equal(savedCalls[1].payload.dials.discover, 'high')
+  assert.deepEqual(savedCalls[1].payload, { dials: { discover: 'high' }, expected_revision: 4 })
 
   // Clicking Reset to Default sends clear: true
   byAction(barTree, 'role-policy-reset')[0].props.onClick()
-  assert.deepEqual(savedCalls[2], { lane: 'babybear', payload: { clear: true } })
+  assert.deepEqual(savedCalls[2], { lane: 'babybear', payload: { clear: true, expected_revision: 4 } })
 
   // Store updateLaneRolePolicy calls PUT /loops/lanes/{lane}/role-policy and patches state
   const restCalls = []
@@ -261,13 +276,14 @@ test('RoleRoiStrip renders judge catch rate, signed retro LOC, proposals/frictio
   assert.equal(text(slot(nullLocTree, 'role-roi-pill')[0]), 'Retro: 3 done')
 })
 
-test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBar uses them over built-in defaults', async () => {
+test('policy editor uses CP schema and sends the displayed revision even after a newer read', async () => {
   const cpPresets = {
     blitz_build: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'low', discover: 'off' },
     balanced: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'low' },
     turbo_ship: { build: 'high', accelerate: 'high', retro_hygiene: 'off', judge: 'off', discover: 'off' }
   }
   const savedCalls = []
+  let revision = 4
   const store = m.createStore({
     rest: async (path, opts) => {
       if (path === '/loops') {
@@ -276,8 +292,11 @@ test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBa
           role_policy_presets: cpPresets
         }
       }
+      if (path === '/lanes/policy/schema') return policySchema(Object.keys(cpPresets))
+      if (path.endsWith('/role-policy') && !opts?.method) return policySnapshot({ preset: 'turbo_ship', dials: cpPresets.turbo_ship }, revision)
       if (path.startsWith('/loops/lanes/') && opts?.method === 'PUT') {
         savedCalls.push({ path, body: opts.body })
+        if (opts.body.expected_revision !== revision) throw new Error('409 stale revision')
         return { ok: true, lane: 'babybear', role_policy: opts.body }
       }
       return {}
@@ -290,15 +309,8 @@ test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBa
     assert.deepEqual(data.role_policy_presets, cpPresets)
     assert.deepEqual(data.rolePolicyPresets, cpPresets)
 
-    // RolePolicyControlBar uses live CP presets (including custom 'turbo_ship' and updated 'blitz_build' dials)
-    const bar = render(m.RolePolicyControlBar({
-      lane: 'babybear',
-      rolePolicyPresets: data.rolePolicyPresets,
-      policy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
-      effectivePolicy: { preset: 'turbo_ship', dials: cpPresets.turbo_ship },
-      onSave: (lane, payload) => store.updateLaneRolePolicy(lane, payload),
-      defaultExpanded: true
-    }))
+    await store.fetchLanePolicy('babybear')
+    const bar = render(m.RolePolicyControlBar({ lane: 'babybear', store, defaultExpanded: true }))
     const presetBtns = byAction(bar, 'role-policy-preset')
     assert.deepEqual(presetBtns.map(b => b.props['data-preset']), ['blitz_build', 'balanced', 'turbo_ship'])
     assert.equal(text(presetBtns[2]), 'Turbo Ship')
@@ -306,24 +318,16 @@ test('fetchLoops stores live role_policy_presets from CP and RolePolicyControlBa
     // Not marked Custom because turbo_ship matches a live CP preset
     assert.equal(slot(bar, 'role-policy-custom-badge').length, 0)
 
-    // Clicking live preset sends preset id to PUT /loops/lanes/babybear/role-policy
-    presetBtns[2].props.onClick()
+    // An earlier render must keep its revision after another read sees a newer policy.
+    revision = 9
+    await store.fetchLanePolicy('babybear')
+    const futureDial = byAction(bar, 'role-policy-dial-level').find(b =>
+      b.props['data-dial'] === 'build' && b.props['data-level'] === 'future-level')
+    futureDial.props.onClick()
     await new Promise(r => setTimeout(r, 0))
     assert.equal(savedCalls.length, 1)
-    assert.equal(savedCalls[0].body.preset, 'turbo_ship')
-
-    // Fallback: when role_policy_presets is omitted/null, built-in ROLE_POLICY_PRESETS are rendered
-    const fallbackBar = render(m.RolePolicyControlBar({
-      lane: 'babybear',
-      rolePolicyPresets: null,
-      policy: null,
-      effectivePolicy: null
-    }))
-    const fbBtns = byAction(fallbackBar, 'role-policy-preset')
-    assert.deepEqual(
-      fbBtns.map(b => b.props['data-preset']),
-      m.ROLE_POLICY_PRESETS.map(p => p.id)
-    )
+    assert.deepEqual(savedCalls[0].body, { dials: { build: 'future-level' }, expected_revision: 4 })
+    assert.equal(render(m.RolePolicyControlBar({ lane: 'unread', store })), null)
   } finally {
     store.dispose()
   }

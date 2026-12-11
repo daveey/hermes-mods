@@ -1,9 +1,10 @@
 import { host } from '@hermes/plugin-sdk'
-import { resolveRolePolicyState } from './client-role-policy.js'
 import { str } from './client-shared.js'
 
 export function createLaneControls({
   ctx,
+  $lanePolicies,
+  $loopsGateway,
   $localRoleOverrides,
   $loopsData,
   $selectedLoopLane,
@@ -18,9 +19,37 @@ export function createLaneControls({
   beginLaneControl,
   acknowledgeLaneControl
 }) {
+  const policyReads = new Map()
+  let schemaRead
+  const fetchLanePolicy = (lane, { refresh = false } = {}) => {
+    const gateway = $loopsGateway.get()
+    const key = JSON.stringify([gateway, lane])
+    if (!refresh && policyReads.has(key)) return policyReads.get(key)
+    const opts = loopsRestOpts({ timeoutMs: 12_000 })
+    if (!schemaRead || schemaRead.gateway !== gateway) {
+      const read = { gateway, promise: ctx.rest('/lanes/policy/schema', opts) }
+      schemaRead = read
+      const clearSchemaRead = () => { if (schemaRead === read) schemaRead = null }
+      void read.promise.then(clearSchemaRead, clearSchemaRead)
+    }
+    const read = Promise.all([
+      schemaRead.promise,
+      ctx.rest(`/loops/lanes/${encodeURIComponent(lane)}/role-policy`, opts)
+    ]).then(([schema, policy]) => {
+      if (policyReads.get(key) === read) {
+        $lanePolicies.set({ ...$lanePolicies.get(), [key]: { schema, policy } })
+      }
+    }).catch(() => {}).finally(() => {
+      if (policyReads.get(key) === read) policyReads.delete(key)
+    })
+    policyReads.set(key, read)
+    return read
+  }
+
   const updateLaneRolePolicy = async (lane, payload = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const gateway = $loopsGateway.get()
     $loopActionBusy.set(`role-policy:${laneKey}`)
     try {
       const res = await ctx.rest(`/loops/lanes/${encodeURIComponent(laneKey)}/role-policy`, loopsRestOpts({
@@ -86,125 +115,37 @@ export function createLaneControls({
       host.notifyError?.(e, 'Could not update role policy')
       throw e
     } finally {
+      if (gateway === $loopsGateway.get() && payload.expected_revision != null) {
+        await fetchLanePolicy(laneKey, { refresh: true })
+      }
       $loopActionBusy.set('')
     }
   }
 
-  const ROLE_TO_DIAL_KEY = {
-    accelerate: 'accelerate',
-    scout: 'discover',
-    builder: 'build',
-    judge: 'judge',
-    retro_probes: 'retro_hygiene',
-    retro: 'retro_hygiene'
-  }
+  const ROLE_TO_DIAL_KEY = { scout: 'discover', builder: 'build', retro_probes: 'retro_hygiene', retro: 'retro_hygiene' }
 
-  const mapRoleOptionToLevel = (role, optionLabel) => {
-    const opt = str(optionLabel).trim().toLowerCase()
-    if (!opt || opt === 'off' || opt === 'paused') return { level: 'off', limitUsd: null }
-    if (role === 'critic_promoter') {
-      if (opt.includes('ask')) return { level: 'low', limitUsd: 'ask_all' }
-      if (opt.includes('30')) return { level: 'high', limitUsd: 30 }
-      if (opt.includes('15')) return { level: 'med', limitUsd: 15 }
-      return { level: 'low', limitUsd: 5 }
-    }
-    if (role === 'vetter') {
-      if (opt.includes('conserv')) return { level: 'low', limitUsd: 'ask_all' }
-      if (opt.includes('auton')) return { level: 'high', limitUsd: 30 }
-      return { level: 'med', limitUsd: 15 }
-    }
-    if (['2h', '6h·10%', 'floor', 'specs', '40c·4h', 'low'].includes(opt)) return { level: 'low', limitUsd: null }
-    if (['1h', '2h·20%', 'steady', 'risk-tier', '25c·2h', 'med'].includes(opt)) return { level: 'med', limitUsd: null }
-    if (['30m', '30m·30%', 'burst', 'every pr', '15c·1h', 'high'].includes(opt)) return { level: 'high', limitUsd: null }
-    return { level: 'med', limitUsd: null }
-  }
-
-  const setLaneRoleFrequency = async (lane, role, optionLabel, { ttlSeconds = null } = {}) => {
+  const setLaneRoleFrequency = async (lane, role, value, { ttlSeconds, expectedRevision } = {}) => {
     const laneKey = str(lane).trim()
-    const roleKey = str(role).trim()
-    const opt = str(optionLabel).trim()
-    if (!laneKey || !roleKey || !opt) return null
-    const ovKey = `${laneKey}:${roleKey}`
-    const prevOv = $localRoleOverrides.get() || {}
-    $localRoleOverrides.set({ ...prevOv, [ovKey]: opt })
-    const { level, limitUsd } = mapRoleOptionToLevel(roleKey, opt)
-    $loopActionBusy.set(`role-freq:${ovKey}`)
+    if (!laneKey || !Number.isSafeInteger(expectedRevision)) return null
+    const ttl = ttlSeconds == null ? {} : { ttl_seconds: ttlSeconds }
+    const changes = role === 'critic_promoter' || role === 'vetter'
+      ? { approval_overrides: { [role]: { limit_usd: value, ...ttl } } }
+      : { dials: { [ROLE_TO_DIAL_KEY[role] || role]: value }, ...ttl }
     try {
-      try {
-        const dialKeyForApi = ROLE_TO_DIAL_KEY[roleKey]
-        const ttlInt = ttlSeconds != null && Number(ttlSeconds) > 0 ? Math.round(Number(ttlSeconds)) : null
-        const apiBody = (roleKey === 'critic_promoter' || roleKey === 'vetter')
-          ? {
-              approval_overrides: {
-                [roleKey]: {
-                  limit_usd: limitUsd === 'ask_all' ? 'ask_all' : Number(limitUsd || 5),
-                  ...(ttlInt ? { ttl_seconds: ttlInt } : {})
-                }
-              }
-            }
-          : {
-              dials: { [dialKeyForApi || 'build']: level },
-              ...(ttlInt ? { ttl_seconds: ttlInt } : {})
-            }
-        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/role-frequency`, loopsRestOpts({
-          method: 'PUT',
-          timeoutMs: 25_000,
-          body: apiBody
-        }))
-        void Promise.allSettled([
-          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true })
-        ])
-        return res
-      } catch (err) {
-        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
-      }
-      // Older role-frequency servers use role-policy plus the same lifecycle API.
-      const ld = $loopsData.get() || {}
-      const lp = (Array.isArray(ld.loops) ? ld.loops : []).find(l => str(l.lane) === laneKey) || {}
-      const curState = resolveRolePolicyState(lp.role_policy, lp.effective_role_policy, ld.role_policy_presets)
-      if (roleKey === 'builder') {
-        if (level === 'off') {
-          await setLaneThrottle(laneKey, { mode: 'pause' })
-        } else {
-          const wasPaused = Boolean(($localThrottleOverrides.get() || {})[laneKey]?.paused)
-            || Boolean(lp.paused)
-            || str(lp.status).toLowerCase() === 'paused'
-            || str(curState.dials?.build).toLowerCase() === 'off'
-            || str(prevOv[ovKey]).toLowerCase() === 'paused'
-          if (wasPaused) await setLaneThrottle(laneKey, { mode: 'resume' })
-        }
-      }
-      const dialKey = ROLE_TO_DIAL_KEY[roleKey]
-      if (dialKey) {
-        const nextDials = { ...curState.dials, [dialKey]: level }
-        return await updateLaneRolePolicy(laneKey, {
-          dials: nextDials,
-          ...(ttlSeconds ? { ttl_seconds: Number(ttlSeconds) } : {})
-        })
-      }
-      return { ok: true, local: true }
-    } catch (e) {
-      $localRoleOverrides.set(prevOv)
-      host.notifyError?.(e, `Could not update ${roleKey} frequency`)
-      // Reconcile with server state in case CP committed the update before the response timed out.
-      void Promise.allSettled([
-        fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-        fetchLoops({ silent: true })
-      ])
+      return await updateLaneRolePolicy(laneKey, { ...changes, expected_revision: expectedRevision })
+    } catch {
       return null
-    } finally {
-      $loopActionBusy.set('')
     }
   }
 
   // Lane lifecycle is independent of concurrency: never serialize a numeric cap.
-  const setLaneThrottle = async (lane, { mode = 'uncapped' } = {}) => {
+  const setLaneThrottle = async (lane, { mode = 'uncapped', expectedEpoch } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const apiMode = ({ pause: 'paused', paused: 'paused', resume: 'resume',
       auto: 'uncapped', elastic: 'uncapped', uncapped: 'uncapped' })[mode]
     if (!['paused', 'resume', 'uncapped'].includes(apiMode)) return null
+    if (apiMode === 'resume' && (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 0)) return null
     const nextPaused = apiMode === 'uncapped'
       ? Boolean(($localThrottleOverrides.get() || {})[laneKey]?.paused
         ?? (($loopsData.get()?.loops || []).find(item => str(item.lane) === laneKey)?.paused))
@@ -229,7 +170,7 @@ export function createLaneControls({
       const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${lifecycle ? (nextPaused ? 'pause' : 'resume') : 'throttle'}`, loopsRestOpts({
         method: lifecycle ? 'POST' : 'PUT',
         timeoutMs: 12_000,
-        body: lifecycle ? {} : { mode: 'uncapped' }
+        body: apiMode === 'resume' ? { expected_epoch: expectedEpoch } : lifecycle ? {} : { mode: 'uncapped' }
       }))
       acknowledgeLaneControl(laneKey, res, myToken)
       void Promise.allSettled([
@@ -239,6 +180,7 @@ export function createLaneControls({
       return res
     } catch (e) {
       host.notifyError?.(e, 'Could not update lane lifecycle')
+      void fetchLoopView(laneKey, { silent: true })
       return null
     } finally {
       clearInflightThrottleOverride()
@@ -247,6 +189,7 @@ export function createLaneControls({
   }
 
   return {
+    fetchLanePolicy,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy

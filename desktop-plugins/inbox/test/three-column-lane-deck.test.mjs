@@ -158,11 +158,17 @@ test('lanes are always uncapped; legacy cap modes cannot send concurrency writes
       assert.deepEqual(writes.at(-1).body, { mode: 'uncapped' })
     }
     for (const mode of ['pause', 'resume']) {
-      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 0 })
+      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 0, expectedEpoch: 12 })
       assert.equal(writes.at(-1).path, `/lanes/sample/${mode}`)
       assert.equal(writes.at(-1).method, 'POST')
-      assert.deepEqual(writes.at(-1).body, {})
+      assert.deepEqual(writes.at(-1).body, mode === 'resume' ? { expected_epoch: 12 } : {})
     }
+    const beforeMissingEpoch = writes.length
+    assert.equal(await store.setLaneThrottle('sample', { mode: 'resume' }), null)
+    assert.equal(writes.length, beforeMissingEpoch)
+    await store.updateLoopGovernor('sample', { paused: false, expected_epoch: 8 })
+    assert.equal(writes.at(-1).path, '/lanes/sample/resume')
+    assert.deepEqual(writes.at(-1).body, { expected_epoch: 8 })
     const beforeLegacyWrite = writes.length
     assert.equal(await store.updateLoopGovernor('sample', { max_concurrent_runs: 8, target_share_pct: 25 }), null)
     assert.equal(writes.length, beforeLegacyWrite, 'legacy governor entry rejects cap writes')
@@ -204,18 +210,18 @@ test('POST lifecycle acknowledgement releases busy state without waiting for ref
   const store = m.createStore({ rest: (path, opts = {}) => {
     if (opts.method === 'POST') {
       writes.push({ path, ...opts })
-      return Promise.resolve({ ok: true, lane: { lane: 'sample', paused: path.endsWith('/pause'), max_concurrent_runs: null } })
+      return Promise.resolve({ ok: true, lane: { lane: 'sample', paused: path.endsWith('/pause'), pause_epoch: 7, max_concurrent_runs: null } })
     }
     return new Promise(resolve => reads.push({ path, resolve }))
   } })
   try {
     store.$loopsData.set({ loops: [{ lane: 'sample', paused: false, max_concurrent_runs: null }] })
     for (const mode of ['pause', 'resume']) {
-      await store.setLaneThrottle('sample', { mode })
+      await store.setLaneThrottle('sample', { mode, expectedEpoch: 7 })
       assert.equal(store.$loopActionBusy.get(), '')
       assert.equal(store.$localThrottleOverrides.get().sample, undefined)
       assert.equal(store.$loopsData.get().loops.find(row => row.lane === 'sample').paused, mode === 'pause')
-      assert.deepEqual(writes.at(-1).body, {})
+      assert.deepEqual(writes.at(-1).body, mode === 'resume' ? { expected_epoch: 7 } : {})
     }
   } finally {
     for (const read of reads) read.resolve({})
@@ -513,8 +519,20 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
           }
         }
       }
-      // Older role-frequency endpoint falls back; lifecycle uses POST, not governor.
-      if (path.endsWith('/role-frequency')) throw new Error('404 Not Found')
+      if (path === '/lanes/policy/schema') return { switches: [
+        { key: 'roles.preset', values: ['balanced'], ttl_range: [1, 31536000] },
+        ...['build', 'accelerate', 'discover', 'judge', 'retro_hygiene'].map(key => ({
+          key: `roles.dials.${key}`, values: ['off', 'low', 'med', 'high', 'surge'], ttl_range: [1, 31536000]
+        })),
+        ...['critic_promoter', 'vetter'].map(role => ({ key: `approvals.${role}`, values: ['ask_all', 5, 15, 30] }))
+      ] }
+      if (path === '/loops/lanes/babybear/role-policy' && !opts.method) return { revision: 6, switches: {
+        'roles.preset': { effective: 'balanced' },
+        'roles.dials.accelerate': { effective: 'med' },
+        'roles.dials.discover': { effective: 'high' },
+        'approvals.critic_promoter': { effective: { limit_usd: 15 } },
+        'approvals.vetter': { effective: { limit_usd: 30 } }
+      } }
       if (path.startsWith('/lanes/') && ['PUT', 'POST'].includes(opts.method)) {
         return { ok: true, lane: { lane: 'babybear', max_concurrent_runs: null,
           paused: path.endsWith('/pause') } }
@@ -529,6 +547,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     await store.refresh()
     await store.fetchLoops()
     await store.fetchLoopView('babybear')
+    await store.fetchLanePolicy('babybear')
     await sleep(15)
 
     // 1. Right-column Lane Deck is registered in PANES_AREA docked right of workspace, while 178px top needs-you-drawer is suppressed over chat!
@@ -716,11 +735,11 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     // 7 Canonical Roles + clickable concrete frequency pills + Session Log Inspector + Open Wide in Middle
     const roleRows = slot(deckWithThrottle, 'lane-role-row')
     assert.equal(roleRows.length, 7, 'renders all 7 loop roles')
-    const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === '30m')[0]
-    assert.ok(accelFreq30m, 'renders concrete 30m pill for accelerate role')
+    const accelFreq30m = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'accelerate' && n.props['data-option'] === 'high')[0]
+    assert.equal(text(accelFreq30m), '30m', 'keeps the label for a known schema level')
     await accelFreq30m.props.onClick()
     assert.ok(
-      restCalls.some(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT' && c.body?.dials?.accelerate === 'high'),
+      restCalls.some(c => c.path === '/loops/lanes/babybear/role-policy' && c.method === 'PUT' && c.body?.dials?.accelerate === 'high' && c.body.expected_revision === 6),
       'clicking 30m pill maps to accelerate=high and persists via role-policy'
     )
 
@@ -745,17 +764,15 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     store.$laneDeckMode.set('detail')
     assert.equal(fakeWin.__hermesLaneDeckCoversSession('local-repopt-babybear'), true)
 
-    // (b) Builder Paused -> Steady pauses without clobbering max_concurrent_runs=0, then unpauses cleanly; preset clears local dial overrides
-    await store.setLaneRoleFrequency('babybear', 'builder', 'Paused')
-    assert.ok(
-      restCalls.some(c => c.path === '/lanes/babybear/pause' && c.method === 'POST' && c.body?.max_concurrent_runs === undefined),
-      'Builder Paused uses POST pause without a concurrency value'
-    )
-    await store.setLaneRoleFrequency('babybear', 'builder', 'Steady')
-    assert.ok(
-      restCalls.some(c => c.path === '/lanes/babybear/resume' && c.method === 'POST'),
-      'Builder Steady after Paused uses POST resume'
-    )
+    // (b) Builder dial values stay policy writes and use the CP registry verbatim.
+    const beforeDialEdits = restCalls.length
+    for (const value of ['off', 'surge']) {
+      await store.setLaneRoleFrequency('babybear', 'builder', value, { expectedRevision: 6 })
+      const edit = restCalls.slice(beforeDialEdits).filter(c => c.method === 'PUT').at(-1)
+      assert.deepEqual(edit.body, { dials: { build: value }, expected_revision: 6 })
+    }
+    assert.equal(restCalls.slice(beforeDialEdits).some(c => c.path.endsWith('/pause') || c.path.endsWith('/resume')), false)
+    store.$localRoleOverrides.set({ 'babybear:accelerate': '1h' })
     await store.updateLaneRolePolicy('babybear', { preset: 'balanced' })
     assert.equal(store.$localRoleOverrides.get()?.['babybear:accelerate'], undefined, 'applying preset clears stale dial-backed local role overrides')
 
@@ -767,30 +784,38 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     scopeToggleBtn.props.onClick()
     assert.equal(store.$laneDeckWaitingScope.get(), 'lane')
 
-    // (d) Slice-3 readback parity: max_concurrent_runs=0 without paused=true still projects PAUSED + ▶ Resume; approval_overrides decouple Critic->Promoter & Vetter from Scout discover dial
+    // (d) A legacy zero cap offers clear and Pause. Resume uses the rendered lifecycle epoch.
     const prevLoopsSnap = store.$loopsData.get()
+    const prevViews = store.$loopViewByLane.get()
+    const withLifecycle = (paused, pause_epoch) => store.$loopViewByLane.set({
+      ...prevViews, babybear: { ...prevViews.babybear, lane_summary: { paused, pause_epoch } }
+    })
     store.$loopsData.set({
       ...prevLoopsSnap,
-      loops: prevLoopsSnap.loops.map(l => (l.lane === 'babybear'
-        ? {
-            ...l,
-            paused: false,
-            max_concurrent_runs: 0,
-            max_concurrent_runs_reason: 'no-throttle pin-red: desktop paused',
-            effective_role_policy: { preset: 'explore_ideate', dials: { build: 'med', accelerate: 'med', retro_hygiene: 'med', judge: 'med', discover: 'high' } },
-            approval_overrides: { critic_promoter: { limit_usd: 15 }, vetter: { limit_usd: 30 } }
-          }
-        : l))
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear'
+        ? { ...l, paused: false, max_concurrent_runs: 0, max_concurrent_runs_reason: 'desktop paused' }
+        : l)
     })
-    const pausedReadbackTree = render(m.LaneDeckRightPane({ store }))
-    assert.equal(text(slot(pausedReadbackTree, 'lane-deck-status-badge')[0]), 'PAUSED', 'max_concurrent_runs=0 projects PAUSED even when lane.paused is false')
-    const resumeBtn = all(pausedReadbackTree, n => n?.props?.['data-action'] === 'throttle-mode-pause')[0]
-    assert.equal(text(resumeBtn), '▶ Resume', 'drawer button flips to ▶ Resume when max_concurrent_runs === 0')
-    const criticActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'critic_promoter' && n.props['aria-pressed'] === 'true')[0]
-    assert.equal(criticActivePill?.props?.['data-option'], 'Auto <=$15', 'Critic->Promoter reads approval_overrides.limit_usd=15 independently of Scout discover=high')
-    const vetterActivePill = all(pausedReadbackTree, n => n?.props?.['data-slot'] === 'lane-role-freq-pill' && n.props['data-role'] === 'vetter' && n.props['aria-pressed'] === 'true')[0]
-    assert.equal(vetterActivePill?.props?.['data-option'], 'Autonomous', 'Vetter reads approval_overrides.limit_usd=30 -> Autonomous')
+    withLifecycle(false, 8)
+    const legacyCapTree = render(m.LaneDeckRightPane({ store }))
+    const byDrawerAction = (tree, action) => all(tree, n => n?.props?.['data-action'] === action)[0]
+    assert.notEqual(text(slot(legacyCapTree, 'lane-deck-status-badge')[0]), 'PAUSED')
+    assert.equal(text(byDrawerAction(legacyCapTree, 'throttle-mode-pause')), '⏸ Pause')
+    assert.equal(text(byDrawerAction(legacyCapTree, 'throttle-mode-auto')), 'Clear legacy concurrency limit')
+    const activeApproval = role => all(legacyCapTree, n => n.props['data-slot'] === 'lane-role-freq-pill' &&
+      n.props['data-role'] === role && n.props['aria-pressed'] === 'true')[0]
+    assert.equal(activeApproval('critic_promoter').props['data-option'], 15)
+    assert.equal(activeApproval('vetter').props['data-option'], 30)
+
+    withLifecycle(true, 8)
+    const resumeBtn = byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')
+    assert.equal(text(resumeBtn), '▶ Resume')
+    withLifecycle(true, 9)
+    await resumeBtn.props.onClick()
+    const resume = restCalls.find(c => c.path === '/lanes/babybear/resume' && c.method === 'POST')
+    assert.deepEqual(resume.body, { expected_epoch: 8 })
     store.$loopsData.set(prevLoopsSnap)
+    store.$loopViewByLane.set(prevViews)
 
     const accelLogsBtn = all(deckWithThrottle, n => n?.props?.['data-slot'] === 'lane-role-logs-btn' && n.props['data-role'] === 'accelerate')[0]
     await accelLogsBtn.props.onClick()

@@ -1476,19 +1476,23 @@ async def lane_ensure_session(
     )
 
 
-# Lifecycle aliases share the governor's error mapping and cache invalidation.
-# Keep lifecycle pause independent from policy cap clearing.
-# The bridge preserves explicit resume epochs and reads CP state when absent.
 @router.post("/lanes/{lane}/pause")
 @router.post("/lanes/{lane}/resume")
 @router.put("/loops/{lane}/governor")
 async def loop_governor(request: Request, lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
     if request.method == "POST":
         payload = {**payload, "paused": request.url.path.endswith("/pause")}
-    inbox = _inbox(profile)
-    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(inbox.home, lane, payload))
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(_inbox(profile).home, lane, payload))
+
+
+@router.get("/lanes/policy/schema")
+async def read_lane_policy_schema(profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_lane_policy(_inbox(profile).home))
+
+
+@router.get("/loops/lanes/{lane}/role-policy")
+async def read_lane_policy(lane: str, profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().get_lane_policy(_inbox(profile).home, lane))
 
 
 @router.put("/loops/lanes/{lane}/role-policy")
@@ -1498,12 +1502,8 @@ async def loop_lane_role_policy(
     payload: Dict[str, Any] = Body(...),
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
-    inbox = _inbox(profile)
     return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_role_policy(inbox.home, lane, payload),
+        _run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload)
     )
 
 

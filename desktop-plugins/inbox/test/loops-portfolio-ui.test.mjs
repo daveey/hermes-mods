@@ -145,15 +145,19 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(inflightRows[0]), /CI checks/)
     assert.equal(slot(progTree, 'run-heat-squares').length, 1)
 
-    // Registration and legacy clearing never send a numeric concurrency value.
-    await byAction(progTree, 'register-aurora-lane')[0].props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/lanes/babybear/throttle' && c.method === 'PUT' && c.body?.mode === 'uncapped'))
+    // A missing lane displays its status without offering a mutation.
+    for (const action of ['register-aurora-lane', 'clear-legacy-concurrency', 'toggle-loop-pause']) {
+      assert.equal(byAction(progTree, action).length, 0)
+    }
     assert.equal(slot(progTree, 'concurrency-pip').length, 0)
     assert.equal(byAction(progTree, 'concurrency-dec').length, 0)
     assert.equal(byAction(progTree, 'concurrency-inc').length, 0)
-    await byAction(progTree, 'clear-legacy-concurrency')[0].props.onClick()
+    store.$loopViewByLane.set({ babybear: { ...SAMPLE_VIEW, lane_status: 'active' } })
+    const activeTree = render(m.LoopsPage({ store }))
+    await byAction(activeTree, 'clear-legacy-concurrency')[0].props.onClick()
+    assert.ok(restCalls.some(c => c.path === '/lanes/babybear/throttle' && c.method === 'PUT' && c.body?.mode === 'uncapped'))
     assert.equal(restCalls.some(c => c.body?.max_concurrent_runs != null), false)
-    await byAction(progTree, 'toggle-loop-pause')[0].props.onClick()
+    await byAction(activeTree, 'toggle-loop-pause')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/lanes/babybear/pause' && c.method === 'POST'))
 
     // Clicking Next Fan-Out Gate jumps to DAG tab with `nodeKey` (`c_gate`) selected

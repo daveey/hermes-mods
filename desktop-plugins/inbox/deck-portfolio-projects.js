@@ -26,8 +26,7 @@ export function renderPortfolioProjects({
   roleMetric,
   toggleProjectExpand,
   store,
-  loopsData,
-  rolePolicyPresets
+  loopsData
 }) {
   return jsxs('div', {
     'data-slot': 'loops-portfolio',
@@ -79,8 +78,7 @@ export function renderPortfolioProjects({
             roleMetric,
             toggleProjectExpand,
             store,
-            loopsData,
-            rolePolicyPresets
+            loopsData
           }))
         ]
       : [jsx('div', { style: { fontSize: '0.8125rem', color: C.muted, padding: 14 }, children: 'No configured repo loops found yet. Click "+ Add Repo" to set one up.' }, 'empty')]
@@ -312,7 +310,6 @@ function renderExpandedProject({
   roleShare,
   projMix,
   policySource,
-  rolePolicyPresets,
   store,
   loop,
   passInfo
@@ -425,13 +422,7 @@ function renderExpandedProject({
       policySource
         ? jsx(RolePolicyControlBar, {
             lane,
-            policy: policySource.role_policy ?? null,
-            effectivePolicy: policySource.effective_role_policy ?? null,
-            setBy: policySource.role_policy_set_by ?? null,
-            setAt: policySource.role_policy_set_at ?? null,
-            expiresAt: policySource.role_policy_expires_at ?? null,
-            rolePolicyPresets,
-            onSave: (l, payload) => store.updateLaneRolePolicy?.(l, payload),
+            store,
             compact: true
           })
         : null,
@@ -470,8 +461,7 @@ function renderPortfolioProject({
   roleMetric,
   toggleProjectExpand,
   store,
-  loopsData,
-  rolePolicyPresets
+  loopsData
 }) {
   const {
     lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, concAttr, totals,
@@ -728,7 +718,6 @@ function renderPortfolioProject({
           roleShare,
           projMix,
           policySource,
-          rolePolicyPresets,
           store,
           loop,
           passInfo

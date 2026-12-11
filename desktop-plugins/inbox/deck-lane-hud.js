@@ -279,7 +279,7 @@ export function renderLaneHud({
   })
 }
 
-export function renderThrottleDrawer({ effectiveCap, effectivePaused, actionBusy, store, laneKey }) {
+export function renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, actionBusy, store, laneKey }) {
   return jsxs('div', {
     'data-slot': 'lane-deck-throttle-drawer',
     style: { display: 'flex', flexDirection: 'column', gap: 8, margin: '10px 12px 0', padding: 10, border: `1px solid ${C.border}`, borderRadius: 9 },
@@ -300,8 +300,8 @@ export function renderThrottleDrawer({ effectiveCap, effectivePaused, actionBusy
             : null,
           jsx('button', {
             type: 'button', className: BTN, 'data-action': 'throttle-mode-pause',
-            disabled: Boolean(actionBusy),
-            onClick: () => void store.setLaneThrottle?.(laneKey, { mode: effectivePaused ? 'resume' : 'pause' }),
+            disabled: Boolean(actionBusy) || (effectivePaused && !Number.isSafeInteger(pauseEpoch)),
+            onClick: () => void store.setLaneThrottle?.(laneKey, { mode: effectivePaused ? 'resume' : 'pause', expectedEpoch: pauseEpoch }),
             children: effectivePaused ? '▶ Resume' : '⏸ Pause'
           })
         ]

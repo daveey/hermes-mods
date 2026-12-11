@@ -469,3 +469,73 @@ def test_build_main_incident_projects_broken_duration_fixer_and_progress(env):
     lane_controls.enrich_view(unassigned_view, red_lane, wm_entry=wm)
     assert unassigned_view["main_incident"]["fix_state"] == "unassigned"
     assert unassigned_view["main_incident"]["primary_fixer"] is None
+
+
+def test_dashboard_rejects_edits_from_stale_policy_and_pause_snapshots(env):
+    import asyncio
+    from urllib.error import HTTPError
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    bridge, home = env
+    api = load("_lane_controls_conflicts", HERE / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.include_router(api.router)
+    revision, epoch, paused = 4, 12, True
+    switches = {"roles.dials.build": {"effective": "low", "active": True}}
+    schema = {"switches": [{"key": "roles.dials.build", "values": ["future-level"]}]}
+
+    def request(base, token, method, path, *, body=None, **kwargs):
+        nonlocal paused
+        if method == "GET" and path == "/v1/lanes/policy/schema":
+            return schema
+        if method == "GET" and path == "/v1/lanes/a/policy":
+            return {"revision": revision, "switches": switches}
+        if method == "GET" and path == "/v1/lanes":
+            return {"lanes": [{"name": "a", "paused": paused, "pause_epoch": epoch}]}
+        if method == "PATCH" and path == "/v1/lanes/a/policy":
+            if body["expected_revision"] != revision:
+                raise HTTPError(path, 409, "stale policy revision", None, None)
+            switches.update(body["changes"])
+            return {"policy": {"revision": revision, "switches": switches}}
+        if method == "POST" and path == "/v1/lanes/a/resume":
+            if body["expected_epoch"] != epoch:
+                raise HTTPError(path, 409, "stale pause epoch", None, None)
+            paused = False
+            return {"lane": {"name": "a", "paused": paused, "pause_epoch": epoch}}
+        raise AssertionError((method, path))
+
+    bridge._cp_request.side_effect = request
+    async def exercise_routes():
+        nonlocal revision, epoch
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/lanes/policy/schema")).json() == schema
+            path = "/loops/lanes/a/role-policy"
+            displayed = (await client.get(path)).json()
+            assert displayed == {"revision": 4, "switches": switches}
+            displayed_epoch = epoch
+            revision, epoch = 9, 13
+            preserved = switches.copy()
+
+            for route, change in ((path, {"clear": True}), ("/lanes/a/role-frequency", {"dials": {"build": "future-level"}})):
+                response = await client.put(route, json={**change, "expected_revision": displayed["revision"]})
+                assert response.status_code == 409
+                assert bridge._cp_request.call_args.kwargs["body"]["expected_revision"] == 4
+                assert switches == preserved
+
+            bridge._cp_request.reset_mock()
+            assert (await client.post("/lanes/a/resume", json={"expected_epoch": displayed_epoch})).status_code == 409
+            assert bridge._cp_request.call_count == 1
+            assert bridge._cp_request.call_args.kwargs["body"]["expected_epoch"] == 12
+            assert paused
+
+    async def run_inline(fn, *args):
+        return fn(*args)
+
+    with (
+        patch.object(api, "_inbox", return_value=SimpleNamespace(home=home)),
+        patch.object(api, "_repopt", return_value=bridge),
+        patch.object(api, "asyncio", SimpleNamespace(to_thread=run_inline)),
+    ):
+        asyncio.run(exercise_routes())

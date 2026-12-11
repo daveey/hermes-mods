@@ -67,21 +67,29 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
         add("throttle.cap", None)
     if not groups:
         raise ValueError("no supported lane policy changes")
+    revision = body.get("expected_revision")
     result = {}
-    for ttl, changes in groups.items():
-        if current is None:
-            current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
-        if not isinstance(current, dict) or type(current.get("revision")) is not int:
-            raise RuntimeError("CP did not return lane policy revision")
+    for index, (ttl, changes) in enumerate(groups.items()):
+        if revision is None:
+            if current is None:
+                current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+            if not isinstance(current, dict) or type(current.get("revision")) is not int:
+                raise RuntimeError("CP did not return lane policy revision")
+            revision = current["revision"]
         request = {"actor": body.get("actor", ACTOR),
                    "reason": body.get("reason") or "desktop lane policy update",
-                   "changes": changes, "expected_revision": current["revision"]}
+                   "changes": changes, "expected_revision": revision}
         if ttl is not None:
             request["ttl_seconds"] = ttl
         result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
         if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
             raise RuntimeError("CP did not acknowledge lane policy update")
         current = None
+        revision = None
+        if "expected_revision" in body and index < len(groups) - 1:
+            revision = result["policy"].get("revision")
+            if type(revision) is not int:
+                raise RuntimeError("CP did not return lane policy revision")
     return {**result, "lane": _read_lane(bridge, cfg, lane)}
 
 
@@ -92,6 +100,11 @@ def role_frequency(bridge, home, lane, payload):
     if payload.get("max_concurrent_runs") is not None:
         raise ValueError("lanes are uncapped; use pause/resume instead")
     body: dict[str, Any] = {"actor": ACTOR}
+    if "expected_revision" in payload:
+        revision = payload["expected_revision"]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("expected_revision must be a nonnegative integer")
+        body["expected_revision"] = revision
     if payload.get("clear"):
         body["clear_role_policy"] = True
     policy = {}
@@ -162,7 +175,7 @@ def governor(bridge, home, lane, payload):
         if "paused" in payload:
             action = "pause" if payload["paused"] else "resume"
             if action == "resume":
-                if epoch is None:
+                if epoch is None:  # Compatibility callers without a displayed snapshot.
                     current = _read_lane(bridge, cfg, lane)
                     epoch = current.get("pause_epoch")
                     if type(epoch) is not int:
