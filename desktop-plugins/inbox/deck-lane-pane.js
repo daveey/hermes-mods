@@ -96,7 +96,9 @@ export function LaneDeckRightPane({ store }) {
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
   const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {})
   const effectivePaused = Boolean(throtOv?.paused ?? view?.lane_summary?.paused ?? row.isPaused)
-  const pauseEpoch = typeof view?.lane_summary?.paused === 'boolean' ? view.lane_summary.pause_epoch : row.pauseEpoch
+  const viewHasLifecycle = typeof view?.lane_summary?.paused === 'boolean'
+  const pauseEpoch = viewHasLifecycle ? view.lane_summary.pause_epoch : row.pauseEpoch
+  const renderedGateway = (viewHasLifecycle ? view.gateway : loopsData?.gateway) || ''
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
   const isCiRed = isLaneMainCiRed({ watchMain: wm, concAttr })
   const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
@@ -363,7 +365,7 @@ export function LaneDeckRightPane({ store }) {
 
       // ── 2. Interactive Throttle & Concurrency Governor Drawer ───────────────
       throttleOpen
-        ? renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, actionBusy, store, laneKey })
+        ? renderThrottleDrawer({ effectiveCap, effectivePaused, pauseEpoch, renderedGateway, actionBusy, store, laneKey })
         : null,
 
       // ── Body Container ──────────────────────────────────────────────────────

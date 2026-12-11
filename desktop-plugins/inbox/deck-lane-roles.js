@@ -230,7 +230,7 @@ export function renderLaneOperations({
   workingSoonCards,
   row
 }) {
-  const { presets, activePreset, preset, switches, registry, revision } = policy
+  const { presets, activePreset, preset, switches, registry, revision, gateway } = policy
   const ready = Number.isSafeInteger(revision)
   const presetTtl = policyTtl(preset, policyTtlValue)
   return jsx(LaneDeckSection, {
@@ -274,7 +274,7 @@ export function renderLaneOperations({
                             preset: p.id,
                             expected_revision: revision,
                             ...presetTtl
-                          }).catch(() => {}),
+                          }, gateway).catch(() => {}),
                           style: {
                             padding: '1px 6px',
                             borderRadius: 5,
@@ -398,7 +398,7 @@ export function renderLaneOperations({
                               'data-option': opt,
                               disabled: Boolean(actionBusy) || !ready || (policyTtlValue !== '' && !ttl),
                               'aria-pressed': activeOpt ? 'true' : 'false',
-                              onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: ttl, expectedRevision: revision }),
+                              onClick: () => void store.setLaneRoleFrequency?.(laneKey, spec.role, opt, { ttlSeconds: ttl, expectedRevision: revision, renderedGateway: gateway }),
                               style: {
                                 padding: '1px 6px',
                                 borderRadius: 5,

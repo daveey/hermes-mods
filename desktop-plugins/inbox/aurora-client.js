@@ -318,7 +318,8 @@ export function createStore(ctx) {
     loopsRestOpts,
     matchLoopForEntry,
     setLoopsWindow,
-    updateLoopGovernor
+    updateLoopGovernor,
+    selectedLoopsGateway
   } = createLoopReads({
     $loopsGateway,
     $loopsData,
@@ -455,6 +456,7 @@ export function createStore(ctx) {
   } = createLaneControls({
     $lanePolicies,
     $loopsGateway,
+    selectedLoopsGateway,
     ctx,
     $localRoleOverrides,
     $loopsData,
@@ -462,7 +464,6 @@ export function createStore(ctx) {
     $selectedLoopCampaign,
     $loopViewByLane,
     $loopActionBusy,
-    loopsRestOpts,
     fetchLoops,
     fetchLoopView,
     $localThrottleOverrides,

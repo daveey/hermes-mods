@@ -19,6 +19,7 @@ export function createLoopReads({
   $selectedLoopCampaign,
   $loopActionBusy
 }, deferred) {
+  const selectedLoopsGateway = () => str($loopsGateway.get()).trim() || routedGateway()
   const loopsRestOpts = (extra = {}) => {
     const gw = str($loopsGateway.get()).trim()
     const routed = routedGateway()
@@ -47,9 +48,9 @@ export function createLoopReads({
     return merged
   }
 
-  const mergeLaneControls = (lane, row, snapshot, surface) => {
+  const mergeLaneControls = (lane, row, snapshot, surface, gateway) => {
     const ack = laneControlAcks.get(lane)
-    if (!ack) return row
+    if (ack?.gateway !== gateway) return row
     row = row || {}
     // Detail summaries project cap metadata + paused, but not portfolio share.
     // Other surfaces have narrower shapes: compare their projected keys, including
@@ -66,11 +67,11 @@ export function createLoopReads({
     return snapshot.get(lane) !== ack || ack[surface] ? applyControlPatch(row, ack.patch) : row
   }
 
-  const mergeControlList = (rows, snapshot, surface = 'listPending') => Array.isArray(rows)
-    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, surface)) : []
+  const mergeControlList = (rows, snapshot, surface, gateway) => Array.isArray(rows)
+    ? rows.map(row => mergeLaneControls(str(row?.lane || row?.name), row, snapshot, surface, gateway)) : []
 
-  const acknowledgeLaneControl = (lane, res, token) => {
-    if (laneWriteTokens.get(lane) !== token) return
+  const acknowledgeLaneControl = (lane, res, token, gateway) => {
+    if (gateway !== selectedLoopsGateway() || laneWriteTokens.get(lane) !== token) return
     const row = res?.lane && typeof res.lane === 'object' ? res.lane : res
     if (!row || typeof row !== 'object') return
     const patch = {}
@@ -78,7 +79,7 @@ export function createLoopReads({
       if (key.startsWith('max_concurrent_runs') || ['paused', 'pause_epoch', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
     }
     if (!Object.keys(patch).length) return
-    laneControlAcks.set(lane, { token, patch, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
+    laneControlAcks.set(lane, { token, patch, gateway, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
     const data = $loopsData.get() || {}
     // Only the written lane changes here; other lanes may already have accepted
     // newer authoritative values after their own acknowledgements converged.
@@ -91,10 +92,11 @@ export function createLoopReads({
       aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? applyControlPatch(value, patch) : value]))
     })
     const views = $loopViewByLane.get() || {}
-    const view = views[lane] || { lane }
-    $loopViewByLane.set({ ...views, [lane]: { ...view,
-      lane_summary: applyControlPatch(view.lane_summary || {}, patch),
-      governor: applyControlPatch(view.governor || {}, patch)
+    const view = views[lane]
+    if (view?.gateway && view.gateway !== gateway) return
+    $loopViewByLane.set({ ...views, [lane]: { ...view, gateway,
+      lane_summary: applyControlPatch(view?.lane_summary || {}, patch),
+      governor: applyControlPatch(view?.governor || {}, patch)
     } })
   }
 
@@ -144,7 +146,7 @@ export function createLoopReads({
       let lastErr = null
       for (const gw of gws) {
         try {
-          const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
+          const opts = { connectionId: gw, timeoutMs: 35_000 }
           const res = await ctx.rest(loopsPath, opts)
           if (signal?.aborted || seq !== loopsFetchSeq) return $loopsData.get()
           if (res && typeof res === 'object') {
@@ -173,18 +175,19 @@ export function createLoopReads({
           : null
         $loopsGateway.set(chosenGw)
         $loopsData.set({
+          gateway: chosenGw,
           available: Boolean(chosen.available),
           cp_available: Boolean(chosen.cp_available),
           window: str(chosen.window || win),
-          loops: mergeControlList(chosen.loops, controlSnapshot),
+          loops: mergeControlList(chosen.loops, controlSnapshot, 'listPending', chosenGw),
           workers: Array.isArray(chosen.workers) ? chosen.workers : [],
           role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
           factory_share: chosen.factory_share && typeof chosen.factory_share === 'object' ? chosen.factory_share : null,
-          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot, 'mixPending'),
+          project_role_mixes: mergeControlList(chosen.project_role_mixes, controlSnapshot, 'mixPending', chosenGw),
           role_policy_presets: rawPresets,
           rolePolicyPresets: rawPresets,
-          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot, 'noLoopPending'),
-          aurora_lanes: Object.fromEntries(Object.entries(chosen.aurora_lanes || {}).map(([key, row]) => [key, mergeLaneControls(key, row, controlSnapshot, 'auroraPending')])),
+          lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot, 'noLoopPending', chosenGw),
+          aurora_lanes: Object.fromEntries(Object.entries(chosen.aurora_lanes || {}).map(([key, row]) => [key, mergeLaneControls(key, row, controlSnapshot, 'auroraPending', chosenGw)])),
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null
         })
@@ -254,6 +257,7 @@ export function createLoopReads({
       return loopViewInFlight.get(inflightKey)
     }
     const controlSnapshot = new Map(laneControlAcks)
+    const gateway = selectedLoopsGateway()
     const seq = (loopViewFetchSeq.get(laneKey) || 0) + 1
     loopViewFetchSeq.set(laneKey, seq)
     if (!silent) $loopViewLoading.set(true)
@@ -262,10 +266,10 @@ export function createLoopReads({
       try {
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
-        const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 25_000 }))
+        const res = await ctx.rest(`/loops/view?${qs.toString()}`, { connectionId: gateway, timeoutMs: 25_000 })
         if (signal?.aborted || seq !== loopViewFetchSeq.get(laneKey)) return null
         if (res && typeof res === 'object') {
-          $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
+          $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, gateway, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending', gateway), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending', gateway) } })
         }
         const prevErrs = $loopViewErrorByLane.get() || {}
         if (prevErrs[laneKey]) {
@@ -291,23 +295,26 @@ export function createLoopReads({
     return run
   }
 
-  const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
+  const updateLoopGovernor = async (lane, payload = {}, writeToken = null, renderedGateway) => {
     if (payload.max_concurrent_runs != null || payload.target_share_pct != null) return null
     if (payload.paused === false && (!Number.isSafeInteger(payload.expected_epoch) || payload.expected_epoch < 0)) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    const gateway = selectedLoopsGateway()
+    const lifecycle = typeof payload.paused === 'boolean'
+    if ((lifecycle || renderedGateway != null) && renderedGateway !== gateway) return null
     const token = writeToken ?? beginLaneControl(laneKey)
     $loopActionBusy.set(`governor:${laneKey}`)
     try {
       // Compatibility entry point: lifecycle or clearing only, never a cap write.
-      const lifecycle = typeof payload.paused === 'boolean'
       const action = lifecycle ? (payload.paused ? 'pause' : 'resume') : 'throttle'
-      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${action}`, loopsRestOpts({
+      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${action}`, {
+        connectionId: gateway,
         method: lifecycle ? 'POST' : 'PUT',
         timeoutMs: 12_000,
         body: action === 'resume' ? { expected_epoch: payload.expected_epoch } : lifecycle ? {} : { mode: 'uncapped' }
-      }))
-      acknowledgeLaneControl(laneKey, res, token)
+      })
+      acknowledgeLaneControl(laneKey, res, token, gateway)
       void Promise.allSettled([
         fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
         fetchLoops({ silent: true })
@@ -388,6 +395,7 @@ export function createLoopReads({
     fetchLoops,
     laneWriteTokens,
     loopsRestOpts,
+    selectedLoopsGateway,
     matchLoopForEntry,
     nextThrottleOverrideToken,
     setLoopsWindow,

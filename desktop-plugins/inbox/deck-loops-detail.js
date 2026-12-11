@@ -542,6 +542,7 @@ function renderDetailHeader({
       : null)
     || null
   const pauseEpoch = typeof view?.lane_summary?.paused === 'boolean' ? view.lane_summary.pause_epoch : header.pause_epoch
+  const renderedGateway = view?.gateway || ''
   const detailAttr = describeConcurrencyAttribution({
     max_concurrent_runs: maxConc,
     max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? null,
@@ -607,7 +608,7 @@ function renderDetailHeader({
               maxConc != null && view?.lane_status !== 'missing_lane' ? jsx('button', {
                 type: 'button', className: BTN, 'data-action': 'clear-legacy-concurrency',
                 disabled: Boolean(actionBusy),
-                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped' }),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped', renderedGateway }),
                 children: 'Clear legacy concurrency limit'
               }) : null,
               view?.lane_status !== 'missing_lane' ? jsx('button', {
@@ -616,7 +617,7 @@ function renderDetailHeader({
                 'data-action': 'toggle-loop-pause',
                 disabled: Boolean(actionBusy) || (paused && !Number.isSafeInteger(pauseEpoch)),
                 style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
-                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: paused ? 'resume' : 'pause', expectedEpoch: pauseEpoch }),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: paused ? 'resume' : 'pause', expectedEpoch: pauseEpoch, renderedGateway }),
                 children: paused ? '▶ Resume' : '⏸ Pause'
               }) : null
             ]

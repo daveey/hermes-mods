@@ -71,16 +71,19 @@ def test_preset_and_cp_failure(env):
 def test_approval_contract_and_attribution(env):
     bridge, home = env
     payload = {"actor": "repopt:saturate", "approval_overrides": {"critic_promoter": {"limit_usd": 15, "ttl_seconds": 7200}, "vetter": None}}
+    with pytest.raises(ValueError, match="same TTL"):
+        bridge.update_role_frequency(home, "a", payload)
+    bridge._cp_request.assert_not_called()
+
+    payload["approval_overrides"]["vetter"] = {"limit_usd": 30, "ttl_seconds": 7200}
     bridge.update_role_frequency(home, "a", payload)
     calls = bridge._cp_request.call_args_list
     assert [(c.args[2], c.args[3]) for c in calls] == [
-        ("GET", "/v1/lanes/a/policy"), ("PATCH", "/v1/lanes/a/policy"),
         ("GET", "/v1/lanes/a/policy"), ("PATCH", "/v1/lanes/a/policy"), ("GET", "/v1/lanes")]
     assert calls[1].kwargs["body"] == {
         "actor": "operator:desktop", "reason": "desktop lane policy update", "expected_revision": 7,
-        "changes": {"approvals.critic_promoter": {"limit_usd": 15}}, "ttl_seconds": 7200}
-    assert calls[3].kwargs["body"]["changes"] == {"approvals.vetter": None}
-    assert "ttl_seconds" not in calls[3].kwargs["body"]
+        "changes": {"approvals.critic_promoter": {"limit_usd": 15}, "approvals.vetter": {"limit_usd": 30}},
+        "ttl_seconds": 7200}
 
 
 def test_throttle_only_clears_legacy_cap(env):
@@ -525,6 +528,21 @@ def test_dashboard_rejects_edits_from_stale_policy_and_pause_snapshots(env):
                 assert switches == preserved
 
             bridge._cp_request.reset_mock()
+            mixed = await client.put(path, json={
+                "dials": {"build": "future-level"}, "ttl_seconds": 600,
+                "approval_overrides": {"vetter": {"limit_usd": "invalid", "ttl_seconds": 7200}},
+                "expected_revision": revision,
+            })
+            assert mixed.status_code == 400
+            assert "same TTL" in mixed.json()["detail"]
+            assert switches == preserved
+            bridge._cp_request.assert_not_called()
+
+            for payload in ({}, {"expected_epoch": None}, {"expected_epoch": True},
+                            {"expected_epoch": -1}, {"expected_epoch": 1.0}):
+                assert (await client.post("/lanes/a/resume", json=payload)).status_code == 400
+                bridge._cp_request.assert_not_called()
+                assert paused
             assert (await client.post("/lanes/a/resume", json={"expected_epoch": displayed_epoch})).status_code == 409
             assert bridge._cp_request.call_count == 1
             assert bridge._cp_request.call_args.kwargs["body"]["expected_epoch"] == 12

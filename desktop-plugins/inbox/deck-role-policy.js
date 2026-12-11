@@ -26,7 +26,7 @@ export function policyControls(snapshot) {
     return { ...entry, key, label: display?.label || label(key), hint: entry.description || display?.hint }
   })
   return {
-    registry, switches, preset, dials,
+    registry, switches, preset, dials, gateway: snapshot?.gateway,
     revision: Array.isArray(snapshot?.schema?.switches) ? policy?.revision : undefined,
     presets: (preset?.values || []).filter(id => id !== 'custom').map(id => ({ id, label: presetLabels[id] || label(id) })),
     activePreset: switches['roles.preset']?.effective,
@@ -80,7 +80,7 @@ export function RolePolicyControlBar({
 }) {
   const laneKey = str(lane).trim()
   const snapshot = useLanePolicy(store, laneKey)
-  const { switches, preset, dials, revision, presets: presetList, activePreset, hasExplicit } = policyControls(snapshot)
+  const { switches, preset, dials, revision, gateway, presets: presetList, activePreset, hasExplicit } = policyControls(snapshot)
   const [expanded, setExpanded] = useState(Boolean(defaultExpanded))
   const [ttlId, setTtlId] = useState('')
   const [saving, setSaving] = useState(false)
@@ -96,7 +96,7 @@ export function RolePolicyControlBar({
     setSaving(true)
     setErrMsg('')
     try {
-      await store.updateLaneRolePolicy(laneKey, { ...payload, expected_revision: revision })
+      await store.updateLaneRolePolicy(laneKey, { ...payload, expected_revision: revision }, gateway)
     } catch (e) {
       setErrMsg(str(e?.message || e || 'Failed to save role policy'))
     } finally {

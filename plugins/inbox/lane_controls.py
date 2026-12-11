@@ -38,8 +38,6 @@ def _read_lane(bridge, cfg, lane):
 def _write(bridge, cfg, path, body, *, lane: str | None = None):
     if body.get("max_concurrent_runs") is not None:
         raise ValueError("lanes are uncapped; use pause/resume instead")
-    # PATCH has one TTL per request. Preserve independent legacy approval TTLs
-    # with bounded groups (roles and at most the registry's approval roles).
     groups = {}
     def add(key, value, ttl=None):
         if ttl is not None and type(ttl) is not int:
@@ -67,29 +65,24 @@ def _write(bridge, cfg, path, body, *, lane: str | None = None):
         add("throttle.cap", None)
     if not groups:
         raise ValueError("no supported lane policy changes")
+    if len(groups) != 1:
+        raise ValueError("lane policy changes must use the same TTL")
+    ttl, changes = next(iter(groups.items()))
     revision = body.get("expected_revision")
-    result = {}
-    for index, (ttl, changes) in enumerate(groups.items()):
-        if revision is None:
-            if current is None:
-                current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
-            if not isinstance(current, dict) or type(current.get("revision")) is not int:
-                raise RuntimeError("CP did not return lane policy revision")
-            revision = current["revision"]
-        request = {"actor": body.get("actor", ACTOR),
-                   "reason": body.get("reason") or "desktop lane policy update",
-                   "changes": changes, "expected_revision": revision}
-        if ttl is not None:
-            request["ttl_seconds"] = ttl
-        result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
-        if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
-            raise RuntimeError("CP did not acknowledge lane policy update")
-        current = None
-        revision = None
-        if "expected_revision" in body and index < len(groups) - 1:
-            revision = result["policy"].get("revision")
-            if type(revision) is not int:
-                raise RuntimeError("CP did not return lane policy revision")
+    if revision is None:
+        if current is None:
+            current = bridge._cp_request(*cfg, "GET", path + "/policy", timeout=WRITE_TIMEOUT_S)
+        if not isinstance(current, dict) or type(current.get("revision")) is not int:
+            raise RuntimeError("CP did not return lane policy revision")
+        revision = current["revision"]
+    request = {"actor": body.get("actor", ACTOR),
+               "reason": body.get("reason") or "desktop lane policy update",
+               "changes": changes, "expected_revision": revision}
+    if ttl is not None:
+        request["ttl_seconds"] = ttl
+    result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
+    if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
+        raise RuntimeError("CP did not acknowledge lane policy update")
     return {**result, "lane": _read_lane(bridge, cfg, lane)}
 
 

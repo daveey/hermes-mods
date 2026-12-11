@@ -1469,11 +1469,7 @@ async def lane_ensure_session(
     payload: Optional[Dict[str, Any]] = Body(default=None),
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    home = _inbox(profile).home
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().ensure_lane_session(home, lane, payload or {}),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().ensure_lane_session(_inbox(profile).home, lane, payload or {}))
 
 
 @router.post("/lanes/{lane}/pause")
@@ -1481,7 +1477,11 @@ async def lane_ensure_session(
 @router.put("/loops/{lane}/governor")
 async def loop_governor(request: Request, lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if request.method == "POST":
-        payload = {**payload, "paused": request.url.path.endswith("/pause")}
+        paused = request.url.path.endswith("/pause")
+        epoch = payload.get("expected_epoch")
+        if not paused and (type(epoch) is not int or epoch < 0):
+            raise HTTPException(status_code=400, detail="expected_epoch must be a nonnegative integer")
+        payload = {**payload, "paused": paused}
     return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(_inbox(profile).home, lane, payload))
 
 

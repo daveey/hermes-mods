@@ -158,15 +158,15 @@ test('lanes are always uncapped; legacy cap modes cannot send concurrency writes
       assert.deepEqual(writes.at(-1).body, { mode: 'uncapped' })
     }
     for (const mode of ['pause', 'resume']) {
-      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 0, expectedEpoch: 12 })
+      await store.setLaneThrottle('sample', { mode, maxConcurrentRuns: 0, expectedEpoch: 12, renderedGateway: store.$loopsGateway.get() || 'local' })
       assert.equal(writes.at(-1).path, `/lanes/sample/${mode}`)
       assert.equal(writes.at(-1).method, 'POST')
       assert.deepEqual(writes.at(-1).body, mode === 'resume' ? { expected_epoch: 12 } : {})
     }
     const beforeMissingEpoch = writes.length
-    assert.equal(await store.setLaneThrottle('sample', { mode: 'resume' }), null)
+    assert.equal(await store.setLaneThrottle('sample', { mode: 'resume', renderedGateway: 'local' }), null)
     assert.equal(writes.length, beforeMissingEpoch)
-    await store.updateLoopGovernor('sample', { paused: false, expected_epoch: 8 })
+    await store.updateLoopGovernor('sample', { paused: false, expected_epoch: 8 }, null, store.$loopsGateway.get() || 'local')
     assert.equal(writes.at(-1).path, '/lanes/sample/resume')
     assert.deepEqual(writes.at(-1).body, { expected_epoch: 8 })
     const beforeLegacyWrite = writes.length
@@ -217,7 +217,7 @@ test('POST lifecycle acknowledgement releases busy state without waiting for ref
   try {
     store.$loopsData.set({ loops: [{ lane: 'sample', paused: false, max_concurrent_runs: null }] })
     for (const mode of ['pause', 'resume']) {
-      await store.setLaneThrottle('sample', { mode, expectedEpoch: 7 })
+      await store.setLaneThrottle('sample', { mode, expectedEpoch: 7, renderedGateway: 'local' })
       assert.equal(store.$loopActionBusy.get(), '')
       assert.equal(store.$localThrottleOverrides.get().sample, undefined)
       assert.equal(store.$loopsData.get().loops.find(row => row.lane === 'sample').paused, mode === 'pause')
@@ -236,7 +236,7 @@ test('failed lifecycle write rolls back optimism and never falls back to capped 
     return {}
   } })
   try {
-    assert.equal(await store.setLaneThrottle('sample', { mode: 'pause' }), null)
+    assert.equal(await store.setLaneThrottle('sample', { mode: 'pause', renderedGateway: 'local' }), null)
     assert.equal(writes.length, 1)
     assert.equal(writes[0].path, '/lanes/sample/pause')
     assert.equal(store.$localThrottleOverrides.get().sample, undefined)
@@ -767,7 +767,7 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     // (b) Builder dial values stay policy writes and use the CP registry verbatim.
     const beforeDialEdits = restCalls.length
     for (const value of ['off', 'surge']) {
-      await store.setLaneRoleFrequency('babybear', 'builder', value, { expectedRevision: 6 })
+      await store.setLaneRoleFrequency('babybear', 'builder', value, { expectedRevision: 6, renderedGateway: store.$loopsGateway.get() })
       const edit = restCalls.slice(beforeDialEdits).filter(c => c.method === 'PUT').at(-1)
       assert.deepEqual(edit.body, { dials: { build: value }, expected_revision: 6 })
     }
@@ -787,8 +787,9 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     // (d) A legacy zero cap offers clear and Pause. Resume uses the rendered lifecycle epoch.
     const prevLoopsSnap = store.$loopsData.get()
     const prevViews = store.$loopViewByLane.get()
-    const withLifecycle = (paused, pause_epoch) => store.$loopViewByLane.set({
-      ...prevViews, babybear: { ...prevViews.babybear, lane_summary: { paused, pause_epoch } }
+    const gateway = store.$loopsGateway.get()
+    const withLifecycle = (paused, pause_epoch, connection = gateway) => store.$loopViewByLane.set({
+      ...prevViews, babybear: { ...prevViews.babybear, gateway: connection, lane_summary: { paused, pause_epoch } }
     })
     store.$loopsData.set({
       ...prevLoopsSnap,
@@ -810,6 +811,15 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     withLifecycle(true, 8)
     const resumeBtn = byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')
     assert.equal(text(resumeBtn), '▶ Resume')
+    store.$loopsGateway.set('other-gateway')
+    withLifecycle(true, 8, 'other-gateway')
+    const beforeSwitchClick = restCalls.filter(c => c.method === 'PUT' || c.method === 'POST').length
+    await resumeBtn.props.onClick()
+    await accelFreq30m.props.onClick()
+    await store.updateLoopGovernor('babybear', { paused: false, expected_epoch: 8 }, null, gateway)
+    assert.equal(restCalls.filter(c => c.method === 'PUT' || c.method === 'POST').length, beforeSwitchClick)
+
+    store.$loopsGateway.set(gateway)
     withLifecycle(true, 9)
     await resumeBtn.props.onClick()
     const resume = restCalls.find(c => c.path === '/lanes/babybear/resume' && c.method === 'POST')

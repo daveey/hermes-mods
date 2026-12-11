@@ -327,6 +327,12 @@ test('policy editor uses CP schema and sends the displayed revision even after a
     await new Promise(r => setTimeout(r, 0))
     assert.equal(savedCalls.length, 1)
     assert.deepEqual(savedCalls[0].body, { dials: { build: 'future-level' }, expected_revision: 4 })
+    revision = 4
+    store.$loopsGateway.set('other-gateway')
+    await store.fetchLanePolicy('babybear')
+    futureDial.props.onClick()
+    await new Promise(r => setTimeout(r, 0))
+    assert.equal(savedCalls.length, 1, 'matching revision on a different gateway cannot accept an old click')
     assert.equal(render(m.RolePolicyControlBar({ lane: 'unread', store })), null)
   } finally {
     store.dispose()

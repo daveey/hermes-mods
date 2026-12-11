@@ -152,7 +152,7 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.equal(slot(progTree, 'concurrency-pip').length, 0)
     assert.equal(byAction(progTree, 'concurrency-dec').length, 0)
     assert.equal(byAction(progTree, 'concurrency-inc').length, 0)
-    store.$loopViewByLane.set({ babybear: { ...SAMPLE_VIEW, lane_status: 'active' } })
+    store.$loopViewByLane.set({ babybear: { ...SAMPLE_VIEW, lane_status: 'active', gateway: store.$loopsGateway.get() || 'local' } })
     const activeTree = render(m.LoopsPage({ store }))
     await byAction(activeTree, 'clear-legacy-concurrency')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/lanes/babybear/throttle' && c.method === 'PUT' && c.body?.mode === 'uncapped'))
