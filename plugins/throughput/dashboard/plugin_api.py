@@ -775,8 +775,8 @@ def set_throttle(percent: Any) -> Dict[str, Any]:
     ref = throttle.reference_rate(sampler.series_path(root), now)
     throttle.set_level(root, level, percent, stamp, ref)
     throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing(store_mod.pacing_for_throttle(percent, pacing_off=throttle.pacing_off(level),
-                                                 ref_per_s=level.get("cap_per_s") or ref))
+    base_ref = level.get("cap_per_s") if (level.get("mode") == throttle.AUTO and not throttle._budget_expired(level, now)) else ref
+    _mirror_pacing(store_mod.pacing_for_throttle(percent, pacing_off=throttle.pacing_off(level), ref_per_s=base_ref or ref))
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -948,19 +948,19 @@ def clear_burst() -> Dict[str, Any]:
     _services()
     import importlib
     throttle = importlib.import_module(pkg().__name__ + ".throttle")
+    store_mod = importlib.import_module(pkg().__name__ + ".store")
     root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
     level = throttle.effective(root, hub_db, now)
     stamp = _stamp_after(level, now)
     if throttle.clear_burst(root, level, stamp):
         throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing({"mode": "unlimited" if throttle.pacing_off(level) else "auto_budget"})
+    _mirror_pacing(store_mod.pacing_for_throttle(level.get("percent", 0), pacing_off=throttle.pacing_off(level),
+                                                 ref_per_s=level.get("cap_per_s")))
     return _refresh_throttle_cache(bump_gen=True)
 
 
 def set_pacing(on: Any) -> Dict[str, Any]:
-    """The budget pacing switch: ``on`` false stores an explicit manual level (the publisher stops), true a level the
-    publisher folds into a budget level on its next pass (``throttle.set_pacing``); asking for the state already in
-    force writes nothing. Stamped after the level in force, like the slider."""
+    """Toggle budget pacing (`on=False` writes manual level; `on=True` queues publisher fold-in)."""
     if not isinstance(on, bool):
         raise ValueError("on must be true or false")
     sampler, _ = _services()

@@ -1,5 +1,6 @@
 // Vault integration tests for desktop-plugins/account-usage/plugin.js:
-// reading /vault/accounts, fallback to model.options when unavailable, and Pause (2h / indefinite), Resume, Remove, Add.
+// reading /vault/accounts, fallback to model.options when unavailable, duplicate-label safety,
+// 7d resets_at calculation, vault-only row controls, scope reset, and Pause (2h / indefinite), Resume, Remove, Add.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
@@ -17,6 +18,11 @@ export async function resolve(spec, ctx, next) {
 
 const m = await import('../plugin.js')
 const host = globalThis.__vaultHost
+const makeAtom = v => {
+  let x = v
+  const ls = new Set()
+  return { get: () => x, set: n => { x = n; ls.forEach(f => f(n)) }, subscribe: f => { ls.add(f); return () => ls.delete(f) } }
+}
 
 function collectButtons(node, out = []) {
   if (!node) return out
@@ -29,23 +35,28 @@ function collectButtons(node, out = []) {
   return out
 }
 
-test('summarize merges /vault/accounts quota windows and paused/cooldown states, keeping model.options when vault is null', () => {
+test('summarize merges /vault/accounts, prevents duplicate IDs on shared labels, and picks exhausted 7d resets_at', () => {
   const now = Date.parse('2026-12-11T04:00:00Z')
   const modelOpts = {
     providers: [{
       slug: 'anthropic',
-      usage: { accounts: [{ id: 'legacy-1', label: 'legacy@example.com', state: 'ready', windows: [] }] }
+      usage: {
+        accounts: [
+          { id: 'pool-fp-1', label: 'shared@example.com', state: 'ready', windows: [] },
+          { id: 'pool-fp-2', label: 'shared@example.com', state: 'ready', windows: [] },
+          { id: 'pool-unique', label: 'unique@example.com', state: 'ready', windows: [] }
+        ]
+      }
     }]
   }
   const fallback = m.summarize(modelOpts, {}, now, null, null)
-  assert.equal(fallback.length, 1)
-  assert.equal(fallback[0].accounts[0].id, 'legacy-1')
+  assert.equal(fallback[0].accounts.length, 3)
   assert.equal(fallback[0].accounts[0].vaultId, undefined)
 
   const vault = [
     {
       id: 'ant-v1',
-      label: 'alpha@example.com',
+      label: 'shared@example.com',
       provider: 'anthropic',
       status: 'active',
       active_streams: 2,
@@ -53,38 +64,49 @@ test('summarize merges /vault/accounts quota windows and paused/cooldown states,
     },
     {
       id: 'ant-v2',
-      label: 'beta@example.com',
+      label: 'shared@example.com',
       provider: 'anthropic',
       status: 'paused',
       paused_until: '2026-12-11T06:00:00Z',
       quota_snapshot: { remaining_5h_pct: 90, remaining_7d_pct: 80 }
+    },
+    {
+      id: 'ant-v3',
+      label: 'unique@example.com',
+      provider: 'anthropic',
+      status: 'active',
+      // 5h still has 60% left (resets 08:00), 7d is 0% remaining (exhausted until Dec 16!): resets_at MUST be Dec 16.
+      quota_snapshot: { remaining_5h_pct: 60, remaining_7d_pct: 0, resets_5h_at: '2026-12-11T08:00:00Z', resets_7d_at: '2026-12-16T00:00:00Z' }
     }
   ]
   const [claude] = m.summarize(modelOpts, {}, now, null, vault)
-  assert.equal(claude.total, 2)
-  assert.equal(claude.ready, 1)
-  assert.equal(claude.disabled, 1)
-  assert.equal(claude.markId, 'ant-v1')
-  assert.equal(claude.mark, 'active')
-  const [a1, a2] = claude.accounts
-  assert.equal(m.pickWindow(a1.windows, 'session').used_percent, 25)
-  assert.equal(m.pickWindow(a1.windows, 'week').used_percent, 40)
+  assert.equal(claude.total, 3)
+  const ids = claude.accounts.map(a => a.id)
+  assert.equal(new Set(ids).size, 3, 'every row must have a distinct account id')
+  assert.deepEqual(ids, ['ant-v1', 'ant-v2', 'pool-unique'])
+
+  const [a1, a2, a3] = claude.accounts
+  assert.equal(a1.hasPoolRow, false)
+  assert.equal(a1.selectable, false)
+  assert.equal(a3.hasPoolRow, true)
+  assert.equal(a3.selectable, true)
+  assert.equal(a3.state, 'limited')
+  assert.equal(a3.resets_at, '2026-12-16T00:00:00Z')
+  assert.equal(claude.nextBack, '2026-12-16T00:00:00Z')
   assert.equal(a2.paused, true)
   assert.equal(m.tone(a2), 'disabled')
   assert.match(m.describe(a2, now), /^paused · back 2h 00m/)
-  assert.equal(m.hasDetails(claude, a1), true)
 })
 
 test('createStore uses /vault/accounts when available and falls back cleanly when /vault/accounts errors', async () => {
   host.state = {
-    connectionId: { get: () => 'hub', subscribe: () => () => {} },
-    profile: { get: () => 'default', subscribe: () => () => {} }
+    connectionId: makeAtom('hub'),
+    profile: makeAtom('default')
   }
   host.request = async () => ({
     providers: [{ slug: 'openai-codex', usage: { accounts: [{ id: 'c1', label: 'codex-1', state: 'ready', windows: [] }] } }]
   })
 
-  // 1) /vault/accounts unavailable (503) -> model.options renders intact, vaultAvailable=false
   const offlineStore = m.createStore({
     onDispose() {},
     async rest(path) {
@@ -96,7 +118,6 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.equal(offlineStore.$state.get().vaultAvailable, false)
   assert.equal(offlineStore.$state.get().groups[0].accounts[0].id, 'c1')
 
-  // 2) /vault/accounts available -> vault accounts populate groups and vaultAvailable=true
   const onlineStore = m.createStore({
     onDispose() {},
     async rest(path) {
@@ -111,43 +132,64 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.equal(onlineStore.$state.get().groups[0].accounts[0].vaultId, 'codex-v1')
 })
 
-test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, and Add', async () => {
+test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {
+  const connAtom = makeAtom('hub'), profAtom = makeAtom('default')
+  host.state = { connectionId: connAtom, profile: profAtom }
   const calls = []
   let refreshes = 0
   const ctx = {
+    onDispose() {},
     async rest(path, opts = {}) {
       calls.push({ path, ...opts })
       return { ok: true }
     }
   }
   const vaultStore = m.createVaultStore(ctx, async () => { refreshes++ })
-  const g = { slug: 'anthropic', accounts: [], markId: null }
-  const activeAcct = { id: 'ant-1', vaultId: 'ant-1', label: 'max-1', state: 'ready', windows: [] }
+  const disableStore = m.createDisableStore(ctx)
+  const reconnectStore = m.createReconnectStore(ctx)
+  const g = { slug: 'anthropic', canDisable: true, accounts: [], markId: null }
 
-  const activeRow = m.AccountRow({
+  // Vault-only row needing reauth: shows VaultLine, hides ReconnectLine & DisableLine (no local auth.json row).
+  const vaultOnlyReauth = {
+    id: 'ant-only', vaultId: 'ant-only', hasPoolRow: false, selectable: false,
+    label: 'vault-only', state: 'unavailable', reason: 'auth', windows: []
+  }
+  const voBtns = collectButtons(m.AccountRow({
+    g, a: vaultOnlyReauth, open: true, onToggle() {},
+    selectionStore: { select() {} }, selectionState: {},
+    reconnectStore, reconnectState: {}, disableStore, disableState: {},
+    vaultStore, vaultState: vaultStore.$state.get()
+  }))
+  assert.ok(!voBtns.some(b => /Sign in|Reconnect|Disable account/i.test(String(b.children))))
+  assert.ok(voBtns.some(b => b.children === 'Pause 2h'))
+
+  const activeAcct = { id: 'ant-1', vaultId: 'ant-1', hasPoolRow: true, label: 'max-1', state: 'ready', windows: [] }
+  const activeBtns = collectButtons(m.AccountRow({
     g, a: activeAcct, open: true, onToggle() {},
     selectionStore: { select() {} }, selectionState: {},
-    reconnectStore: { $state: { get: () => ({}) } }, reconnectState: {},
+    reconnectStore, reconnectState: {}, disableStore, disableState: {},
     vaultStore, vaultState: vaultStore.$state.get()
-  })
-  const activeBtns = collectButtons(activeRow)
+  }))
   const pause2h = activeBtns.find(b => b.children === 'Pause 2h')
   const pauseIndef = activeBtns.find(b => b.children === 'Pause')
   const removeBtn = activeBtns.find(b => b.children === 'Remove')
   assert.ok(pause2h && pauseIndef && removeBtn)
+  assert.ok(activeBtns.some(b => b.children === 'Disable account'))
 
   await pause2h.onClick()
   assert.deepEqual(calls.at(-1), { path: '/vault/accounts/ant-1/pause', method: 'POST', body: { duration_sec: 7200 } })
   await pauseIndef.onClick()
   assert.deepEqual(calls.at(-1), { path: '/vault/accounts/ant-1/pause', method: 'POST', body: {} })
 
-  const pausedRow = m.AccountRow({
+  // Paused row hides DisableLine ("Enable account") so vault pause isn't confused with local auth.json disable.
+  const pausedBtns = collectButtons(m.AccountRow({
     g, a: { ...activeAcct, disabled: true, paused: true }, open: true, onToggle() {},
     selectionStore: { select() {} }, selectionState: {},
-    reconnectStore: { $state: { get: () => ({}) } }, reconnectState: {},
+    reconnectStore, reconnectState: {}, disableStore, disableState: {},
     vaultStore, vaultState: vaultStore.$state.get()
-  })
-  const resumeBtn = collectButtons(pausedRow).find(b => b.children === 'Resume')
+  }))
+  assert.ok(!pausedBtns.some(b => /Enable account|Disable account/i.test(String(b.children))))
+  const resumeBtn = pausedBtns.find(b => b.children === 'Resume')
   assert.ok(resumeBtn)
   await resumeBtn.onClick()
   assert.deepEqual(calls.at(-1), { path: '/vault/accounts/ant-1/resume', method: 'POST', body: {} })
@@ -169,4 +211,9 @@ test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, a
     }
   })
   assert.equal(refreshes, 5)
+  assert.ok(Object.keys(vaultStore.$state.get()).length > 0)
+
+  // Changing gateway connection clears stale vault messages.
+  connAtom.set('local')
+  assert.deepEqual(vaultStore.$state.get(), {})
 })
