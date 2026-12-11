@@ -49,7 +49,7 @@ from types import SimpleNamespace
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
 _REPOPT = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
@@ -1476,31 +1476,19 @@ async def lane_ensure_session(
     )
 
 
+# Lifecycle aliases share the governor's error mapping and cache invalidation.
+# Keep lifecycle pause independent from policy cap clearing.
+# The bridge preserves explicit resume epochs and reads CP state when absent.
 @router.post("/lanes/{lane}/pause")
-async def lane_pause(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None):
-    home = _inbox(profile).home
-    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(home, lane, {**payload, "paused": True}))
-
-
 @router.post("/lanes/{lane}/resume")
-async def lane_resume(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None):
-    home = _inbox(profile).home
-    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(home, lane, {**payload, "paused": False}))
-
-
 @router.put("/loops/{lane}/governor")
-async def loop_governor(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_governor(request: Request, lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
+    if request.method == "POST":
+        payload = {**payload, "paused": request.url.path.endswith("/pause")}
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_governor(inbox.home, lane, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(inbox.home, lane, payload))
 
 
 @router.put("/loops/lanes/{lane}/role-policy")

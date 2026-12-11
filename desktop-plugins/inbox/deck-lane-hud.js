@@ -3,8 +3,7 @@ import {
   ACCENT,
   BTN,
   C,
-  fmtLaneTokensPerMin,
-  str
+  fmtLaneTokensPerMin
 } from './aurora-client.js'
 
 export function renderLaneHud({
