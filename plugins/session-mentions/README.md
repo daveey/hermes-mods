@@ -9,17 +9,17 @@ that card ended (2,300 such links, 131 chats on a single incident). A chat that 
 
 Sender titles use an owned read-only persistence handle on the active home,
 never an explicit local `state.db` target. Current Aurora core reads exact IDs
-through the physical-owner original-record API. An existing install identity
-and canonical profile home define that owner; a record's historical profile
-label is not an authority boundary. Missing or malformed ownership leaves the
-title empty without minting an identity or consulting stale SQLite.
+through the typed `GET /v1/sessions/<id>` repository, checking the returned ID
+and profile. An existing install identity is required by the primary backend;
+missing or malformed ownership leaves the title empty without minting an
+identity or consulting stale SQLite. The physical-cell reader rollout selector
+is retired and is not a prerequisite for typed CP reads.
 
-Tests: `test_state_reads_read_only.py` covers reader closure, exact-ID lookup,
-physical owner and authentication on the real HTTP request, renamed labels,
-missing/malformed install identities, and unchanged local files. Legacy
-profile-label GET fixtures run only on cores that still use that contract.
-The previous fixture omitted the install identity and served only the retired
-GET route, so it failed before making a request against physical-owner core.
+Tests: `test_state_reads_read_only.py` covers exact-ID/profile refusal,
+authentication on the real HTTP request, missing/malformed install identities,
+and unchanged local files. Loop provenance still uses its dedicated
+owner-scoped CP metadata domain, with backend closure on success and failure;
+`test_real_cp_relay_guard` covers metadata/transcript outages and empty reads.
 
 ## Session identity failures
 
