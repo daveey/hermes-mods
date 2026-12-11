@@ -322,3 +322,20 @@ def test_graphql_502_falls_back_to_per_repo_queries():
     assert snap['repos'][0]['error'] is None and [e['number'] for e in snap['repos'][0]['entries']] == [42]
     assert 'graphql_http_502' in (snap['repos'][1]['error'] or '')
     assert gh.calls['graphql'] == 3
+
+
+def test_pr_queue_manual_only_and_low_rest_budget_skip_rest_enrichment():
+    manual_pr = pr(2, NOW - 600, roll=rollup('FAILURE'))
+    t = FakeTransport(graphql={'r0': repo_node(mq=False, open_prs=[manual_pr])}, rest={})
+    col, gh = make(t)
+    snap = col.collect(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'}))
+    assert snap['repos'][0]['error'] is None
+    assert gh.calls['rest'] == 0
+
+    t2 = FakeTransport(graphql={'r0': repo_node(mq=True)}, rest={})
+    col2, gh2 = make(t2)
+    gh2.rate.remaining = 50
+    gh2.rate.reset_at = NOW + 600
+    snap2 = col2.collect(cfg({'repo': 'acme/widgets', 'mode': 'native_mq'}))
+    assert snap2['repos'][0]['error'] is None
+    assert gh2.calls['rest'] == 0

@@ -350,7 +350,9 @@ export function waitTone(sec) {
   return sec >= crit ? 'is-crit' : sec >= warn ? 'is-warn' : ''
 }
 export function expandedByDefault(r) {
-  return (r.depth || 0) > 0 || r.main_health?.state === 'failure' || r.severity === 'blocked'
+  if (r.main_health?.state === 'failure') return true
+  if (r.mode === 'pr_queue') return Boolean((r.entries || []).some((e) => e.alarm !== false))
+  return (r.depth || 0) > 0 || r.severity === 'blocked'
 }
 export function isIdleClearRepo(r) {
   return !(r.depth > 0) && !(r.entries?.length) && !(r.train_candidates?.length) &&
