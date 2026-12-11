@@ -124,7 +124,7 @@ def changed_paths(root: Path, base: str | None, head: str) -> list[str] | None:
         return None
     # Exactly `git diff --name-only BASE...HEAD`: the PR's own net change since the merge-base, so a base
     # that moved on (behind-main PR) contributes nothing. Three-dot form resolves the merge-base itself.
-    out = subprocess.run(git + ["diff", "--name-only", "--no-renames", f"{base}...{head}"],
+    out = subprocess.run(git + ["diff", "--name-only", f"{base}...{head}"],
                          check=True, capture_output=True, text=True).stdout
     return sorted({p for p in out.splitlines() if p})
 
