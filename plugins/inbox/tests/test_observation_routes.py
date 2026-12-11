@@ -70,30 +70,16 @@ def test_malformed_watermark_is_not_a_cached_success(monkeypatch, value):
         conn.observed_version()
 
 
-def test_background_signature_observes_but_postwrite_check_is_fresh(monkeypatch, tmp_path):
+def test_background_has_no_cp_reads_and_postwrite_push_is_immediate(monkeypatch):
     from types import SimpleNamespace
     spec = importlib.util.spec_from_file_location('_pg_observation_dashboard', HERE / 'dashboard/plugin_api.py')
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
-    calls = []
-    class Remote:
-        def observed_version(self):
-            calls.append('observed')
-            return 1
-        def execute(self, sql):
-            calls.append('fresh')
-            return self
-        def fetchone(self):
-            return (2,)
-        def close(self):
-            pass
-    fake_bridge = SimpleNamespace(config=lambda home: ('url', 'credential'), open_connection=lambda home: Remote())
-    fake_store = SimpleNamespace(Inbox=SimpleNamespace(_pg_bridge=lambda: fake_bridge))
-    monkeypatch.setattr(api, '_store', lambda: fake_store)
-    monkeypatch.setattr(api, '_invalidate_items_cache', lambda: None)
-    watch = api._Watch(paths=lambda: [tmp_path / 'inbox/inbox.db'], emit=lambda payload: None)
-    watch.check(settle=True)
-    assert watch.sig[-1][-1] == 1
+    pushed = []
+    monkeypatch.setattr(api, '_signature', lambda *args, **kwargs: pytest.fail('redundant watermark read'))
+    watch = api._Watch(emit=pushed.append)
+    watch.stream = SimpleNamespace()  # check dispatches by transport, never health
+    assert watch.check(settle=True) is False
+    assert pushed == []
     assert watch.check() is True
-    assert watch.sig[-1][-1] == 2
-    assert calls == ['observed', 'fresh']
+    assert pushed == [{'feed': api.FEED_ID, 'seq': 1}]

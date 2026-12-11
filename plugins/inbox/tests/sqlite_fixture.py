@@ -109,21 +109,9 @@ def install(module, monkeypatch):
         return
     path = Path(filename).resolve()
     if path == Path(__file__).resolve().parents[1] / 'dashboard/plugin_api.py':
-        def signature(paths, *, cached=False):
-            out = []
-            for path in paths:
-                for f in (Path(path), Path(str(path) + '-wal'), Path(str(path) + '-journal')):
-                    try:
-                        stat = f.stat()
-                        out.append((str(f), stat.st_mtime_ns, stat.st_size))
-                    except OSError:
-                        out.append((str(f), None))
-            if paths:
-                asks_sig = module._asks_signature(Path(paths[0]).parent.parent, cached=cached)
-                if asks_sig is not None:
-                    out.append(('aurora_asks', asks_sig))
-            return tuple(out)
-        monkeypatch.setattr(module, '_signature', signature)
+        remote_config = module._stream_config
+        monkeypatch.setattr(module, '_stream_config', lambda: None if local_allowed(
+            module._store().Inbox._pg_bridge(), module._store()._home()) else remote_config())
         return
     if path.parent != Path(__file__).resolve().parents[1]:
         return

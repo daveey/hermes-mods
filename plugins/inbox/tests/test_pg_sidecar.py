@@ -105,30 +105,137 @@ def test_remote_profiles_discovered_without_sqlite(live, monkeypatch):
     assert ('alpha', live / 'profiles' / 'alpha') in store.profile_homes(live)
 
 
-def test_watch_uses_one_cp_watermark_for_all_profiles(live, monkeypatch):
+def test_watch_uses_sse_not_cp_watermarks(live, monkeypatch):
+    import asyncio
+    import io
+    import contextvars
     import threading
-    assert not [t for t in threading.enumerate() if t.name == 'inbox-watch'], \
-        'a prior test leaked a live Inbox watcher into this test\'s shared bridge mock'
+    from types import SimpleNamespace
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     spec = importlib.util.spec_from_file_location('_pg_inbox_dashboard', HERE / 'dashboard/plugin_api.py')
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     monkeypatch.setattr(api, '_store', lambda: store)
     bridge = store.Inbox._pg_bridge()
-    calls = []
-    class Cursor:
-        def fetchone(self):
-            return (7,)
-    class Remote:
-        def execute(self, sql):
-            calls.append(sql)
-            return Cursor()
-        def close(self):
-            pass
-    monkeypatch.setattr(bridge, 'open_connection', lambda home: Remote())
-    paths = [live / 'inbox/inbox.db', live / 'profiles/alpha/inbox/inbox.db']
-    assert api._signature(paths) == tuple((str(p), 'postgres', 7) for p in paths)
-    assert calls == ['SELECT version FROM change_version']
+    def forbidden(*args, **kwargs):
+        pytest.fail('SSE watcher must not read CP watermarks, asks or local signatures')
+    monkeypatch.setattr(bridge, 'open_connection', forbidden)
+    monkeypatch.setattr(api, '_all_asks', forbidden)
+    monkeypatch.setattr(api, '_signature', forbidden)
+    # Real transport/decoder, held open without any timed CP reads.
+    events = api._load_mtime_module(HERE.parent / 'session-panel/aurora_events.py', '_inbox_test_events')
+    scope = contextvars.ContextVar('inbox_scope', default='wrong')
+    sent, streams, configs = [], [], []
+    ready = threading.Event()
+    def factory(config, callback):
+        configs.append(config)
+        stream = events.EventStream(*config, callback)
+        def opener(req, timeout):
+            ready.set()
+            stream.stop.wait(2)
+            return SimpleNamespace()  # not entered after test closes stream
+        stream.opener = opener
+        streams.append(stream)
+        return stream
+    monkeypatch.setattr(api, '_event_stream', factory)
+    watcher = api._watch()
+    watcher._emit = lambda payload: sent.append((scope.get(), payload, dict(api._ITEMS_CACHE)))
+    token = scope.set('root')
+    try:
+        watcher.start()
+        watcher.start()  # one stream, even with concurrent/repeated /items
+    finally:
+        scope.reset(token)
+    try:
+        assert ready.wait(2)
+        assert len(streams) == 1
+        assert configs == [('http://127.0.0.1:1', 'fixture-token')]
+        stream = streams[0]
+        # All subscribed topics and retention-gap resync invalidate before push.
+        for n, topic in enumerate(('cards', 'lanes', 'workers', 'sessions', None), 1):
+            api._ITEMS_CACHE[('home', 'default')] = (0, {'items': ['stale']})
+            frame = ('event: resync' if topic is None else 'event: change')
+            import json
+            stream.consume(io.BytesIO((frame + '\nid: ' + str(n) + '\ndata: ' +
+                json.dumps({'topic': topic, 'entity_id': 'untrusted-hint'}) + '\n\n').encode()))
+            assert stream.cursor == str(n)
+            assert sent[-1] == ('root', {'feed': api.FEED_ID, 'seq': n}, {})
+        asyncio.run(api._changed())  # API write is immediate, not watermark-driven
+        assert sent[-1][1]['seq'] == 6
+        assert watcher.check(settle=True) is False  # no redundant CP background lane
+    finally:
+        watcher.close()
+        watcher.thread.join(3)
+        assert not watcher.thread.is_alive()
+
+
+def test_sse_failed_delivery_does_not_commit_cursor(live, monkeypatch):
+    import io
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    spec = importlib.util.spec_from_file_location('_pg_inbox_failed_push', HERE / 'dashboard/plugin_api.py')
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    def fail(payload):
+        raise RuntimeError('broadcast unavailable')
+    watcher = api._Watch(emit=fail)
+    stream = api._event_stream(('http://127.0.0.1:1', 'fixture-token'), watcher.notify)
+    with pytest.raises(RuntimeError, match='broadcast unavailable'):
+        stream.consume(io.BytesIO(b'event: change\nid: 7\ndata: {"topic":"cards"}\n\n'))
+    assert stream.cursor is None
+    assert not stream.healthy
+
+
+def test_sse_reconnect_replays_cursor_and_resync_in_captured_scope(live, monkeypatch):
+    import io
+    import contextvars
+    import urllib.parse
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    spec = importlib.util.spec_from_file_location('_pg_inbox_replay', HERE / 'dashboard/plugin_api.py')
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    scope = contextvars.ContextVar('scope', default='wrong')
+    requests, sent = [], []
+    w = api._Watch(emit=lambda payload: sent.append((scope.get(), dict(api._ITEMS_CACHE))))
+    token = scope.set('named')
+    w.ctx = contextvars.copy_context()
+    scope.reset(token)
+    stream = api._event_stream(('http://127.0.0.1:1', 'fixture-token'), w.notify)
+    class Response(io.BytesIO):
+        headers = {'Content-Type': 'text/event-stream'}
+    def opener(req, timeout):
+        requests.append(req)
+        api._ITEMS_CACHE[('home', 'named')] = (0, {'items': ['old']})
+        if len(requests) == 1:
+            return Response(b'event: change\nid: 19\ndata: {"topic":"cards"}\n\n')
+        return Response(b'event: resync\nid: 27\ndata: {}\n\n')
+    class Stop:
+        def is_set(self):
+            return False
+        def wait(self, delay):
+            return len(requests) == 2
+    stream.opener, stream.stop = opener, Stop()
+    stream.run()  # EOF/reconnect, without real sleeps or mocked consume callbacks
+    assert stream.cursor == '27'
+    assert sent == [('named', {}), ('named', {})]
+    assert requests[1].get_header('Last-event-id') == '19'
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1].full_url).query)
+    assert params == {'cursor': ['19'], 'topics': ['cards,lanes,workers,sessions']}
+
+
+def test_postwrite_push_failure_preserves_completed_write(live, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location('_inbox_write_push_failure', HERE / 'dashboard/plugin_api.py')
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    def fail():
+        raise RuntimeError('offline broadcast')
+    api.WATCHES[live] = SimpleNamespace(thread=object(), check=fail)
+    api._ITEMS_CACHE[('home', 'default')] = (0, {'items': ['stale']})
+    asyncio.run(api._changed())
+    assert not api._ITEMS_CACHE
 
 
 def test_no_primary_refuses_sqlite(live):
