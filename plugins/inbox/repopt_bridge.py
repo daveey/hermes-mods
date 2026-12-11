@@ -54,3 +54,10 @@ def _install_components(namespace):
 
 _install_components(globals())
 del _install_components
+
+
+def update_lane_governor(hermes_home, lane, payload):
+    """Compatibility endpoint: policy cap clearing and lifecycle pause/resume only."""
+    lane_name = str(lane or "").strip()
+    with _key_lock(_LANE_CONTROL_LOCKS, str(hermes_home) + ":governor:" + lane_name):
+        return _lane_controls().governor(_controls_bridge(), hermes_home, lane_name, payload)

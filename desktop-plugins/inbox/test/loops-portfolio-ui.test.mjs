@@ -145,22 +145,16 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(inflightRows[0]), /CI checks/)
     assert.equal(slot(progTree, 'run-heat-squares').length, 1)
 
-    // Register Aurora Lane button calls PUT /loops/babybear/governor
+    // Registration and legacy clearing never send a numeric concurrency value.
     await byAction(progTree, 'register-aurora-lane')[0].props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.method === 'PUT'))
-
-    // Concurrency pips replace range slider and fire single PUT /loops/babybear/governor
-    const pips = slot(progTree, 'concurrency-pip')
-    assert.ok(pips.length >= 7)
-    const activePip = pips.find(p => p.props['aria-pressed'] === 'true')
-    assert.equal(activePip?.props['data-value'], '16')
-    const pip4 = pips.find(p => p.props['data-value'] === '4')
-    await pip4.props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.body?.max_concurrent_runs === 4))
-
-    // Pause button calls PUT /loops/babybear/governor with paused: true
+    assert.ok(restCalls.some(c => c.path === '/lanes/babybear/throttle' && c.method === 'PUT' && c.body?.mode === 'uncapped'))
+    assert.equal(slot(progTree, 'concurrency-pip').length, 0)
+    assert.equal(byAction(progTree, 'concurrency-dec').length, 0)
+    assert.equal(byAction(progTree, 'concurrency-inc').length, 0)
+    await byAction(progTree, 'clear-legacy-concurrency')[0].props.onClick()
+    assert.equal(restCalls.some(c => c.body?.max_concurrent_runs != null), false)
     await byAction(progTree, 'toggle-loop-pause')[0].props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.body?.paused === true))
+    assert.ok(restCalls.some(c => c.path === '/lanes/babybear/pause' && c.method === 'POST'))
 
     // Clicking Next Fan-Out Gate jumps to DAG tab with `nodeKey` (`c_gate`) selected
     byAction(progTree, 'jump-next-gate')[0].props.onClick()

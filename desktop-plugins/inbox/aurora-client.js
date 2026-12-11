@@ -313,7 +313,6 @@ export function createStore(ctx) {
     laneWriteTokens,
     loopsRestOpts,
     matchLoopForEntry,
-    nextThrottleOverrideToken,
     setLoopsWindow,
     updateLoopGovernor
   } = createLoopReads({
@@ -445,9 +444,6 @@ export function createStore(ctx) {
   })
 
   const {
-    cancelThrottleSlider,
-    clearThrottleSliders,
-    scheduleThrottleSlider,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy
@@ -463,8 +459,6 @@ export function createStore(ctx) {
     fetchLoops,
     fetchLoopView,
     $localThrottleOverrides,
-    nextThrottleOverrideToken,
-    updateLoopGovernor,
     laneWriteTokens,
     beginLaneControl,
     acknowledgeLaneControl
@@ -610,7 +604,6 @@ export function createStore(ctx) {
 
   const dispose = () => {
     disableSpecRefresh()
-    clearThrottleSliders()
     clearFeedTimer()
     clearUndoTimers()
     clearVerifyTimers()
@@ -729,8 +722,6 @@ export function createStore(ctx) {
     toggleLaneDeck,
     setLaneRoleFrequency,
     setLaneThrottle,
-    scheduleThrottleSlider,
-    cancelThrottleSlider,
     triggerLaneRole,
     openRoleSessionLogs,
     selectRoleSessionRun,

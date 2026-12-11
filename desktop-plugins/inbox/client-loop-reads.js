@@ -268,15 +268,19 @@ export function createLoopReads({
   }
 
   const updateLoopGovernor = async (lane, payload = {}, writeToken = null) => {
+    if (payload.max_concurrent_runs != null || payload.target_share_pct != null) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const token = writeToken ?? beginLaneControl(laneKey)
     $loopActionBusy.set(`governor:${laneKey}`)
     try {
-      const res = await ctx.rest(`/loops/${encodeURIComponent(laneKey)}/governor`, loopsRestOpts({
-        method: 'PUT',
+      // Compatibility entry point: lifecycle or clearing only, never a cap write.
+      const lifecycle = typeof payload.paused === 'boolean'
+      const action = lifecycle ? (payload.paused ? 'pause' : 'resume') : 'throttle'
+      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${action}`, loopsRestOpts({
+        method: lifecycle ? 'POST' : 'PUT',
         timeoutMs: 12_000,
-        body: payload
+        body: lifecycle ? {} : { mode: 'uncapped' }
       }))
       acknowledgeLaneControl(laneKey, res, token)
       void Promise.allSettled([

@@ -16,9 +16,6 @@ export function renderMainIncident({ mainIncident, store }) {
           ? { label: 'BLOCKED', color: '#ef4444' }
           : { label: 'NO FIXER', color: '#ef4444' }
   const runDur = fixer?.started_at ? fmtDurationCompact(fixer.started_at) : null
-  const capSummary = mainIncident.cap != null && mainIncident.restore_cap != null
-    ? `Cap ${mainIncident.cap}→${mainIncident.restore_cap}`
-    : (mainIncident.cap != null ? `Cap ${mainIncident.cap}` : null)
   const causeParts = [
     mainIncident.trigger_reason ? str(mainIncident.trigger_reason) : '',
     mainIncident.sha ? `HEAD ${str(mainIncident.sha).slice(0, 8)}` : ''
@@ -62,13 +59,7 @@ export function renderMainIncident({ mainIncident, store }) {
                   })
                 : null
             ]
-          }),
-          capSummary
-            ? jsx('span', {
-                style: { fontSize: '0.62rem', color: C.muted, fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
-                children: capSummary
-              })
-            : null
+          })
         ]
       }),
       causeParts.length > 0

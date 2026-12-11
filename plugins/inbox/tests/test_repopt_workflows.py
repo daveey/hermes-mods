@@ -23,31 +23,23 @@ else:
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
-    def test_update_lane_governor_forwards_put(self) -> None:
-        calls: list[tuple] = []
-
-        def _fake_req(base, tok, method, path, *, params=None, body=None, timeout=8.0):
-            calls.append((method, path, body))
-            return {"lane": "alpha", "max_concurrent_runs": body["max_concurrent_runs"], "paused": body["paused"]}
-
-        fake_cp = SimpleNamespace(
-            config=lambda home: ("http://127.0.0.1:9999", "tok"),
-            request_json=_fake_req,
-        )
-        with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
-            out = self.bridge.update_lane_governor(
-                self.hermes_home,
-                "alpha",
-                {"max_concurrent_runs": 5, "paused": True, "reason": "canary pause"},
-            )
+    def test_update_lane_governor_uses_lifecycle_not_legacy_put(self) -> None:
+        calls = []
+        row = {"name": "alpha", "paused": True, "max_concurrent_runs": None}
+        def request(base, token, method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            if method == "POST":
+                return {"lane": row}
+            return {"lanes": [row]}
+        with (
+            mock.patch.object(self.bridge, "_cp_config", return_value=("http://example.test", "tok")),
+            mock.patch.object(self.bridge, "_cp_request", side_effect=request),
+        ):
+            out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {"paused": True, "reason": "canary pause"})
         self.assertTrue(out["ok"])
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], "PUT")
-        self.assertEqual(calls[0][1], "/v1/lanes/alpha")
-        self.assertEqual(
-            calls[0][2],
-            {"actor": "operator:desktop", "max_concurrent_runs": 5, "paused": True, "reason": "canary pause"},
-        )
+        self.assertEqual(out["lane"], row)
+        self.assertEqual([(m, p) for m, p, _ in calls], [("POST", "/v1/lanes/alpha/pause"), ("GET", "/v1/lanes")])
+        self.assertEqual(calls[0][2]["body"], {"actor": "operator:desktop", "reason": "canary pause"})
 
 
     def test_preview_bootstrap_and_rejects_external_paths(self) -> None:

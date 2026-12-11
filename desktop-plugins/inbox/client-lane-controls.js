@@ -14,8 +14,6 @@ export function createLaneControls({
   fetchLoops,
   fetchLoopView,
   $localThrottleOverrides,
-  nextThrottleOverrideToken,
-  updateLoopGovernor,
   laneWriteTokens,
   beginLaneControl,
   acknowledgeLaneControl
@@ -161,35 +159,20 @@ export function createLaneControls({
       } catch (err) {
         if (!/404|405|not found/i.test(str(err?.message || err))) throw err
       }
-      // Fallback to live /loops/lanes/{lane}/role-policy (and governor pause/resume symmetry when builder changes, without clobbering max_concurrent_runs to 0)
+      // Older role-frequency servers use role-policy plus the same lifecycle API.
       const ld = $loopsData.get() || {}
       const lp = (Array.isArray(ld.loops) ? ld.loops : []).find(l => str(l.lane) === laneKey) || {}
       const curState = resolveRolePolicyState(lp.role_policy, lp.effective_role_policy, ld.role_policy_presets)
       if (roleKey === 'builder') {
-        const curThrotMap = $localThrottleOverrides.get() || {}
-        const curThrot = curThrotMap[laneKey] || null
         if (level === 'off') {
-          const pauseEntry = { token: nextThrottleOverrideToken(), mode: 'pause', paused: true }
-          $localThrottleOverrides.set({
-            ...curThrotMap,
-            [laneKey]: pauseEntry
-          })
-          await updateLoopGovernor(laneKey, { paused: true, reason: 'role_builder_paused' })
+          await setLaneThrottle(laneKey, { mode: 'pause' })
         } else {
-          const wasPaused = Boolean(curThrot?.paused)
+          const wasPaused = Boolean(($localThrottleOverrides.get() || {})[laneKey]?.paused)
             || Boolean(lp.paused)
             || str(lp.status).toLowerCase() === 'paused'
             || str(curState.dials?.build).toLowerCase() === 'off'
-          if (wasPaused) {
-            const nextMap = { ...curThrotMap }
-            delete nextMap[laneKey]
-            $localThrottleOverrides.set(nextMap)
-            await updateLoopGovernor(laneKey, {
-              paused: false,
-              ...(level === 'high' ? { max_concurrent_runs: Math.max(16, Number(lp.max_concurrent_runs) || 16), ttl_seconds: Number(ttlSeconds) || 7200 } : {}),
-              reason: 'role_builder_resumed'
-            })
-          }
+            || str(prevOv[ovKey]).toLowerCase() === 'paused'
+          if (wasPaused) await setLaneThrottle(laneKey, { mode: 'resume' })
         }
       }
       const dialKey = ROLE_TO_DIAL_KEY[roleKey]
@@ -215,54 +198,23 @@ export function createLaneControls({
     }
   }
 
-  const setLaneThrottle = async (lane, { mode = 'pin', maxConcurrentRuns = null, paused = false, ttlSeconds = null, restoreCap = null } = {}) => {
+  // Lane lifecycle is independent of concurrency: never serialize a numeric cap.
+  const setLaneThrottle = async (lane, { mode = 'uncapped' } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) return null
-    cancelThrottleSlider(laneKey)
-    const prevOv = $localThrottleOverrides.get() || {}
-    let nextCap = maxConcurrentRuns != null ? Number(maxConcurrentRuns) : undefined
-    let nextPaused = Boolean(paused)
-    let nextTtl = ttlSeconds != null && Number(ttlSeconds) > 0 ? Number(ttlSeconds) : null
-    let reason = 'operator_governor'
-    let actor = undefined
-    if (mode === 'auto') {
-      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : undefined
-      nextPaused = false
-      nextTtl = null
-      reason = 'operator_auto_elastic'
-    } else if (mode === 'pause') {
-      nextCap = undefined
-      nextPaused = true
-      reason = 'operator_pause'
-    } else if (mode === 'resume') {
-      nextCap = undefined
-      nextPaused = false
-      reason = 'operator_resume'
-    } else if (mode === 'burst') {
-      nextCap = nextCap != null && nextCap > 0 ? nextCap : 20
-      nextPaused = false
-      nextTtl = nextTtl || 7200
-      reason = 'operator_burst_2h'
-    } else if (mode === 'override_ci') {
-      nextCap = restoreCap != null && Number(restoreCap) > 0 ? Number(restoreCap) : (nextCap || 12)
-      nextPaused = false
-      nextTtl = nextTtl || 7200
-      reason = 'operator_override_ci_guard'
-    }
+    const apiMode = ({ pause: 'paused', paused: 'paused', resume: 'resume',
+      auto: 'uncapped', elastic: 'uncapped', uncapped: 'uncapped' })[mode]
+    if (!['paused', 'resume', 'uncapped'].includes(apiMode)) return null
+    const nextPaused = apiMode === 'uncapped'
+      ? Boolean(($localThrottleOverrides.get() || {})[laneKey]?.paused
+        ?? (($loopsData.get()?.loops || []).find(item => str(item.lane) === laneKey)?.paused))
+      : apiMode === 'paused'
     const myToken = beginLaneControl(laneKey)
     $localThrottleOverrides.set({
-      ...prevOv,
-      [laneKey]: { token: myToken, mode, ...(nextCap !== undefined ? { cap: nextCap } : {}), paused: nextPaused, ttlSeconds: nextTtl }
+      ...($localThrottleOverrides.get() || {}),
+      [laneKey]: { token: myToken, mode: apiMode, paused: nextPaused,
+        ...(apiMode === 'uncapped' ? { cap: null } : {}) }
     })
-    const payload = {
-      mode,
-      ...(actor ? { actor } : {}),
-      ...(nextCap !== undefined ? { max_concurrent_runs: nextCap } : {}),
-      ...(mode === 'auto' ? { clear_max_concurrent_runs: true } : {}),
-      paused: nextPaused,
-      ...(nextTtl ? { ttl_seconds: nextTtl } : {}),
-      reason
-    }
     const clearInflightThrottleOverride = () => {
       const cur = $localThrottleOverrides.get() || {}
       if (cur[laneKey]?.token === myToken) {
@@ -273,84 +225,28 @@ export function createLaneControls({
     }
     $loopActionBusy.set(`throttle:${laneKey}`)
     try {
-      try {
-        const apiMode = (mode === 'auto' || mode === 'resume' || mode === 'elastic')
-          ? 'elastic'
-          : mode === 'pause' || mode === 'paused'
-            ? 'paused'
-            : mode === 'burst'
-              ? 'burst'
-              : (mode === 'override_ci' || mode === 'override_ci_guard')
-                ? 'override_ci_guard'
-                : 'pinned'
-        const validTtls = new Set([7200, 21600, 86400])
-        const normTtl = apiMode === 'elastic'
-          ? null
-          : (nextTtl != null && validTtls.has(Math.round(Number(nextTtl)))
-              ? Math.round(Number(nextTtl))
-              : (apiMode === 'burst' ? 7200 : null))
-        const normCap = apiMode === 'elastic'
-          ? null
-          : apiMode === 'paused'
-            ? 0
-            : Math.max(0, Math.round(Number(nextCap ?? 8)))
-        const apiPayload = {
-          mode: apiMode,
-          max_concurrent_runs: normCap,
-          ttl_seconds: normTtl
-        }
-        const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/throttle`, loopsRestOpts({
-          method: 'PUT',
-          timeoutMs: 12_000,
-          body: apiPayload
-        }))
-        acknowledgeLaneControl(laneKey, res, myToken)
-        void Promise.allSettled([
-          fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
-          fetchLoops({ silent: true })
-        ])
-        clearInflightThrottleOverride()
-        return res
-      } catch (err) {
-        if (!/404|405|not found/i.test(str(err?.message || err))) throw err
-      }
-      const res = await updateLoopGovernor(laneKey, payload, myToken)
-      clearInflightThrottleOverride()
+      const lifecycle = apiMode !== 'uncapped'
+      const res = await ctx.rest(`/lanes/${encodeURIComponent(laneKey)}/${lifecycle ? (nextPaused ? 'pause' : 'resume') : 'throttle'}`, loopsRestOpts({
+        method: lifecycle ? 'POST' : 'PUT',
+        timeoutMs: 12_000,
+        body: lifecycle ? {} : { mode: 'uncapped' }
+      }))
+      acknowledgeLaneControl(laneKey, res, myToken)
+      void Promise.allSettled([
+        fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+        fetchLoops({ silent: true })
+      ])
       return res
     } catch (e) {
-      clearInflightThrottleOverride()
-      host.notifyError?.(e, 'Could not update lane throttle')
+      host.notifyError?.(e, 'Could not update lane lifecycle')
       return null
     } finally {
-      if (laneWriteTokens.get(laneKey) === myToken && [`throttle:${laneKey}`, `governor:${laneKey}`].includes($loopActionBusy.get())) $loopActionBusy.set('')
+      clearInflightThrottleOverride()
+      if (laneWriteTokens.get(laneKey) === myToken && $loopActionBusy.get() === `throttle:${laneKey}`) $loopActionBusy.set('')
     }
-  }
-
-  const pendingThrottleSliders = new Map()
-
-  const cancelThrottleSlider = lane => {
-    const pending = pendingThrottleSliders.get(lane)
-    if (pending) clearTimeout(pending.timer)
-    pendingThrottleSliders.delete(lane)
-  }
-
-  const scheduleThrottleSlider = (lane, payload) => {
-    cancelThrottleSlider(lane)
-    const commit = () => {
-      pendingThrottleSliders.delete(lane)
-      void setLaneThrottle(lane, payload)
-    }
-    pendingThrottleSliders.set(lane, { timer: setTimeout(commit, 250) })
-  }
-
-  const clearThrottleSliders = () => {
-    for (const lane of pendingThrottleSliders.keys()) cancelThrottleSlider(lane)
   }
 
   return {
-    cancelThrottleSlider,
-    clearThrottleSliders,
-    scheduleThrottleSlider,
     setLaneRoleFrequency,
     setLaneThrottle,
     updateLaneRolePolicy

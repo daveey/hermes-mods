@@ -200,7 +200,7 @@ export function renderLoopsDetail({
                 'data-action': 'register-aurora-lane',
                 style: ACCENT,
                 disabled: Boolean(actionBusy),
-                onClick: () => void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: maxConc, paused: false, reason: 'Register Aurora lane' }),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped' }),
                 children: 'Register Aurora Lane'
               })
             ]
@@ -614,84 +614,19 @@ function renderDetailHeader({
                     children: detailAttr.badgeLabel
                   })
                 : null,
-              (() => {
-                const basePips = [1, 2, 4, 6, 8, 12, 16]
-                const pipSet = new Set(basePips)
-                pipSet.add(maxConc)
-                if (detailAttr.restoreCap !== null && detailAttr.restoreCap > 0) pipSet.add(detailAttr.restoreCap)
-                const pips = [...pipSet].sort((a, b) => a - b)
-                const setConc = n => {
-                  const clamped = Math.max(1, Math.min(24, Number(n) || 1))
-                  if (clamped === maxConc) return
-                  void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: clamped })
-                }
-                return jsxs('div', {
-                  'data-slot': 'loops-concurrency-pips',
-                  'data-attribution': detailAttr.kind,
-                  title: detailAttr.tooltip,
-                  role: 'group',
-                  'aria-label': 'Max concurrency',
-                  style: { display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: '0.68rem', color: C.muted },
-                  children: [
-                    jsx('span', { style: { marginRight: 2, fontWeight: 600 }, children: 'Max:' }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      'data-action': 'concurrency-dec',
-                      title: 'Decrease max concurrency',
-                      disabled: Boolean(actionBusy) || maxConc <= 1,
-                      onClick: () => setConc(maxConc - 1),
-                      style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
-                      children: '−'
-                    }),
-                    ...pips.map(n => {
-                      const active = n === maxConc
-                      const isRestoreTarget = !active && detailAttr.restoreCap !== null && n === detailAttr.restoreCap
-                      return jsx('button', {
-                        type: 'button',
-                        className: BTN,
-                        'data-slot': 'concurrency-pip',
-                        'data-value': String(n),
-                        'data-restore-cap': isRestoreTarget ? 'true' : undefined,
-                        title: isRestoreTarget
-                          ? `Base [restore_cap=${n}] before CI Guard throttle`
-                          : undefined,
-                        'aria-pressed': active ? 'true' : 'false',
-                        disabled: Boolean(actionBusy),
-                        onClick: () => setConc(n),
-                        style: {
-                          height: 20,
-                          minWidth: 21,
-                          padding: '0 5px',
-                          fontSize: '0.67rem',
-                          fontWeight: active || isRestoreTarget ? 700 : 500,
-                          fontVariantNumeric: 'tabular-nums',
-                          ...(isRestoreTarget ? { border: `1px dashed ${detailAttr.color}`, color: detailAttr.color } : {}),
-                          ...(active ? ACCENT : {})
-                        },
-                        children: String(n)
-                      }, n)
-                    }),
-                    jsx('button', {
-                      type: 'button',
-                      className: BTN,
-                      'data-action': 'concurrency-inc',
-                      title: 'Increase max concurrency',
-                      disabled: Boolean(actionBusy) || maxConc >= 24,
-                      onClick: () => setConc(maxConc + 1),
-                      style: { height: 20, minWidth: 20, padding: '0 4px', fontSize: '0.7rem' },
-                      children: '+'
-                    })
-                  ]
-                })
-              })(),
+              jsx('button', {
+                type: 'button', className: BTN, 'data-action': 'clear-legacy-concurrency',
+                disabled: Boolean(actionBusy),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: 'uncapped' }),
+                children: 'Clear legacy concurrency limit'
+              }),
               jsx('button', {
                 type: 'button',
                 className: BTN,
                 'data-action': 'toggle-loop-pause',
                 disabled: Boolean(actionBusy),
                 style: { height: 20, padding: '0 7px', fontSize: '0.7rem' },
-                onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused }),
+                onClick: () => void store.setLaneThrottle?.(selectedLane, { mode: paused ? 'resume' : 'pause' }),
                 children: paused ? '▶ Resume' : '⏸ Pause'
               })
             ]

@@ -148,15 +148,6 @@ export function parseConcurrencyRestoreCap(reason) {
   return Number.isFinite(n) && n >= 0 ? n : null
 }
 
-// Parse a typed lane concurrency limit. Returns a positive integer, or null when
-// the text is empty/invalid (no limit is applied; lanes default to unlimited).
-export function parseLaneCapInput(value) {
-  const t = str(value).trim()
-  if (!/^\d+$/.test(t)) return null
-  const n = Number(t)
-  return Number.isSafeInteger(n) && n >= 1 ? n : null
-}
-
 export function isLaneMainCiRed({ watchMain = null, concAttr = null, mainState = '' } = {}) {
   const state = str(watchMain?.main_state || mainState || '').trim().toLowerCase()
   return (
@@ -189,10 +180,10 @@ export function describeConcurrencyAttribution(item) {
     ])
   }
   if (isRedMainThrottle) {
-    return mk('throttle', '#ef4444', `CI Guard${cap !== null ? ` ${cap}` : ''}${restoreCap !== null ? ` [restore_cap=${restoreCap}]` : ''}`, [
-      'Red-main CI throttle by repopt:watch-main',
+    return mk('throttle', '#ef4444', 'Legacy concurrency limit', [
+      'Legacy red-main concurrency limit; clear to run uncapped',
       cap !== null ? `cap=${cap}` : '',
-      restoreCap !== null ? `[restore_cap=${restoreCap}] (restores on green main)` : '',
+      restoreCap !== null ? `[restore_cap=${restoreCap}] (legacy metadata)` : '',
       reason ? `reason=${reason}` : ''
     ], setBy || 'repopt:watch-main')
   }
