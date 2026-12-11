@@ -139,9 +139,10 @@ class _Queries:
                          "WHERE session_id=?", (item["session_id"],))
         side.commit()
 
-    def _open_items(self, side, db) -> list[dict[str, Any]]:
+    def _open_items(self, side, db, rows=None) -> list[dict[str, Any]]:
         out = []
-        rows = side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall()
+        if rows is None:
+            rows = side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall()
         if not rows:
             return out
         for row in rows:
@@ -304,10 +305,14 @@ class _Queries:
         side = self._side()
         db = None
         try:
-            if side.execute("SELECT 1 FROM items WHERE state='open' LIMIT 1").fetchone() is None:
+            # Only the standalone display path uses typed reads. Conditional
+            # mutation paths retain their transaction-bound snapshot.
+            rows = side.list_items() if callable(getattr(side, 'list_items', None)) else None
+            if rows == [] or (rows is None and side.execute(
+                    "SELECT 1 FROM items WHERE state='open' LIMIT 1").fetchone() is None):
                 return []
             db = self._reader()
-            return self._open_items(side, db)
+            return self._open_items(side, db, rows)
         finally:
             if side is not None:
                 side.close()
@@ -319,7 +324,8 @@ class _Queries:
             return None
         side = self._side()
         try:
-            row = side.execute("SELECT * FROM items WHERE session_id=?", (session_id,)).fetchone()
+            row = (side.get_item(session_id) if callable(getattr(side, 'get_item', None)) else
+                   side.execute("SELECT * FROM items WHERE session_id=?", (session_id,)).fetchone())
             return dict(row) if row else None
         finally:
             side.close()

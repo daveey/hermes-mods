@@ -8,6 +8,9 @@ import importlib.util
 import json
 import os
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 import socket
 import importlib.util as _storage_importlib
@@ -126,6 +129,64 @@ class Connection(_base.CPPostgresConnection):
                     item['columns'] = cols[:index] + cols[index+1:]
                     item['rows'] = [row[:index] + row[index+1:] for row in item.get('rows', [])]
         return result
+
+    def _get(self, path, **query):
+        """Fresh typed reads only; never replace a transaction's SQL snapshot."""
+        if self._closed or self.in_transaction:
+            raise storage.ProgrammingError('typed Inbox read requires an open non-transactional connection')
+        if _guard.pytest_live_aurora_blocked() and _guard.is_live_control_plane_url(self.base_url):
+            raise storage.OperationalError('live Aurora access blocked under tests')
+        query['namespace'] = self.namespace
+        req = urllib.request.Request(
+            self.base_url + path + '?' + urllib.parse.urlencode(query),
+            headers={'Accept': 'application/json', 'Authorization': f'Bearer {self.token}'},
+            method='GET',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                result = json.load(response)
+            if not isinstance(result, dict):
+                raise ValueError('expected object')
+            return result
+        except urllib.error.HTTPError as exc:
+            error = storage.OperationalError(f'Inbox typed read HTTP {exc.code}')
+            error.http_status = exc.code
+            raise error from None
+        except (OSError, ValueError) as exc:
+            raise storage.OperationalError('Inbox typed read failed') from exc
+
+    def list_items(self, *, state='open'):
+        """Fetch all pages, retaining the existing newest-first display ordering."""
+        items, after = [], None
+        while True:
+            query = {'state': state, 'limit': 500}
+            if after is not None:
+                query['after'] = after
+            page = self._get('/v1/stores/inbox/items', **query)
+            rows, next_after = page.get('items'), page.get('next_after')
+            if (not isinstance(rows, list) or 'next_after' not in page
+                    or any(not isinstance(row, dict) or not isinstance(row.get('session_id'), str)
+                           or not isinstance(row.get('updated_at'), (int, float)) for row in rows)):
+                raise storage.OperationalError('invalid Inbox item page')
+            ids = [row['session_id'] for row in rows]
+            if (ids != sorted(set(ids)) or (ids and after is not None and ids[0] <= after)
+                    or (next_after is not None and (not ids or next_after != ids[-1]))):
+                raise storage.OperationalError('invalid Inbox pagination')
+            items.extend(rows)
+            if next_after is None:
+                return sorted(items, key=lambda row: row['updated_at'], reverse=True)
+            after = next_after
+
+    def get_item(self, session_id):
+        try:
+            row = self._get('/v1/stores/inbox/items/' + urllib.parse.quote(session_id, safe=''))
+        except storage.OperationalError as exc:
+            if getattr(exc, 'http_status', None) == 404:
+                return None
+            raise
+        if row.get('session_id') != session_id:
+            raise storage.OperationalError('invalid Inbox item response')
+        return row
 
     def observed_version(self):
         """A <=2s server-cached watermark, exclusively for background UI polls.
