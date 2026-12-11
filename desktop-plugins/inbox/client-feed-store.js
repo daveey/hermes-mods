@@ -89,16 +89,12 @@ export function createFeedStore({
     }
   }
 
-  const refresh = async ({ force = false, afterInflight = false, signal = null } = {}) => {
+  const refresh = ({ force = false, afterInflight = false, signal = null } = {}) => {
     if (signal?.aborted) return
     if (afterInflight && inflight) {
-      await inflight
-      return refresh({ force, afterInflight, signal })
+      return inflight.then(() => refresh({ force, afterInflight, signal }))
     }
-    if (inflight) {
-      again = true
-      return inflight
-    }
+    if (inflight) return inflight
     const routed = routedGateway()
     const gws = gatewayIds()
     const pass = ++readGen
@@ -333,7 +329,7 @@ export function createFeedStore({
     const ids = [...dirty]
     dirtyAll = false
     dirty.clear()
-    if (all) return void refresh()
+    if (all) return void refreshCommitted()
     for (const id of ids) void refreshGateway(id)
   }
 
@@ -377,6 +373,11 @@ export function createFeedStore({
     }
   }
 
+  const refreshCommitted = async () => {
+    while (inflight) await inflight
+    return refresh()
+  }
+
   return {
     clearFeedTimer,
     getReadGeneration,
@@ -386,6 +387,9 @@ export function createFeedStore({
     onShow,
     pendingAskDismissals,
     refresh,
+    // Canonical cross-consumer writes require a read started after any old pass.
+    // Ordinary readers join ingestion; writes/events require a newer pass.
+    refreshCommitted,
     refreshGateway
   }
 }

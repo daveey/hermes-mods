@@ -7,6 +7,7 @@ import {
   uuid
 } from './client-feeds.js'
 import { str } from './client-shared.js'
+import { reconcileCanonicalInbox } from './client-canonical-store.js'
 
 const VERIFY_POLL_MS = 2_500
 const VERIFY_MAX_TICKS = 24
@@ -56,8 +57,10 @@ export function createAskDecisions({
     $asks.set(prevAsks.filter(a => askDedupeKey(a) !== dedupe && a !== entry.raw))
     if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
     $busy.set(entry.uid)
+    let models = false
     try {
       const ok = await fn({ profileQ, prevAsks })
+      models = !!ok
       if (ok) {
         pendingAskDismissals.set(dedupe, { minPass: getReadGeneration() + 1, gateway: entryGw })
         const selLane = str($selectedLoopLane.get() || '').trim()
@@ -73,7 +76,7 @@ export function createAskDecisions({
       return false
     } finally {
       $busy.set('')
-      void refresh()
+      void Promise.resolve(reconcileCanonicalInbox(refresh, { models })).catch(() => {})
     }
   }
 

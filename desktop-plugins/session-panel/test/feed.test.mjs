@@ -18,6 +18,20 @@ const memoryStorage = () => {
 }
 globalThis.window = { localStorage: memoryStorage() }
 const m = await import('../plugin.js')
+const projection = await import('../aurora-projection.js')
+test('panel facade and projection module share exact transport and cache identity', () => {
+ for (const name of ['cachedModel', 'ingestBundle', 'feedCatchUp', 'feedPeek', 'feedPass', 'onFeedEvent', 'requestRefresh']) {
+  assert.equal(m[name], projection[name], name)
+ }
+ const route = { connectionId: 'shared', profile: 'default', session: 'identity' }
+ const health = { asks_ok: true }
+ projection.ingestBundle(route.connectionId, route.profile, { session: route.session, model: model('identity'), panel_health: health })
+ assert.equal(m.cachedModel(route), projection.cachedModel(route))
+ assert.equal(projection.healthCache.get(projection.routeKey(route)), health)
+ m.resetFeedForTests()
+ assert.equal(projection.cachedModel(route), null)
+ assert.equal(projection.healthCache.size, 0)
+})
 const route = (session = 'S1', connectionId = 'C1', profile = 'default') => ({ connectionId, profile, session })
 const model = revision => ({ version: 1, revision, header: { state: 'hub says waiting', counts: {}, pips: [] }, sections: Object.fromEntries(['needs_you', 'stuck', 'running', 'waiting', 'ready', 'done'].map(s => [s, []])) })
 const bundle = (session = 'S1', revision = 'r1') => ({ session, model: model(revision), tasks: [{ status: 'running' }], cards: { arbitrary: { human_request: 'ignored' } } })
@@ -44,6 +58,28 @@ let calls, reply
 beforeEach(() => {
  m.resetFeedForTests(); window.localStorage = memoryStorage(); calls = []; reply = () => answer()
  window.hermesDesktop = { api: async req => { calls.push(req); return reply(req) } }
+})
+test('canonical refresh application preserves freshness and rejects older owner-scoped models', async () => {
+ await m.feedCatchUp(target())
+ const freshness = { trusted: true, computed_at: 123 }
+ const original = { ...bundle(), model: { ...model('new'), freshness } }
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 9 }), bundle: original }), true)
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 8 }), bundle: bundle('S1', 'old') }), false)
+ assert.equal(m.cachedModel(route()).revision, 'new')
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 10 }), bundle: bundle('S1', 'updated') }), true)
+ assert.equal(m.cachedModel(route()).freshness, freshness)
+ assert.equal(m.feedVouches(route()), false, 'HTTP application alone never establishes live trust')
+ assert.equal(m.cachedModel(route('S1', 'other')), null)
+})
+test('canonical refresh application refuses malformed, changed-feed and unavailable responses', async () => {
+ await m.feedCatchUp(target())
+ const good = { ...answer(), bundle: bundle() }
+ for (const bad of [
+  { ...good, feed: undefined }, { ...good, feed: 'another' }, { ...good, epoch: 'other' },
+  { ...good, rev: 1.5 }, { ...good, bundle: bundle('other') },
+  { ...good, bundle: { ...bundle(), model: { ...model('unavailable'), diagnostics: ['aurora asks unavailable'] } } }
+ ]) assert.throws(() => projection.applyDecisionRefresh(route(), bad))
+ assert.equal(m.cachedModel(route()), null)
 })
 test('catch-up caches only the supplied model, with no claim of live transport', async () => {
  reply = () => answer({ bundles: { S1: bundle() } })
