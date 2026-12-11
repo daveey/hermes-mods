@@ -147,7 +147,9 @@ def test_profile_classification_is_read_only_and_exact(home, routed_store, monke
 
 
 def test_disabled_store_is_not_missing_and_does_not_create(home, monkeypatch):
-    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_SESSIONS', raising=False)
+    (home / 'config.yaml').write_text('persistence:\n  provider: sqlite\n')
     from hermes_cli import plugin_completions as api
     def forbidden(**kwargs):
         pytest.fail('disabled backend must refuse before routed readback')

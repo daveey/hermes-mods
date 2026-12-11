@@ -27,14 +27,8 @@ def _scope(job, home):
     target = scope.profile_dir
     if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise CapabilityUnsupported('completions.physical_owner_cp_required')
-    # Provider selection alone does not establish exact host/home reader policy.
-    from persistence.aurora import AuroraBackend
-    backend = AuroraBackend(read_only=True)
-    try:
-        if not backend.physical_owner_enabled(scope):
-            raise CapabilityUnsupported('completions.physical_owner_cp_required')
-    finally:
-        backend.close()
+    # CP repositories, not the retired physical-cell reader rollout, enforce
+    # existing runtime ownership and completion capabilities.
     owner = meta.get('owner') or {}
     if owner.get('board_backend') == 'cp' and (
             owner.get('profile_home') != str(scope.profile_dir)
