@@ -112,12 +112,9 @@ GUARD_SUITE = "repo-guards"
 GUARD_TESTS = ("test_sqlite_ro_guard.py", "test_card_id_regex_guard.py", "test_plugin_suites_ci.py")
 
 SUITE_OVERRIDES: dict[str, dict] = {
-    # Partition 140+ whole test files across bounded single-process pytest chunks (merged back into one suite row)
-    # so 4-vCPU runners execute them in ~3-4m instead of 12-17m without xdist plugin/timing interference.
+    # Partition 140+ whole test files across bounded pytest chunks (merged into one suite row) for 4-vCPU runners.
     "plugins/session-panel": {"file_chunks": 4},
-    # One 822-test suite was a 256s single-process critical path on the 3.14 PR leg (run 48790199929); four
-    # whole-file chunks use the runner's 4 vCPUs and merge back into the one canonical plugins/inbox row.
-    "plugins/inbox": {"file_chunks": 4},
+    "plugins/inbox": {"file_chunks": 4},  # 822 tests were a 256s single-process 3.14 leg (run 48790199929)
     # The real pre-commit publication tests (gitleaks + the repo's hooks on a bare origin) must be seen to run
     # in CI, not just counted: -vv (net -v after the base -q) names each, and "echo" prints their result lines.
     "plugins/live-checkout-guard": {"args": ["-vv"], "echo": r"tests_skill_publish\.py::\S+ (PASSED|SKIPPED|FAILED)"},
