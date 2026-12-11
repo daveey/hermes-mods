@@ -7,7 +7,7 @@ description: Use when a Mac is low on disk. Find, clean, ask first.
 
 ## Procedure
 
-1. **Look: measure the right volume.** Run `df -h / /System/Volumes/Data`. User data lives on the Data volume (`disk3s5`), so ignore the sealed `/` capacity figure. `diskutil apfs list` shows usage per volume, including Preboot and VM.
+1. **Look: measure the right volume.** Run `df -h / /System/Volumes/Data`. User data lives on the Data volume (`disk3s5`), so ignore the sealed `/` capacity figure. `diskutil apfs list` shows usage per volume, including Preboot and VM. Inspect `mount` before sizing user trees and use `du -x`: CoreDevice/DeviceFS can expose an attached device's large filesystem under `~/Library/Developer`, and test fixtures may mount images under Caches. Neither is internal reclaim inventory. Account for VM/swap consumption separately; do not delete swap files or infer authority to stop workloads from disk pressure.
 2. **Find the big consumers** in a single call: `du -sh ~/* ~/.[!.]* | sort -rh | head -25`. Then drill into `~/Library/{Application Support,Containers,Caches,Group Containers}`, `~/.local/share`, `~/.cache`, `~/code`, `/Applications`, `/opt`, `/usr/local` and `/private/tmp`.
    - `du` usually accounts for 30–40 GB less than the volume reports. That gap is system data, purgeable space or snapshots that can't be read without sudo. Mention it, but don't chase it.
    - For VM disk images, check `du -sh`, not `ls -l`. Files like Docker.raw and podman `*.raw` are sparse: `ls` shows the maximum size (30–64 GB), while `du` shows what is actually on disk.
