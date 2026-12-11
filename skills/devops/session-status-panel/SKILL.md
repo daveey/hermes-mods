@@ -80,6 +80,8 @@ A bound choice goes through the existing user-steps decision operation, with exa
 
 Completion criterion: one authoritative producer, a documented contract, Python and actual-renderer regression coverage, and no duplicate parser/classifier.
 
+For sequenced agent-state source fallback and transcript completion ACK commit ordering, read `references/agent-state-observation-ordering.md`.
+
 ## Golden-fixture recipe
 
 Before adding or running golden fixtures (real-reducer Python + `hub-model.test.mjs`, test commands, core pinning, private historical goldens), read `references/golden-fixtures.md`.
