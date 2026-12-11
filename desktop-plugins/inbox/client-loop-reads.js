@@ -135,7 +135,7 @@ export function createLoopReads({
         try {
           const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
           const res = await ctx.rest(loopsPath, opts)
-          if (seq !== loopsFetchSeq) return $loopsData.get()
+          if (signal?.aborted || seq !== loopsFetchSeq) return $loopsData.get()
           if (res && typeof res === 'object') {
             const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
             const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
@@ -155,7 +155,7 @@ export function createLoopReads({
           lastErr = e
         }
       }
-      if (seq !== loopsFetchSeq) return $loopsData.get()
+      if (signal?.aborted || seq !== loopsFetchSeq) return $loopsData.get()
       if (chosen) {
         const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
           ? chosen.role_policy_presets
@@ -252,7 +252,7 @@ export function createLoopReads({
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
         const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 25_000 }))
-        if (seq !== loopViewFetchSeq.get(laneKey)) return null
+        if (signal?.aborted || seq !== loopViewFetchSeq.get(laneKey)) return null
         if (res && typeof res === 'object') {
           $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
         }
@@ -264,6 +264,7 @@ export function createLoopReads({
         }
         return res
       } catch (e) {
+        if (signal?.aborted) return null
         const msg = str(e?.message || e)
         $loopViewError.set(msg)
         if (seq === loopViewFetchSeq.get(laneKey)) {

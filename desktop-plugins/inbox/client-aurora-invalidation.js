@@ -29,7 +29,7 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
     const lane = selectedLane()
     const campaign = selectedCampaign()
     await Promise.allSettled([
-      Promise.resolve().then(() => !disposed && refresh()),
+      Promise.resolve().then(() => !disposed && refresh({ force: true, afterInflight: true, signal: controller.signal })),
       Promise.resolve().then(async () => {
         // /loops?refresh=1 invalidates both portfolio and detail TTL caches.
         // Read detail afterwards so the notification cannot just return a cached

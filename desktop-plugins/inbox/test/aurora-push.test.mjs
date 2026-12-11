@@ -22,7 +22,7 @@ function setup() {
   return { store, calls, pending, hold: value => { hold = value } }
 }
 const notify = (store, topic) => store.onAuroraChanged({ payload: { topic, entity_id: 'entity-a' } })
-const counts = calls => [calls.filter(p => p === '/items').length, calls.filter(p => p === '/loops' || p.startsWith('/loops?')).length, calls.filter(p => p.startsWith('/loops/view')).length]
+const counts = calls => [calls.filter(p => p.startsWith('/items')).length, calls.filter(p => p === '/loops' || p.startsWith('/loops?')).length, calls.filter(p => p.startsWith('/loops/view')).length]
 
 test('health-only lease suppresses redundant loop polls, expires closed, and retains 60s safety', async () => {
   const realNow = Date.now
@@ -218,4 +218,56 @@ test('plugin subscription delivers Aurora events and unregisters on disposal wit
     assert.deepEqual(intervals.map(i => i.ms), [300_000, 20_000])
   } finally { disposers.forEach(fn => fn()) }
   assert.equal(callbacks.size, 0)
+})
+
+test('push requests fresh items after an older items read completes', async () => {
+  const calls = [], pending = []
+  let hold = true
+  const store = m.createStore({
+    storage: { get: (k, f) => f, set() {} },
+    rest: async path => {
+      calls.push(path)
+      if (path.startsWith('/items')) {
+        if (hold) await new Promise(resolve => pending.push(resolve))
+        return { items: [], asks: [], asks_ok: true }
+      }
+      return { available: true, loops: [], workers: [] }
+    }
+  })
+  try {
+    const older = store.refresh()
+    notify(store, 'cards')
+    await sleep(460)
+    assert.equal(calls.filter(p => p.startsWith('/items')).length, 1)
+    hold = false
+    pending.splice(0).forEach(resolve => resolve())
+    await older
+    await sleep(80)
+    assert.ok(calls.includes('/items?refresh=1'), 'post-event read bypasses backend SWR')
+  } finally { store.dispose() }
+})
+
+test('dispose fences publication from an already running push read', async () => {
+  for (const detail of [false, true]) {
+    let release
+    const store = m.createStore({
+      storage: { get: (k, f) => f, set() {} },
+      rest: async path => {
+        if (path.startsWith(detail ? '/loops/view' : '/loops?')) {
+          await new Promise(resolve => { release = resolve })
+          return detail ? { lane: 'alpha', marker: 'late' } : { available: true, loops: [{ lane: 'late' }] }
+        }
+        return path.startsWith('/loops') ? { available: true, loops: [] } : { items: [], asks: [], asks_ok: true }
+      }
+    })
+    store.$selectedLoopLane.set('alpha')
+    notify(store, 'cards')
+    await sleep(460)
+    assert.equal(typeof release, 'function')
+    store.dispose()
+    release()
+    await sleep(40)
+    assert.ok(!store.$loopsData.get().loops.some(x => x.lane === 'late'))
+    assert.notEqual(store.$loopViewByLane.get()?.alpha?.marker, 'late')
+  }
 })

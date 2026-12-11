@@ -1,7 +1,7 @@
 """/api/plugins/inbox — REST for the Desktop Unified Attention Inbox (see ../store.py, ../card_types.py).
 
 GET  /ping                      {ok, api}   (api 4 = unified attention inbox: items + asks + social_sessions + riff)
-GET  /items                     {items:[...], asks:[...], social_sessions:[...], profile, feed}
+GET  /items[?refresh=1]          {items:[...], asks:[...], social_sessions:[...], profile, feed}
 POST /items                     {title, body, accept_prompt?, key?, poster?, cwd?, prompt_label?, type?, fields?}
                                  -> {session_id, updated}
 GET  /items/{sid}[?profile=p]    item (any state) or 404
@@ -584,12 +584,19 @@ def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
 
 
-def _get_items_cached(*, include_asks: bool = True) -> Dict[str, Any]:
+def _get_items_cached(*, include_asks: bool = True, refresh: bool = False) -> Dict[str, Any]:
+    global _ITEMS_GEN
     if not include_asks:
         return _gather_items_payload(include_asks=False)
     if not _items_swr_enabled():
         return _gather_items_payload()
     key = _items_cache_key()
+    if refresh:
+        # An SSE invalidation requires a canonical read even inside the warm TTL.
+        # Fence older in-flight refreshes without evicting unrelated cached keys.
+        with _ITEMS_CACHE_LOCK:
+            _ITEMS_GEN += 1
+        return _refresh_items_cache(key)
     now = time.monotonic()
     stale_hit: Optional[Dict[str, Any]] = None
     with _ITEMS_CACHE_LOCK:
@@ -607,9 +614,9 @@ def _get_items_cached(*, include_asks: bool = True) -> Dict[str, Any]:
 
 
 @router.get("/items")
-async def items(include_asks: int = 1) -> Dict[str, Any]:
+async def items(include_asks: int = 1, refresh: int = 0) -> Dict[str, Any]:
     want_asks = bool(include_asks)
-    payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks)
+    payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks, refresh=bool(refresh))
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)
