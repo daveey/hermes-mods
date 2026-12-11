@@ -501,14 +501,14 @@ function keyStore(focused = 'x1', answers = () => ({ ok: true, items: [] })) {
 }
 
 test('a reload without onDispose (older core) replaces window refresh listener instead of stacking it', () => {
-  const live = new Set()
-  globalThis.window = { addEventListener: (_t, fn) => live.add(fn), removeEventListener: (_t, fn) => live.delete(fn) }
+  const live = new Map()
+  globalThis.window = { addEventListener: (event, fn) => live.set(fn, event), removeEventListener: (_t, fn) => live.delete(fn) }
   try {
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
     const ctx = { storage: { get: (k, f) => f, set() {} }, rest: async () => ({ items: [] }), setInterval() {}, register() {} }
     m.default.register(ctx)
     m.default.register(ctx)
-    assert.equal(live.size, 1)
+    assert.deepEqual([...live.values()].sort(), ['hermes:canonical-store-changed', m.INBOX_REFRESH_EVENT].sort())
   } finally {
     delete globalThis.window
   }
@@ -551,8 +551,7 @@ test('register installs hermes-inbox-refresh listener (no composer Bar or social
       register: r => regs.push(r),
       onDispose: fn => disposers.push(fn)
     })
-    assert.equal(added.length, 1)
-    assert.equal(added[0][0], m.INBOX_REFRESH_EVENT)
+    assert.deepEqual(added.map(([event]) => event), ['hermes:canonical-store-changed', m.INBOX_REFRESH_EVENT])
     assert.equal(regs.some(r => r.id === 'bar' || r.area === 'composer.top'), false, 'retired composer Bar is not registered')
     assert.equal(regs.some(r => r.id === 'social-card' && r.area === 'transcript.directives'), true, 'read-only fallback for historical ::social-card transcripts remains registered')
     disposers.forEach(fn => fn())

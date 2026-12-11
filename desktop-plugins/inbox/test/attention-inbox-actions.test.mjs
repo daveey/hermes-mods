@@ -506,6 +506,8 @@ test('decideAsk restores ask only when targeted ask/hold stays active, and unblo
     assert.ok(store.$asks.get().some(a => a.card_id === 'c_still_red'), 'restores ask instead of silently disappearing')
 
     // 3. unblockAskNow 404 fallback invokes submitDecide once inside a single runOptimisticAskAction (single refresh)
+    // Earlier decisions reconcile asynchronously; drain those before measuring this action.
+    await sleep(20)
     const pollsBefore = itemsPolls
     serverAsks.length = 0
     await store.unblockAskNow({ uid: 'u-404', card_id: 'c_404', session_id: 's1', raw: { card_id: 'c_404' } })

@@ -33,6 +33,22 @@ their own public facade. Every store is still created by registration, not at
 module scope. Sibling imports share their evaluated client module within one
 plugin graph (below the installed loader's 128-file limit).
 
+
+The Session Panel registration publishes a versioned canonical projection store
+at `window.__sessionPanel.projection`. `client-canonical-store.js` attaches the
+existing Inbox store by identity; `projection.get('inbox')` returns those exact
+atoms, while `projection.get('session-panel')` exposes the owner-qualified model
+cache. One service dispatches session-panel push events and visibility changes;
+the two safety cadences remain distinct because global Inbox `/items` snapshots
+and session-qualified model bundles are different contracts. No raw-card fallback
+or global-ask-presence inference is permitted for panel model freshness.
+
+Inbox works without Session Panel. Registration in either order, Panel disable
+and hot reload transfer the same Inbox slice between standalone and shared
+transport without refetching or copying its optimistic state. Unsubscribe is
+identity-qualified and idempotent. Independent lane/loop reads remain in Inbox;
+interactive decision receipt verification retains its owner-specific endpoint.
+
 ## Aurora push invalidation
 
 `plugin.session-panel.aurora` gateway notifications with payload topics `cards`,
@@ -57,6 +73,7 @@ cache and pushing `plugin.inbox.changed` without periodic CP watermark or asks
 reads. Reconnect/resync invalidates the cache too; API writes push immediately.
 Local-only stores retain file observation. SSE failures reconnect with bounded
 backoff; the Desktop safety/fallback reads remain available.
+
 
 Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported

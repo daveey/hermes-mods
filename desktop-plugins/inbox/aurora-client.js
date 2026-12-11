@@ -1,5 +1,6 @@
 // Public client exports and per-store composition.
 import { atom } from '@hermes/plugin-sdk'
+export { linkCanonicalStore } from './client-canonical-store.js'
 import { str } from './client-shared.js'
 import { currentHashPath } from './client-desktop-layout.js'
 import { createAttentionState } from './client-attention-state.js'
@@ -277,6 +278,7 @@ export function createStore(ctx) {
     onShow: showFeed,
     pendingAskDismissals,
     refresh,
+    refreshCommitted,
     refreshGateway
   } = createFeedStore({
     $items,
@@ -537,7 +539,7 @@ export function createStore(ctx) {
     ctx,
     $items,
     $busy,
-    refresh,
+    refresh: refreshCommitted,
     submitSessionPrompt,
     open,
     localRiffs,
@@ -600,7 +602,7 @@ export function createStore(ctx) {
     advanceSelectionFrom,
     getReadGeneration,
     pendingAskDismissals,
-    refresh,
+    refresh: refreshCommitted,
     fetchLoopView,
     ctx,
     openDiscuss,
@@ -694,6 +696,7 @@ export function createStore(ctx) {
     $busy,
     $selected,
     refresh,
+    refreshCommitted,
     refreshGateway,
     onChanged,
     onPanelChanged,

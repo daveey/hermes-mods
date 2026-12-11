@@ -22,10 +22,8 @@ import {
   NEEDS_YOU_DRAWER_PANE_ID,
   PALETTE_AREA,
   PANES_AREA,
-  POLL_MS,
   ROLE_LOG_PATH,
   ROUTES_AREA,
-  SESSION_PANEL_CHANGED_EVENT,
   SIDEBAR_SECTIONS,
   TITLEBAR_CENTER_AREA,
   createStore,
@@ -36,6 +34,7 @@ import {
   isPortalShellActive,
   itemFor,
   log,
+  linkCanonicalStore,
   pollWhileVisible,
   purgeCronTranscriptTailCache,
   str,
@@ -66,7 +65,9 @@ export default {
   description: 'Unified Attention Inbox, Three-Column Lane Deck, and Repo & Campaign Loops.',
   register(ctx) {
     const store = createStore(ctx)
-    if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
+    if (typeof window !== 'undefined') window.__inbox?.disposeCanonical?.()
+    const facade = { store, refresh: store.refresh }
+    if (typeof window !== 'undefined') window.__inbox = facade
     ensureSingleLeftSidebarPanel()
     purgeCronTranscriptTailCache()
     healThreeColumnLayoutTree()
@@ -80,14 +81,17 @@ export default {
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
-    const offPanel = typeof subscribe === 'function' ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
-    if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
+    const offCanonical = linkCanonicalStore(store, { subscribe,
+      setInterval: (fn, ms) => ctx.setInterval(fn, ms),
+      clearInterval: off => { if (typeof off === 'function') off() } })
+    facade.disposeCanonical = offCanonical
+    ctx.onDispose?.(offCanonical)
     const offAurora = typeof subscribe === 'function' ? subscribe(AURORA_EVENT, store.onAuroraChanged) : null
     if (typeof offAurora === 'function') ctx.onDispose?.(offAurora)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
     let loopsOffRouteTicks = 0
-    pollWhileVisible(ctx, () => { void store.refresh() }, POLL_MS, () => { void store.onShow() })
+
     pollWhileVisible(
       ctx,
       () => {
