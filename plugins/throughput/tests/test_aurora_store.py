@@ -150,6 +150,5 @@ def test_sampler_skips_sqlite_state_db_under_aurora_primary(tmp_path: Path, monk
 
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_STORES_FORCE", "1")
-    assert sampler_mod.state_dbs(tmp_path) == []
-    with pytest.raises(RuntimeError, match="retired"):
-        sampler_mod.ro_connect(state_db)
+    for retired in ("state_dbs", "token_state_dbs", "ro_connect"):
+        assert not hasattr(sampler_mod, retired)

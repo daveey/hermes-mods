@@ -61,12 +61,6 @@ Run `./scripts/test-all --no-core -k throughput` from the repository root.
 
 ## Aurora auxiliary ledger
 
-If CP is already authoritative and value backfill refuses a divergent item, do
-not weaken that guard or inject historical deltas. Use the separately reviewed
-[historical source-generation custody operator](VALUE_SOURCE_CUSTODY.md) for
-complete immutable bytes/rows and a no-import reconciliation report. Historical
-custody is not operational parity or retirement authorization.
-
 On every exact live default/profile home, `value.sqlite` is a legacy filename only:
 `ValueStore` uses the CP `throughput_value` schema, including events, item
 metadata and calibration examples. Multi-statement overrides are transactional;
@@ -79,37 +73,8 @@ restore SQLite. The adapter uses the self-contained `throughput/pg_bridge.py`;
 no retired plugin is imported. Series already uses CP auxiliary throughput
 stores and likewise never selects SQLite on a live path.
 
-After CP migration `031_throughput_accounts.sql` is deployed, backfill the
-three auxiliary stores with the same tool (run a dry-run BEFORE `--commit`):
-
-```sh
-python plugins/throughput/migrate_aux_sqlite.py --home "$HERMES_HOME" --store value
-python plugins/throughput/migrate_aux_sqlite.py --home "$HERMES_HOME" --store value --commit
-# Repeat with --store selection and --store pacing.
-```
-
-The default dry-run performs `INSERT ... ON CONFLICT DO NOTHING` and key/count
-checks inside a transaction that is rolled back. A committed retry is idempotent
-and never overwrites live rows. Pacing archives preserve SQLite rowids (including
-duplicate readings); source partitions distinguish the default home from profiles.
-After loading the new plugin code, re-backfill, read committed counts/keys back,
-and record main DB/WAL mtimes. Require 24 hours with no writes before moving
-SQLite and its sidecars into a dated quarantine directory; retain it 14 days.
-The tool does not move or delete files. It reads source bytes into a private
-DB + WAL snapshot and opens SQLite only on that copy, leaving the original
-DB/WAL/SHM footprint unchanged. Source identity, timestamps, and hashes must
-stay stable through copying AND the destination transaction; a changed source
-rolls back before commit. Retry a busy source during an online quiet window;
-never stop gateway services or ignore a WAL. A new legacy event targeting an
-already-divergent CP item is a causal conflict, not successful parity: the whole
-backfill fails closed before inserting it. Preserve the original archive for
-reconciliation; never append stale deltas to a newer CP override.
-`series.sqlite` retirement additionally
-requires checking retained-window coverage against CP `aux_throughput_minutes`;
-its older expired samples need not be present in an actively pruned series.
-
 Tests: `tests/test_value_aurora.py` pins CP failure, live-path gating, env-file
-selection, and optional end-to-end business semantics/backfill/competing-client
+selection, and optional end-to-end business semantics/competing-client
 proofs. For the latter, set `HERMES_AUX_TEST_CP_URL` to a disposable loopback CP
 on a nonproduction port with a disposable PostgreSQL DB and token `fixture`.
 Default test execution uses a dead loopback port, never live Aurora.

@@ -19,7 +19,6 @@ def setup(tmp_path, monkeypatch):
 
 def test_primary_tick_uses_cp_not_retired_sqlite(tmp_path,monkeypatch):
     sampler,st,data,request=setup(tmp_path,monkeypatch)
-    monkeypatch.setattr(S,'_aurora_primary_enabled_for',lambda root:True)
     sampler.sample_local_tokens=Mock(side_effect=AssertionError('retired SQLite'))
     sampler.sample_local_sessions=Mock(side_effect=AssertionError('retired SQLite'))
     sampler.sample_slots=Mock();sampler.write_fleet_limit=Mock()
@@ -71,19 +70,7 @@ def test_deployed_cp_contract_without_optional_scope(tmp_path,monkeypatch):
 
 
 def test_default_registry_ingests_aurora_workers_usage_when_legacy_module_absent(tmp_path, monkeypatch):
-    import builtins
-    real_import = builtins.__import__
-
-    def _no_legacy_worker_node(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == 'hermes_cli' and fromlist and 'kanban_worker_node' in fromlist:
-            raise ImportError('kanban_worker_node retired')
-        if name == 'hermes_cli.kanban_worker_node':
-            raise ImportError('kanban_worker_node retired')
-        return real_import(name, globals, locals, fromlist, level)
-
     st = ST.Store(tmp_path / 'series.sqlite')
-    monkeypatch.setattr(builtins, '__import__', _no_legacy_worker_node)
-    monkeypatch.setattr(S, '_aurora_primary_enabled_for', lambda root: True)
     monkeypatch.setattr(ST, '_aurora_throughput_config', lambda path: ('http://example.invalid', 'test', 'default'))
 
     # Non-owner host without throughput-aurora-source.json does not poll /v1/workers/usage.
