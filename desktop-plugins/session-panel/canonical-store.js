@@ -33,10 +33,13 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
     const entry = { dirty: true }
     entry.promise = (async () => {
       await Promise.resolve(flights.get(slice)).catch(() => {})
+      let completed = false
       while (entry.dirty && !disposed && slices.get(id) === slice) {
         entry.dirty = false
         await read(id, true)
+        completed = true
       }
+      return completed
     })().finally(() => { if (invalidations.get(slice) === entry) invalidations.delete(slice) })
     invalidations.set(slice, entry)
     return entry.promise

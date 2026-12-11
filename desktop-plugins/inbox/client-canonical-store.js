@@ -10,7 +10,7 @@ export function reconcileCanonicalInbox(refresh, { models = false, window: win =
   const service = win?.__sessionPanel?.projection
   if (typeof service?.invalidate !== 'function' || !service.get('inbox')) return refresh()
   return Promise.all([
-    service.invalidate('inbox'),
+    Promise.resolve(service.invalidate('inbox')).then(done => done === false ? refresh() : done),
     ...(models ? [service.invalidate('session-panel')] : [])
   ])
 }

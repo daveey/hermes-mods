@@ -119,8 +119,8 @@ test('standalone decision forces a read after a direct pre-write flight', async 
   try {
     const old = store.refresh()
     await tick()
-    await store.decideAsk({ uid: 'ask:A', ask_id: 'A', source: 'aurora', session_id: 'S', gateway: 'local' }, { id: 'approve', action: 'release' })
-    release(); await old; await tick(); await tick()
+    const decision = store.decideAsk({ uid: 'ask:A', ask_id: 'A', source: 'aurora', session_id: 'S', gateway: 'local' }, { id: 'approve', action: 'release' })
+    await tick(); release(); await old; await decision; await tick(); await tick()
     assert.equal(requests, 2)
     assert.equal(store.$items.get()[0].updated_at, 2)
   } finally { store.dispose(); globalThis.window = previous }
@@ -177,6 +177,35 @@ test('model invalidation cannot join a direct pre-write model pass', async () =>
     assert.equal(requests, 2)
     assert.equal(models.cachedModel({ connectionId: 'local', profile: 'default', session: 'S' }).revision, 2)
   } finally { service.dispose(); models.resetProjectionForTests(); globalThis.window = previous }
+})
+
+test('pending committed Inbox reconciliation survives provider disable and replacement', async () => {
+  for (const replacement of [false, true]) {
+    const previous = globalThis.window
+    const win = globalThis.window = new EventTarget()
+    const env = { window: win, setInterval: () => 1, clearInterval: () => {} }
+    const service = createCanonicalStore(env)
+    win.__sessionPanel = { projection: service }
+    let requests = 0, release, next
+    const store = createStore({ rest: async () => {
+      const pass = ++requests
+      if (pass === 1) await new Promise(resolve => { release = resolve })
+      return { items: [{ session_id: 'S', updated_at: pass }], asks: [], asks_ok: true, asks_configured: true }
+    } })
+    const detach = linkCanonicalStore(store, env)
+    try {
+      const old = service.read('inbox')
+      await tick()
+      const after = reconcileCanonicalInbox(store.refreshCommitted, { window: win })
+      delete win.__sessionPanel
+      if (replacement) { next = createCanonicalStore(env); win.__sessionPanel = { projection: next } }
+      win.dispatchEvent(new Event('hermes:canonical-store-changed'))
+      service.dispose()
+      release(); await old; await after
+      assert.equal(requests, 2)
+      assert.equal(store.$items.get()[0].updated_at, 2)
+    } finally { detach(); service.dispose(); next?.dispose(); store.dispose(); globalThis.window = previous }
+  }
 })
 
 test('post-write invalidation waits for pre-write ingestion and coalesces trailing reads', async () => {
