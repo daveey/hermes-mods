@@ -59,6 +59,28 @@ beforeEach(() => {
  m.resetFeedForTests(); window.localStorage = memoryStorage(); calls = []; reply = () => answer()
  window.hermesDesktop = { api: async req => { calls.push(req); return reply(req) } }
 })
+test('canonical refresh application preserves freshness and rejects older owner-scoped models', async () => {
+ await m.feedCatchUp(target())
+ const freshness = { trusted: true, computed_at: 123 }
+ const original = { ...bundle(), model: { ...model('new'), freshness } }
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 9 }), bundle: original }), true)
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 8 }), bundle: bundle('S1', 'old') }), false)
+ assert.equal(m.cachedModel(route()).revision, 'new')
+ assert.equal(projection.applyDecisionRefresh(route(), { ...answer({ rev: 10 }), bundle: bundle('S1', 'updated') }), true)
+ assert.equal(m.cachedModel(route()).freshness, freshness)
+ assert.equal(m.feedVouches(route()), false, 'HTTP application alone never establishes live trust')
+ assert.equal(m.cachedModel(route('S1', 'other')), null)
+})
+test('canonical refresh application refuses malformed, changed-feed and unavailable responses', async () => {
+ await m.feedCatchUp(target())
+ const good = { ...answer(), bundle: bundle() }
+ for (const bad of [
+  { ...good, feed: undefined }, { ...good, feed: 'another' }, { ...good, epoch: 'other' },
+  { ...good, rev: 1.5 }, { ...good, bundle: bundle('other') },
+  { ...good, bundle: { ...bundle(), model: { ...model('unavailable'), diagnostics: ['aurora asks unavailable'] } } }
+ ]) assert.throws(() => projection.applyDecisionRefresh(route(), bad))
+ assert.equal(m.cachedModel(route()), null)
+})
 test('catch-up caches only the supplied model, with no claim of live transport', async () => {
  reply = () => answer({ bundles: { S1: bundle() } })
  assert.equal(await m.feedCatchUp(target()), true)

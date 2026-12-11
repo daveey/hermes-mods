@@ -207,6 +207,7 @@ import {
   WARM_MAX,
   WARM_RECENT,
   WARM_SIDEBAR,
+  applyDecisionRefresh,
   cachedModel,
   connKey,
   covers,
@@ -1913,15 +1914,9 @@ async function refreshDecisionPanel(intent, call, timing = null) {
     p.key === intent.key
   try {
     const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
-    if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) throw Error('Panel refresh unavailable')
-    if (isAsksUnavailableDiagnostic(data.bundle.model.diagnostics)) throw Error('Canonical decision status unavailable')
-    const cur = feeds.get(connKey(route.connectionId, route.profile))
-    if (cur && (cur.feed !== data.feed || cur.epoch !== data.epoch)) throw Error('Panel feed changed; check status')
-    // An unrelated chat may have advanced the connection cursor. The per-scope
-    // version fence below, not that global cursor, owns this model's freshness.
-    // Replace the temporary receipt presentation with canonical classification.
+    // A late refresh must not clear the receipt for a newer canonical revision.
+    if (!applyDecisionRefresh(route, data)) throw Error('Panel refresh superseded; check status')
     for (const [id, p] of provisionalDecisions) if (ownReceipt(id, p)) provisionalDecisions.delete(id)
-    ingestBundle(route.connectionId, route.profile, data.bundle, data)
     modelChanged()
     feedLog(`decision model-applied refresh_ms=${(performance.now()-started).toFixed(1)} rev=${data.rev}`)
   } catch (e) {

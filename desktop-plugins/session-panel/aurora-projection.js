@@ -362,24 +362,33 @@ export async function requestRefresh(route, { nowMs = Date.now(), call = null } 
       timeoutMs: 5_000,
       body: { session: route.session }
     })
-    if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.feed !== 'string' || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) return false
-    if (isAsksUnavailableDiagnostic(data.bundle.model.diagnostics)) return false
-    const cur = feeds.get(key)
-    if (cur && (cur.unsupported || cur.feed !== data.feed || cur.epoch !== data.epoch)) return false
-    const prev = cachedModel({ connectionId: route.connectionId, profile, session: route.session })
-    const model = data.bundle.model.freshness ? data.bundle.model
-      : (prev?.freshness ? { ...data.bundle.model, freshness: prev.freshness } : data.bundle.model)
-    const bundle = model === data.bundle.model ? data.bundle : { ...data.bundle, model }
-    const applied = ingestBundle(route.connectionId, profile, bundle, data)
-    if (applied && cur && feedIsLive(cur) && data.rev >= cur.rev && data.bundle.model?.freshness?.trusted === true) {
-      cur.fresh = [...new Set([...(cur.fresh || []), data.bundle.session])]
-      modelChanged()
-    }
-    return applied
+    return applyDecisionRefresh(route, data)
   } catch (e) {
     log('panel refresh failed', route.connectionId, e?.message || e)
     return false
   }
+}
+
+/** Apply canonical refreshes through the same owner/revision/freshness fences,
+ * whether requested interactively or following a recorded decision. */
+export function applyDecisionRefresh(route, data) {
+  if (!route?.connectionId || !route?.session || data?.bundle?.session !== route.session ||
+      !validModel(data.bundle.model) || typeof data.feed !== 'string' ||
+      typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) throw Error('Panel refresh unavailable')
+  if (isAsksUnavailableDiagnostic(data.bundle.model.diagnostics)) throw Error('Canonical decision status unavailable')
+  const profile = route.profile || 'default'
+  const cur = feeds.get(connKey(route.connectionId, profile))
+  if (cur && (cur.unsupported || cur.feed !== data.feed || cur.epoch !== data.epoch)) throw Error('Panel feed changed; check status')
+  const prev = cachedModel({ ...route, profile })
+  const model = data.bundle.model.freshness ? data.bundle.model
+    : (prev?.freshness ? { ...data.bundle.model, freshness: prev.freshness } : data.bundle.model)
+  const bundle = model === data.bundle.model ? data.bundle : { ...data.bundle, model }
+  const applied = ingestBundle(route.connectionId, profile, bundle, data)
+  if (applied && cur && feedIsLive(cur) && data.rev >= cur.rev && data.bundle.model?.freshness?.trusted === true) {
+    cur.fresh = [...new Set([...(cur.fresh || []), data.bundle.session])]
+    modelChanged()
+  }
+  return applied
 }
 
 export const FEED_FOCUS = { delays: [0, 250, 750], retryMs: [2_000, 5_000, 10_000, 15_000] }
