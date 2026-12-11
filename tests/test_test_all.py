@@ -578,6 +578,30 @@ class TestAll(unittest.TestCase):
                          ('plugins/session-panel', 'FAIL', 9, 1))
         self.assertTrue(any('test_boom' in fid for fid in red_row['failed_ids']), red_row)
 
+    def test_inbox_chunks_preserve_files_skips_and_failure_aggregation(self):
+        plugin = self.root / 'plugins' / 'inbox' / 'tests'
+        plugin.mkdir(parents=True)
+        (plugin / 'test_skip.py').write_text('import pytest\n\ndef test_s():\n    pytest.skip(\"needs core\")\n')
+        for i in range(7):
+            (plugin / f'test_part_{i}.py').write_text('def test_ok(): pass\n')
+        runner = runpy.run_path(str(RUNNER))
+        suites = [s for s in runner['discover'](self.root, None, False) if s['name'] == 'plugins/inbox']
+        chunks = runner['expand_file_chunks'](suites, 4)
+        self.assertEqual(len(chunks), 4)
+        self.assertEqual(sorted(t for c in chunks for t in c['targets']), sorted(suites[0]['targets']))
+        self.assertEqual({c['_chunk_parent'] for c in chunks}, {'plugins/inbox'})
+        report = self.root / 'inbox.json'
+        r = run(self.root, '--exact', '-k', 'plugins/inbox', '-j', '4', '--json', str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = json.loads(report.read_text())['suites']
+        self.assertEqual([x['name'] for x in rows], ['plugins/inbox'])
+        self.assertEqual((rows[0]['status'], rows[0]['passed'], rows[0]['skipped']), ('PASS', 7, 1))
+        (plugin / 'test_part_3.py').write_text('def test_boom(): assert False\n')
+        red = run(self.root, '--exact', '-k', 'plugins/inbox', '-j', '4', '--json', str(report))
+        self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+        row = json.loads(report.read_text())['suites'][0]
+        self.assertEqual((row['status'], row['passed'], row['failed'], row['skipped']), ('FAIL', 6, 1, 1))
+
     def test_concurrent_suites_isolate_hermes_home_and_tmpdir(self):
         out_a, out_b = self.root / 'a.json', self.root / 'b.json'
         make_tree(self.root, {
