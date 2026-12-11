@@ -45,7 +45,9 @@ its five human-only categories, writer-path proof, step-by-step physical asks,
 `why_existing_primitives_insufficient`, and builder-ceiling recovery still apply.
 Use `kanban_ask_human` for human decisions/approval/physical steps; reserve
 `kanban_block` for operational/internal escalations. Async CI/deploy/timer waits
-and card dependencies use typed waits/dependencies, not human blocks.
+and card dependencies use typed waits/dependencies, not human blocks. Verified
+human asks surface in [session-status-panel](../session-status-panel/SKILL.md):
+`choices` carry explicit `choice_id`s; their labels supply tile order and names.
 
 In-limits engineering choices are autonomous, not acceptance waivers. New spend
 above the standing limit on the recommended option, recurring billing, new
