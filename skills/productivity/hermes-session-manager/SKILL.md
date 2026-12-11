@@ -232,6 +232,13 @@ say what's running, never what needs the user.
   this chat as its origin (`via=created`, empty `notify-list`) can't be detached (`edit --session-id` refuses
   empty); if it is lane-gated with no runner, move the defect to a HERMES-NOTE comment and archive it with
   restore steps.
+- Grey idle chats whose own work ended but whose filed cards are still open/blocked: on Aurora they're linked by the
+  card's `owning_session_id`. `hermes kanban edit --session-id` does not change it. Instead, move the cards to the
+  lane inbox chat (`project_inbox_<lane>`): `PATCH $HERMES_AURORA_CP_URL/v1/cards/<id>` with
+  `{"owning_session_id":"project_inbox_<lane>"}`. Retry on `storage_unavailable`, which is transient. Then
+  `POST /v1/sessions/<sid>/refresh-outcome` and read back `done`. Record the original owners in
+  `~/.hermes/session-manager/` so the change can be undone. Keep chats with a card mid-acceptance. On Aurora hosts,
+  `hermes sessions outcome-audit` / `outcome` don't exist; read `metadata.outcome` from `GET /v1/sessions?source=desktop`.
 - "Too many chats track the same cards" / one session per card: follow [Card link dedupe](references/card-link-dedupe.md).
 - Verify completion with `hermes sessions outcome <id> --refresh --json`, then read it back; without
   `--refresh` the command only reads stored state. Live card links can restore `waiting` after a done declaration. Trace remote links to the
