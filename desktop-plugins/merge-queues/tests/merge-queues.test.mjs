@@ -244,6 +244,8 @@ test('repo cards: auto-expand rules and labels', () => {
   assert.equal(P.expandedByDefault({ depth: 2 }), true)
   assert.equal(P.expandedByDefault({ depth: 0, main_health: { state: 'failure' } }), true)
   assert.equal(P.expandedByDefault({ depth: 0 }), false)
+  assert.equal(P.expandedByDefault({ mode: 'pr_queue', depth: 5, severity: 'blocked', entries: [{ alarm: false }] }), false)
+  assert.equal(P.expandedByDefault({ mode: 'pr_queue', depth: 1, entries: [{ alarm: true }] }), true)
   assert.equal(P.modePill({ mode: 'native_mq', strategy: 'HEADGREEN' }), 'Native MQ · HEADGREEN')
   assert.equal(P.modePill({ mode: 'merge_train' }), 'Merge Train')
   assert.equal(P.modePill({ mode: 'pr_queue' }), 'Open PRs (manual)')

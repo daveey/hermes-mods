@@ -461,6 +461,11 @@ class Collector:
     def _enrich(self, r, out, now) -> List[Dict]:
         base = f'/repos/{r.repo}'
         done: List[Dict] = []
+        rem = self.gh.rate.remaining
+        if rem is not None and rem < 200 and (self.gh.rate.reset_at is None or now <= self.gh.rate.reset_at):
+            for e in out['entries'] + out.get('train_candidates', []):
+                enrich_entry(e, {}, now)
+            return done
         if r.main_health_workflow:
             body, _ = self.gh.rest(f'{base}/actions/workflows/{r.main_health_workflow}/runs',
                                    {'branch': r.branch, 'per_page': 5, 'exclude_pull_requests': 'true'})
@@ -475,6 +480,10 @@ class Collector:
                                           running=bool(running))
         action_entries = out['entries'] + out.get('train_candidates', [])
         active_prev = self.active_runs.get(r.repo, {})
+        if out.get('mode') == 'pr_queue' and not active_prev and not any(e.get('alarm', True) for e in out['entries']):
+            for e in action_entries:
+                enrich_entry(e, {}, now)
+            return done
         if not out['entries'] and not active_prev:
             return done
         runs = []
