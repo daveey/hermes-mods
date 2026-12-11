@@ -30,6 +30,10 @@ def register(router, namespace):
     @router.get('/v1/burn-tokens')
     async def burn_tokens():
         from .pool_rates import fetch
-        return await asyncio.to_thread(fetch, namespace['_state']['root'])
+        from .store import Store
+        sampler, _ = namespace['_services']()
+        root = namespace['_state']['root']
+        cp = namespace['_control_plane'](sampler, root)
+        return await asyncio.to_thread(fetch, cp, Store(sampler.series_path(root)))
 
     return build, spend
