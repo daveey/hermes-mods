@@ -153,6 +153,25 @@ class ShippedPins(unittest.TestCase):
                 with self.subTest(relative=relative, digest=digest):
                     self.assertIn(digest, self.pins[relative])
 
+    def test_pool_llm_attribution_audit_is_shipped(self):
+        # Core 893a8b302f5c adds pool-only routing/attribution. Native selected
+        # credentials still use the six-field key; see audit-893a8b302f5c.md.
+        pairs = {
+            'agent/client_lifecycle.py': (
+                '12457ab2719a93ee46f4371d5595ca5d12edea0fa7d504034d383f5cdfcb343b',
+                'df1d2e6d0b9887865711842072446c15378914935e459958ae62b4f8a065b716'),
+            'agent/agent_runtime_helpers.py': (
+                '006bb1cf369f8d7a735ecb91d23c753fdce59b9a949d8cc6a19050dce5c6cd61',
+                '2047baa52ddfa03d75a76d5d606b3d008514872852b90ae1f4f1443e4e8fe215'),
+            'agent/anthropic_adapter.py': (
+                '01106b41d30ae18c7362d07d06708b39c576127df649de68daeb42cb9508f285',
+                '634849acf365303778f6ddb9d80c8c99f59afc1875413b14bfff3f19743c4f66'),
+        }
+        for relative, digests in pairs.items():
+            for digest in digests:
+                with self.subTest(relative=relative, digest=digest):
+                    self.assertIn(digest, self.pins[relative])
+
     def test_previously_audited_hashes_stay_accepted(self):
         # f3603a4 = the audit against fork core b8a7f53 (hosts on d722024949 still run it).
         try:
