@@ -118,6 +118,12 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
             self.assertGreaterEqual(applied["doctor"]["checks_passed"], 7)
             self.assertEqual(cp_calls[-1][0], "PUT")
             self.assertEqual(cp_calls[-1][1], "/v1/lanes/gamma")
+            self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
+            again = self.bridge.apply_bootstrap(self.hermes_home, {
+                "repo_path": str(repos["gamma"]), "lane": "gamma", "max_concurrent_runs": 9,
+            })
+            self.assertTrue(again["ok"])
+            self.assertIsNone(cp_calls[-1][2]["max_concurrent_runs"])
 
 
     def test_create_repo_idea_and_run_repo_doctor(self) -> None:

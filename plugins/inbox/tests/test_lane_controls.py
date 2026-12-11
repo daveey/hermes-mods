@@ -543,7 +543,10 @@ def test_dashboard_rejects_edits_from_stale_policy_and_pause_snapshots(env):
                 assert (await client.post("/lanes/a/resume", json=payload)).status_code == 400
                 bridge._cp_request.assert_not_called()
                 assert paused
-            assert (await client.post("/lanes/a/resume", json={"expected_epoch": displayed_epoch})).status_code == 409
+            assert (await client.post("/lanes/a/resume", json={
+                "expected_epoch": displayed_epoch, "clear_max_concurrent_runs": True,
+                "max_concurrent_runs": None,
+            })).status_code == 409
             assert bridge._cp_request.call_count == 1
             assert bridge._cp_request.call_args.kwargs["body"]["expected_epoch"] == 12
             assert paused

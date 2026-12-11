@@ -1481,7 +1481,7 @@ async def loop_governor(request: Request, lane: str, payload: Dict[str, Any] = B
         epoch = payload.get("expected_epoch")
         if not paused and (type(epoch) is not int or epoch < 0):
             raise HTTPException(status_code=400, detail="expected_epoch must be a nonnegative integer")
-        payload = {**payload, "paused": paused}
+        payload = {"paused": paused, **({"expected_epoch": epoch} if not paused else {})}
     return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_governor(_inbox(profile).home, lane, payload))
 
 
