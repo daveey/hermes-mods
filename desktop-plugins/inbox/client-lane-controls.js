@@ -21,6 +21,13 @@ export function createLaneControls({
   acknowledgeLaneControl
 }) {
   const policyReads = new Map()
+  // Revision ordering is scoped to the exact gateway/lane cache entry.
+  const acceptPolicy = (key, policy, extra = {}) => {
+    const previous = $lanePolicies.get()[key]
+    if (!Number.isSafeInteger(policy?.revision) ||
+        (Number.isSafeInteger(previous?.policy?.revision) && policy.revision < previous.policy.revision)) return
+    $lanePolicies.set({ ...$lanePolicies.get(), [key]: { ...previous, ...extra, policy } })
+  }
   let schemaRead
   const fetchLanePolicy = (lane, { refresh = false } = {}) => {
     const gateway = $loopsGateway.get()
@@ -39,7 +46,7 @@ export function createLaneControls({
       ctx.rest(`/loops/lanes/${encodeURIComponent(lane)}/role-policy`, opts)
     ]).then(([schema, policy]) => {
       if (policyReads.get(key) === read) {
-        $lanePolicies.set({ ...$lanePolicies.get(), [key]: { schema, policy, gateway: connectionId } })
+        acceptPolicy(key, policy, { schema, gateway: connectionId })
       }
     }).catch(() => {}).finally(() => {
       if (policyReads.get(key) === read) policyReads.delete(key)
@@ -64,6 +71,7 @@ export function createLaneControls({
         body: payload
       })
       if (gateway !== selectedLoopsGateway()) return res
+      acceptPolicy(JSON.stringify([$loopsGateway.get(), laneKey]), res?.policy, { gateway })
       reportLaneRefresh(res)
       const laneObj = (res && typeof res.lane === 'object' && res.lane) ? res.lane : (res && typeof res === 'object' ? res : {})
       const policyPatch = {}

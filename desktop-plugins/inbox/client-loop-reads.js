@@ -57,6 +57,14 @@ export function createLoopReads({
     return merged
   }
 
+  // Current CP contract permits clearing legacy caps, not installing new caps.
+  // Retain that accepted clear across unversioned, delayed lane projections.
+  const clearedCaps = new Set()
+  const preserveClear = (lane, row, gateway) => {
+    if (!row || !clearedCaps.has(JSON.stringify([gateway, lane]))) return row
+    return { ...row, max_concurrent_runs: row.paused === true ? 0 : null,
+      available_actions: (row.available_actions || []).filter(action => action !== 'clear_concurrency') }
+  }
   const lifecycleStates = new Map()
   const preserveLifecycle = (lane, row, gateway) => {
     if (!row) return row
@@ -75,7 +83,7 @@ export function createLoopReads({
   }
 
   const mergeLaneControls = (lane, row, snapshot, surface, gateway) => {
-    const finish = value => preserveLifecycle(lane, value, gateway)
+    const finish = value => preserveClear(lane, preserveLifecycle(lane, value, gateway), gateway)
     const ack = laneControlAcks.get(lane)
     if (ack?.gateway !== gateway) return finish(row)
     row = row || {}
@@ -105,9 +113,11 @@ export function createLoopReads({
     if (!row || typeof row !== 'object') return
     const patch = {}
     for (const [key, value] of Object.entries(row)) {
-      if (key.startsWith('max_concurrent_runs') || ['paused', 'pause_epoch', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
+      if (key.startsWith('max_concurrent_runs') || ['available_actions', 'paused', 'pause_epoch', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
     }
     if (!Object.keys(patch).length) return
+    if (patch.max_concurrent_runs === null && Array.isArray(patch.available_actions) &&
+        !patch.available_actions.includes('clear_concurrency')) clearedCaps.add(JSON.stringify([gateway, lane]))
     Object.assign(patch, preserveLifecycle(lane, patch, gateway))
     laneControlAcks.set(lane, { token, patch, gateway, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
     const data = $loopsData.get() || {}

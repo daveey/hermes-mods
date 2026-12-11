@@ -203,6 +203,25 @@ def test_lifecycle_readback_must_not_replace_newer_ack(env, readback, confirmed)
     assert bridge._cp_request.call_count == 2
 
 
+
+
+@pytest.mark.parametrize("row,confirmed", [
+    ({"max_concurrent_runs": 3}, False),
+    ({}, False),
+    ({"max_concurrent_runs": None, "available_actions": ["clear_concurrency"]}, False),
+    ({"max_concurrent_runs": None, "available_actions": []}, True),
+])
+def test_cap_clear_does_not_confirm_stale_projection(env, row, confirmed):
+    bridge, home = env
+    ack = {"policy": {"revision": 8}, "revision": 8}
+    bridge._cp_request.side_effect = [{"revision": 7}, ack, {"lanes": [{"name": "a", **row}]}]
+    out = bridge.update_throttle(home, "a", {"mode": "elastic"})
+    assert out["refresh_confirmed"] is confirmed
+    assert out["policy"] == ack["policy"]
+    if not confirmed:
+        assert "lane" not in out
+
+
 def test_governor_resume_requires_explicit_epoch(env):
     bridge, home = env
     with pytest.raises(ValueError, match="expected_epoch"):

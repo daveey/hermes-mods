@@ -36,10 +36,13 @@ def _read_lane(bridge, cfg, lane):
     return row
 
 
-def _with_lane_refresh(bridge, cfg, lane, acknowledgement):
+def _with_lane_refresh(bridge, cfg, lane, acknowledgement, *, clearing_cap=False):
     try:
         row = _read_lane(bridge, cfg, lane)
     except Exception:
+        return {**acknowledgement, "refresh_confirmed": False}
+    if clearing_cap and ("max_concurrent_runs" not in row or row["max_concurrent_runs"] is not None
+                         or "clear_concurrency" in (row.get("available_actions") or [])):
         return {**acknowledgement, "refresh_confirmed": False}
     acknowledged = acknowledgement.get("lane")
     if isinstance(acknowledged, dict) and "paused" in acknowledged:
@@ -99,7 +102,7 @@ def _write(bridge, cfg, path, body, *, lane):
     result = bridge._cp_request(*cfg, "PATCH", path + "/policy", body=request, timeout=WRITE_TIMEOUT_S)
     if not isinstance(result, dict) or not isinstance(result.get("policy"), dict):
         raise RuntimeError("CP did not acknowledge lane policy update")
-    return _with_lane_refresh(bridge, cfg, lane, result)
+    return _with_lane_refresh(bridge, cfg, lane, result, clearing_cap=bool(body.get("clear_max_concurrent_runs")))
 
 
 def role_frequency(bridge, home, lane, payload):

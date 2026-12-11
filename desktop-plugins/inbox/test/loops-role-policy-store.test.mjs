@@ -166,7 +166,8 @@ test('RolePolicyControlBar renders presets, TTL, Custom badge, 5 dials, and stor
   assert.equal(savedCalls[1].lane, 'babybear')
   assert.deepEqual(savedCalls[1].payload, { dials: { discover: 'high' }, expected_revision: 4 })
 
-  // Clicking Reset to Default sends clear: true
+  assert.equal(text(byAction(barTree, 'role-policy-reset')[0]), 'Apply defaults as lane override')
+  // Applying defaults is an explicit override, not removal of attribution.
   byAction(barTree, 'role-policy-reset')[0].props.onClick()
   assert.deepEqual(savedCalls[2], { lane: 'babybear', payload: { clear: true, expected_revision: 4 } })
 
