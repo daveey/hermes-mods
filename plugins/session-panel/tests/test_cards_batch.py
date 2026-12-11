@@ -275,6 +275,45 @@ def test_ci_history_enrichment_cannot_escape_tick_deadline(monkeypatch, tmp_path
         r._aurora_io.pool.shutdown(wait=True)
 
 
+@pytest.mark.parametrize('stalled', ['card', 'membership'])
+def test_shared_prefetch_followers_do_not_starve_other_lineages(stalled):
+    """Speculative warmers must not all wait on the same shared ancestor."""
+    api = _load_api()
+    cp = CountingCP(api._AURORA_READ_WORKERS + 1)
+    entered, release, tail = threading.Event(), threading.Event(), threading.Event()
+    original_card, original_list = cp.get_card, cp.list_cards
+
+    def get_card(cid):
+        if stalled == 'card' and cid == 'shared-a':
+            entered.set()
+            assert release.wait(5)
+        return original_card(cid)
+
+    def list_cards(**kwargs):
+        if stalled == 'membership' and kwargs.get('owning_session_id') == 'shared':
+            entered.set()
+            assert release.wait(5)
+        if kwargs.get('owning_session_id') == f'S{api._AURORA_READ_WORKERS}':
+            tail.set()
+        return original_list(**kwargs)
+
+    cp.get_card, cp.list_cards = get_card, list_cards
+    shared = api._AuroraPassReads(cp, deadline=time.monotonic() + 4)
+    try:
+        shared.prefetch(([f'S{i}', 'shared'] for i in range(api._AURORA_READ_WORKERS + 1)),
+                        {'blocked', 'ready'}, 24)
+        assert entered.wait(1), 'exercise the shared ancestor read'
+        assert tail.wait(1), 'duplicate warmers consumed every prefetch coordinator'
+        assert not release.is_set()
+    finally:
+        release.set()
+        shared.close()
+    if stalled == 'card':
+        assert cp.calls[('card', 'shared-a')] == 1
+    assert cp.calls[('list', (('include_terminal', True), ('limit', 200),
+                              ('owning_session_id', 'shared')))] == 1
+
+
 def test_translation_waiting_does_not_consume_a_raw_pool_slot():
     api = _load_api()
     shared = api._AuroraPassReads(CountingCP(1))
