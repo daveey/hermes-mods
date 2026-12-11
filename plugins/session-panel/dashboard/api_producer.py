@@ -210,6 +210,8 @@ def _run(f) -> None:
                         f.tick()
                         ended = time.monotonic()
                         f.__dict__['_full_pass'] = (ended, ended - tick_started)
+            except TimeoutError as exc:
+                log.warning('session-panel feed tick timed out: %s', exc)
             except Exception:
                 log.warning('session-panel feed tick failed', exc_info=True)
             with f.lock:
