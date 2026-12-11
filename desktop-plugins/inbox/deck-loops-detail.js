@@ -4,9 +4,7 @@ import {
   BTN,
   C,
   describeConcurrencyAttribution,
-  isLaneMainCiRed,
   normalizeLoopSpecs,
-  parseMaxCap,
   str
 } from './aurora-client.js'
 import { LoopsDagView } from './deck-dag.js'
@@ -14,7 +12,6 @@ import { LaneGuardianPanel } from './deck-guardian.js'
 import { renderProgressTab } from './deck-loops-progress.js'
 import { renderCardExplorer, renderSupplyTab } from './deck-loops-supply.js'
 import { renderRolesTab } from './deck-role-roi.js'
-import { renderSaturationPills, saturationTierMeta } from './deck-saturation.js'
 import { extractPrNum, loopToneColor } from './deck-status.js'
 
 export function renderLoopsDetail({
@@ -250,7 +247,7 @@ export function renderLoopsDetail({
         })
         : null,
 
-      // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill + Saturation Telemetry
+      // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill
       renderDetailHeader({
         loops,
         selectedLane,
@@ -555,33 +552,12 @@ function renderDetailHeader({
       ? loopsData.lanes_without_loop.find(l => str(l?.lane || l?.name) === selectedLane)
       : null)
     || null
-  const detailSat = (view?.saturation && typeof view.saturation === 'object' ? view.saturation : null)
-    || (detailLoop?.saturation && typeof detailLoop.saturation === 'object' ? detailLoop.saturation : null)
-    || (detailProjMix?.saturation && typeof detailProjMix.saturation === 'object' ? detailProjMix.saturation : null)
-    || (detailAurora?.saturation && typeof detailAurora.saturation === 'object' ? detailAurora.saturation : null)
   const detailAttr = describeConcurrencyAttribution({
     max_concurrent_runs: maxConc,
-    max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? detailSat?.set_by ?? null,
-    max_concurrent_runs_reason: header.concurrency?.reason ?? detailLoop?.max_concurrent_runs_reason ?? detailProjMix?.max_concurrent_runs_reason ?? detailAurora?.max_concurrent_runs_reason ?? detailSat?.set_reason ?? null,
+    max_concurrent_runs_set_by: header.concurrency?.set_by ?? detailLoop?.max_concurrent_runs_set_by ?? detailProjMix?.max_concurrent_runs_set_by ?? detailAurora?.max_concurrent_runs_set_by ?? null,
+    max_concurrent_runs_reason: header.concurrency?.reason ?? detailLoop?.max_concurrent_runs_reason ?? detailProjMix?.max_concurrent_runs_reason ?? detailAurora?.max_concurrent_runs_reason ?? null,
     max_concurrent_runs_expires_at: header.concurrency?.expires_at ?? header.concurrency?.pinned_until ?? detailLoop?.max_concurrent_runs_expires_at ?? detailProjMix?.max_concurrent_runs_expires_at ?? detailAurora?.max_concurrent_runs_expires_at ?? null
-  }, detailSat)
-  const detailHasLoop = typeof detailSat?.has_loop === 'boolean'
-    ? detailSat.has_loop
-    : (detailLoop ? true : (typeof detailAurora?.has_loop === 'boolean' ? detailAurora.has_loop : (typeof detailProjMix?.has_loop === 'boolean' ? detailProjMix.has_loop : true)))
-  const detailMissingLane = str(view?.lane_status) === 'missing_lane' || str(detailLoop?.status || detailLoop?.lane_status) === 'missing_lane'
-  const detailTierMeta = detailHasLoop ? saturationTierMeta(detailSat?.tier) : null
-  const detailReady = Number(detailSat?.ready ?? header.pipeline?.next_up ?? detailLoop?.ready ?? detailAurora?.ready ?? 0) || 0
-  const detailFloor = detailSat?.min_active_runs != null ? parseMaxCap(detailSat.min_active_runs) : null
-  const detailStarved = Boolean(detailSat?.starved)
-  const detailResearchCap = detailHasLoop && detailSat?.research_cap != null ? (Number(detailSat.research_cap) || 0) : null
-  const detailRedMain = detailHasLoop && isLaneMainCiRed({
-    watchMain: detailLoop?.health?.watch_main,
-    mainState: header.main?.state,
-    saturation: detailSat,
-    concAttr: detailAttr
   })
-  const hasDetailBacklog = Boolean(detailHasLoop && detailSat && (detailSat.ideas_count != null || detailSat.proposed_count != null || detailSat.active_specs_count != null))
-  const detailRefillBusy = actionBusy === `saturate:${selectedLane}`
 
   return jsxs('div', {
     'data-slot': 'loops-header-card',
@@ -678,7 +654,7 @@ function renderDetailHeader({
                         'data-value': String(n),
                         'data-restore-cap': isRestoreTarget ? 'true' : undefined,
                         title: isRestoreTarget
-                          ? `Base [restore_cap=${n}] before ${detailAttr.kind === 'burst' ? 'repopt:saturate elastic burst' : 'CI Guard throttle'}`
+                          ? `Base [restore_cap=${n}] before CI Guard throttle`
                           : undefined,
                         'aria-pressed': active ? 'true' : 'false',
                         disabled: Boolean(actionBusy),
@@ -722,33 +698,6 @@ function renderDetailHeader({
           })
         ]
       }),
-      detailSat
-        ? jsxs('div', {
-            'data-slot': 'loops-detail-saturation',
-            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: '0.64rem' },
-            children: renderSaturationPills({
-              isDetail: true,
-              lane: selectedLane,
-              hasLoop: detailHasLoop,
-              missingLane: detailMissingLane,
-              running,
-              ready: detailReady,
-              maxCap: maxConc,
-              utilPct: maxConc > 0 ? Math.round((running / maxConc) * 100) : null,
-              showUtilPill: !detailHasLoop && maxConc > 0,
-              isStarved: detailStarved,
-              tierMeta: detailTierMeta,
-              floorVal: detailFloor,
-              researchCapVal: detailResearchCap,
-              isRedMain: detailRedMain,
-              hasBacklog: hasDetailBacklog,
-              saturation: detailSat,
-              refillBusy: detailRefillBusy,
-              actionBusy,
-              onRefill: () => store.saturateLoops?.({ lane: selectedLane })
-            })
-          })
-        : null,
       workers.length > 0
         ? jsxs('div', {
             'data-slot': 'loops-worker-fleet',

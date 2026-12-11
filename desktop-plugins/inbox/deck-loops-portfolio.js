@@ -116,9 +116,6 @@ export function renderLoopsPortfolio({
     const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
       || (pm?.health && typeof pm.health === 'object' ? pm.health : null)
       || (al?.health && typeof al.health === 'object' ? al.health : null)
-    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
-      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
-      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
     const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null)
     const totals = rm?.totals || {}
     const settled = Number(lp?.done ?? lp?.settled ?? 0) || 0
@@ -126,9 +123,9 @@ export function renderLoopsPortfolio({
     const pct = Number.isFinite(Number(lp?.pct ?? lp?.settled_pct))
       ? Math.round(Number(lp.pct ?? lp.settled_pct))
       : (total > 0 ? Math.round((settled / total) * 100) : 0)
-    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? pm?.running ?? saturation?.running ?? 0) || 0
-    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
-    const parsedMaxR = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? pm?.running ?? 0) || 0
+    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? 0) || 0
+    const parsedMaxR = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs)
     const hasMaxCap = parsedMaxR !== null
     const maxR = hasMaxCap ? parsedMaxR : 4
     const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? pm?.scheduled ?? 0) || 0
@@ -188,7 +185,7 @@ export function renderLoopsPortfolio({
       max_concurrent_runs_set_by: pinSetBy,
       max_concurrent_runs_reason: pinReason,
       max_concurrent_runs_expires_at: pinExpiresAt
-    }, saturation)
+    })
     return {
       lane,
       title: str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane),
@@ -198,7 +195,6 @@ export function renderLoopsPortfolio({
       projMix: pm,
       roleMix: rm,
       health,
-      saturation,
       concAttr,
       totals,
       settled,
@@ -234,22 +230,6 @@ export function renderLoopsPortfolio({
     return (Number(b.totals?.runs) || 0) - (Number(a.totals?.runs) || 0) || a.lane.localeCompare(b.lane)
   })
   const stuckProjectsCount = unifiedProjects.filter(p => p.isStuck).length
-  const fleetSaturation = loopsData?.fleet_saturation && typeof loopsData.fleet_saturation === 'object' ? loopsData.fleet_saturation : null
-  const fleetSatTotalCap = Number(fleetSaturation?.total_cap ?? 0) || 0
-  const fleetSatActiveRuns = Number(fleetSaturation?.active_runs ?? 0) || 0
-  const fleetSatUtilPct = fleetSatTotalCap > 0
-    ? (Number.isFinite(Number(fleetSaturation?.utilization_pct)) && fleetSaturation?.utilization_pct !== null
-        ? Number(fleetSaturation.utilization_pct)
-        : Math.round((fleetSatActiveRuns / fleetSatTotalCap) * 1000) / 10)
-    : null
-  const fleetSatColor = fleetSatUtilPct === null
-    ? C.muted
-    : (fleetSatUtilPct < 50 ? '#f59e0b' : (fleetSatUtilPct <= 85 ? '#22c55e' : '#3b82f6'))
-  const fleetSatTone = fleetSatUtilPct === null
-    ? 'muted'
-    : (fleetSatUtilPct < 50 ? 'amber' : (fleetSatUtilPct <= 85 ? 'green' : 'blue'))
-  const fleetSatStarved = Array.isArray(fleetSaturation?.starved_lanes) ? fleetSaturation.starved_lanes.filter(Boolean) : []
-  const fleetSatThrottled = Array.isArray(fleetSaturation?.throttled_lanes) ? fleetSaturation.throttled_lanes.filter(Boolean) : []
   const portfolioMixTotals = portfolioRoleMix?.totals || null
   const portfolioMixSeries = Array.isArray(portfolioRoleMix?.series) && portfolioRoleMix.series.length >= 2 ? portfolioRoleMix.series : []
 
@@ -275,21 +255,6 @@ export function renderLoopsPortfolio({
 
       // System Health / Stall Alert Banner (defaults to 1-line summary; click to expand/collapse)
       renderHealthBanner(),
-
-      // Compact Fleet Saturation Gauge Bar
-      fleetSatTotalCap > 0
-        ? renderFleetSaturation({
-          fleetSatTone,
-          fleetSatActiveRuns,
-          fleetSatTotalCap,
-          fleetSatUtilPct,
-          fleetSatColor,
-          fleetSatThrottled,
-          fleetSatStarved,
-          actionBusy,
-          store
-        })
-        : null,
 
       // Portfolio KPI Summary Strip
       loops.length > 0
@@ -449,101 +414,6 @@ function renderPortfolioHeader({
           })
         ]
       })
-    ]
-  })
-}
-
-function renderFleetSaturation({
-  fleetSatTone,
-  fleetSatActiveRuns,
-  fleetSatTotalCap,
-  fleetSatUtilPct,
-  fleetSatColor,
-  fleetSatThrottled,
-  fleetSatStarved,
-  actionBusy,
-  store
-}) {
-  return jsxs('div', {
-    'data-slot': 'fleet-saturation-bar',
-    'data-tone': fleetSatTone,
-    style: {
-      display: 'flex',
-      alignItems: 'center',
-      gap: 10,
-      flexWrap: 'wrap',
-      padding: '7px 12px',
-      borderRadius: 10,
-      border: `1px solid ${C.border}`,
-      background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
-      fontSize: '0.74rem'
-    },
-    children: [
-      jsx('span', {
-        'data-slot': 'fleet-saturation-label',
-        style: { fontWeight: 650, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-        children: `Fleet Saturation: ${fleetSatActiveRuns} / ${fleetSatTotalCap} (${fleetSatUtilPct}%)`
-      }),
-      jsx('div', {
-        'data-slot': 'fleet-saturation-track',
-        style: {
-          flex: 1,
-          minWidth: 110,
-          height: 6,
-          borderRadius: 999,
-          background: 'color-mix(in srgb, var(--foreground) 10%, transparent)',
-          overflow: 'hidden'
-        },
-        children: jsx('div', {
-          'data-slot': 'fleet-saturation-fill',
-          style: {
-            width: `${Math.max(0, Math.min(100, Number(fleetSatUtilPct) || 0))}%`,
-            height: '100%',
-            borderRadius: 999,
-            background: fleetSatColor
-          }
-        })
-      }),
-      fleetSatThrottled.length > 0
-        ? jsx('span', {
-            'data-slot': 'fleet-saturation-throttled-badge',
-            title: `Red-main throttled lanes: ${fleetSatThrottled.join(', ')}`,
-            style: {
-              display: 'inline-flex',
-              alignItems: 'center',
-              padding: '1px 7px',
-              borderRadius: 999,
-              border: '1px solid color-mix(in srgb, #ef4444 55%, transparent)',
-              background: 'color-mix(in srgb, #ef4444 12%, transparent)',
-              color: '#ef4444',
-              fontSize: '0.66rem',
-              fontWeight: 700,
-              fontVariantNumeric: 'tabular-nums',
-              whiteSpace: 'nowrap'
-            },
-            children: `${fleetSatThrottled.length} red-main`
-          })
-        : null,
-      fleetSatStarved.length > 0
-        ? jsx('button', {
-            type: 'button',
-            className: BTN,
-            'data-slot': 'fleet-saturate-btn',
-            'data-action': 'saturate-fleet',
-            title: `Refill lanes below activity floor via repopt saturate (${fleetSatStarved.join(', ')})`,
-            disabled: Boolean(actionBusy),
-            onClick: () => void store.saturateLoops?.(),
-            style: {
-              height: 22,
-              padding: '0 9px',
-              fontSize: '0.68rem',
-              fontWeight: 700,
-              whiteSpace: 'nowrap',
-              ...ACCENT
-            },
-            children: actionBusy === 'saturate:all' ? 'Saturating…' : 'Saturate'
-          })
-        : null
     ]
   })
 }

@@ -3,8 +3,6 @@ import {
   ACCENT,
   BTN,
   C,
-  isLaneMainCiRed,
-  parseMaxCap,
   str
 } from './aurora-client.js'
 import { filterBurnSeriesByWindow, LoopsMiniSparkline } from './deck-burn-charts.js'
@@ -19,7 +17,6 @@ import {
 } from './deck-role-mix.js'
 import { RolePolicyControlBar } from './deck-role-policy.js'
 import { RoleRoiStrip } from './deck-role-roi.js'
-import { renderSaturationPills, saturationTierMeta } from './deck-saturation.js'
 
 export function renderPortfolioProjects({
   unifiedProjects,
@@ -130,28 +127,6 @@ function renderProjectHeartbeats({
   loopsData,
   mgrHealth,
   wmHealth,
-  hasHeartbeats,
-  hasLoop,
-  missingLane,
-  isPaused,
-  running,
-  ready,
-  hasMaxCap,
-  maxR,
-  utilPct,
-  showAuroraUtilPill,
-  isStarved,
-  isBurstActive,
-  concAttr,
-  tierMeta,
-  floorVal,
-  researchCapVal,
-  isRedMainResearch,
-  hasBacklogCounts,
-  saturation,
-  isRefillBusy,
-  actionBusy,
-  store,
   hasHumanPin,
   pinMaxRuns,
   pinSetBy,
@@ -280,33 +255,6 @@ function renderProjectHeartbeats({
             })
           })()
         : null,
-      ...(hasHeartbeats
-        ? renderSaturationPills({
-            isDetail: false,
-            lane,
-            hasLoop,
-            missingLane,
-            isPaused,
-            running,
-            ready,
-            hasMaxCap,
-            maxCap: maxR,
-            utilPct,
-            showUtilPill: showAuroraUtilPill,
-            isStarved,
-            isBurstActive,
-            concAttr,
-            tierMeta,
-            floorVal,
-            researchCapVal,
-            isRedMain: isRedMainResearch,
-            hasBacklog: hasBacklogCounts,
-            saturation,
-            refillBusy: isRefillBusy,
-            actionBusy,
-            onRefill: () => store.saturateLoops?.({ lane })
-          })
-        : []),
       hasHumanPin
         ? jsx('span', {
             'data-slot': 'human-concurrency-pin-badge',
@@ -348,8 +296,6 @@ function renderExpandedProject({
   ready,
   scheduled,
   blocked,
-  floorVal,
-  isStarved,
   concAttr,
   hasLoop,
   cbTripped,
@@ -423,12 +369,6 @@ function renderExpandedProject({
               ready > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${ready} ready` }) : null,
               scheduled > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${scheduled} sched` }) : null,
               blocked > 0 ? jsx('span', { style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, color: C.muted }, children: `${blocked} blocked` }) : null,
-              floorVal !== null
-                ? jsx('span', {
-                    style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${isStarved ? 'color-mix(in srgb, #f59e0b 50%, transparent)' : C.border}`, color: isStarved ? '#f59e0b' : C.muted },
-                    children: `floor ${floorVal} (${running}+${ready})`
-                  })
-                : null,
               concAttr && concAttr.badgeLabel
                 ? jsx('span', {
                     'data-slot': 'expanded-concurrency-attribution',
@@ -534,52 +474,21 @@ function renderPortfolioProject({
   rolePolicyPresets
 }) {
   const {
-    lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, saturation, concAttr, totals,
+    lane, title, hasLoop, loop, auroraLane, projMix, roleMix, health, concAttr, totals,
     settled, total, pct, running, ready, hasMaxCap, maxR, scheduled, blocked,
-    cbTripped, missingLane, isPaused, throttleReason, isThrottled,
+    cbTripped, missingLane, throttleReason, isThrottled,
     nextGate, hasHumanHold, statusBadge,
     pinMaxRuns, pinSetBy, pinReason, pinExpiresAt, hasHumanPin
   } = item
   const mgrHealth = health?.manager && typeof health.manager === 'object' ? health.manager : null
   const wmHealth = health?.watch_main && typeof health.watch_main === 'object' ? health.watch_main : null
-  const isStarved = Boolean(saturation?.starved)
-  const isBurstActive = concAttr?.kind === 'burst'
-  const tierMeta = hasLoop ? saturationTierMeta(saturation?.tier) : null
-  const floorVal = !missingLane && saturation && saturation.min_active_runs != null
-    ? parseMaxCap(saturation.min_active_runs)
-    : null
-  const researchCapVal = hasLoop && saturation && saturation.research_cap != null
-    ? (Number(saturation.research_cap) || 0)
-    : null
-  const isRedMainResearch = isLaneMainCiRed({ watchMain: wmHealth, saturation, concAttr })
-  const hasBacklogCounts = Boolean(saturation && (
-    saturation.ideas_count != null
-    || saturation.proposed_count != null
-    || saturation.active_specs_count != null
-  ))
-  const showAuroraUtilPill = Boolean(!hasLoop && hasMaxCap && maxR > 0 && (saturation || isBurstActive || concAttr?.kind === 'throttle'))
-  const hasHeartbeats = Boolean(
-    mgrHealth
-    || wmHealth
-    || isStarved
-    || isBurstActive
-    || tierMeta
-    || floorVal !== null
-    || researchCapVal !== null
-    || hasBacklogCounts
-    || showAuroraUtilPill
-  )
-  const isRefillBusy = actionBusy === `saturate:${lane}`
   const utilPct = hasMaxCap && maxR > 0
-    ? (saturation?.utilization_pct != null && Number.isFinite(Number(saturation.utilization_pct))
-        ? Math.round(Number(saturation.utilization_pct))
-        : Math.round((running / maxR) * 100))
+    ? Math.round((running / maxR) * 100)
     : null
   const liveCellTooltip = [
     hasLoop
       ? (hasMaxCap ? `${running}/${maxR} active${utilPct !== null ? ` (${utilPct}%)` : ''}` : `${running} active (uncapped Aurora lane)`)
       : (hasMaxCap ? `Aurora lane · ${running}/${maxR} active${utilPct !== null ? ` (${utilPct}%)` : ''}` : `Aurora lane · ${running} active (uncapped)`),
-    floorVal !== null ? `floor ${floorVal} (${running}+${ready})` : '',
     concAttr && concAttr.kind !== 'default' ? concAttr.tooltip : '',
     hasLoop && etaStrForTip() ? etaStrForTip() : ''
   ].filter(Boolean).join(' · ')
@@ -771,7 +680,7 @@ function renderPortfolioProject({
         ]
       }),
 
-      // Single compact inline metadata strip (Guardian + Heartbeats + Saturation + Human Pin)
+      // Single compact inline metadata strip (Guardian + Heartbeats + Human Pin)
       renderProjectHeartbeats({
         lane,
         loop,
@@ -780,28 +689,6 @@ function renderPortfolioProject({
         loopsData,
         mgrHealth,
         wmHealth,
-        hasHeartbeats,
-        hasLoop,
-        missingLane,
-        isPaused,
-        running,
-        ready,
-        hasMaxCap,
-        maxR,
-        utilPct,
-        showAuroraUtilPill,
-        isStarved,
-        isBurstActive,
-        concAttr,
-        tierMeta,
-        floorVal,
-        researchCapVal,
-        isRedMainResearch,
-        hasBacklogCounts,
-        saturation,
-        isRefillBusy,
-        actionBusy,
-        store,
         hasHumanPin,
         pinMaxRuns,
         pinSetBy,
@@ -825,8 +712,6 @@ function renderPortfolioProject({
           ready,
           scheduled,
           blocked,
-          floorVal,
-          isStarved,
           concAttr,
           hasLoop,
           cbTripped,

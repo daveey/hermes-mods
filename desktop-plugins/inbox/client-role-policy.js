@@ -148,31 +148,35 @@ export function parseConcurrencyRestoreCap(reason) {
   return Number.isFinite(n) && n >= 0 ? n : null
 }
 
-export function isLaneMainCiRed({ watchMain = null, saturation = null, concAttr = null, mainState = '' } = {}) {
-  const state = str(watchMain?.main_state || mainState || saturation?.main_state || '').trim().toLowerCase()
+// Parse a typed lane concurrency limit. Returns a positive integer, or null when
+// the text is empty/invalid (no limit is applied; lanes default to unlimited).
+export function parseLaneCapInput(value) {
+  const t = str(value).trim()
+  if (!/^\d+$/.test(t)) return null
+  const n = Number(t)
+  return Number.isSafeInteger(n) && n >= 1 ? n : null
+}
+
+export function isLaneMainCiRed({ watchMain = null, concAttr = null, mainState = '' } = {}) {
+  const state = str(watchMain?.main_state || mainState || '').trim().toLowerCase()
   return (
     state === 'red'
     || concAttr?.kind === 'throttle'
-    || Boolean(saturation?.red_main_research_active)
-    || str(saturation?.tier).trim().toLowerCase() === 'fix_main'
   )
 }
 
-export function describeConcurrencyAttribution(item, saturation = null) {
-  const cap = parseMaxCap(item?.max_concurrent_runs ?? saturation?.cap)
-  const setBy = str(item?.max_concurrent_runs_set_by ?? saturation?.set_by ?? '').trim()
-  const reason = str(item?.max_concurrent_runs_reason ?? saturation?.set_reason ?? '').trim()
+export function describeConcurrencyAttribution(item) {
+  const cap = parseMaxCap(item?.max_concurrent_runs)
+  const setBy = str(item?.max_concurrent_runs_set_by ?? '').trim()
+  const reason = str(item?.max_concurrent_runs_reason ?? '').trim()
   const expiresAt = str(item?.max_concurrent_runs_expires_at ?? '').trim()
-  const restoreCap = parseMaxCap(saturation?.restore_cap) ?? parseConcurrencyRestoreCap(reason)
+  const restoreCap = parseConcurrencyRestoreCap(reason)
   const humanPin = isHumanConcurrencyPin({ max_concurrent_runs: cap, max_concurrent_runs_set_by: setBy })
   const lowerActor = setBy.toLowerCase()
   const isRedMainThrottle = /red_main_cap/i.test(reason) || (lowerActor === 'repopt:watch-main' && !/restore|green/i.test(reason))
-  const isRestored = lowerActor === 'repopt:saturate-restore' || (lowerActor === 'repopt:watch-main' && /restore|green/i.test(reason))
-  const burstByActor = lowerActor === 'repopt:saturate' || /saturation_burst/i.test(reason)
-  const burstFromSat = Boolean(saturation?.burst_active) && !setBy && !isRedMainThrottle && !isRestored
-  const burstActive = !humanPin && !isRedMainThrottle && !isRestored && (burstByActor || burstFromSat) && (restoreCap === null || cap === null || cap > restoreCap)
-  const mk = (kind, color, badgeLabel, tipLines, actorOverride = setBy, isBurst = false, emptyTip = '') => ({
-    kind, cap, setBy: actorOverride, reason, expiresAt, restoreCap, burstActive: isBurst, color, badgeLabel,
+  const isRestored = lowerActor === 'repopt:watch-main' && /restore|green/i.test(reason)
+  const mk = (kind, color, badgeLabel, tipLines, actorOverride = setBy, emptyTip = '') => ({
+    kind, cap, setBy: actorOverride, reason, expiresAt, restoreCap, burstActive: false, color, badgeLabel,
     tooltip: tipLines.length ? tipLines.filter(Boolean).join(' · ') : emptyTip
   })
 
@@ -181,7 +185,7 @@ export function describeConcurrencyAttribution(item, saturation = null) {
       `Human ceiling: max_concurrent_runs=${cap} pinned by ${setBy}`,
       reason ? `Reason: ${reason}` : '',
       expiresAt ? `Expires: ${expiresAt}` : 'No TTL (persists until cleared)',
-      'repopt:saturate elastic burst & watch-main auto-throttle defer to human ceilings'
+      'watch-main auto-throttle defers to human ceilings'
     ])
   }
   if (isRedMainThrottle) {
@@ -194,26 +198,15 @@ export function describeConcurrencyAttribution(item, saturation = null) {
   }
   if (isRestored) {
     return mk('restored', C.muted, cap !== null ? `Restored cap ${cap}` : 'Restored cap', [
-      lowerActor === 'repopt:watch-main'
-        ? 'Restored after green main by repopt:watch-main'
-        : 'Restored from elastic burst by repopt:saturate-restore',
+      'Restored after green main by repopt:watch-main',
       cap !== null ? `cap=${cap}` : '',
       reason ? `reason=${reason}` : ''
     ])
-  }
-  if (burstActive) {
-    return mk('burst', '#06b6d4', restoreCap !== null && cap !== null ? `BURST ${restoreCap}→${cap} [restore_cap=${restoreCap}]` : 'BURST · repopt:saturate', [
-      'Elastic burst by repopt:saturate',
-      cap !== null ? `cap=${cap}` : '',
-      restoreCap !== null ? `[restore_cap=${restoreCap}] (steps down to ${restoreCap} at ≥85% fleet utilization)` : '',
-      saturation?.tier ? `tier=${str(saturation.tier)}` : '',
-      reason ? `reason=${reason}` : ''
-    ], setBy || 'repopt:saturate', true)
   }
   return mk('default', C.muted, '', cap !== null ? [
     `Max concurrency ceiling: ${cap}`,
     setBy ? `set by ${setBy}` : '',
     restoreCap !== null ? `[restore_cap=${restoreCap}]` : '',
     reason || ''
-  ] : [], setBy, false, 'Uncapped concurrency')
+  ] : [], setBy, 'Uncapped concurrency')
 }

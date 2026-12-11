@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -283,6 +285,229 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             self.assertTrue(obj["health"]["stalled"])
             self.assertEqual(obj["health"]["manager"]["consecutive_failures"], 2)
             self.assertEqual(obj["health"]["manager"]["last_error"], "boom 2")
+
+    def test_list_loops_populates_tokens_per_sec_and_needs_you_per_lane(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+
+        def _cp_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
+                        {"name": "default", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": None},
+                        {"name": "idle_lane", "paused": True, "running": 0, "ready": 0, "max_concurrent_runs": 4},
+                    ]
+                }
+            if path == "/v1/asks":
+                return {
+                    "asks": [
+                        {"ask_id": "a1", "lane": "alpha"},
+                        {"ask_id": "a2", "session_id": "project_inbox_alpha"},
+                        {"ask_id": "a3", "context": {"lane": "default"}},
+                    ]
+                }
+            if path == "/v1/lanes/alpha/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 4, "completed_runs": 4, "input_tokens": 360000, "output_tokens": 72000, "active_work_seconds": 600, "cost_usd": 1.2}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 1, "tokens": 0}, {"bucket": 1, "runs": 3, "tokens": 30240000}]},
+                }
+            if path == "/v1/lanes/default/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 2, "completed_runs": 2, "input_tokens": 100000, "output_tokens": 8000, "active_work_seconds": 300, "cost_usd": 0.4}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 0, "tokens": 0}, {"bucket": 1, "runs": 2, "tokens": 6048000}]},
+                }
+            if path == "/v1/lanes/idle_lane/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 5, "completed_runs": 5, "input_tokens": 900000, "output_tokens": 100000, "active_work_seconds": 1200, "cost_usd": 2.0}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 5, "tokens": 1000000}, {"bucket": 1, "runs": 0, "tokens": 0}]},
+                }
+            return {}
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
+        fake_repopt = _build_fake_repoptimizer()
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            res = self.bridge.list_loops_and_repos(self.home)
+
+        alpha_loop = next(lp for lp in res["loops"] if lp["lane"] == "alpha")
+        self.assertEqual(alpha_loop["tokens_per_sec"], 100.0)
+        self.assertEqual(alpha_loop["tokens_per_min"], 6000.0)
+        self.assertEqual(alpha_loop["needs_you"], 2)
+
+        def_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "default")
+        self.assertEqual(def_lane["tokens_per_sec"], 20.0)
+        self.assertEqual(def_lane["tokens_per_min"], 1200.0)
+        self.assertEqual(def_lane["needs_you"], 1)
+
+        idle_lane = next(ln for ln in res["lanes_without_loop"] if ln["lane"] == "idle_lane")
+        self.assertEqual(idle_lane["tokens_per_sec"], 0.0)
+        self.assertEqual(idle_lane["tokens_per_min"], 0.0)
+        self.assertEqual(idle_lane["needs_you"], 0)
+
+        pm_by_lane = {p["lane"]: p for p in res["project_role_mixes"]}
+        self.assertEqual(pm_by_lane["alpha"]["tokens_per_sec"], 100.0)
+        self.assertEqual(pm_by_lane["alpha"]["tokens_per_min"], 6000.0)
+        self.assertEqual(pm_by_lane["alpha"]["running"], 2)
+        self.assertEqual(pm_by_lane["alpha"]["needs_you"], 2)
+        self.assertEqual(pm_by_lane["default"]["tokens_per_sec"], 20.0)
+        self.assertEqual(pm_by_lane["default"]["tokens_per_min"], 1200.0)
+        self.assertEqual(pm_by_lane["default"]["needs_you"], 1)
+
+    def test_extract_portfolio_telemetry_prefers_pipeline_running_and_projects_ci_mq(self):
+        view = {
+            "header": {
+                "pipeline": {"running": 1, "pr_ci": 2, "merge_queue": 1},
+                "concurrency": {"running": 1, "max": 4},
+                "counts": {"running": 1},
+            },
+            "telemetry": {
+                "metrics": {"total": 100, "done": 70, "running": 16, "scheduled": 3, "blocked": 10},
+            },
+            "active": [
+                {"card_id": "t_run", "group": "running", "status": "running"},
+                {"card_id": "t_mgr", "group": "manager", "status": "blocked"},
+                {"card_id": "t_ci", "group": "pr_ci", "status": "scheduled"},
+                {"card_id": "t_mq", "group": "merge_queue", "status": "scheduled"},
+                {"card_id": "t_ny", "group": "needs_you", "status": "blocked"},
+            ],
+        }
+        out, _ = self.bridge._extract_portfolio_telemetry(view, {"running": 1, "total": 100})
+        self.assertEqual(out["running"], 1)
+        self.assertEqual(out["in_ci_mq"], 3)
+        self.assertEqual(out["active_count"], 1)
+
+    def test_singleflight_shared_asks_captured_role_telemetry_and_clean_repo_title(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        alpha = code_root / "alpha-repo"
+        _make_git_dir(alpha)
+        _write_minimal_repopt(alpha, lane="alpha", slug="softmax-universe/alpha-repo")
+        unlinked = code_root / "repoptimizer"
+        _make_git_dir(unlinked)
+        _write_minimal_repopt(unlinked, lane="repoptimizer", slug="softmax-universe/repoptimizer")
+
+        call_lock = threading.Lock()
+        cp_calls: list[tuple[str, Any]] = []
+        entered_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _cp_get(base, tok, path, params=None, timeout=6.0):
+            with call_lock:
+                cp_calls.append((path, params))
+            if path == "/v1/lanes":
+                entered_evt.set()
+                release_evt.wait(timeout=3.0)
+                return {
+                    "lanes": [
+                        {"name": "alpha", "paused": False, "running": 2, "ready": 1, "max_concurrent_runs": 6},
+                        {"name": "default", "paused": False, "running": 1, "ready": 0, "max_concurrent_runs": 4},
+                    ]
+                }
+            if path == "/v1/asks":
+                return {
+                    "asks": [
+                        {"ask_id": "a1", "card": {"lane": "alpha"}},
+                        {"ask_id": "a2", "session_id": "hub:project_inbox_alpha"},
+                        {"ask_id": "a3", "lane": "other"},
+                    ]
+                }
+            if path == "/v1/workers":
+                return {"workers": []}
+            if path == "/v1/lanes/alpha/role-telemetry":
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 3, "completed_runs": 3, "input_tokens": 200000, "output_tokens": 50000, "active_work_seconds": 300, "cost_usd": 0.9}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 3, "tokens": 6048000}]},
+                }
+            return {}
+
+        seen_lane_asks: list[list[dict]] = []
+        fake_repopt = _build_fake_repoptimizer()
+        orig_build = fake_repopt.loop_view.build_unified_view
+
+        def _realistic_build(getter, lane_name, **kw):
+            base = orig_build(getter, lane_name, **kw)
+            if getter is not None and base.get("lane_status") != "missing_lane":
+                asks_for_lane = getter("/v1/asks", {"lane": lane_name, "limit": 500})
+                seen_lane_asks.append(list(asks_for_lane.get("asks") or []))
+                getter(f"/v1/lanes/{lane_name}/role-telemetry", None)
+            return base
+
+        fake_repopt.loop_view.build_unified_view = _realistic_build
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
+
+        results: list[dict] = []
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            t1 = threading.Thread(target=lambda: results.append(self.bridge.list_loops_and_repos(self.home)))
+            t2 = threading.Thread(target=lambda: results.append(self.bridge.list_loops_and_repos(self.home)))
+            t1.start()
+            self.assertTrue(entered_evt.wait(timeout=2.0))
+            t2.start()
+            release_evt.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(len(results), 2)
+        paths = [p for p, _ in cp_calls]
+        self.assertEqual(paths.count("/v1/lanes"), 1, "concurrent cold list_loops_and_repos calls coalesce via singleflight")
+        self.assertEqual(paths.count("/v1/asks"), 1, "shared /v1/asks response serves per-lane asks filter with 1 HTTP call")
+        self.assertEqual(paths.count("/v1/lanes/alpha/role-telemetry"), 1, "captured 7d role-telemetry avoids duplicate second fetch")
+        self.assertEqual(len(seen_lane_asks), 1)
+        self.assertEqual([a["ask_id"] for a in seen_lane_asks[0]], ["a1", "a2"])
+
+        loops_by = {lp["lane"]: lp for lp in results[0]["loops"]}
+        self.assertEqual(loops_by["repoptimizer"]["title"], "repoptimizer", "strips owner/ org prefix from missing_lane repo slug")
+        self.assertEqual(loops_by["alpha"]["needs_you"], 2)
+        self.assertEqual(loops_by["alpha"]["tokens_per_sec"], 10.0)
+        self.assertEqual(loops_by["alpha"]["tokens_per_min"], 600.0)
+        unlinked_aurora = {ln["lane"]: ln for ln in results[0]["lanes_without_loop"]}
+        self.assertIn("health", unlinked_aurora["default"], "lanes_without_loop carries health from aurora_lanes")
+
+        fail_default_rt = [False]
+
+        def _cp_get_with_default_rt(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes/default/role-telemetry":
+                if fail_default_rt[0]:
+                    raise TimeoutError("simulated transient role-telemetry timeout")
+                return {
+                    "window_days": 7,
+                    "by_role": [{"role": "builder", "runs": 5, "completed_runs": 5, "input_tokens": 300000, "output_tokens": 80000, "active_work_seconds": 600, "cost_usd": 1.2}],
+                    "role_series": {"builder": [{"bucket": 0, "runs": 5, "tokens": 3024000}]},
+                }
+            return _cp_get(base, tok, path, params=params, timeout=timeout)
+
+        flaky_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get_with_default_rt)
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=flaky_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            ok_res = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            def_ok = next(ln for ln in ok_res["lanes_without_loop"] if ln["lane"] == "default")
+            self.assertEqual(def_ok["tokens_per_min"], 300.0)
+            fail_default_rt[0] = True
+            degraded_res = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            def_deg = next(ln for ln in degraded_res["lanes_without_loop"] if ln["lane"] == "default")
+            self.assertEqual(def_deg["tokens_per_min"], 300.0, "retains last-good role_mix across transient role-telemetry timeout")
+            self.assertIn("default", {p["lane"] for p in degraded_res["project_role_mixes"]})
 
 
 

@@ -46,74 +46,6 @@ export function normalizeLoopSpecs(view) {
   return out
 }
 
-export function summarizeSaturateResult(res, laneKey = '') {
-  if (!res || typeof res !== 'object') return null
-  const scopeLabel = laneKey ? `Refilled ${laneKey}` : 'Saturated fleet'
-  const actions = Array.isArray(res.actions) ? res.actions : []
-  const spawnedCards = Array.isArray(res.spawned_cards)
-    ? res.spawned_cards
-    : actions.filter(a => a && a.kind === 'spawn_card')
-  const spawnedCount = typeof res.spawned_count === 'number' ? res.spawned_count : spawnedCards.length
-  const decomposedSpecs = Array.isArray(res.decomposed_specs)
-    ? res.decomposed_specs
-    : actions.filter(a => a && a.kind === 'in_process_decompose')
-  const decomposedCount = typeof res.decomposed_count === 'number'
-    ? res.decomposed_count
-    : decomposedSpecs.reduce((acc, a) => acc + (typeof a?.posted_count === 'number' && a.posted_count > 0 ? a.posted_count : 0), 0)
-  const bursts = Array.isArray(res.burst_actions)
-    ? res.burst_actions
-    : actions.filter(a => a && a.kind === 'cap_burst')
-
-  const parts = []
-  if (spawnedCount > 0) {
-    const byLane = [...new Set(spawnedCards.map(c => str(c?.lane).trim()).filter(Boolean))]
-    const suffix = !laneKey && byLane.length > 0 ? ` (${byLane.slice(0, 3).join(', ')})` : ''
-    parts.push(`spawned ${spawnedCount} card${spawnedCount === 1 ? '' : 's'}${suffix}`)
-  }
-  if (decomposedCount > 0) {
-    const byLane = [...new Set(decomposedSpecs.map(c => str(c?.lane).trim()).filter(Boolean))]
-    const suffix = !laneKey && byLane.length > 0 ? ` (${byLane.slice(0, 3).join(', ')})` : ''
-    parts.push(`decomposed ${decomposedCount} slice card${decomposedCount === 1 ? '' : 's'}${suffix}`)
-  }
-  if (bursts.length > 0) {
-    const burstText = bursts
-      .slice(0, 2)
-      .map(b => `${str(b?.lane || laneKey).trim()} ${b?.from_cap ?? '?'}→${b?.to_cap ?? '?'}`)
-      .join(', ')
-    parts.push(`burst ${burstText}`)
-  }
-
-  if (parts.length > 0) {
-    return { kind: 'success', message: `${scopeLabel}: ${parts.join(', ')}` }
-  }
-
-  const repos = res.repos && typeof res.repos === 'object' ? res.repos : {}
-  const targetEntries = laneKey && repos[laneKey]
-    ? [[laneKey, repos[laneKey]]]
-    : Object.entries(repos).filter(([, r]) => r && typeof r === 'object' && r.starved)
-  const reasonLabels = {
-    open_card_exists: 'card already open',
-    meta_role_active: 'meta-role already running',
-    cooldown_active: 'cooldown active',
-    already_decomposed: 'active specs already decomposed'
-  }
-  const skipNotes = []
-  for (const [ln, rinfo] of targetEntries.slice(0, 2)) {
-    const skipped = Array.isArray(rinfo?.skipped) ? rinfo.skipped : []
-    const reasons = [...new Set(skipped.map(s => reasonLabels[s?.reason] || str(s?.reason).trim()).filter(Boolean))]
-    if (reasons.length > 0) {
-      skipNotes.push(laneKey ? reasons.slice(0, 2).join(', ') : `${ln}: ${reasons.slice(0, 2).join(', ')}`)
-    }
-  }
-  const detail = skipNotes.length > 0 ? ` (${skipNotes.join('; ')})` : ''
-  return {
-    kind: 'info',
-    message: laneKey
-      ? `No new cards needed on ${laneKey}${detail}`
-      : `No new saturation cards spawned${detail}`
-  }
-}
-
 /** Compact unitless tok/m cell value (column header carries the `tok/m` unit). */
 export function fmtLaneTokensPerMin(v) {
   const n = Number(v)
@@ -192,15 +124,12 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const lp = loopByLane.get(lane) || null
     const pm = projMixByLane.get(lane) || null
     const al = extraByLane.get(lane) || (auroraLanesObj[lane] && typeof auroraLanesObj[lane] === 'object' ? auroraLanesObj[lane] : null)
-    const saturation = (lp?.saturation && typeof lp.saturation === 'object' ? lp.saturation : null)
-      || (pm?.saturation && typeof pm.saturation === 'object' ? pm.saturation : null)
-      || (al?.saturation && typeof al.saturation === 'object' ? al.saturation : null)
     const rm = pm || (lp?.role_mix && typeof lp.role_mix === 'object' ? lp.role_mix : null) || (al?.role_mix && typeof al.role_mix === 'object' ? al.role_mix : null)
     const totals = rm?.totals || {}
     const rawTitle = str(lp?.title || lp?.repo_name || pm?.title || al?.title || lane).trim() || lane
     const title = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawTitle) ? rawTitle.split('/')[1] : rawTitle
-    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? saturation?.running ?? 0) || 0
-    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? saturation?.ready ?? 0) || 0
+    const running = Number(lp?.running ?? lp?.active_runs ?? al?.running ?? al?.active_runs ?? pm?.running ?? 0) || 0
+    const ready = Number(lp?.ready ?? al?.ready ?? pm?.ready ?? 0) || 0
     const scheduled = Number(lp?.scheduled ?? al?.scheduled ?? pm?.scheduled ?? 0) || 0
     const blocked = Number(lp?.blocked ?? al?.blocked ?? pm?.blocked ?? 0) || 0
     const rawOpenSum = running + ready + scheduled + blocked
@@ -209,7 +138,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       ? Math.max(Number(explicitRem), rawOpenSum)
       : rawOpenSum
     const cbTripped = Number(lp?.cb_tripped ?? lp?.cbTrippedCount ?? al?.cb_tripped ?? pm?.cb_tripped ?? 0) || 0
-    const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs ?? saturation?.cap)
+    const maxSlots = parseMaxCap(lp?.max_concurrent_runs ?? al?.max_concurrent_runs ?? pm?.max_concurrent_runs)
     const missingLane = Boolean(lp) && (lp.status || lp.lane_status) === 'missing_lane'
     const isPaused = Boolean(lp?.paused ?? al?.paused ?? pm?.paused) || (lp?.status || lp?.lane_status || al?.status || pm?.status) === 'paused'
     const health = (lp?.health && typeof lp.health === 'object' ? lp.health : null)
@@ -222,7 +151,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       max_concurrent_runs_set_by: pm?.max_concurrent_runs_set_by ?? lp?.max_concurrent_runs_set_by ?? al?.max_concurrent_runs_set_by ?? null,
       max_concurrent_runs_reason: pm?.max_concurrent_runs_reason ?? lp?.max_concurrent_runs_reason ?? al?.max_concurrent_runs_reason ?? null,
       max_concurrent_runs_expires_at: pm?.max_concurrent_runs_expires_at ?? lp?.max_concurrent_runs_expires_at ?? al?.max_concurrent_runs_expires_at ?? null
-    }, saturation)
+    })
     const isThrottled = !missingLane && !isPaused && (
       Boolean(lp?.concurrency_capped ?? al?.concurrency_capped ?? pm?.concurrency_capped)
       || lp?.limiter?.kind === 'concurrency'
@@ -230,28 +159,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       || (maxSlots !== null && (running > maxSlots || (maxSlots === 0 && (running > 0 || ready > 0)) || (running >= maxSlots && ready > 0)))
     )
     const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
-    const isStarved = Boolean(saturation?.starved)
-    const isBurstActive = concAttr.kind === 'burst'
-    const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, saturation, concAttr })
-    const floorVal = !missingLane && saturation && saturation.min_active_runs != null
-      ? parseMaxCap(saturation.min_active_runs)
-      : null
-    const tier = lp && saturation?.tier ? str(saturation.tier).trim() : null
-    const researchCap = lp && saturation && saturation.research_cap != null
-      ? (Number(saturation.research_cap) || 0)
-      : null
-    const redMainResearchActive = Boolean(lp && researchCap !== null && researchCap > 0 && isCiRed)
-    const backlog = saturation && (
-      saturation.ideas_count != null
-      || saturation.proposed_count != null
-      || saturation.active_specs_count != null
-    )
-      ? {
-          ideas: Number(saturation.ideas_count ?? 0) || 0,
-          proposed: Number(saturation.proposed_count ?? 0) || 0,
-          active: Number(saturation.active_specs_count ?? 0) || 0
-        }
-      : null
+    const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, concAttr })
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
     const hasHold = Boolean(nextGate?.hasHumanHold)
     const backendNeedsYou = Math.max(
@@ -292,15 +200,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
       maxSlots,
       blocked,
       cbTripped,
-      saturation,
       concAttr,
-      isStarved,
-      isBurstActive,
-      floorVal,
-      tier,
-      researchCap,
-      redMainResearchActive,
-      backlog,
       needsYou,
       tokensPerMin,
       tokensPerSec: Math.round((tokensPerMin / 60) * 10) / 10,

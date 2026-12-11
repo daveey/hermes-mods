@@ -432,57 +432,16 @@ def _compute_loops_and_repos(
             return h
         return {"manager": None, "watch_main": None, "stalled": False, "status": "ok"}
 
-    saturation_by_lane: dict[str, dict[str, Any]] = {}
     for entry in loops:
         lname = str(entry.get("lane") or "").strip()
         if not lname:
             continue
-        health = _lane_health(lname)
-        entry["health"] = health
-        wm_entry = health.get("watch_main") if isinstance(health.get("watch_main"), dict) else None
-        manifest_conc = _read_manifest_concurrency(entry, repopt)
-        raw_rp = entry.get("repo_path")
-        repo_dir_cand = Path(str(raw_rp)).expanduser() if raw_rp else None
-        sat = _compute_lane_saturation(
-            running=int(entry.get("running") or 0),
-            ready=int(entry.get("ready") or 0),
-            cap=_opt_nonneg_int(entry.get("max_concurrent_runs")),
-            paused=bool(entry.get("paused")) or str(entry.get("status") or "") == "paused",
-            missing_lane=str(entry.get("status") or "") == "missing_lane",
-            set_by=entry.get("max_concurrent_runs_set_by"),
-            set_reason=entry.get("max_concurrent_runs_reason"),
-            wm_entry=wm_entry,
-            manifest_conc=manifest_conc,
-            repo_dir=repo_dir_cand,
-            has_loop=True,
-        )
-        entry["saturation"] = sat
-        saturation_by_lane[lname] = sat
+        entry["health"] = _lane_health(lname)
 
     for name, a_entry in aurora_lanes.items():
         if not name:
             continue
-        health = _lane_health(name)
-        a_entry["health"] = health
-        if name in saturation_by_lane:
-            a_entry["saturation"] = saturation_by_lane[name]
-        else:
-            wm_entry = health.get("watch_main") if isinstance(health.get("watch_main"), dict) else None
-            sat = _compute_lane_saturation(
-                running=int(a_entry.get("running") or 0),
-                ready=int(a_entry.get("ready") or 0),
-                cap=_opt_nonneg_int(a_entry.get("max_concurrent_runs")),
-                paused=bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused",
-                missing_lane=False,
-                set_by=a_entry.get("max_concurrent_runs_set_by"),
-                set_reason=a_entry.get("max_concurrent_runs_reason"),
-                wm_entry=wm_entry,
-                manifest_conc=None,
-                repo_dir=None,
-                has_loop=False,
-            )
-            a_entry["saturation"] = sat
-            saturation_by_lane[name] = sat
+        a_entry["health"] = _lane_health(name)
 
     lanes_without_loop = [aurora_lanes[name] for name in sorted(aurora_lanes) if name not in configured_lanes]
 
@@ -490,52 +449,6 @@ def _compute_loops_and_repos(
         lname = str(pm.get("lane") or "").strip()
         if lname:
             pm["health"] = _lane_health(lname)
-            if lname in saturation_by_lane:
-                pm["saturation"] = saturation_by_lane[lname]
-
-    fleet_active_runs = 0
-    fleet_ready_cards = 0
-    fleet_total_cap = 0
-    for name, a_entry in aurora_lanes.items():
-        if bool(a_entry.get("paused")) or str(a_entry.get("status") or "") == "paused":
-            continue
-        lp_entry = loops_by_lane.get(name)
-        lane_running = (
-            int(lp_entry.get("running") or 0)
-            if lp_entry is not None
-            else int(a_entry.get("running") or 0)
-        )
-        fleet_active_runs += lane_running
-        fleet_ready_cards += int(a_entry.get("ready") or 0)
-        if (cap_int := _opt_nonneg_int(a_entry.get("max_concurrent_runs"))):
-            fleet_total_cap += cap_int
-
-    starved_lanes: list[str] = []
-    throttled_lanes: list[str] = []
-    seen_loop_lanes: set[str] = set()
-    for entry in loops:
-        lname = str(entry.get("lane") or "").strip()
-        if not lname or lname in seen_loop_lanes:
-            continue
-        seen_loop_lanes.add(lname)
-        sat = entry.get("saturation") if isinstance(entry.get("saturation"), dict) else {}
-        if sat.get("starved"):
-            starved_lanes.append(lname)
-        wm = (entry.get("health") or {}).get("watch_main") if isinstance(entry.get("health"), dict) else None
-        if isinstance(wm, dict) and str(wm.get("main_state") or "").strip().lower() == "red":
-            throttled_lanes.append(lname)
-
-    starved_lanes.sort()
-    throttled_lanes.sort()
-
-    fleet_saturation = {
-        "active_runs": fleet_active_runs,
-        "ready_cards": fleet_ready_cards,
-        "total_cap": fleet_total_cap,
-        "utilization_pct": round((fleet_active_runs / fleet_total_cap) * 100.0, 1) if fleet_total_cap > 0 else None,
-        "starved_lanes": starved_lanes,
-        "throttled_lanes": throttled_lanes,
-    }
 
     result = {
         "available": repopt is not None,
@@ -552,7 +465,6 @@ def _compute_loops_and_repos(
         "aurora_lanes": aurora_lanes,
         "unconfigured_repos": unconfigured_repos,
         "system_health": system_health,
-        "fleet_saturation": fleet_saturation,
     }
     with _CACHE_LOCK:
         if _CACHE_GEN == start_gen:

@@ -168,8 +168,7 @@ export function createLoopReads({
           lanes_without_loop: mergeControlList(chosen.lanes_without_loop, controlSnapshot, 'noLoopPending'),
           aurora_lanes: Object.fromEntries(Object.entries(chosen.aurora_lanes || {}).map(([key, row]) => [key, mergeLaneControls(key, row, controlSnapshot, 'auroraPending')])),
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
-          system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null,
-          fleet_saturation: chosen.fleet_saturation && typeof chosen.fleet_saturation === 'object' ? chosen.fleet_saturation : null
+          system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null
         })
         void deferred.hydrateThreeColumnAfterLoops()
         if (chosen.cp_available && Array.isArray(chosen.loops) && chosen.loops.some(lp => lp && typeof lp.needs_you === 'number')) {

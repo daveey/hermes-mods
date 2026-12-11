@@ -152,7 +152,6 @@ export function LanesSidebarSection({ store }) {
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
   const loopsMode = useValue(store.$loopsMode || FALLBACK_BOOL_ATOM)
   const selectedLane = useValue(store.$selectedLoopLane || FALLBACK_BOOL_ATOM)
-  const actionBusy = useValue(store.$loopActionBusy || FALLBACK_BOOL_ATOM)
   const laneDeckOpen = Boolean(useValue(store.$laneDeckOpen || FALLBACK_BOOL_ATOM))
   const laneDeckAutoHidden = Boolean(useValue(store.$laneDeckAutoHidden || FALLBACK_BOOL_ATOM))
   const laneDeckMode = useValue(store.$laneDeckMode || FALLBACK_BOOL_ATOM)
@@ -174,8 +173,7 @@ export function LanesSidebarSection({ store }) {
   const rowMaxSum = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.maxSlots : 0), 0)
   const cappedRunning = rows.reduce((s, r) => s + (!r.isPaused && r.maxSlots != null ? r.running : 0), 0)
   const uncappedRunning = rowMaxSum > 0 ? Math.max(0, totalRunning - cappedRunning) : 0
-  const fleetCap = Number(loopsData?.fleet_saturation?.total_cap ?? 0) || 0
-  const totalMaxSlots = rowMaxSum > 0 ? rowMaxSum : fleetCap
+  const totalMaxSlots = rowMaxSum
   const headerRunText = totalMaxSlots > 0
     ? (uncappedRunning > 0 ? `${cappedRunning}/${totalMaxSlots}↻ +${uncappedRunning}` : `${totalRunning}/${totalMaxSlots}↻`)
     : `${totalRunning}↻`
@@ -186,9 +184,6 @@ export function LanesSidebarSection({ store }) {
     : `${totalRunning} running`
   const throttledCount = rows.filter(r => r.isThrottled).length
   const totalNeedsYou = rows.reduce((s, r) => s + r.needsYou, 0)
-  const fleetStarved = Array.isArray(loopsData?.fleet_saturation?.starved_lanes)
-    ? loopsData.fleet_saturation.starved_lanes.filter(Boolean)
-    : rows.filter(r => r.hasLoop && r.isStarved).map(r => r.lane)
 
   const colHdrStyle = align => ({
     textAlign: align,
@@ -316,33 +311,6 @@ export function LanesSidebarSection({ store }) {
           jsxs('div', {
             style: { display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 },
             children: [
-              fleetStarved.length > 0
-                ? jsx('button', {
-                    type: 'button',
-                    'data-slot': 'lanes-header-saturate',
-                    'data-action': 'saturate-fleet',
-                    title: `Refill ${fleetStarved.length} lane${fleetStarved.length === 1 ? '' : 's'} below activity floor (${fleetStarved.join(', ')})`,
-                    disabled: Boolean(actionBusy),
-                    onClick: e => {
-                      e?.stopPropagation?.()
-                      void store.saturateLoops?.()
-                    },
-                    style: {
-                      padding: '0 5px',
-                      borderRadius: 4,
-                      border: '1px solid color-mix(in srgb, var(--foreground) 14%, transparent)',
-                      background: 'transparent',
-                      color: '#f59e0b',
-                      fontSize: '0.58rem',
-                      fontWeight: 600,
-                      fontVariantNumeric: 'tabular-nums',
-                      cursor: actionBusy ? 'default' : 'pointer',
-                      whiteSpace: 'nowrap',
-                      lineHeight: 1.4
-                    },
-                    children: actionBusy === 'saturate:all' ? 'Saturating…' : 'Saturate'
-                  })
-                : null,
               jsx('button', {
                 type: 'button',
                 'data-slot': 'lanes-section-toggle',
@@ -414,12 +382,6 @@ export function LanesSidebarSection({ store }) {
                     : `${row.running} running`,
                   row.openTasks > 0 ? `${row.openTasks} total open task${row.openTasks === 1 ? '' : 's'}` : null,
                   (!row.isPaused && row.running === 0 && row.ready === 0 && (row.scheduled || 0) === 0) ? 'no tasks running or scheduled' : null,
-                  row.floorVal !== null ? `floor ${row.floorVal} (${row.running}+${row.ready})` : null,
-                  row.tier ? `tier: ${row.tier}` : null,
-                  row.researchCap !== null
-                    ? `R:${row.researchCap}${row.redMainResearchActive ? ' (red-main active)' : ''}`
-                    : null,
-                  row.backlog ? `backlog ${row.backlog.ideas}/${row.backlog.proposed}/${row.backlog.active}` : null,
                   row.concAttr && row.concAttr.kind !== 'default' ? row.concAttr.tooltip : null,
                   row.needsYou > 0 ? `${row.needsYou} needing your input` : null,
                   row.isThrottled ? `throttled${row.throttleReason ? `: ${row.throttleReason}` : ''}` : null,
@@ -448,7 +410,6 @@ export function LanesSidebarSection({ store }) {
                     'data-active': active ? 'true' : undefined,
                     'data-ci-red': row.isCiRed ? 'true' : undefined,
                     'data-throttled': row.isThrottled ? 'true' : undefined,
-                    'data-burst': row.isBurstActive ? 'true' : undefined,
                     'data-needs-you': row.needsYou > 0 ? 'true' : undefined,
                     title: tipParts.join(' · '),
                     onClick: () => (store.selectSidebarLane ? store.selectSidebarLane(row.lane) : store.openLoopDetail?.(row.lane, 'progress')),
@@ -504,26 +465,6 @@ export function LanesSidebarSection({ store }) {
                                   letterSpacing: '0.02em'
                                 },
                                 children: 'CI'
-                              })
-                            : null,
-                          row.isBurstActive
-                            ? jsx('span', {
-                                'data-slot': 'lane-row-burst',
-                                title: row.concAttr?.tooltip || (row.concAttr?.restoreCap != null && row.maxSlots != null ? `BURST ${row.concAttr.restoreCap}→${row.maxSlots}` : 'Elastic burst active'),
-                                style: {
-                                  flexShrink: 0,
-                                  padding: '0 3px',
-                                  borderRadius: 3,
-                                  background: 'color-mix(in srgb, #06b6d4 10%, transparent)',
-                                  color: '#06b6d4',
-                                  fontWeight: 650,
-                                  fontSize: '0.56rem',
-                                  fontVariantNumeric: 'tabular-nums',
-                                  lineHeight: 1.35
-                                },
-                                children: row.concAttr?.restoreCap != null && row.maxSlots != null
-                                  ? `${row.concAttr.restoreCap}→${row.maxSlots}`
-                                  : '↑'
                               })
                             : null,
                           row.isThrottled

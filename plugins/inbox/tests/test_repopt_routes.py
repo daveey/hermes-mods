@@ -73,15 +73,6 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     create_repo_idea=lambda h, payload: {"ok": True, "slug": "my-idea", "path": "docs/ideas/my-idea.md"},
                     run_repo_doctor=lambda h, payload: {"ok": True, "lane": payload.get("lane")},
                     decide_proposed_spec=lambda h, payload: {"ok": True, "decision": payload.get("decision")},
-                    run_loops_saturate=lambda h, payload: (
-                        (_ for _ in ()).throw(KeyError("unknown lane: missing"))
-                        if payload.get("lane") == "missing"
-                        else (_ for _ in ()).throw(ValueError("invalid lane"))
-                        if payload.get("lane") == "../bad"
-                        else (_ for _ in ()).throw(RuntimeError("repopt saturate timed out after 45s"))
-                        if payload.get("lane") == "timeout"
-                        else {"ok": True, "lane": payload.get("lane"), "spawned_count": 1, "spawned_cards": [{"lane": payload.get("lane") or "alpha", "tier": "promote"}]}
-                    ),
                     mirror_discuss_comment=_fake_mirror,
                 )
 
@@ -165,19 +156,6 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                         200,
                     )
 
-                    r_sat_all = client.post("/loops/saturate")
-                    self.assertEqual(r_sat_all.status_code, 200)
-                    self.assertIsNone(r_sat_all.json()["lane"])
-                    self.assertEqual(r_sat_all.json()["spawned_count"], 1)
-
-                    r_sat_one = client.post("/loops/saturate", json={"lane": "alpha"})
-                    self.assertEqual(r_sat_one.status_code, 200)
-                    self.assertEqual(r_sat_one.json()["lane"], "alpha")
-
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "../bad"}).status_code, 400)
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "missing"}).status_code, 404)
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "timeout"}).status_code, 503)
-
                     r = client.post(
                         "/discuss",
                         json={
@@ -228,35 +206,6 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     self.assertEqual(r_dec.status_code, 200)
                     self.assertEqual(len(decompose_calls), 1)
                     self.assertEqual(decompose_calls[0]["choice_id"], "approve_build")
-
-                    # POST /loops/saturate covers 200 (empty body + lane), 400 invalid payload/lane, 404 unknown lane, and 503 timeout
-                    saturate_calls: list[dict] = []
-
-                    def _fake_saturate(home_arg, payload_arg):
-                        saturate_calls.append(dict(payload_arg))
-                        lane_val = payload_arg.get("lane")
-                        if lane_val == "bad/lane":
-                            raise ValueError("invalid lane name")
-                        if lane_val == "missing":
-                            raise KeyError("unknown lane: missing")
-                        if lane_val == "timeout":
-                            raise RuntimeError("repopt saturate timed out after 45s")
-                        return {"ok": True, "lane": lane_val, "spawned_count": 1, "spawned_cards": [{"lane": lane_val or "alpha"}]}
-
-                    fake_repopt.run_loops_saturate = _fake_saturate
-                    r_sat_all = client.post("/loops/saturate")
-                    self.assertEqual(r_sat_all.status_code, 200)
-                    self.assertEqual(r_sat_all.json()["spawned_count"], 1)
-                    self.assertEqual(saturate_calls[-1], {})
-
-                    r_sat_lane = client.post("/loops/saturate", json={"lane": "alpha"})
-                    self.assertEqual(r_sat_lane.status_code, 200)
-                    self.assertEqual(r_sat_lane.json()["lane"], "alpha")
-
-                    self.assertEqual(client.post("/loops/saturate", json=["not-a-dict"]).status_code, 422)
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "bad/lane"}).status_code, 400)
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "missing"}).status_code, 404)
-                    self.assertEqual(client.post("/loops/saturate", json={"lane": "timeout"}).status_code, 503)
         finally:
             sys.modules.pop("_test_inbox_plugin_api_loops", None)
 

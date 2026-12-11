@@ -1,5 +1,4 @@
 import { host } from '@hermes/plugin-sdk'
-import { summarizeSaturateResult } from './client-lane-model.js'
 import { str } from './client-shared.js'
 
 export function createLoopWork({
@@ -226,42 +225,6 @@ export function createLoopWork({
     }
   }
 
-  let saturateInflight = null
-
-  const saturateLoops = async ({ lane = '' } = {}) => {
-    if (saturateInflight) return saturateInflight
-    const laneKey = str(lane).trim()
-    const busyKey = laneKey ? `saturate:${laneKey}` : 'saturate:all'
-    $loopActionBusy.set(busyKey)
-    const run = (async () => {
-      try {
-        const body = laneKey ? { lane: laneKey } : {}
-        const res = await ctx.rest('/loops/saturate', loopsRestOpts({
-          method: 'POST',
-          timeoutMs: 50_000,
-          body
-        }))
-        const refreshes = [fetchLoops({ silent: true, force: true })]
-        const selLane = str($selectedLoopLane.get()).trim()
-        if (selLane && (!laneKey || selLane === laneKey)) {
-          refreshes.push(fetchLoopView(selLane, { campaign: $selectedLoopCampaign.get(), silent: true }))
-        }
-        await Promise.allSettled(refreshes)
-        const summary = summarizeSaturateResult(res, laneKey)
-        if (summary) host.notify?.(summary)
-        return res
-      } catch (e) {
-        host.notifyError?.(e, laneKey ? `Could not refill ${laneKey}` : 'Could not saturate starved lanes')
-        return null
-      } finally {
-        saturateInflight = null
-        $loopActionBusy.set('')
-      }
-    })()
-    saturateInflight = run
-    return run
-  }
-
   const toggleIdeaDetails = ideaKey => {
     const key = str(ideaKey).trim()
     if (!key) return
@@ -294,7 +257,6 @@ export function createLoopWork({
     previewLoopBootstrap,
     runLoopBootstrap,
     runLoopDoctor,
-    saturateLoops,
     submitLoopIdea,
     submitSpecDecision,
     toggleIdeaDetails,

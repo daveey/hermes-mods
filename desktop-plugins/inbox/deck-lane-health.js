@@ -385,7 +385,7 @@ export function resolveLaneMainIncident({ view, loop, wm, concAttr, isCiRed, eff
     trigger_reason: triggerReason,
     sha: rawSha ? rawSha.slice(0, 8) : null,
     cap: effectiveCap ?? null,
-    restore_cap: concAttr?.restoreCap ?? view?.saturation?.restore_cap ?? null,
+    restore_cap: concAttr?.restoreCap ?? null,
     fix_state: 'unassigned',
     primary_fixer: null,
     fixers: [],

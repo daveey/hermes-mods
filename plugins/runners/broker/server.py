@@ -29,9 +29,27 @@ ROUTES = {'management': 'handle'}
 
 
 def peer_uid(conn):
-    raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
-    _pid, uid, _gid = struct.unpack('3i', raw)
-    return uid
+    """Read the authenticated UID from the kernel, never from request data."""
+    if hasattr(socket, 'SO_PEERCRED'):
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+        _pid, uid, _gid = struct.unpack('3i', raw)
+        return uid
+    if hasattr(socket, 'LOCAL_PEERCRED'):
+        # Darwin/BSD xucred: unsigned version/uid, short group count, then
+        # 16 gid_t values. SOL_LOCAL is 0 (not SOL_SOCKET); Python need not
+        # export that constant. XUCRED_VERSION is 0; reject unknown layouts.
+        layout = '@IIh2x16I'
+        raw = conn.getsockopt(0, socket.LOCAL_PEERCRED, struct.calcsize(layout))
+        if len(raw) != struct.calcsize(layout):
+            raise OSError('invalid LOCAL_PEERCRED length')
+        version, uid, *_groups = struct.unpack(layout, raw)
+        if version != 0:
+            raise OSError('unsupported LOCAL_PEERCRED version')
+        return uid
+    if hasattr(conn, 'getpeereid'):
+        uid, _gid = conn.getpeereid()
+        return uid
+    raise OSError('kernel peer credentials are unavailable')
 
 
 def read_policy(path, *, require_root_owner=True):

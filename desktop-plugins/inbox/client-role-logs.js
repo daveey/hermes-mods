@@ -17,7 +17,6 @@ export function createRoleLogs({
   fetchLoopView,
   triggerLaneGuardian,
   runLoopDoctor,
-  saturateLoops,
   callDesktopCoreApi,
   setLaneDeckSection,
   $roleLogInspector,
@@ -73,7 +72,7 @@ export function createRoleLogs({
       if (roleKey === 'accelerate') return await triggerLaneGuardian(laneKey, 'accelerate')
       if (roleKey === 'retro' || roleKey === 'retro_probes' || roleKey === 'retro_hygiene') return await triggerLaneGuardian(laneKey, 'retro')
       if (roleKey === 'judge' || roleKey === 'vetter') return await runLoopDoctor({ lane: laneKey, run_probes: true })
-      return await saturateLoops({ lane: laneKey })
+      return null
     } catch (e) {
       host.notifyError?.(e, `Could not trigger ${roleKey}`)
       return null

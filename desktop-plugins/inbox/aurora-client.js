@@ -58,7 +58,6 @@ export {
 } from './client-shared.js'
 export {
   normalizeLoopSpecs,
-  summarizeSaturateResult,
   fmtLaneTokensPerMin,
   buildSidebarLaneRows,
   LANE_DECK_SECTION_IDS,
@@ -207,7 +206,7 @@ export function createStore(ctx) {
   const $localThrottleOverrides = atom({})
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
-  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null, fleet_saturation: null })
+  const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null })
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $loopsLoading = atom(false)
@@ -369,7 +368,6 @@ export function createStore(ctx) {
     previewLoopBootstrap,
     runLoopBootstrap,
     runLoopDoctor,
-    saturateLoops,
     submitLoopIdea,
     submitSpecDecision,
     toggleIdeaDetails,
@@ -505,7 +503,6 @@ export function createStore(ctx) {
     fetchLoopView,
     triggerLaneGuardian,
     runLoopDoctor,
-    saturateLoops,
     callDesktopCoreApi,
     setLaneDeckSection,
     $roleLogInspector,
@@ -716,7 +713,6 @@ export function createStore(ctx) {
     toggleIdeaDetails,
     $expandedLaneMilestones,
     toggleLaneMilestone,
-    saturateLoops,
     openLoopsPortfolio,
     openLoopDetail,
     openLoopSetup,

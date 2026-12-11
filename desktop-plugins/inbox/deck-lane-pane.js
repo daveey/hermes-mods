@@ -37,7 +37,7 @@ import {
 import { renderLaneOperations, renderMetaOperations } from './deck-lane-roles.js'
 import { fmtDeckEta, renderDeckSummaryParts } from './deck-lane-section.js'
 import { CANONICAL_DECK_ROLES } from './deck-role-log.js'
-import { parseLaneCapInput } from './deck-saturation.js'
+import { parseLaneCapInput } from './client-role-policy.js'
 
 export function LaneDeckRightPane({ store }) {
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
@@ -100,12 +100,12 @@ export function LaneDeckRightPane({ store }) {
   // Resolve lane vitals, throttle/CI state, waiting items, roles, meta-ops, and active/upcoming tasks
   const throtOv = localThrottleOv[laneKey] || null
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
-  const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {}, row.saturation)
+  const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {})
   const effectivePaused = throtOv
     ? (Boolean(throtOv.paused) || throtOv.cap === 0)
     : (row.isPaused || effectiveCap === 0 || /\bdesktop paused\b/i.test(str(concAttr?.reason)))
   const wm = loop?.health?.watch_main || view?.loop?.health?.watch_main || null
-  const isCiRed = isLaneMainCiRed({ watchMain: wm, saturation: row.saturation, concAttr })
+  const isCiRed = isLaneMainCiRed({ watchMain: wm, concAttr })
   const inCiMq = Number(loop?.in_ci_mq ?? view?.telemetry?.metrics?.inCiMq ?? 0) || 0
   const settled = Number(loop?.settled ?? view?.loop?.settled ?? 0) || 0
   const totalCards = Number(loop?.total ?? view?.loop?.total ?? 0) || 0
@@ -118,7 +118,7 @@ export function LaneDeckRightPane({ store }) {
       ? { label: 'CI RED', color: '#ef4444' }
       : row.isThrottled
         ? { label: 'THROTTLED', color: '#f59e0b' }
-        : row.isBurstActive || throtOv?.mode === 'burst'
+        : throtOv?.mode === 'burst'
           ? { label: 'BURST', color: '#06b6d4' }
           : row.running > 0
             ? { label: 'RUNNING', color: '#22c55e' }

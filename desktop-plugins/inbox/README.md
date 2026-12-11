@@ -31,7 +31,7 @@ Dependency direction: entry -> views -> client implementation; Lane Deck also
 uses the shared stale-ask banner from asks-list. Supporting modules never import
 their own public facade. Every store is still created by registration, not at
 module scope. Sibling imports share their evaluated client module within one
-plugin graph (60 modules, below the installed loader's 128-file limit).
+plugin graph (59 modules, below the installed loader's 128-file limit).
 Cross-plugin sharing/session-panel migration is a separate slice; this
 extraction does not change session-panel or its refresh behavior.
 

@@ -46,6 +46,45 @@ test('entry is a thin facade over four public entries and bounded static acyclic
   assert.doesNotMatch(entry, /export function|function createStore|const \$[a-zA-Z]/)
 })
 
+test('removed saturation APIs stay absent from the facade and composed store', async () => {
+  assert.equal(Object.hasOwn(m, 'summarizeSaturateResult'), false)
+  assert.equal(Object.hasOwn(m, 'saturationTierMeta'), false)
+  assert.equal(Object.hasOwn(client, 'summarizeSaturateResult'), false)
+  assert.equal(Object.hasOwn(deck, 'saturationTierMeta'), false)
+  const requests = []
+  const store = client.createStore({ rest: async path => { requests.push(path); return {} } })
+  try {
+    assert.equal(Object.hasOwn(store, 'saturateLoops'), false)
+    assert.equal(Object.hasOwn(store.$loopsData.get(), 'fleet_saturation'), false)
+    assert.equal(await store.triggerLaneRole('sample', 'builder'), null)
+    assert.deepEqual(requests, [], 'unsupported roles never fall back to the removed saturation endpoint')
+    assert.equal(store.$loopActionBusy.get(), '')
+  } finally { store.dispose() }
+})
+
+test('legacy saturation snapshots cannot override canonical lane controls or CI health', () => {
+  const saturation = { cap: 99, running: 90, ready: 80, main_state: 'red', tier: 'fix_main',
+    starved: true, min_active_runs: 100, research_cap: 4, burst_active: true, restore_cap: 2 }
+  const lane = { lane: 'sample', title: 'Sample lane', running: 1, ready: 0,
+    max_concurrent_runs: 4, saturation }
+  const [row] = client.buildSidebarLaneRows({ loopsData: { loops: [lane] } })
+  assert.equal(row.running, 1)
+  assert.equal(row.ready, 0)
+  assert.equal(row.maxSlots, 4)
+  assert.equal(row.isCiRed, false)
+  for (const key of ['saturation', 'isStarved', 'isBurstActive', 'floorVal', 'tier', 'researchCap', 'backlog']) {
+    assert.equal(Object.hasOwn(row, key), false, key)
+  }
+  assert.equal(client.isLaneMainCiRed({ saturation }), false)
+  assert.equal(client.isLaneMainCiRed({ watchMain: { main_state: 'red' } }), true)
+  const attr = client.describeConcurrencyAttribution(lane, saturation)
+  assert.equal(attr.cap, 4)
+  assert.equal(attr.restoreCap, null)
+  assert.equal(attr.burstActive, false)
+  assert.equal(attr.kind, 'default')
+  assert.equal(client.describeConcurrencyAttribution({}).tooltip, 'Uncapped concurrency')
+})
+
 test('historical exports keep exact function and constant identity, not copied stores', () => {
   for (const [name, owner] of Object.entries({ createStore: client, buildAttentionItems: client,
     AttentionInboxPage: asks, AttentionCardDetail: asks, HorizontalMailDrawer: asks,

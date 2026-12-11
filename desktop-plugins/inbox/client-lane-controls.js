@@ -230,7 +230,6 @@ export function createLaneControls({
       nextPaused = false
       nextTtl = null
       reason = 'operator_auto_elastic'
-      actor = 'repopt:saturate-restore'
     } else if (mode === 'pause') {
       nextCap = undefined
       nextPaused = true

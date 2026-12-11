@@ -351,6 +351,16 @@ def _cp_put_or_create_lane(
     return _cp_request(base_url, token, method, target_path, body=body, timeout=timeout)
 
 
+def _opt_nonneg_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+        return iv if iv >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def invalidate_cache(lane: Optional[str] = None) -> None:
     """Clear TTL cache entries (all entries if `lane` is None, else list + matching lane views)."""
     global _GATEWAY_HEALTH_CACHE, _CACHE_GEN
