@@ -208,6 +208,31 @@ test('pending committed Inbox reconciliation survives provider disable and repla
   }
 })
 
+test('committed reconciliation survives retirement after its read is scheduled', async () => {
+  const previous = globalThis.window
+  const win = globalThis.window = new EventTarget()
+  const env = { window: win, setInterval: () => 1, clearInterval: () => {} }
+  const service = createCanonicalStore(env)
+  win.__sessionPanel = { projection: service }
+  let requests = 0
+  const store = createStore({ rest: async () => {
+    requests++
+    return { items: [{ session_id: 'S', updated_at: requests }], asks: [], asks_ok: true, asks_configured: true }
+  } })
+  const detach = linkCanonicalStore(store, env)
+  try {
+    const after = reconcileCanonicalInbox(store.refreshCommitted, { window: win })
+    queueMicrotask(() => queueMicrotask(() => {
+      delete win.__sessionPanel
+      win.dispatchEvent(new Event('hermes:canonical-store-changed'))
+      service.dispose()
+    }))
+    await after
+    assert.equal(requests, 1, 'a skipped canonical read must fall back to committed ingestion')
+    assert.equal(store.$items.get()[0].updated_at, 1)
+  } finally { detach(); service.dispose(); store.dispose(); globalThis.window = previous }
+})
+
 test('post-write invalidation waits for pre-write ingestion and coalesces trailing reads', async () => {
   const service = createCanonicalStore({ setInterval: () => 1, clearInterval: () => {} })
   let reads = 0, reductions = 0

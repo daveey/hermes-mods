@@ -36,7 +36,8 @@ export function createCanonicalStore({ subscribe, event, document: doc = globalT
       let completed = false
       while (entry.dirty && !disposed && slices.get(id) === slice) {
         entry.dirty = false
-        await read(id, true)
+        const result = await read(id, true)
+        if (result === false) return false
         completed = true
       }
       return completed
