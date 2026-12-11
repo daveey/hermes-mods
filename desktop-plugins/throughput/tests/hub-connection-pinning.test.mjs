@@ -85,6 +85,8 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
         if (path === '/v1/watch') {
           return { feed: 'hub:1', series_keys: ['6h|gateway'], series: { '6h|gateway': seriesPayload() } }
         }
+        if (path === '/v1/spend') return { source: 'cp_run_usage', total: {}, lanes: [] }
+        if (path === '/v1/burn-tokens') return { source: 'pool_llm', total: 0, lanes: {} }
         if (path.startsWith('/v1/series')) return seriesPayload()
         throw new Error(`unexpected ${path}`)
       }
@@ -111,6 +113,10 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
       ['/v1/series?range=6h', 'hermes-hub'],
       ['/v1/series?range=6h', null]
     ])
+
+    calls.length = 0
+    await assert.rejects(P.fleetRest(ctx, '/v1/burn-tokens'), /SSH tunnel offline/)
+    assert.deepEqual(calls, [['/v1/burn-tokens', 'hermes-hub']])
 
     // State-mutating requests (PUT/POST/DELETE other than /v1/watch) must NEVER double-post to local on transport OR 4xx errors
     calls.length = 0

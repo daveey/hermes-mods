@@ -122,3 +122,4 @@ export { Panel } from './panel.js'
 export { ChipMenu, Throughput } from './throughput.js'
 export { cardValueBadge, sessionValueSummary, SessionValuePill } from './session-value.js'
 export { CSS } from './styles.js'
+// Burn-rate strip is owned by the throughput controller's sibling module.

@@ -578,3 +578,27 @@ def test_get_throttle_swr_serves_stale_and_refreshes_in_background(api, tmp_path
 # Consumer tests inject an explicit reference CP backend; production is Aurora-only.
 import pytest as _pytest
 pytestmark = _pytest.mark.usefixtures("sqlite_stores")
+
+def test_spend_proxy_preserves_unknown_zero_and_unavailable(api, monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(api, '_services', lambda: (object(), object()))
+    api._state['root'] = Path('/unused')
+    payload = {'source': 'cp_run_usage', 'lanes': [], 'total': {'usd_per_hour': 0, 'coverage': 'complete'}}
+    paths = []
+    def cp(path):
+        paths.append(path)
+        return payload
+    monkeypatch.setattr(api, '_control_plane', lambda *_: cp)
+    result = api._spend_payload()
+    assert result['total'] == payload['total']
+    assert 'lane_token_estimates' not in result
+    assert paths == ['/v1/usage/spend']
+    payload['total']['usd_per_hour'] = None
+    assert api._spend_payload()['total']['usd_per_hour'] is None
+    monkeypatch.setattr(api, '_control_plane', lambda *_: None)
+    with pytest.raises(HTTPException) as error:
+        api._spend_payload()
+    assert error.value.status_code == 503
+    monkeypatch.setattr(api, '_control_plane', lambda *_: lambda path: {'source': 'legacy'})
+    with pytest.raises(HTTPException):
+        api._spend_payload()
