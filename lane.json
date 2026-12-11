@@ -1,14 +1,46 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {},
- "last": {
-  "action": "leave",
-  "at": "2026-12-10T03:57:10Z",
-  "branch": "fix/instant-lane-throttle-t35b7f",
-  "host": "hermes-worker-a3"
+ "entries": {
+  "feat/card-burn-hud": {
+   "enqueued_at": "2026-12-11T05:19:39Z",
+   "files": [
+    "desktop-plugins/throughput/burn-rate.js",
+    "desktop-plugins/throughput/fleet.js",
+    "desktop-plugins/throughput/plugin.js",
+    "desktop-plugins/throughput/tests/burn-rate.test.mjs",
+    "desktop-plugins/throughput/tests/hub-connection-pinning.test.mjs",
+    "desktop-plugins/throughput/tests/throughput.test.mjs",
+    "desktop-plugins/throughput/throughput.js",
+    "plugins/throughput/BURN_RATE.md",
+    "plugins/throughput/cp_token_observations.py",
+    "plugins/throughput/dashboard/plugin_api.py",
+    "plugins/throughput/pool_rates.py",
+    "plugins/throughput/spend_api.py",
+    "plugins/throughput/tests/test_api.py",
+    "plugins/throughput/tests/test_burn_sources.py",
+    "plugins/throughput/tests/test_pool_rates.py"
+   ],
+   "head": "a595c972d1f1ee0cca49e91b2fae1e783bdae23d",
+   "host": "hermes-hub",
+   "owner_board": null,
+   "pr": 1038,
+   "renewed_at": "2026-12-11T05:19:39Z",
+   "task": "t_81491006766a4369",
+   "ticket": 3,
+   "turn_at": "2026-12-11T05:19:39Z",
+   "turn_head": null,
+   "yielded_at": null,
+   "yielded_why": null
+  }
  },
- "next_ticket": 3,
+ "last": {
+  "action": "turn",
+  "at": "2026-12-11T05:19:39Z",
+  "branch": "feat/card-burn-hud",
+  "host": "hermes-hub"
+ },
+ "next_ticket": 4,
  "version": 1,
  "writer_version": 2
 }
