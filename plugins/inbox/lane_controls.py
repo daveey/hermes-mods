@@ -41,6 +41,13 @@ def _with_lane_refresh(bridge, cfg, lane, acknowledgement):
         row = _read_lane(bridge, cfg, lane)
     except Exception:
         return {**acknowledgement, "refresh_confirmed": False}
+    acknowledged = acknowledgement.get("lane")
+    if isinstance(acknowledged, dict) and "paused" in acknowledged:
+        epoch, seen = acknowledged.get("pause_epoch"), row.get("pause_epoch")
+        newer = type(epoch) is int and type(seen) is int and seen > epoch
+        consistent = type(epoch) is int and type(seen) is int and seen == epoch and row.get("paused") is acknowledged["paused"]
+        if not newer and not consistent:
+            return {**acknowledgement, "refresh_confirmed": False}
     return {**acknowledgement, "lane": row, "refresh_confirmed": True}
 
 

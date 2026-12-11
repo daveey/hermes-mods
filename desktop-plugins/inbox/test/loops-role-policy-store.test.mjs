@@ -385,6 +385,39 @@ test('detail coalescing stays on the selected gateway while another gateway is p
   }
 })
 
+for (const surface of ['detail', 'list']) {
+  test(`${surface} preserves the highest lifecycle epoch through 7 → 8 → 7`, async () => {
+    let epoch = 7
+    const store = m.createStore({ rest: async (path, opts = {}) => {
+      if (opts.method === 'POST') return { ok: true, lane: { paused: false, pause_epoch: 7 } }
+      const state = { paused: epoch === 8, pause_epoch: epoch }
+      return path.startsWith('/loops/view')
+        ? { lane_summary: state, governor: state }
+        : { available: true, loops: [{ lane: 'babybear', ...state }],
+            project_role_mixes: [{ lane: 'babybear', ...state }],
+            lanes_without_loop: [{ lane: 'babybear', ...state }], aurora_lanes: { babybear: state } }
+    } })
+    try {
+      store.$loopsGateway.set('')
+      await store.setLaneThrottle('babybear', { mode: 'resume', expectedEpoch: 7, renderedGateway: '' })
+      const refresh = () => surface === 'detail' ? store.fetchLoopView('babybear') : store.fetchLoops({ force: true })
+      await refresh()
+      epoch = 8
+      await refresh()
+      epoch = 7
+      await refresh()
+      const rows = surface === 'detail'
+        ? [store.$loopViewByLane.get().babybear.lane_summary, store.$loopViewByLane.get().babybear.governor]
+        : [store.$loopsData.get().loops[0], store.$loopsData.get().project_role_mixes[0],
+            store.$loopsData.get().lanes_without_loop[0], store.$loopsData.get().aurora_lanes.babybear]
+      for (const row of rows) {
+        assert.equal(row.pause_epoch, 8)
+        assert.equal(row.paused, true)
+      }
+    } finally { store.dispose() }
+  })
+}
+
 test('role policy bar offers independent preset and dial TTLs', () => {
   const schema = { switches: [
     { key: 'roles.preset', values: ['balanced'], ttl_values: [600] },

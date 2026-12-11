@@ -23,15 +23,17 @@ def load(name, path):
 def env(tmp_path):
     bridge = load("_lane_controls_bridge_test", HERE / "repopt_bridge.py")
     bridge._cp_config = Mock(return_value=("https://example.com", "test"))
+    lifecycle = {"paused": False, "pause_epoch": 4}
     def request(base, token, method, path, **kwargs):
         if method == "GET" and path.endswith("/policy"):
             return {"revision": 7}
         if method == "PATCH" and path.endswith("/policy"):
             return {"policy": {"revision": 8}, "revision": 8}
         if method == "POST" and path.endswith(("/pause", "/resume")):
-            return {"lane": {"name": "a", "paused": path.endswith("/pause")}}
+            lifecycle["paused"] = path.endswith("/pause")
+            return {"lane": {"name": "a", **lifecycle}}
         if method == "GET" and path == "/v1/lanes":
-            return {"lanes": [{"name": name, "max_concurrent_runs": None, "pause_epoch": 4} for name in ("a", "alpha", "lane/space")]}
+            return {"lanes": [{"name": name, "max_concurrent_runs": None, **lifecycle} for name in ("a", "alpha", "lane/space")]}
         raise AssertionError((method, path, kwargs))
     bridge._cp_request = Mock(side_effect=request)
     bridge.invalidate_cache = Mock()
@@ -182,6 +184,23 @@ def test_acknowledgement_survives_failed_readback(env, response, lifecycle):
         ["POST", "GET"] if lifecycle else ["GET", "PATCH", "GET"]
     )
     bridge.invalidate_cache.assert_called_once_with("a")
+
+
+@pytest.mark.parametrize("readback,confirmed", [
+    ({"paused": False, "pause_epoch": 7}, False),
+    ({"paused": False, "pause_epoch": 8}, False),
+    ({"paused": True}, False),
+    ({"paused": True, "pause_epoch": 8}, True),
+    ({"paused": False, "pause_epoch": 9}, True),
+])
+def test_lifecycle_readback_must_not_replace_newer_ack(env, readback, confirmed):
+    bridge, home = env
+    ack = {"lane": {"name": "a", "paused": True, "pause_epoch": 8}}
+    bridge._cp_request.side_effect = [ack, {"lanes": [{"name": "a", **readback}]}]
+    out = bridge.update_lane_governor(home, "a", {"paused": True})
+    assert out["refresh_confirmed"] is confirmed
+    assert out["lane"] == ({"name": "a", **readback} if confirmed else ack["lane"])
+    assert bridge._cp_request.call_count == 2
 
 
 def test_governor_resume_requires_explicit_epoch(env):

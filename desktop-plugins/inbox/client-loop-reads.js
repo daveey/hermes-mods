@@ -57,23 +57,38 @@ export function createLoopReads({
     return merged
   }
 
+  const lifecycleStates = new Map()
+  const preserveLifecycle = (lane, row, gateway) => {
+    if (!row) return row
+    const key = JSON.stringify([gateway, lane])
+    const accepted = lifecycleStates.get(key)
+    if (accepted && (!Number.isSafeInteger(row.pause_epoch) || row.pause_epoch < accepted.pause_epoch)) {
+      return applyControlPatch(row, accepted)
+    }
+    if (Number.isSafeInteger(row.pause_epoch) && typeof row.paused === 'boolean') {
+      lifecycleStates.set(key, { paused: row.paused, pause_epoch: row.pause_epoch })
+    }
+    return row
+  }
+
   const mergeLaneControls = (lane, row, snapshot, surface, gateway) => {
+    const finish = value => preserveLifecycle(lane, value, gateway)
     const ack = laneControlAcks.get(lane)
-    if (ack?.gateway !== gateway) return row
+    if (ack?.gateway !== gateway) return finish(row)
     row = row || {}
     // Detail summaries project cap metadata + paused, but not portfolio share.
     // Other surfaces have narrower shapes: compare their projected keys, including
     // TTL/reason, rather than letting a same-cap stale row acknowledge new metadata.
     if (Number.isSafeInteger(row.pause_epoch) && row.pause_epoch > ack.patch.pause_epoch) {
       ack[surface] = false
-      return row
+      return finish(row)
     }
     const keys = Object.keys(ack.patch).filter(key => surface === 'viewPending'
       ? ['max_concurrent_runs', 'max_concurrent_runs_set_by', 'max_concurrent_runs_reason', 'max_concurrent_runs_expires_at', 'paused', 'pause_epoch'].includes(key)
       : key in row)
     const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
-    return snapshot.get(lane) !== ack || ack[surface] ? applyControlPatch(row, ack.patch) : row
+    return finish(snapshot.get(lane) !== ack || ack[surface] ? applyControlPatch(row, ack.patch) : row)
   }
 
   const mergeControlList = (rows, snapshot, surface, gateway) => Array.isArray(rows)
@@ -89,6 +104,7 @@ export function createLoopReads({
       if (key.startsWith('max_concurrent_runs') || ['paused', 'pause_epoch', 'target_share_pct', 'target_share_pct_set_by', 'target_share_pct_expires_at'].includes(key)) patch[key] = value
     }
     if (!Object.keys(patch).length) return
+    Object.assign(patch, preserveLifecycle(lane, patch, gateway))
     laneControlAcks.set(lane, { token, patch, gateway, listPending: true, mixPending: true, noLoopPending: true, auroraPending: true, viewPending: true, governorPending: true })
     const data = $loopsData.get() || {}
     // Only the written lane changes here; other lanes may already have accepted
