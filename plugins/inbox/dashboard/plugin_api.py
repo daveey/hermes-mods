@@ -1121,6 +1121,15 @@ async def vetting_feedback(
             await _changed()
 
 
+def _peek_message(message, content):
+    return {
+        "role": str(message["role"]),
+        "content": content[:8000],
+        "created_at": (message.get("created_at") if message.get("created_at") is not None
+                       else message.get("timestamp")),
+    }
+
+
 @router.get("/peek")
 async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
     """Return the last 8 active user/assistant messages for a session (Aurora CP)."""
@@ -1148,15 +1157,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                             and m.get("role") in ("user", "assistant")
                         ]
                         messages = [
-                            {
-                                "role": str(m["role"]),
-                                "content": st.plain_message_text(m.get("content") or "")[:8000],
-                                "created_at": (
-                                    m.get("created_at")
-                                    if m.get("created_at") is not None
-                                    else m.get("timestamp")
-                                ),
-                            }
+                            _peek_message(m, st.plain_message_text(m.get("content") or ""))
                             for m in active[-8:]
                         ]
                 finally:
@@ -1182,15 +1183,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                             continue
                         ua.append((m, clean))
                     messages = [
-                        {
-                            "role": str(m["role"]),
-                            "content": clean[:8000],
-                            "created_at": (
-                                m.get("created_at")
-                                if m.get("created_at") is not None
-                                else m.get("timestamp")
-                            ),
-                        }
+                        _peek_message(m, clean)
                         for m, clean in ua[-8:]
                     ]
             except Exception:
