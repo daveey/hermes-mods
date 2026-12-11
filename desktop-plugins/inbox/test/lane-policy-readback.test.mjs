@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, render, all, text, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
+import { m, render, all, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
 
 for (const surface of ['list', 'detail']) {
   test(`${surface}: pause ack must not hide external same-epoch resume`, async () => {
