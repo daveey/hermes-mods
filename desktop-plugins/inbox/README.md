@@ -51,7 +51,12 @@ by health-only heartbeats every 10 seconds) suppresses redundant visible loop
 polls, retaining a 60-second safety read. An unhealthy signal or a lease older
 than 25 seconds restores the existing 20-second active / 60-second off-route
 fallback. A route change cannot reuse the prior route's lease. Health packets
-never enqueue reads. Backend canonical polling lanes remain intact.
+never enqueue reads. The Inbox backend also subscribes to the replayable CP SSE
+stream (one captured request context per profile home), invalidating its item
+cache and pushing `plugin.inbox.changed` without periodic CP watermark or asks
+reads. Reconnect/resync invalidates the cache too; API writes push immediately.
+Local-only stores retain file observation. SSE failures reconnect with bounded
+backoff; the Desktop safety/fallback reads remain available.
 
 Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported

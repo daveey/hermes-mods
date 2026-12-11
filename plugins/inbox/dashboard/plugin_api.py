@@ -22,16 +22,12 @@ GET  /types[?profile=p]          {types:[...]}
 GET  /types/{name}[?profile=p]   the resolved type (with source) or 404
 PUT  /types/{name}[?profile=p]   {spec} or the spec itself -> define an ad-hoc local type
 
-Push: `plugin.inbox.changed` {feed, seq} on the gateway event stream whenever an inbox sidecar
-(`<home>/inbox/inbox.db`, plus every named profile's on the root dashboard) is written: a post, an
-update of a keyed card, an act/accept/archive/junk/settle, from ANY process (agent tool, CLI, cron,
-this API). A watcher thread compares the sidecar files' stat (db, -wal, -journal) every WATCH_TICK_S
-and pushes on the tick after the one that first saw a change (a half-done write is one push; a sidecar
-written more often than every tick still pushes every two ticks); a write through this API pushes at once. `feed` (hostname:pid) is also on every GET /items answer, so the Desktop re-reads only the
-connection that changed. The watcher starts on the first GET /items, i.e. only in the process that
-serves a Desktop, with a separate watcher per resolved profile home. Each keeps its feed's first
-request context; a root feed and a named feed never reuse each other's watcher. A session archived or un-hidden through
-another door (core's sidebar) touches state.db only: the Desktop's 5-minute safety poll covers that.
+Push: `plugin.inbox.changed` {feed, seq} invalidates Desktop reads after
+committed CP cards/lanes/workers/sessions events or replay resync. A single
+reconnecting SSE subscription per resolved profile home captures its first
+request context; callbacks invalidate cached items before broadcasting, without
+watermark or asks reads. API writes invalidate and push immediately. Local-only
+stores retain file observation; non-CP inputs retain the Desktop safety read.
 """
 from __future__ import annotations
 
@@ -57,9 +53,6 @@ _AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_a
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
 WATCH_TICK_S = float(os.environ.get("HERMES_INBOX_WATCH_TICK_S", "2"))
-ASKS_WATCH_INTERVAL_S = float(os.environ.get("HERMES_INBOX_ASKS_WATCH_INTERVAL_S", "10"))
-_ASKS_SIG_LOCK = threading.Lock()
-_ASKS_SIG_CACHE: dict[str, tuple[float, tuple]] = {}
 log = logging.getLogger("inbox.push")
 _HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
 _HELPER_LOCK = threading.Lock()
@@ -300,61 +293,27 @@ def _asks_payload_fingerprint(asks: Any) -> tuple:
     return tuple(out)
 
 
-def _asks_signature(home: Path, *, cached: bool = False) -> Optional[tuple]:
-    """Fingerprint of open Aurora CP asks, throttled on background ticks to avoid CP chatter."""
-    if not _aurora_allowed_in_items():
-        return None
-    home_key = str(Path(home).expanduser().resolve())
-    now = time.monotonic()
-    prev_sig: Optional[tuple] = None
-    with _ASKS_SIG_LOCK:
-        hit = _ASKS_SIG_CACHE.get(home_key)
-        if hit is not None:
-            prev_ts, prev_sig = hit
-            if cached and (now - prev_ts) < ASKS_WATCH_INTERVAL_S:
-                return prev_sig
-    try:
-        aa = _aurora_asks()
-        if not aa.is_configured(home=home):
-            return None
-        raw_asks = aa.list_open_asks(profile="default", home=home)
-        sig = _asks_payload_fingerprint(raw_asks)
-    except Exception:
-        log.debug("inbox watch: aurora asks signature failed", exc_info=True)
-        return prev_sig
-    with _ASKS_SIG_LOCK:
-        _ASKS_SIG_CACHE[home_key] = (time.monotonic(), sig)
-    return sig
+def _stream_config():
+    inbox = _store().Inbox()
+    return inbox._pg_bridge().config(inbox.home)
+
+
+def _event_stream(config, callback):
+    path = _AURORA_ASKS.with_name("aurora_events.py")
+    return _load_mtime_module(path, "_hermes_inbox_events").EventStream(*config, callback)
 
 
 def _signature(paths, *, cached=False) -> tuple:
-    """(path, mtime_ns, size) of each sidecar and its -wal / -journal; None for a missing file."""
+    """Local-only inputs. Never read a CP watermark or asks on a timer."""
     out = []
-    remote_versions = {}
-    st = _store()
-    bridge = st.Inbox._pg_bridge()
     for path in paths:
-        home = Path(path).parent.parent
-        cfg = bridge.config(home)
-        if cfg is not None:
-            # One durable CP watermark per endpoint, not a request per profile.
-            if cfg not in remote_versions:
-                conn = bridge.open_connection(home)
-                try:
-                    conn.read_only = True
-                    remote_versions[cfg] = (conn.observed_version() if cached else
-                                            conn.execute('SELECT version FROM change_version').fetchone()[0])
-                finally:
-                    conn.close()
-            out.append((str(path), 'postgres', remote_versions[cfg]))
-            continue
-        raise RuntimeError('Aurora CP Inbox watermark required; local sidecars retired')
-    if paths:
-        asks_sig = _asks_signature(Path(paths[0]).parent.parent, cached=cached)
-        if asks_sig is not None:
-            out.append(("aurora_asks", asks_sig))
+        for f in (Path(path), Path(str(path) + '-wal'), Path(str(path) + '-journal')):
+            try:
+                stat = f.stat()
+                out.append((str(f), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                out.append((str(f), None))
     return tuple(out)
-
 
 def _emit(payload: Dict[str, Any]) -> None:
     from hermes_cli.plugin_events import broadcast_plugin_event
@@ -362,13 +321,12 @@ def _emit(payload: Dict[str, Any]) -> None:
 
 
 class _Watch:
-    """Push `plugin.inbox.changed` when the sidecar signature moves. `check()` is also called right after a
-    write through this API, so the Desktop does not wait for the next tick.
+    """One CP stream per home, or local-only file observer.
 
-    The sidecar paths depend on the active profile (HERMES_HOME), a context variable of the request. `start()`
-    captures the first /items request's context and every check (the thread's ticks and later requests, whatever
-    profile they are scoped to) resolves the paths in a copy of it, so they always watch the same files: a tick
-    never sees "different files" as a change."""
+    Capture the first request context and copy it for callbacks: a root and a
+    named feed must never borrow the context of another request/thread.
+    ``check`` remains the post-write hook and the local observer's tick.
+    """
 
     def __init__(self, paths=_sidecar_paths, emit=None):
         self._paths, self._emit = paths, emit
@@ -377,6 +335,7 @@ class _Watch:
         self.lock = threading.Lock()
         self.thread = None
         self.ctx = None
+        self.stream = None
         self.settling = None  # a tick's new signature, pushed on the next tick (sooner if that tick agrees)
         self.stop = threading.Event()
 
@@ -390,6 +349,8 @@ class _Watch:
         next tick pushes, whether or not the files moved again in between: a sidecar written more often than
         every tick still pushes every two ticks (the Desktop coalesces bursts). A write through this API has
         finished when it calls check(), so it pushes at once."""
+        if self.stream is not None:
+            return self.notify() if not settle else False
         try:
             sig = _signature(self._resolve(), cached=settle)
         except Exception:
@@ -414,15 +375,43 @@ class _Watch:
             log.debug("inbox watch: push failed", exc_info=True)
         return True
 
+    def notify(self, *_event) -> bool:
+        """A committed CP event is an invalidation, not an instruction to read."""
+        with self.lock:
+            self.seq += 1
+            payload = {"feed": FEED_ID, "seq": self.seq}
+        _invalidate_items_cache()
+        # EventStream advances its cursor only after successful delivery. Let a
+        # failed broadcast reconnect/replay instead of silently losing the push.
+        ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
+        ctx.run(self._emit or _emit, payload)
+        return True
+
     def start(self) -> None:
-        """Start watching from the caller's context (call it from the request, or a to_thread of it)."""
+        """One replayable CP stream in the first request's captured context."""
         with self.lock:
             if self.thread is not None:
                 return
             self.ctx = contextvars.copy_context()
-            self.thread = threading.Thread(target=self._run, name="inbox-watch", daemon=True)
-        self.check()  # baseline before the first tick
-        self.thread.start()
+            config = self.ctx.copy().run(_stream_config)
+            if config is not None:
+                self.stream = _event_stream(config, self.notify)
+                self.stop = self.stream.stop
+                self.thread = self.stream.thread
+            else:
+                # Only genuinely local/disposable stores use file observation.
+                self.thread = threading.Thread(target=self._run, name="inbox-watch", daemon=True)
+        if self.stream is not None:
+            self.stream.start()
+        else:
+            self.check()
+            self.thread.start()
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+        else:
+            self.stop.set()
 
     def _run(self) -> None:
         while not self.stop.wait(WATCH_TICK_S):
@@ -451,7 +440,12 @@ async def _changed() -> None:
         watchers = tuple(WATCHES.values())
     for watcher in watchers:
         if watcher.thread is not None:
-            await asyncio.to_thread(watcher.check)
+            try:
+                await asyncio.to_thread(watcher.check)
+            except Exception:
+                # A completed canonical write must not fail because its push
+                # transport is temporarily unavailable; SSE replay/safety reads recover.
+                log.debug("inbox: post-write push failed", exc_info=True)
 
 
 async def _run(fn):
@@ -554,9 +548,6 @@ def _refresh_items_cache(key: tuple[str, str], *, prev_payload: Optional[Dict[st
             _ITEMS_CACHE[key] = (time.monotonic(), payload)
             _evict_oldest_locked(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
             stored = True
-    if payload.get("asks_ok"):
-        with _ASKS_SIG_LOCK:
-            _ASKS_SIG_CACHE[key[0]] = (time.monotonic(), _asks_payload_fingerprint(payload.get("asks")))
     if stored and prev_payload is not None and _items_payload_fingerprint(payload) != _items_payload_fingerprint(prev_payload):
         try:
             _emit({"feed": FEED_ID, "seq": 0, "reason": "swr_changed"})
