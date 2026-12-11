@@ -1,14 +1,4 @@
-"""``hermes throttle``: read and set the fleet's token cap from a terminal (the same setting as the Runners panel).
-
-    hermes throttle                 # the cap in force, the budget, the fleet rate and this gateway's slots
-    hermes throttle set 150         # cap the fleet at 150,000 tokens/min (a plain number is thousands, like the
-                                    # panel's field; 150k and 1.5m work too)
-    hermes throttle set 0           # no model call of a card or cron starts, and no card starts
-    hermes throttle set off         # no cap of your own: the subscription budget alone (or no throttle)
-
-The setting is stored on this gateway as a ``manual`` level and reaches every gateway through the hermes-hub
-link within about a minute; the budget-publish host then caps at the lower of it and the budget.
-"""
+"""`hermes throttle` and `hermes value`: terminal CLI backed by `hermes-llm` pacing & Value Throughput."""
 from __future__ import annotations
 
 import re
@@ -20,8 +10,7 @@ _AMOUNT = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmM]?)\s*$")
 
 
 def parse_per_min(text: str) -> Optional[float]:
-    """Tokens per minute from ``150`` (thousands, as in the Runners panel), ``150k``, ``1.5m``; None for
-    ``off``/``none``/``auto``. ValueError else."""
+    """Tokens per minute from `150` (thousands), `150k`, `1.5m`; None for `off`/`none`/`auto`/`budget`."""
     if str(text).strip().lower() in ("off", "none", "auto", "budget"):
         return None
     match = _AMOUNT.match(str(text))
@@ -39,15 +28,9 @@ def fmt(per_s: Optional[float]) -> str:
 
 def setup(parser) -> None:
     sub = parser.add_subparsers(dest="throttle_cmd")
-    sub.add_parser("status", help="the cap in force, the budget and this gateway's slots (the default)")
+    sub.add_parser("status", help="the hermes-llm pacing policy, fleet rate, and concurrency guidance (default)")
     put = sub.add_parser("set", help="set the fleet's token cap in thousands of tokens/min (150, 2m, 0, off)")
     put.add_argument("amount")
-
-
-def _paths():
-    from . import sampler, throttle
-    root = sampler.hermes_root()
-    return root, sampler.series_path(root), throttle.hub_db_path()
 
 
 def _format_concurrency_line(guidance: dict) -> str:
@@ -66,31 +49,41 @@ def _format_concurrency_line(guidance: dict) -> str:
 
 
 def status_lines(now: Optional[float] = None) -> list[str]:
-    from . import concurrency, slotgate, throttle
-    root, series, hub = _paths()
-    now = time.time() if now is None else now
-    st = throttle.status(root, series, now, hub)
-    b = st.get("budget") or {}
-    gate = slotgate.local(root, series, st["cap_per_s"], now)
-    running = slotgate.active_runs()
-    allowed = "no limit" if gate["allowed"] is None else str(gate["allowed"])
-    per_slot = "unmeasured" if gate["per_slot_per_s"] is None else fmt(gate["per_slot_per_s"])
+    from . import concurrency, store
+
+    root = store.hermes_root()
+    cur_now = time.time() if now is None else now
+    st_body = store.get_router_status() or {}
+    pacing = store.get_pacing() or (st_body.get("pacing") if isinstance(st_body.get("pacing"), dict) else {}) or {}
+    rates = ((st_body.get("summary") or {}).get("rates") or {}) if isinstance(st_body, dict) else {}
+
+    mode = str(pacing.get("mode") or "auto_budget")
+    manual_tpm = int(pacing.get("manual_tok_per_min") or 0)
+    if mode == "pause_background":
+        cap_s: Optional[float] = 0.0
+        user_cap_s: Optional[float] = 0.0
+    elif mode == "manual_cap" and manual_tpm >= 0:
+        cap_s = manual_tpm / 60.0
+        user_cap_s = cap_s
+    else:
+        cap_s = None
+        user_cap_s = None
+
+    rate_tpm = rates.get("io_tok_per_min_1m")
+    rate_s = (float(rate_tpm) / 60.0) if isinstance(rate_tpm, (int, float)) else None
+
     lines = [
-        f"cap in force:   {fmt(st['cap_per_s'])}" + (" (every call held)" if st["cap_per_s"] == 0 else ""),
-        f"your cap:       {fmt(st.get('user_cap_per_s'))}",
-        f"budget:         {fmt(b.get('budget_per_s'))}" + (f" ({b['state']})" if b.get("state") else ""),
-        f"fleet rate:     {fmt(st['rate_per_s'])}",
-        f"this gateway:   {'?' if running is None else running} running, {allowed} allowed "
-        f"(share {gate['share']:.0%}, {per_slot} per slot)",
+        f"cap in force:   {fmt(cap_s)}" + (" (every call held)" if cap_s == 0 else ""),
+        f"your cap:       {fmt(user_cap_s)}",
+        f"pacing mode:    {mode}",
+        f"fleet rate:     {fmt(rate_s)}",
     ]
     try:
         guidance = concurrency.evaluate(
             root,
-            series,
-            hub_db=hub,
-            now=now,
-            throttle_status=st,
-            slotgate_allowed=slotgate.fleet_allowance(root, st["cap_per_s"], now),
+            store.series_path(root),
+            now=cur_now,
+            throttle_status={"cap_per_s": cap_s, "holding": cap_s == 0 or bool(cap_s and rate_s and rate_s >= cap_s)},
             persist=False,
         )
         lines.append(_format_concurrency_line(guidance))
@@ -100,32 +93,34 @@ def status_lines(now: Optional[float] = None) -> list[str]:
 
 
 def set_cap(amount: str, now: Optional[float] = None) -> Optional[float]:
-    """Store a person's cap (tokens/min text) on this gateway; returns tokens/s (None = no cap of their own)."""
-    from . import throttle
+    """Update `hermes-llm` pacing policy via `PUT /admin/v1/pacing`; returns tokens/s (None = auto_budget)."""
+    from . import store
+
+    _ = now
     per_min = parse_per_min(amount)
-    root, _, hub = _paths()
-    now = time.time() if now is None else now
-    level = throttle.effective(root, hub, now)
-    stamp = max(now, level["set_at"] + 0.002)  # outrank the level in force even when its setter's clock runs ahead
-    value = throttle.write_cap(root, None if per_min is None else per_min / 60.0, stamp, level)
-    throttle.note_seen(root, hub, stamp)
-    return value
+    payload = store.pacing_for_cap(per_min, pacing_off=False)
+    url = store.resolve_hermes_llm_url()
+    store._hermes_llm_request(url, "PUT", "/admin/v1/pacing", payload=payload, timeout=3.0)
+    return None if per_min is None else per_min / 60.0
 
 
 def handler(args) -> int:
     try:
         if getattr(args, "throttle_cmd", None) == "set":
             value = set_cap(args.amount)
-            print(f"token cap set to {fmt(value)}; every gateway follows within about a minute")
+            print(f"token cap set to {fmt(value)} on hermes-llm")
         for line in status_lines():
             print(line)
         return 0
     except ValueError as exc:
         print(f"hermes throttle: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        print(f"hermes throttle: {exc}", file=sys.stderr)
+        return 1
 
 
-# --- ``hermes value`` CLI ---------------------------------------------------------------------------
+# --- `hermes value` CLI -----------------------------------------------------------------------------
 
 def setup_value(parser) -> None:
     sub = parser.add_subparsers(dest="value_cmd")
@@ -144,12 +139,12 @@ def setup_value(parser) -> None:
 
 
 def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> list[str]:
-    from . import concurrency, sampler, slotgate, store, throttle, value_series, value_store
-    root = sampler.hermes_root()
+    from . import concurrency, store, value_series, value_store
+
+    root = store.hermes_root()
     vs = value_store.ValueStore(value_store.value_path(root))
-    series_db = sampler.series_path(root)
-    has_ts = store._aurora_throughput_config(series_db) is not None or series_db.is_file()
-    ts = store.Store(series_db) if has_ts else None
+    series_db = store.series_path(root)
+    ts = store.Store(series_db)
     data = value_series.build(vs, range_key, token_store=ts, now=now)
     s = data["summary"]
     eff = "n/a" if s["val_per_mtok"] is None else f"{s['val_per_mtok']:+.2f} val/Mtok"
@@ -164,16 +159,11 @@ def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> l
         f"in-flight:      {s['inflight_items']} items (~{s['inflight_value']:.1f} est val), {s['calibration_count']} calibrations",
     ]
     try:
-        hub = throttle.hub_db_path()
-        st = throttle.status(root, series_db, time.time() if now is None else now, hub)
         guidance = concurrency.evaluate(
             root,
             series_db,
-            hub_db=hub,
             now=now,
-            throttle_status=st,
             value_summary=s,
-            slotgate_allowed=slotgate.fleet_allowance(root, st["cap_per_s"], time.time() if now is None else now),
             persist=False,
         )
         lines.append(_format_concurrency_line(guidance))
@@ -183,8 +173,9 @@ def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> l
 
 
 def handler_value(args) -> int:
-    from . import sampler, value_scorer, value_store
-    root = sampler.hermes_root()
+    from . import store, value_scorer, value_store
+
+    root = store.hermes_root()
     vs = value_store.ValueStore(value_store.value_path(root))
     cmd = getattr(args, "value_cmd", None) or "status"
     try:

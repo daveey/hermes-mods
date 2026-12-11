@@ -1,6 +1,6 @@
 name: account-usage
-version: 0.1.0
+version: 0.2.0
 description: >
-  Records which pooled credential (Claude / ChatGPT account) served the latest API call, so the
-  desktop Account Usage status-bar chips (~/.hermes/desktop-plugins/account-usage) can highlight it.
-author: daveey (local)
+  Proxies hermes-llm Account Vault (/admin/v1/accounts) and call introspection
+  (/v1/introspect/calls) to Hermes Desktop's Account Usage status-bar chips and popover.
+author: daveey

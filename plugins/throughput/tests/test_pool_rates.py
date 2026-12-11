@@ -17,11 +17,15 @@ class Store:
         self.body = body if body is not None else {'rows': []}
         self.error, self.calls = error, []
 
-    def _cp(self, method, path, *, params):
-        self.calls.append((method, path, params))
+    def bucketed_sampled(self, since, until, bucket_s):
+        self.calls.append((since, until, bucket_s))
         if self.error:
             raise RuntimeError('minute read unavailable')
-        return self.body
+        sums, sampled = {}, {}
+        for g, m, _b, val, smp in self.body.get('rows', []):
+            sums[(g, m)] = [val]
+            sampled[(g, m)] = [smp]
+        return sums, sampled
 
 
 class CP:
@@ -76,8 +80,7 @@ def test_cp_minute_transport_and_unknown_lane_coverage(value):
     assert result['basis'] == 'cp_minutes'
     assert result['lanes'] == {'alpha': None, 'beta': None}
     assert result['lane_coverage'] == {'alpha': 'unknown', 'beta': 'unknown'}
-    assert store.calls == [('GET', '/v1/stores/throughput/bucketed-sampled',
-                            {'since': 120, 'until': 180, 'bucket_s': 60})]
+    assert store.calls == [(120, 180, 60)]
     assert cp.calls == ['/v1/usage/spend']
     assert result['at'] == datetime.fromtimestamp(190, timezone.utc).isoformat().replace('+00:00', 'Z')
 
@@ -124,4 +127,4 @@ def test_burn_tokens_rest_route_only_reads_cp_and_never_writes_controls(monkeypa
     assert response.json()['total'] == 12
     assert response.json()['lanes'] == {'alpha': None, 'beta': None}
     assert cp.calls == ['/v1/usage/spend']
-    assert all(method == 'GET' for method, _, _ in store.calls)
+    assert store.calls == [(120, 180, 60)]

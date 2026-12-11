@@ -14,9 +14,7 @@ from throughput_under_test import (
     concurrency as CG,
     overhead as OV,
     series as SE,
-    slotgate as SG,
     store as ST,
-    throttle as T,
     value_scorer as VSCR,
     value_series as VSER,
     value_store as VST,
@@ -573,39 +571,16 @@ def test_concurrency_hysteresis_prevents_4_to_16_oscillation():
     assert g_dead["hysteresis_applied"] is True
 
 
-def test_read_pool_llm_headroom_v2_and_runway_and_aurora_cooldowns(tmp_path, monkeypatch):
-    pacing_path = tmp_path / "llm_pacing.json"
-    # v2 format: anthropic (u7=20, u5=10 -> 0.8*0.9=72%), openai-codex (u7=50, u5=0 -> 50%) => avg 61.0%
-    pacing_path.write_text(
-        json.dumps(
-            {
-                "v2": {
-                    "computed_at": NOW - 30,
-                    "pools": {
-                        "anthropic": {
-                            "read_at": NOW - 30,
-                            "at_reserve": False,
-                            "accounts": [
-                                {"id": "a1", "kind": "seven_day", "used": 20.0},
-                                {"id": "a1", "kind": "five_hour", "used": 10.0},
-                            ],
-                        },
-                        "openai-codex": {
-                            "read_at": NOW - 30,
-                            "at_reserve": False,
-                            "accounts": [
-                                {"id": "o1", "kind": "seven_day", "used": 50.0},
-                                {"id": "o1", "kind": "five_hour", "used": 0.0},
-                            ],
-                        },
-                    },
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    hr = CG.read_pool_llm_headroom(tmp_path, NOW, probe_http=False, pacing_file=pacing_path)
-    assert hr["source"] == "llm_pacing_v2"
+def test_read_pool_llm_headroom_from_hermes_llm_vault_router_status_and_aurora_cooldowns(tmp_path, monkeypatch):
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: None)
+    ST._fixture_llm.accounts = [
+        {"id": "a1", "provider": "anthropic", "status": "active",
+         "quota_snapshot": {"remaining_7d_pct": 80.0, "remaining_5h_pct": 90.0}},  # 72.0%
+        {"id": "o1", "provider": "openai-codex", "status": "active",
+         "quota_snapshot": {"remaining_7d_pct": 50.0, "remaining_5h_pct": 100.0}},  # 50.0%
+    ]
+    hr = CG.read_pool_llm_headroom(tmp_path, NOW, probe_http=True)
+    assert hr["source"] == "hermes_llm_vault"
     assert hr["headroom_pct"] == pytest.approx(61.0)
     assert hr["healthy_routes"] == 2
     assert hr["cooled_down_routes"] == 0
@@ -620,46 +595,33 @@ def test_read_pool_llm_headroom_v2_and_runway_and_aurora_cooldowns(tmp_path, mon
     assert cooled["cooled_down_routes"] == 1
     assert cooled["headroom_pct"] == pytest.approx(25.0)
 
-    # HTTP /v1/router/status parser handles open circuit breaker.
-    parsed_http = CG._parse_pool_llm_status(
+    # HTTP /v1/router/status parser handles zero active accounts on a provider.
+    parsed_status = CG._parse_hermes_llm_router_status(
         {
-            "pools": {
-                "anthropic": {"headroom_pct": 80.0, "stale": False, "accounts": 2, "at_reserve": False},
-                "openai-codex": {"headroom_pct": 60.0, "stale": False, "accounts": 2, "at_reserve": False},
+            "providers": {
+                "anthropic": {"total": 2, "active": 0, "max_headroom": 0.0},
+                "openai-codex": {"total": 2, "active": 2, "max_headroom": 0.6},
             },
-            "circuit_breaker": {"anthropic": {"open": True, "remaining_s": 120.0}},
+            "pacing": {"mode": "auto_budget"},
         }
     )
-    assert parsed_http["source"] == "pool_llm_http"
-    assert parsed_http["healthy_routes"] == 1
-    assert parsed_http["cooled_down_routes"] == 1
-    assert parsed_http["headroom_pct"] == pytest.approx(30.0)
+    assert parsed_status["source"] == "hermes_llm"
+    assert parsed_status["healthy_routes"] == 1
+    assert parsed_status["cooled_down_routes"] == 1
+    assert parsed_status["headroom_pct"] == pytest.approx(30.0)
 
 
-# ── 4. fleet-limit.json compatibility, API endpoints, and CLI ─────────────────────────────────────
+# ── 4. concurrency.evaluate, API endpoints, and CLI ───────────────────────────────────────────────
 
-def test_fleet_limit_preserves_v1_keys_and_adds_concurrency_guidance(tmp_path):
+def test_evaluate_persists_guidance_from_hermes_llm_and_value_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: None)
     st = ST.Store(tmp_path / "series.sqlite")
-    st.set_meta("me:" + __import__("socket").gethostname().split(".")[0], "hub")
     for k in range(1, 16):
         st.put("hub", "tokens_io", [(END - 60 * k, 60_000.0)])
-    (tmp_path / "llm_pacing.json").write_text(
-        json.dumps(
-            {
-                "v2": {
-                    "computed_at": NOW - 20,
-                    "pools": {
-                        "anthropic": {
-                            "read_at": NOW - 20,
-                            "at_reserve": False,
-                            "accounts": [{"id": "a1", "kind": "seven_day", "used": 20.0}],
-                        }
-                    },
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    ST._fixture_llm.accounts = [
+        {"id": "a1", "provider": "anthropic", "status": "active",
+         "quota_snapshot": {"remaining_7d_pct": 80.0}},
+    ]
     vs = VST.ValueStore(VST.value_path(tmp_path))
     vs.upsert_item(
         "card:t_1", kind="card", title="BabyBear checkout", gateway="hub",
@@ -673,18 +635,10 @@ def test_fleet_limit_preserves_v1_keys_and_adds_concurrency_guidance(tmp_path):
         rationale="Shipped", created_at=NOW - 120,
     )
 
-    out = SG.write_fleet_limit(tmp_path, st.path, None, NOW)
-    saved = json.loads(SG.fleet_limit_path(tmp_path).read_text())
-    assert saved == out
-    # Backward-compatible v1 keys for hermes_worker_scaler.py:
-    for key in ("version", "at", "cap_per_s", "rate_per_s", "holding", "mode", "pacing"):
-        assert key in out
-    assert out["version"] == 1
-    assert out["cap_per_s"] is None
-    # New concurrency guidance fields:
-    assert out["concurrency_state"] == "expand"
+    out = CG.evaluate(tmp_path, st.path, now=NOW, persist=True, probe_http=True)
+    assert out["state"] == "expand"
     assert out["recommended_max_in_progress"] > CG.DEFAULT_BASE_SLOTS
-    assert out["pool_llm_headroom_pct"] == pytest.approx(80.0)
+    assert out["pool_llm_headroom"]["headroom_pct"] == pytest.approx(80.0)
     assert out["val_per_mtok"] > 0
     assert out["overhead_ratio_pct"] == pytest.approx(0.0)
     assert CG.guidance_path(tmp_path).is_file()
@@ -697,34 +651,17 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_VALUE_SCORER_OFF", "1")
-    monkeypatch.setattr(SG, "active_runs", lambda: 2)
-
-    (tmp_path / "llm_pacing.json").write_text(
-        json.dumps(
-            {
-                "v2": {
-                    "computed_at": NOW - 20,
-                    "pools": {
-                        "anthropic": {
-                            "read_at": NOW - 20,
-                            "at_reserve": False,
-                            "accounts": [{"id": "a1", "kind": "seven_day", "used": 25.0}],
-                        }
-                    },
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    ST._fixture_llm.accounts = [
+        {"id": "a1", "provider": "anthropic", "status": "active",
+         "quota_snapshot": {"remaining_7d_pct": 75.0}},
+    ]
 
     api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("throughput_net_val_api_test", api_path)
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     local_api_stores(api.pkg())
-    # Prevent background sampler thread from racing with the read-only API assertion.
-    sampler_mod, _ = api._services()
-    monkeypatch.setattr(sampler_mod, "start", lambda *a, **k: None)
+    api._services()
 
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/throughput")
@@ -753,7 +690,7 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
     assert r_cg.status_code == 200
     cg_body = r_cg.json()
     assert isinstance(cg_body["recommended_max_in_progress"], int)
-    assert cg_body["pool_llm_headroom"]["source"] in ("llm_pacing_v2", "llm_pacing_runway", "unavailable")
+    assert cg_body["pool_llm_headroom"]["source"].startswith(("hermes_llm", "unavailable"))
 
     # Read-only UI API requests must NOT write/advance persisted hysteresis state!
     assert not CG.guidance_path(tmp_path).exists()
@@ -871,46 +808,7 @@ def test_chip_summary_6h_fallback_reports_360m_card_window_and_series_uses_it(tm
     assert payload["product_summary"]["overhead_cards_per_min"] == pytest.approx(round(1 / 360.0, 4))
 
 
-def test_pool_llm_http_probe_fast_breaks_on_connection_error_and_retries_only_on_404(tmp_path, monkeypatch):
-    from urllib.error import HTTPError
-
-    monkeypatch.setenv("HERMES_POOL_LLM_URL", "http://127.0.0.1:18765")
-    seen_urls: list[str] = []
-
-    def fail_conn(req, timeout=0.5):
-        seen_urls.append(req.full_url)
-        raise ConnectionRefusedError("refused")
-
-    monkeypatch.setattr(CG, "urlopen", fail_conn)
-    assert CG._probe_pool_llm_http(tmp_path) is None
-    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status"]
-
-    # On 404 from /v1/router/status, falls through to /status (never /v1/status).
-    seen_urls.clear()
-
-    class _Resp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def read(self):
-            return json.dumps({"pools": {"anthropic": {"headroom_pct": 70.0, "stale": False}}}).encode()
-
-    def four_oh_four_then_ok(req, timeout=0.5):
-        seen_urls.append(req.full_url)
-        if req.full_url.endswith("/v1/router/status"):
-            raise HTTPError(req.full_url, 404, "not found", {}, None)
-        return _Resp()
-
-    monkeypatch.setattr(CG, "urlopen", four_oh_four_then_ok)
-    res = CG._probe_pool_llm_http(tmp_path)
-    assert res is not None and "pools" in res
-    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status", "http://127.0.0.1:18765/status"]
-
-
-def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availability(tmp_path, monkeypatch):
+def test_hermes_llm_headroom_probe_falls_back_accounts_to_router_status_to_healthz_and_aurora(tmp_path, monkeypatch):
     from datetime import datetime, timezone
 
     fresh_z = datetime.fromtimestamp(NOW - 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -918,19 +816,25 @@ def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availabil
     fresh_naive = datetime.fromtimestamp(NOW - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     stale_z = datetime.fromtimestamp(NOW - CG.PACING_STALE_S - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Verify naive ISO timestamps parse as UTC (matching Z / +00:00)
     assert CG._parse_iso_ts(fresh_naive) == pytest.approx(NOW - 10, abs=1.0)
     assert CG._parse_iso_ts(fresh_z) == pytest.approx(NOW - 30, abs=1.0)
 
-    # Stale pool-llm HTTP (headroom_pct=null, live_availability) + fresh Aurora /v1/routes/cooldowns headroom
-    stale_http = {
-        "pools": {
-            "anthropic": {"headroom_pct": None, "stale": True, "accounts": "bad-int", "live_availability": 0.9091, "at_reserve": False, "pace_state": "open"},
-            "openai-codex": {"headroom_pct": None, "stale": True, "accounts": 12, "live_availability": 80.0, "at_reserve": False, "pace_state": "held"},
-            "xai-oauth": {"headroom_pct": None, "stale": True, "accounts": 1, "live_availability": 1.0, "at_reserve": False, "pace_state": "open"},
-        },
-        "circuit_breaker": {"xai-oauth:primary": {"open": True}},
-    }
+    # 1) When accounts list is empty, falls back to /v1/router/status, then /healthz.
+    ST._fixture_llm.accounts = []
+    ST._fixture_llm.providers = {"anthropic": {"total": 2, "active": 2, "max_headroom": 0.7}}
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: None)
+    hr_status = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
+    assert hr_status["source"] == "hermes_llm"
+    assert hr_status["headroom_pct"] == pytest.approx(70.0)
+
+    ST._fixture_llm.providers = {}
+    ST._fixture_llm.accounts = [{"id": "m1", "provider": "openrouter", "billing_kind": "metered", "status": "active"}]
+    hr_hz = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
+    assert hr_hz["source"] == "hermes_llm_healthz"
+    assert hr_hz["headroom_pct"] == pytest.approx(100.0)
+
+    # 2) When hermes-llm HTTP is offline, falls back to fresh Aurora /v1/routes/cooldowns headroom.
+    ST._fixture_llm.online = False
     aurora_cd = {
         "cooldowns": [],
         "headroom": [
@@ -939,51 +843,26 @@ def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availabil
             {"provider": "xai-oauth", "headroom": 0.9, "updated_at": fresh_naive, "raw_json": {"account_count": "not-a-num", "at_reserve": False, "pace_state": "held"}},
         ],
     }
-    http_calls = 0
-    aurora_calls = 0
-
-    def fake_http(root, timeout=0.5):
-        nonlocal http_calls
-        http_calls += 1
-        return stale_http
-
-    def fake_aurora(root, timeout=0.5):
-        nonlocal aurora_calls
-        aurora_calls += 1
-        return aurora_cd
-
-    monkeypatch.setattr(CG, "_probe_pool_llm_http", fake_http)
-    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", fake_aurora)
-
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: aurora_cd)
     hr = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
-    assert http_calls == 1 and aurora_calls == 1
     assert hr["source"] == "aurora_headroom"
     assert hr["healthy_routes"] == 2
     assert hr["cooled_down_routes"] == 1
     assert hr["providers"]["anthropic"]["headroom_pct"] == 9.8
     assert hr["providers"]["openai-codex"]["headroom_pct"] == 38.2
-    # pace_state == "held" caps eff_hr to INTERACTIVE_FLOOR_PCT even when at_reserve is False,
-    # and malformed account_count defaults gracefully to 1.
     assert hr["providers"]["xai-oauth"]["headroom_pct"] == CG.INTERACTIVE_FLOOR_PCT
     assert hr["providers"]["xai-oauth"]["accounts"] == 1
     assert hr["providers"]["xai-oauth"]["cooled_down"] is True
 
-    # Stale Aurora headroom falls through to pool-llm live_availability (open breaker -> 0.0, held -> <= 20.0)
+    # 3) Stale Aurora headroom + offline hermes-llm -> unavailable.
     stale_aurora_cd = {
         "cooldowns": [],
-        "headroom": [
-            {"provider": "anthropic", "headroom": 0.5, "updated_at": stale_z, "raw_json": {"account_count": 10}},
-        ],
+        "headroom": [{"provider": "anthropic", "headroom": 0.5, "updated_at": stale_z, "raw_json": {"account_count": 10}}],
     }
     monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: stale_aurora_cd)
     hr2 = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
-    assert hr2["source"] == "pool_llm_live_availability"
-    assert hr2["healthy_routes"] == 1
-    assert hr2["cooled_down_routes"] == 2
-    assert hr2["providers"]["anthropic"]["accounts"] == 1
-    assert hr2["providers"]["openai-codex"]["headroom_pct"] == CG.INTERACTIVE_FLOOR_PCT
-    assert hr2["providers"]["xai-oauth"]["headroom_pct"] == 0.0
-    assert hr2["providers"]["xai-oauth"]["breaker_open"] is True
+    assert hr2["source"] == "unavailable"
+    assert hr2["headroom_pct"] is None
 
 
 def test_aurora_unclassified_bare_rows_omit_false_product_split_while_metadata_rows_classify(tmp_path, monkeypatch):

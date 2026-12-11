@@ -21,8 +21,6 @@ import tempfile
 
 root = Path(sys.argv[1])
 modules = [
-    'plugins/account-usage/forecast.py',
-    'plugins/account-usage/selection.py',
     'plugins/chrome-recycle-guard/chrome_recycle.py',
     'plugins/session-mentions/relay_files.py',
     'plugins/session-mentions/relay_human.py',
@@ -51,7 +49,6 @@ with tempfile.TemporaryDirectory() as home:
     operations = [
         lambda: loaded['plugins/sqlite_ro.py'].ro_connect(Path(home) / 'state.db'),
         lambda: loaded['plugins/kanban_inventory.py'].board_db_files(Path(home) / 'boards'),
-        lambda: loaded['plugins/account-usage/selection.py'].PendingStore(Path(home) / 'other.sqlite'),
     ]
     for operation in operations:
         try:
@@ -68,7 +65,7 @@ print(json.dumps({'imports': len(modules), 'refusals': len(operations)}))
         result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT)],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(result.stdout), {'imports': 7, 'refusals': 3})
+        self.assertEqual(json.loads(result.stdout), {'imports': 5, 'refusals': 2})
 
 
     def test_optional_core_readers_admit_cp_before_open(self):

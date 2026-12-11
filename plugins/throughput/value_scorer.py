@@ -40,10 +40,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import cards as cards_mod
+from . import pg_bridge
+from . import store as store_mod
 from .overhead import classify_overhead_card
-from .sampler import hermes_root
-from . import sqlite_cp
-from .store import _load_helper_vars
+from .store import _load_helper_vars, hermes_root
 from .value_store import (
     MAX_CALIBRATION_PROMPT,
     ValueStore,
@@ -215,7 +215,7 @@ parse_ts = _AURORA_CP["parse_ts"]
 def aurora_config(root: Optional[Path]) -> tuple[str, str]:
     """Resolve mandatory Aurora credentials, ignoring retired backend flags."""
     home = Path(root) if root is not None else hermes_root()
-    cfg = sqlite_cp.config(home / "cache/throughput/value.sqlite", "cache/throughput/value.sqlite", "HERMES_AURORA_VALUE")
+    cfg = pg_bridge.config(home / "cache/throughput/value.sqlite", "cache/throughput/value.sqlite", "HERMES_AURORA_VALUE")
     if cfg is None:
         raise RuntimeError("Aurora value configuration required")
     return cfg
@@ -403,57 +403,40 @@ def is_human_message(content: Optional[str], display_kind: Optional[str] = None)
     return True, text
 
 
-def _load_pool_llm():
-    """Load sibling ``plugins/pool-llm/pool_llm.py`` safely (registering in sys.modules after exec_module)."""
-    key = "throughput_value_pool_llm"
-    plugins_dir = Path(__file__).resolve().parents[1]
-    path = (plugins_dir / "pool-llm" / "pool_llm.py").resolve()
-    existing = sys.modules.get(key)
-    if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
-        return existing
-    if not path.is_file():
-        raise ImportError(f"pool-llm not found at {path}")
-    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-        existing = sys.modules.get(key)
-        if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
-            return existing
-        spec = importlib.util.spec_from_file_location(key, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot load {path}")
-        mod = importlib.util.module_from_spec(spec)
-        mod._hermes_loading = True
-        _prev_mod = sys.modules.get(spec.name)
-        sys.modules[spec.name] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except BaseException:
-            if _prev_mod is None:
-                sys.modules.pop(spec.name, None)
-            else:
-                sys.modules[spec.name] = _prev_mod
-            raise
-        finally:
-            mod.__dict__.pop('_hermes_loading', None)
-    return mod
-
-
 LLM_THINKING = {"type": "disabled"}
 
 
 def default_llm(system: str, user: str, *, root: Optional[Path] = None) -> tuple[str, str]:
-    """Call subscription pool-llm fast tier with thinking disabled; returns ``(text, model_name)``."""
+    """Call hermes-llm fast tier with thinking disabled; returns ``(text, model_name)``."""
     scope_root = Path(root) if root is not None else hermes_root()
     with _profile_scope_ctx(scope_root):
-        pool = _load_pool_llm()
-        res = pool.complete(
-            [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            provider="anthropic",
-            tier=LLM_TIER,
-            max_tokens=LLM_MAX_TOKENS,
-            thinking=LLM_THINKING,
+        base_url = store_mod.resolve_hermes_llm_url()
+        res = store_mod._hermes_llm_request(
+            base_url,
+            "POST",
+            "/v1/chat/completions",
+            payload={
+                "model": f"class:{LLM_TIER}",
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "max_tokens": LLM_MAX_TOKENS,
+                "stream": False,
+            },
+            timeout=45.0,
         )
-    text = str((res or {}).get("text") or "")
-    model = str((res or {}).get("model") or f"pool:{LLM_TIER}")
+    text = ""
+    if isinstance(res, dict):
+        choices = res.get("choices")
+        if isinstance(choices, list) and choices:
+            msg = (choices[0] or {}).get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    model = str((res or {}).get("model") or f"class:{LLM_TIER}") if isinstance(res, dict) else f"class:{LLM_TIER}"
     return text, model
 
 

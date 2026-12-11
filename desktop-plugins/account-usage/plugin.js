@@ -1,8 +1,8 @@
 /**
- * Account Usage — status-bar chips + popover for pooled subscription & hermes-llm vault accounts.
- * - Reads gateway `model.options` plus `/last`, `/disabled`, `/forecast`, and `/vault/accounts` (when served).
+ * Account Usage — status-bar chips + popover for hermes-llm Account Vault (with clean model.options fallback).
+ * - Reads `/vault/accounts` standalone (zero legacy `/last`, `/disabled`, `/forecast`, `/selection` polls).
  * - Exposes inline Pause (2h / indefinite), Resume, Remove, and Add account controls backed by `hermes-llm`,
- *   falling back cleanly to `model.options` rendering whenever `/vault/accounts` is unavailable.
+ *   falling back cleanly to `model.options` rendering only when `/vault/accounts` is unavailable.
  * - Push-driven (`plugin.account-usage.changed`, debounced by EVENT_GAP_MS + FOLLOWUP_MS), idle while hidden.
  */
 
@@ -516,16 +516,6 @@ export function unavailableLabel(error) {
 
 const VERDICT_COLOR = { ok: COLORS.ready, tight: COLORS.warn, short: COLORS.limited }
 
-// What the backend's /forecast needs per account: weekly used % and its reset, plus the spent account's back-time.
-export function forecastRequest(groups) {
-  return { providers: groups.filter(g => !g.statusOnly).map(g => ({ slug: g.slug, accounts: g.accounts.map(a => {
-    const w = pickWindow(a.windows, 'week')
-    return { id: String(a.id || ''), label: String(a.label || ''), state: a.state, disabled: !!a.disabled,
-      week_used: w && Number.isFinite(Number(w.used_percent)) ? Number(w.used_percent) : null,
-      week_resets_at: (w && w.resets_at) || null, resets_at: a.resets_at || null }
-  }) })) }
-}
-
 export function fmtHours(h) {
   if (h < 1) return `${Math.max(1, Math.round(h * 60))}m`
   if (h < 48) return `${Math.round(h)}h`
@@ -645,30 +635,31 @@ function ForecastTable({ groups, hl, onPick }) {
 
 // ── state ─────────────────────────────────────────────────────────────────
 
-async function readLast(ctx) { try { return await ctx.rest('/last') || {} } catch { return {} } }
-async function readDisabled(ctx) { try { return await ctx.rest('/disabled') || null } catch { return null } }
+export function vaultForecast(g) {
+  if (!g || g.statusOnly) return null
+  const enabled = (g.accounts || []).filter(a => !a.disabled)
+  if (!enabled.length) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
+  let left = 0, counted = 0
+  for (const a of enabled) {
+    const w = pickWindow(a.windows, 'week')
+    if (w && Number.isFinite(Number(w.used_percent))) { left += Math.max(0, 100 - Number(w.used_percent)); counted++ }
+    else if (a.state === 'ready') { left += 100; counted++ }
+  }
+  if (!counted) return null
+  if (g.ready === 0 || left <= 0) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
+  return { verdict: left / enabled.length < 20 ? 'tight' : 'ok', left }
+}
+const attachVaultForecast = groups => (groups || []).map(g => ({ ...g, forecast: g.forecast || vaultForecast(g) }))
 async function readVault(ctx) {
   try { const r = await ctx.rest('/vault/accounts'); return r && Array.isArray(r.accounts) ? r.accounts : null } catch { return null }
 }
 
-export async function attachForecast(ctx, groups) {
-  const req = forecastRequest(groups)
-  if (!req.providers.length) return groups
-  let out = null
-  try { out = await ctx.rest('/forecast', { method: 'POST', body: req }) } catch { out = null }
-  return groups.map(g => ({ ...g, forecast: (out && out[g.slug]) || null }))
-}
-
 export function createStore(ctx) {
   const empty = () => ({ groups: [], vaultAvailable: false, fetchedAt: 0, loading: false, error: null })
-  const $state = atom(empty())
-  const key = () => JSON.stringify([host.state.connectionId?.get(), host.state.profile.get()])
+  const $state = atom(empty()), key = () => JSON.stringify([host.state.connectionId?.get(), host.state.profile.get()])
   let scope = key(), epoch = 0, inflight = null, disposed = false
   const sync = () => { if (key() !== scope) { scope = key(); epoch++; inflight = null; $state.set(empty()) } }
-  for (const name of ['connectionId', 'profile']) {
-    const unsub = host.state[name]?.subscribe(sync)
-    if (unsub) ctx.onDispose(unsub)
-  }
+  for (const name of ['connectionId', 'profile']) { const u = host.state[name]?.subscribe(sync); if (u) ctx.onDispose(u) }
   ctx.onDispose(() => { disposed = true; epoch++ })
   const refresh = () => {
     sync()
@@ -676,11 +667,11 @@ export function createStore(ctx) {
     if (inflight) return inflight
     const e = epoch, current = () => { sync(); return !disposed && epoch === e }
     $state.set({ ...$state.get(), loading: true })
-    inflight = Promise.all([host.request('model.options', {}, 30_000).catch(err => ({ __err: err })), readLast(ctx), readDisabled(ctx), readVault(ctx)])
-      .then(async ([payload, last, disabled, vault]) => {
-        if (payload && payload.__err && vault === null) throw payload.__err
-        const src = payload && payload.__err ? {} : payload
-        return { groups: await attachForecast(ctx, summarize(src, last || {}, Date.now(), disabled, vault)), vaultAvailable: vault !== null }
+    inflight = readVault(ctx)
+      .then(async vault => {
+        if (vault !== null) return { groups: attachVaultForecast(summarize({}, {}, Date.now(), null, vault)), vaultAvailable: true }
+        const payload = await host.request('model.options', {}, 30_000)
+        return { groups: attachVaultForecast(summarize(payload || {}, {}, Date.now(), null, null)), vaultAvailable: false }
       })
       .then(({ groups, vaultAvailable }) => { if (current()) $state.set({ groups, vaultAvailable, fetchedAt: Date.now(), loading: false, error: null }) })
       .catch(err => { if (current()) $state.set({ ...$state.get(), loading: false, error: String(err?.message || err) }) })
@@ -1519,7 +1510,7 @@ function UsageBar({ store, selectionStore, reconnectStore, disableStore, vaultSt
   const [open, setOpen] = useState(false)
   const [hl, setHl] = useState(null)
   useEffect(() => { store.refresh() }, [connection, profile, store])
-  useEffect(() => { if (open) selectionStore.refresh() }, [open, focused, owner, connection, profile, model, selectionStore])
+  useEffect(() => { if (open && !vaultAvailable) selectionStore.refresh() }, [open, vaultAvailable, focused, owner, connection, profile, model, selectionStore])
   if (!groups.length && !vaultAvailable) {
     if (!error) return null
     const { label, title } = unavailableLabel(error)
@@ -1561,16 +1552,16 @@ function UsageBar({ store, selectionStore, reconnectStore, disableStore, vaultSt
         jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
         jsx(GroupPanel, { key: shown.slug, g: shown, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState, vaultStore, vaultState }),
         vaultAvailable ? jsx(VaultAdd, { defaultProvider: shown.slug, vaultStore, vaultState }) : null,
-        jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
-        jsxs('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 10.5, opacity: 0.75 },
+        vaultAvailable ? null : jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
+        vaultAvailable ? null : jsxs('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 10.5, opacity: 0.75 },
           title: 'Click an account for this chat’s next request only. Provider and model stay unchanged; other chats and global priority are unaffected. In use / last used is a provider-global observation, not this chat’s queued account.', children: [
           selectionState.busy ? 'Saving selection…' : selectionState.loading ? 'Loading selection…' : selectionState.selection ? `${selectionState.selection.provider} · ${selectionState.selection.model}` : (selectionState.notice || 'Selection not loaded.'),
           selectionState.selection?.state === 'pending' ? jsx('button', { type: 'button', 'aria-label': 'Cancel next account', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.cancel(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Cancel next account' }) : null,
           jsx('button', { type: 'button', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.refresh(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Refresh selection' })
         ] }),
-        selectionState.error ? jsx('div', { role: 'alert', style: { color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', padding: 7, overflowWrap: 'anywhere' }, children: selectionState.error }) : null,
+        !vaultAvailable && selectionState.error ? jsx('div', { role: 'alert', style: { color: 'var(--ui-text-primary)', border: '1px solid var(--ui-stroke-secondary)', padding: 7, overflowWrap: 'anywhere' }, children: selectionState.error }) : null,
         jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 10.5, opacity: 0.7 }, children: [
-          jsx('span', { children: error ? `Refresh failed: ${error}` : `Updated ${ago(fetchedAt)} · forecast = weekly quota at the last-24h pace` }),
+          jsx('span', { children: error ? `Refresh failed: ${error}` : `Updated ${ago(fetchedAt)}${vaultAvailable ? ' · hermes-llm Account Vault' : ' · forecast = weekly quota at the last-24h pace'}` }),
           jsx('button', { type: 'button', onClick: () => store.refresh(), style: { color: 'var(--accent)', cursor: 'pointer', whiteSpace: 'nowrap' }, children: loading ? 'Refreshing…' : '↻ Refresh' })
         ] })
       ] })
@@ -1651,7 +1642,7 @@ export default {
     store.refresh()
     // Second read shortly after: the first call kicks background usage fetches.
     ctx.setTimeout(() => store.refresh(), 8_000)
-    const refresher = createRefresher(() => { store.refresh(); selectionStore.refresh() })
+    const refresher = createRefresher(() => { store.refresh(); if (!store.$state.get().vaultAvailable) selectionStore.refresh() })
     ctx.onDispose(refresher.dispose)
     ctx.setInterval(refresher.tick, POLL_MS)
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent

@@ -1,4 +1,4 @@
-"""Tests for Store hermes-llm read support, dense coverage, gateway normalization, and pacing mirroring."""
+"""Tests for pure hermes-llm Store read support, dense coverage, gateway normalization, and pacing controls."""
 from __future__ import annotations
 
 import importlib.util
@@ -25,15 +25,14 @@ class _MockHermesLLM:
     def __init__(self):
         self.requests: list[tuple[str, str, dict | None, str]] = []
         self.pacing_calls: list[dict] = []
+        self.pacing_state: dict = {"mode": "auto_budget", "manual_tok_per_min": 0}
         self.redirect_to: str | None = None
-        # Sparse minute ledger: (raw_gw, metric, minute_epoch) -> total_tokens
         self.ledger: dict[tuple[str, str, int], float] = {
             ("hermes-hub", "tokens_io", END - 60): 50_000.0,
             ("hermes-hub", "tokens_cache", END - 60): 200_000.0,
             ("hermes-worker-a2.tail1234.ts.net", "tokens_io", END - 60): 250_000.0,
             ("hermes-worker-a2.tail1234.ts.net", "tokens_cache", END - 60): 3_000_000.0,
         }
-        # Sparse model ledger: kind -> model -> minute_epoch -> total_tokens
         self.model_ledger: dict[str, dict[str, dict[int, float]]] = {
             "tokens_io": {"claude-opus-5-5": {END - 60: 300_000.0}},
             "tokens_cache": {"claude-opus-5-5": {END - 60: 3_200_000.0}},
@@ -48,6 +47,13 @@ class _MockHermesLLM:
         qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         if method == "GET" and path == "/healthz":
             return 200, {"ok": True, "postgres_connected": True, "total_accounts": 4, "active_accounts": 4}, {}
+        if method == "GET" and path == "/v1/router/status":
+            return 200, {"ok": True, "service": "hermes-llm", "providers": {}, "pacing": dict(self.pacing_state),
+                         "summary": {"rates": {"io_tok_per_min_1m": 6_000.0}}}, {}
+        if method == "GET" and path == "/admin/v1/accounts":
+            return 200, {"accounts": []}, {}
+        if method == "GET" and path == "/admin/v1/pacing":
+            return 200, dict(self.pacing_state), {}
         if method == "GET" and path == "/v1/stats/throughput-store/reporters":
             cutoff = int(qs.get("cutoff", "0"))
             reps = sorted({(g, m) for (g, m, minute), v in self.ledger.items() if minute >= cutoff and v > 0})
@@ -74,7 +80,14 @@ class _MockHermesLLM:
             return 200, {"kinds": kinds}, {}
         if method == "PUT" and path == "/admin/v1/pacing":
             self.pacing_calls.append(body or {})
-            return 200, {"mode": (body or {}).get("mode", "auto_budget"), **(body or {})}, {}
+            now = time.time()
+            nxt = {"mode": (body or {}).get("mode", "auto_budget"), **(body or {}),
+                   "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+            if nxt["mode"] == "burst":
+                dur = float((body or {}).get("burst_duration_sec") or 3600.0)
+                nxt["burst_until"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + dur))
+            self.pacing_state = nxt
+            return 200, dict(nxt), {}
         return 404, {"error": "not found"}, {}
 
 
@@ -141,17 +154,45 @@ def test_store_reads_hermes_llm_with_v1_suffix_and_without_aurora(tmp_path, monk
             assert set(container[metric]).issubset(gw_set)
     assert p["recent"]["tokens_io"]["worker-a2"][-1] == 250_000.0
     assert p["recent"]["tokens_io"]["hub"][-1] == 50_000.0
+    assert p["series"]["sess_in"]["hub"] is None and p["series"]["sess_out"]["hub"] is None
+
+
+def test_worker_pool_generic_hosts_map_to_unattributed_over_http(tmp_path, monkeypatch, mock_hermes_llm):
+    """Generic pool tokens ('worker-pool', 'worker', 'unknown', '') and unlisted hosts roll into
+    'unattributed' so 100% of hermes-llm tokens appear in `by='gateway'` and match `by='model'`."""
+    url, mock = mock_hermes_llm
+    mock.ledger = {
+        ("hermes-hub", "tokens_io", END - 60): 40_000.0,
+        ("worker-pool", "tokens_io", END - 60): 90_000.0,
+        ("worker", "tokens_io", END - 60): 35_000.0,
+        ("unknown", "tokens_io", END - 60): 15_000.0,
+        ("rogue-runner", "tokens_io", END - 60): 20_000.0,
+    }
+    mock.model_ledger = {
+        "tokens_io": {"gpt-5.4": {END - 60: 200_000.0}},
+        "tokens_cache": {},
+    }
+    store_mod._clear_llm_caches(url)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_LLM_URL", url)
+    for key in ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+
+    st = store_mod.Store(tmp_path / "cache" / "throughput" / "series.sqlite")
+    by_gw = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
+    by_mod = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="model")
+
+    assert by_gw["recent"]["tokens_io"]["hub"][-1] == pytest.approx(40_000.0)
+    assert by_gw["recent"]["tokens_io"]["unattributed"][-1] == pytest.approx(160_000.0)
+    assert (
+        by_gw["recent"]["tokens_io"]["hub"][-1] + by_gw["recent"]["tokens_io"]["unattributed"][-1]
+        == pytest.approx(by_mod["recent"]["tokens_io"]["gpt-5.4"][-1])
+    )
 
 
 def test_gateway_hostname_aliases_accumulate_and_sparse_minutes_are_densified(
     tmp_path, monkeypatch, mock_hermes_llm
 ):
-    """P0 regression guard:
-    (a) 'hermes-hub', 'hub', and 'hub:gw:hermes-hub.local' normalize & sum into 'hub'.
-    (b) 1 active minute (60_000 tok at END - 15*60) + 14 idle minutes produces dense 0.0 idle minutes
-        and 4_000 tok/min (NOT 60_000 tok/min) across recent/series/model views, while pre-horizon
-        minutes stay None.
-    """
     url, mock = mock_hermes_llm
     active_min = END - 15 * 60
     mock.ledger = {
@@ -174,17 +215,14 @@ def test_gateway_hostname_aliases_accumulate_and_sparse_minutes_are_densified(
     st = store_mod.Store(tmp_path / "cache" / "throughput" / "series.sqlite")
     p = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
 
-    # (a) All three hub host aliases summed into 'hub' at active_min (25k + 20k + 15k = 60k).
     recent_hub = p["recent"]["tokens_io"]["hub"]
     assert len(recent_hub) == 15
     assert recent_hub[0] == pytest.approx(60_000.0)
-    # (b) Remaining 14 idle minutes are 0.0 (never None!), so 15-min rate is 60_000 / 15 = 4_000 tok/min!
     assert recent_hub[1:] == [0.0] * 14
     sampled_recent = [v for v in recent_hub if v is not None]
     assert len(sampled_recent) == 15
     assert sum(sampled_recent) / len(sampled_recent) == pytest.approx(4_000.0)
 
-    # Minutes in the 1h window BEFORE first_llm_minute (first 45 minutes) remain None (unsampled).
     series_1h = p["series"]["tokens_io"]["worker-a2"]
     sampled_1h = p["sampled"]["tokens_io"]["worker-a2"]
     assert series_1h[:45] == [None] * 45
@@ -193,7 +231,6 @@ def test_gateway_hostname_aliases_accumulate_and_sparse_minutes_are_densified(
     assert series_1h[46:] == [0.0] * 14
     assert sampled_1h[45:] == [1] * 15
 
-    # Model view: unreported=0.0 seeds dense coverage across [active_min, END) too.
     pm = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="model")
     m_recent = pm["recent"]["tokens_io"]["claude-sonnet-5-5"]
     assert m_recent[0] == pytest.approx(120_000.0)
@@ -201,40 +238,29 @@ def test_gateway_hostname_aliases_accumulate_and_sparse_minutes_are_densified(
     assert pm["series"]["tokens_io"]["claude-sonnet-5-5"][:45] == [None] * 45
 
 
-def test_graceful_fallback_and_url_security(tmp_path, monkeypatch, sqlite_stores, mock_hermes_llm):
+def test_graceful_empty_on_redirect_or_offline_and_url_security(tmp_path, monkeypatch, sqlite_stores, mock_hermes_llm):
     url, mock = mock_hermes_llm
 
-    # URL validation: bad schemes, credentials, query/fragment rejected; /v1 normalized.
     assert store_mod._normalize_hermes_llm_url("http://127.0.0.1:8765/v1/") == "http://127.0.0.1:8765"
     for bad in ("ftp://127.0.0.1:8765", "http://user:pass@127.0.0.1:8765", "http://127.0.0.1:8765?x=1", "http://127.0.0.1:8765#frag"):
         with pytest.raises(ValueError):
             store_mod._normalize_hermes_llm_url(bad)
 
-    # Merge CP sessions with hermes-llm tokens, then verify graceful fallback when hermes-llm fails or redirects.
     st = store_mod.Store(tmp_path / "s.sqlite")
-    st.put("hub", "sess_in", [(END - 60, 4.0)])
-    st.put("hub", "sess_out", [(END - 60, 2.0)])
-    st.put("hub", "tokens_io", [(END - 60, 999.0)])
-
     monkeypatch.setenv("HERMES_LLM_URL", url)
     p = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
-    assert p["series"]["sess_in"]["hub"][-1] == 4.0
+    assert p["series"]["sess_in"]["hub"] is None
     assert p["series"]["tokens_io"]["worker-a2"][-1] == 250_000.0
 
-    # Redirects are refused (never followed with Bearer token) and fall back cleanly to _cp.
+    # Redirects are refused (never followed with Bearer token) and degrade cleanly to empty series.
     mock.redirect_to = f"{url}/healthz"
     p_redir = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
-    assert p_redir["series"]["tokens_io"]["hub"][-1] == 999.0
+    assert p_redir["series"]["tokens_io"]["hub"] is None
     mock.redirect_to = None
 
-    # Explicit HERMES_LLM_URL offline without CP returns empty cleanly instead of raising 500.
     monkeypatch.setenv("HERMES_LLM_URL", "http://127.0.0.1:1")
-    p_fallback = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
-    assert p_fallback["series"]["tokens_io"]["hub"][-1] == 999.0
-
-    monkeypatch.setenv("HERMES_THROUGHPUT_USE_HERMES_LLM", "0")
-    p_cp = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
-    assert p_cp["series"]["tokens_io"]["hub"][-1] == 999.0
+    p_offline = SE.build(st, {}, ["hub", "worker-a2"], "hub", "1h", now=NOW, by="gateway")
+    assert p_offline["series"]["tokens_io"]["hub"] is None
 
 
 def test_store_offline_without_aurora_returns_empty_not_exception(tmp_path, monkeypatch):
@@ -266,12 +292,9 @@ def test_operator_throttle_mutations_mirror_without_compounding(
     monkeypatch.setenv("HERMES_LLM_URL", url)
     monkeypatch.setattr(api, "_registry", lambda: {"me": "hub", "machines": {"hub": {}}})
     monkeypatch.setattr(api, "_known_machines", lambda: None)
+    pkg_store = importlib.import_module(api.pkg().__name__ + ".store")
+    monkeypatch.setattr(pkg_store, "reference_rate_per_s", lambda *_a, **_kw: 1000.0)
     api._services()
-
-    throttle = importlib.import_module(api.pkg().__name__ + ".throttle")
-    throttle._reference_cache.clear()
-    # Pin reference_rate to 1000 tok/s (60_000 tok/min) to verify non-compounding slider updates.
-    monkeypatch.setattr(throttle, "reference_rate", lambda *_a, **_kw: 1000.0)
 
     app = FastAPI()
     app.include_router(api.router, prefix="/p")
@@ -298,18 +321,11 @@ def test_operator_throttle_mutations_mirror_without_compounding(
     assert client.put("/p/v1/throttle/pacing", json={"on": True}).status_code == 200
     assert mock.pacing_calls[-1] == {"mode": "auto_budget"}
 
-    # Auto-budget level with percent=40 (cap_per_s=1000 -> 60% = 36_000 tok/min): burst then clear_burst restores 36_000.
-    level_file = api._state["root"] / "cache" / "throughput" / "throttle.json"
-    level_file.parent.mkdir(parents=True, exist_ok=True)
-    level_file.write_text(json.dumps({
-        "mode": "auto", "percent": 40, "cap_per_s": 1000.0, "pool_caps": {"anthropic": 500.0},
-        "budget_at": time.time(), "set_at": time.time(),
-    }))
     assert client.put("/p/v1/throttle/burst", json={"factor": 2.5, "hours": 2}).status_code == 200
     assert mock.pacing_calls[-1] == {"mode": "burst", "burst_multiplier": 2.5, "burst_duration_sec": 7200.0}
 
     assert client.delete("/p/v1/throttle/burst").status_code == 200
-    assert mock.pacing_calls[-1] == {"mode": "manual_cap", "manual_tok_per_min": 36_000}
+    assert mock.pacing_calls[-1] == {"mode": "auto_budget"}
 
     # Best-effort: offline hermes-llm never fails PUT /v1/throttle.
     monkeypatch.setenv("HERMES_LLM_URL", "http://127.0.0.1:1")

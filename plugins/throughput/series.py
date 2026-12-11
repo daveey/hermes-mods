@@ -15,7 +15,7 @@ import time
 from typing import Iterable, Mapping, Optional
 
 from .cards import EPHEMERAL, UNATTRIBUTED, CardEvent, classify, normalize_gateway, per_minute
-from .store import MODEL_KINDS, RESERVED_MODELS, Store, minute_of
+from .store import GENERIC_POOL_HOSTS, MODEL_KINDS, RESERVED_MODELS, Store, _normalize_llm_gateway, minute_of
 
 RANGES = {"1h": (60, 60), "6h": (360, 300), "24h": (1440, 900), "7d": (10080, 3600)}  # minutes, bucket seconds
 METRICS = ("tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out")
@@ -138,7 +138,9 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     local = normalize_gateway(local)
     pool = machines if machines else [g for g, _ in reporting]
     known = {normalize_gateway(n) for n in [*pool, local]
-             if classify(n) not in (EPHEMERAL, UNATTRIBUTED)}
+             if classify(n) not in (EPHEMERAL, UNATTRIBUTED)
+             and normalize_gateway(n).lower() not in GENERIC_POOL_HOSTS
+             and _normalize_llm_gateway(n) != UNATTRIBUTED}
 
     def remap(events):
         """Card events with their gateway reduced to a known one (aliases normalized, actors -> unattributed);
@@ -182,16 +184,48 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     platform_created = per_minute(card_events.get("platform_created", raw_created), win_start, until, category="platform")
     platform_done = per_minute(card_events.get("platform_done", raw_done), win_start, until, category="platform")
 
-    def canonical_rows(rows):
-        out = {}
-        # Prefer canonical observations when the alias and canonical both exist.
+    def _target_gateway(raw_g: str) -> str:
+        llm_g = _normalize_llm_gateway(raw_g)
+        if llm_g == UNATTRIBUTED:
+            return UNATTRIBUTED
+        for cand in (normalize_gateway(raw_g), normalize_gateway(llm_g), llm_g):
+            if cand in known:
+                return cand
+        if classify(raw_g, known) == EPHEMERAL or classify(llm_g, known) == EPHEMERAL:
+            return EPHEMERAL
+        return UNATTRIBUTED
+
+    def _merge_sum_rows(rows):
+        out: dict[tuple[str, str], list[Optional[float]]] = {}
         for (g, metric), values in sorted(rows.items(), key=lambda item: item[0][0].startswith('hub:gw:')):
-            name = normalize_gateway(g)
-            if name in known:
-                out.setdefault((name, metric), values)
+            target = _target_gateway(g)
+            key = (target, metric)
+            if key not in out:
+                out[key] = list(values)
+            else:
+                prev = out[key]
+                out[key] = [
+                    (values[i] if prev[i] is None else (prev[i] if values[i] is None else prev[i] + values[i]))
+                    for i in range(len(prev))
+                ]
         return out
-    reporting = {(normalize_gateway(g), m) for g, m in reporting if normalize_gateway(g) in known}
-    stored, cover, recent_stored = map(canonical_rows, (stored, cover, recent_stored))
+
+    def _merge_cover_rows(rows):
+        out: dict[tuple[str, str], list[int]] = {}
+        for (g, metric), values in sorted(rows.items(), key=lambda item: item[0][0].startswith('hub:gw:')):
+            target = _target_gateway(g)
+            key = (target, metric)
+            if key not in out:
+                out[key] = list(values)
+            else:
+                prev = out[key]
+                out[key] = [max(prev[i], values[i]) for i in range(len(prev))]
+        return out
+
+    reporting = {(_target_gateway(g), m) for g, m in reporting}
+    stored = _merge_sum_rows(stored)
+    cover = _merge_cover_rows(cover)
+    recent_stored = _merge_sum_rows(recent_stored)
     gateways = order_gateways([*known, EPHEMERAL, UNATTRIBUTED])
     series: dict = {m: {} for m in METRICS}
     recent: dict = {m: {} for m in METRICS}

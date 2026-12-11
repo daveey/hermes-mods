@@ -45,7 +45,7 @@ def test_series_primary_and_url_are_resolved_from_cp_env(live, monkeypatch):
 
 
 def test_value_profile_inherits_root_cp_settings(live, monkeypatch):
-    from throughput_under_test import sqlite_cp
+    from throughput_under_test import pg_bridge
     for key in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES', 'HERMES_AURORA_VALUE',
                 'HERMES_AURORA_CP_URL', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN',
                 'HERMES_CONTROL_PLANE_TOKEN'):
@@ -54,17 +54,17 @@ def test_value_profile_inherits_root_cp_settings(live, monkeypatch):
     profile = live / 'profiles/example'
     monkeypatch.setenv('HERMES_HOME', str(profile))
     path = profile / 'cache/throughput/value.sqlite'
-    assert sqlite_cp.config(path, 'cache/throughput/value.sqlite', 'HERMES_AURORA_VALUE') == (
+    assert pg_bridge.config(path, 'cache/throughput/value.sqlite', 'HERMES_AURORA_VALUE') == (
         'http://127.0.0.1:1', 'fixture')
-    assert sqlite_cp.namespace(path, 'cache/throughput/value.sqlite') == 'profile:example'
+    assert pg_bridge.namespace(path, 'cache/throughput/value.sqlite') == 'profile:example'
 
 
 def test_primary_without_token_fails_closed(live, monkeypatch):
-    from throughput_under_test import sqlite_cp
+    from throughput_under_test import pg_bridge
     for key in ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'):
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match='token is missing'):
-        sqlite_cp.open_store(live / 'cache/throughput/value.sqlite', 'cache/throughput/value.sqlite',
+        pg_bridge.open_store(live / 'cache/throughput/value.sqlite', 'cache/throughput/value.sqlite',
                              'HERMES_AURORA_VALUE', 'throughput_value')
 
 
@@ -100,51 +100,6 @@ def test_real_cp_value_semantics_and_atomic_overrides(local_cp):
     store.set_meta(item, 'yes')
     assert store.get_meta(item) == 'yes'
     assert not (local_cp / 'cache/throughput/value.sqlite').exists()
-
-
-def _account_module(name):
-    path = Path(__file__).resolve().parents[2] / 'account-usage' / (name + '.py')
-    spec = importlib.util.spec_from_file_location('b5_e2e_' + name, path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_real_cp_selection_cas_and_consume_are_atomic(local_cp):
-    selection = _account_module('selection')
-    store = selection.PendingStore(local_cp / 'account_usage_selection.sqlite3')
-    key = ('example', uuid.uuid4().hex, 'example')
-    def replace(_):
-        try:
-            return store.replace(key, expected_revision=0, model='example', account_id='example')
-        except selection.SelectionConflict:
-            return None
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        changed = list(pool.map(replace, range(2)))
-        consumed = list(pool.map(lambda _: store.consume(key, model='example'), range(2)))
-    assert sum(x is not None for x in changed) == 1
-    assert sum(x is not None for x in consumed) == 1
-    assert store.read(key)['revision'] == 2
-    assert not (local_cp / 'account_usage_selection.sqlite3').exists()
-
-
-def test_real_cp_forecast_reads_pacing_without_legacy_file(local_cp):
-    forecast = _account_module('forecast')
-    path = local_cp / forecast.PACING_DB
-    provider = uuid.uuid4().hex
-    pg = forecast._storage.open_store(path, forecast.PACING_DB, 'HERMES_AURORA_ACCOUNT_USAGE', 'llm_pacing')
-    try:
-        with pg:
-            pg.execute('INSERT INTO samples(ts,provider,account_hash,kind,used,reset_at,source,rowid) '
-                       'VALUES(?,?,?,?,?,?,?,?)', (1, provider, 'example', 'seven_day', 20, None, provider, 1))
-            pg.execute('INSERT INTO samples(ts,provider,account_hash,kind,used,reset_at,source,rowid) '
-                       'VALUES(?,?,?,?,?,?,?,?)', (2, provider, 'example', 'seven_day', 30, None, 'default',
-                                                 int(uuid.uuid4().hex[:12], 16)))
-        assert forecast.read_samples(local_cp, provider, 0) == [(2.0, 'example', 30.0, None)]
-        assert not path.exists()
-    finally:
-        pg.close()
 
 
 def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch):

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from throughput_under_test import cards as cards_mod
-from throughput_under_test import sampler as sampler_mod
 from throughput_under_test import store as store_mod
 from throughput_under_test import value_scorer
 
@@ -84,9 +83,9 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(hub_root))
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
     monkeypatch.setenv("HERMES_WORKER_WORK_ROOT", str(tmp_path / "no-worker-pool"))
-    monkeypatch.setattr(sampler_mod, "hermes_root", lambda: hub_root)
+    monkeypatch.setattr(store_mod, "hermes_root", lambda: hub_root)
 
-    hub_series = sampler_mod.series_path(hub_root)
+    hub_series = store_mod.series_path(hub_root)
     assert store_mod._aurora_throughput_config(hub_series) == ("http://127.0.0.1:18780", "tok-hub", "default")
     assert cards_mod._aurora_cards_config(hub_root) == ("http://127.0.0.1:18780", "tok-hub")
     assert value_scorer.aurora_config(hub_root) == ("http://127.0.0.1:18780", "tok-hub")
@@ -118,9 +117,9 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(mac_root))
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
     monkeypatch.setenv("HERMES_WORKER_WORK_ROOT", str(tmp_path / "no-mac-worker-pool"))
-    monkeypatch.setattr(sampler_mod, "hermes_root", lambda: mac_root)
+    monkeypatch.setattr(store_mod, "hermes_root", lambda: mac_root)
 
-    mac_series = sampler_mod.series_path(mac_root)
+    mac_series = store_mod.series_path(mac_root)
     assert store_mod._aurora_throughput_config(mac_series) == ("http://198.51.100.88:8780", "tok-mac", "default")
     assert cards_mod._aurora_cards_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
     assert value_scorer.aurora_config(mac_root) == ("http://198.51.100.88:8780", "tok-mac")
@@ -138,7 +137,7 @@ def test_three_archetype_file_only_matrix(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: worker_user_home))
     monkeypatch.setenv("HERMES_HOME", str(eph_root))
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
-    eph_series = sampler_mod.series_path(eph_root)
+    eph_series = store_mod.series_path(eph_root)
     with pytest.raises(RuntimeError, match="token is missing"):
         store_mod.Store(eph_series)
     assert not eph_series.exists()
@@ -163,7 +162,7 @@ def test_env_precedence_os_environ_over_aurora_cp_env_over_dotenv(tmp_path: Path
         "HERMES_CP_API_TOKEN=tok-from-dotenv\n",
         encoding="utf-8",
     )
-    series = sampler_mod.series_path(root)
+    series = store_mod.series_path(root)
     assert store_mod._aurora_throughput_config(series) == ("http://127.0.0.1:19001", "tok-from-dotenv", "default")
     assert value_scorer.aurora_config(root) == ("http://127.0.0.1:19001", "tok-from-dotenv")
 
@@ -202,7 +201,7 @@ def test_synonym_group_layer_precedence_os_over_cp_env_over_dotenv(tmp_path: Pat
         "HERMES_CP_API_TOKEN=tok-cp-env-second-synonym\n",
         encoding="utf-8",
     )
-    series = sampler_mod.series_path(root)
+    series = store_mod.series_path(root)
     assert store_mod._aurora_throughput_config(series) == (
         "http://127.0.0.1:19202",
         "tok-cp-env-second-synonym",
@@ -249,11 +248,11 @@ def test_ephemeral_worker_force_never_leaks_host_default_hermes_env(tmp_path: Pa
     # Protected default-home env files remain blocked under pytest; no token
     # means fail closed rather than selecting SQLite or leaking host credentials.
     with pytest.raises(RuntimeError, match="token is missing"):
-        store_mod._aurora_throughput_config(sampler_mod.series_path(host_hermes))
+        store_mod._aurora_throughput_config(store_mod.series_path(host_hermes))
 
     monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
     with pytest.raises(RuntimeError, match="token is missing"):
-        store_mod._aurora_throughput_config(sampler_mod.series_path(eph_home))
+        store_mod._aurora_throughput_config(store_mod.series_path(eph_home))
 
 
 def test_storage_construction_refuses_missing_token_before_divergence(tmp_path, monkeypatch):
@@ -262,7 +261,7 @@ def test_storage_construction_refuses_missing_token_before_divergence(tmp_path, 
     root.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(root))
     (root / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=0\n')
-    for constructor in (lambda: store_mod.Store(sampler_mod.series_path(root)),
+    for constructor in (lambda: store_mod.Store(store_mod.series_path(root)),
                         lambda: cards_mod._aurora_cards_config(root),
                         lambda: value_scorer.aurora_config(root)):
         with pytest.raises(RuntimeError, match='token is missing'):
