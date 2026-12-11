@@ -31,6 +31,12 @@ Tests: `tests/test_passive_batch.py` (batching, bounded retry/drop, disconnect/5
 non-blocking slow I/O/locks, identity custody and unload), `tests/test_usage_push.py`
 (write-before-notify/throttling), and `tests/test_execution.py` (selection integration).
 
+## Audited core compatibility
+
+Execution accepts only audited core-file hashes; unknown bytes still fail closed.
+The [893a8b302f5c pool-llm audit](audit-893a8b302f5c.md) adds three hashes without
+removing older rollout versions or changing request-local selection guards.
+
 ## Aurora-primary SQLite retirement
 
 On exact live default/profile paths, `PendingStore` uses the CP `account_usage`
