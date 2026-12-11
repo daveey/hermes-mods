@@ -635,19 +635,92 @@ function ForecastTable({ groups, hl, onPick }) {
 
 // ── state ─────────────────────────────────────────────────────────────────
 
-export function vaultForecast(g) {
+function parseResetMs(raw) {
+  if (raw == null || raw === '') return null
+  if (typeof raw === 'number') return Number.isFinite(raw) ? (raw < 1e12 ? raw * 1000 : raw) : null
+  const num = Number(raw)
+  if (Number.isFinite(num) && String(raw).trim() !== '') return num < 1e12 ? num * 1000 : num
+  const ms = Date.parse(String(raw))
+  return Number.isFinite(ms) ? ms : null
+}
+
+export function vaultForecast(g, now = Date.now()) {
   if (!g || g.statusOnly) return null
   const enabled = (g.accounts || []).filter(a => !a.disabled)
-  if (!enabled.length) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
-  let left = 0, counted = 0
+  if (!enabled.length) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }], curve: Array(169).fill(0), resets_h: [] }
+  const HORIZON_H = 168
+  const accts = []
+  let left = 0, counted = 0, burnPerH = 0
+  const resets = []
   for (const a of enabled) {
     const w = pickWindow(a.windows, 'week')
-    if (w && Number.isFinite(Number(w.used_percent))) { left += Math.max(0, 100 - Number(w.used_percent)); counted++ }
-    else if (a.state === 'ready') { left += 100; counted++ }
+    let rem = null
+    if (w && Number.isFinite(Number(w.used_percent))) {
+      rem = Math.max(0, Math.min(100, 100 - Number(w.used_percent)))
+      counted++
+    } else if (a.state === 'ready') {
+      rem = 100
+      counted++
+    }
+    if (rem == null) continue
+    left += rem
+    const resetMs = parseResetMs(w?.reset_at)
+    let resetH = null
+    if (resetMs != null && resetMs > now) {
+      const h = (resetMs - now) / 3600_000
+      if (h <= HORIZON_H) {
+        resetH = Math.max(1, Math.min(HORIZON_H, Math.round(h)))
+        resets.push(resetH)
+        const elapsedH = Math.max(1, HORIZON_H - h)
+        burnPerH += Math.max(0, 100 - rem) / elapsedH
+      }
+    }
+    accts.push({ fuel: rem, resetH })
   }
   if (!counted) return null
-  if (g.ready === 0 || left <= 0) return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }] }
-  return { verdict: left / enabled.length < 20 ? 'tight' : 'ok', left }
+  if (g.ready === 0 || left <= 0) {
+    return { verdict: 'short', left: 0, runout_h: 0, gaps: [{ start_h: 0, end_h: 168 }], curve: Array(169).fill(0), resets_h: [...new Set(resets)].sort((a, b) => a - b) }
+  }
+  const curve = []
+  const gaps = []
+  let gapStart = null
+  for (let h = 0; h <= HORIZON_H; h++) {
+    if (h > 0) {
+      let remBurn = burnPerH
+      const active = accts.filter(a => a.fuel > 0)
+      if (active.length && remBurn > 0) {
+        const share = remBurn / active.length
+        for (const a of active) a.fuel = Math.max(0, a.fuel - share)
+      }
+      for (const a of accts) {
+        if (a.resetH === h) a.fuel = 100
+      }
+    }
+    const total = accts.reduce((s, a) => s + a.fuel, 0)
+    curve.push(Math.round(total * 10) / 10)
+    if (total <= 0.01) {
+      if (gapStart === null) gapStart = h
+    } else if (gapStart !== null) {
+      gaps.push({ start_h: gapStart, end_h: h })
+      gapStart = null
+    }
+  }
+  if (gapStart !== null) gaps.push({ start_h: gapStart, end_h: HORIZON_H })
+  const supply = enabled.length * 100
+  const pace = supply > 0 ? Math.round(((burnPerH * HORIZON_H) / supply) * 1000) / 1000 : 0
+  const runout_h = gaps.length ? gaps[0].start_h : null
+  const minFuel = Math.min(...curve)
+  const verdict = gaps.length ? 'short' : (left / enabled.length < 20 || minFuel < supply * 0.15 || pace > 0.9 ? 'tight' : 'ok')
+  return {
+    verdict,
+    left,
+    burn_per_h: Math.round(burnPerH * 100) / 100,
+    pace,
+    runout_h,
+    gaps,
+    curve,
+    resets_h: [...new Set(resets)].sort((a, b) => a - b),
+  }
 }
 const attachVaultForecast = groups => (groups || []).map(g => ({ ...g, forecast: g.forecast || vaultForecast(g) }))
 async function readVault(ctx) {
@@ -681,111 +754,10 @@ export function createStore(ctx) {
   return { $state, refresh }
 }
 
-// ctx.rest routes through the ambient gateway. Never retarget with only ?profile.
-// Older SDKs without authoritative focused ownership fail closed for mutations.
-function focusScope() {
-  const get = name => host.state[name]?.get()
-  const owner = get('focusedSessionOwner')
-  const session = get('focusedSessionId')
-  const connection = get('connectionId')
-  const profile = get('profile')
-  const key = JSON.stringify([session, owner, connection, profile, get('model')])
-  const valid = !!session && !!owner?.connectionId && !!owner?.profile &&
-    owner.connectionId === connection && owner.profile === profile
-  return { key, session, profile, valid }
-}
-
-// Session selection is separate from provider-global last-used observations.
-export function createSelectionStore(ctx) {
-  const empty = () => ({ selection: null, loading: false, busy: false, error: null })
-  const $state = atom(empty())
-  let scope = focusScope(), epoch = 0, read = 0, disposed = false
-  const locks = new Set()
-  const sync = () => {
-    const next = focusScope()
-    if (scope.key !== next.key) { scope = next; epoch++; read++; $state.set(empty()) }
-    return scope
-  }
-  for (const name of ['focusedSessionId', 'focusedSessionOwner', 'connectionId', 'profile', 'model']) {
-    const unsub = host.state[name]?.subscribe(sync)
-    if (unsub) ctx.onDispose(unsub)
-  }
-  ctx.onDispose(() => { disposed = true; epoch++; read++ })
-  const current = (s, e) => !disposed && sync().key === s.key && epoch === e
-  const path = s => `/selection?session_id=${encodeURIComponent(s.session)}&profile=${encodeURIComponent(s.profile)}`
-  const check = (row, s) => {
-    if (!row || row.session_id !== s.session || !Number.isSafeInteger(row.revision) || row.revision < 0 ||
-        !row.provider || !row.model || !['none', 'pending', 'cancelled', 'consumed', 'rejected', 'empty'].includes(row.state))
-      throw new Error('Invalid selection response; refresh before trying again')
-    return row
-  }
-  const explain = e => {
-    let msg = String(e?.message || e || 'Account selection unavailable')
-    const jsonIdx = msg.indexOf('{')
-    if (jsonIdx >= 0) {
-      try {
-        const parsed = JSON.parse(msg.slice(jsonIdx))
-        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim()
-      } catch { /* fall through to regex cleanup */ }
-    }
-    msg = msg.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*\d{3}:\s*/i, '')
-    return msg || 'Account selection unavailable'
-  }
-  const isUnattached = msg => /not owned by this runtime|requires a live main chat/i.test(msg || '')
-  const refresh = async () => {
-    const s = sync(), e = epoch
-    if (disposed || locks.has(s.key)) return
-    if (!s.valid) { $state.set({ ...empty(), error: 'Focus a chat owned by the current gateway connection and profile to select an account.' }); return }
-    const r = ++read
-    $state.set({ ...$state.get(), loading: true })
-    try {
-      const row = check(await ctx.rest(path(s)), s)
-      if (current(s, e) && read === r) $state.set({ ...empty(), selection: row, error: row.error || (row.state === 'rejected' ? 'Selection rejected; choose an available account again.' : null) })
-    } catch (err) {
-      if (current(s, e) && read === r) {
-        const msg = explain(err)
-        $state.set(isUnattached(msg) ? { ...empty(), notice: 'No live chat attached — reconnect or focus a chat to pick a next account.' } : { ...empty(), error: msg })
-      }
-    }
-  }
-  const mutate = async (provider, account) => {
-    const s = sync(), e = epoch
-    if (disposed || locks.has(s.key)) return
-    const refuse = message => $state.set({ ...$state.get(), error: message })
-    if (!s.valid) { refuse('Focus a chat owned by the current gateway connection and profile to select an account.'); return }
-    const row = $state.get().selection
-    if (!row || $state.get().loading) { refuse('Selection is loading; refresh before trying again.'); return }
-    if (account && provider !== row.provider) { refuse(`This chat uses ${row.provider}; selecting another provider would change its route.`); return }
-    if (account && account.disabled) { refuse('Account is disabled; enable it first.'); return }
-    if (account && (account.state !== 'ready' || !account.id || account.selectable === false)) {
-      const why = describe(account)
-      refuse(`Account unavailable (${account.state || 'unknown'}${why ? `: ${why}` : ''}). Cooldowns are not reset.`); return
-    }
-    if (!account && row.state !== 'pending') { refuse('No pending selection to cancel.'); return }
-    locks.add(s.key); ++read
-    $state.set({ ...$state.get(), busy: true, error: null })
-    try {
-      // Capture target/revision before awaiting. Backend owns provider/model validation.
-      if (account) await ctx.rest(`/selection?profile=${encodeURIComponent(s.profile)}`, { method: 'PUT', body: {
-        session_id: s.session, provider, account_id: account.id, expected_revision: row.revision
-      } })
-      else await ctx.rest(`${path(s)}&expected_revision=${row.revision}`, { method: 'DELETE' })
-      // No follow-up transport call once focus changes: ctx.rest is ambient-routed.
-      if (!current(s, e)) return
-      const verified = check(await ctx.rest(path(s)), s)
-      if (!current(s, e)) return
-      const expected = verified.revision === row.revision + 1 && verified.provider === row.provider && verified.model === row.model &&
-        (account ? verified.state === 'pending' && verified.account_id === account.id : verified.state === 'cancelled' && verified.account_id === null)
-      $state.set({ ...empty(), selection: verified, error: expected ? null : verified.error || 'Selection changed before confirmation; review the current state.' })
-    } catch (err) {
-      // Clear stale CAS metadata; explicit refresh required, never auto-retry a write.
-      if (current(s, e)) $state.set({ ...empty(), error: `${explain(err)}. Refresh selection before retrying.` })
-    } finally {
-      locks.delete(s.key)
-      if (current(s, e)) $state.set({ ...$state.get(), busy: false })
-    }
-  }
-  return { $state, refresh, select: mutate, cancel: () => mutate() }
+// Session selection endpoint (/selection) was retired with legacy account-usage; keep a no-op store for AccountRow compatibility.
+export function createSelectionStore() {
+  const $state = atom({ selection: null, loading: false, busy: false, error: null })
+  return { $state, refresh: async () => {}, select: async () => {}, cancel: async () => {} }
 }
 
 // Reconnect = renew the account's OAuth grant in place (backend force-refresh). A dead grant
