@@ -169,6 +169,22 @@ def test_worktree_managed_destinations_and_cleanup_allowed(env, cmd):
     assert not term(cmd, cwd=env.other), cmd
 
 
+def test_worktree_move_into_existing_managed_directory(env):
+    managed = env.home / "code" / "_wt"
+    managed.mkdir(parents=True)
+    source = env.other / "task"
+    git("worktree", "add", "--detach", str(source), "HEAD", cwd=env.core)
+    cmd = f"git -C {env.core} worktree move {source} {managed}"
+    assert not term(cmd, cwd=env.other)
+    git("worktree", "move", str(source), str(managed), cwd=env.core)
+    assert (managed / "task" / "hermes_cli" / "main.py").is_file()
+    # The same existing-directory form must still refuse a top-level entry.
+    assert blocked(term(f"git worktree move {managed}/task {managed.parent}", cwd=env.other))
+    alias = env.other / "managed-alias"
+    alias.symlink_to(managed, target_is_directory=True)
+    assert not term(f"git worktree move {env.other}/another {alias}", cwd=env.other)
+
+
 def test_worktree_discovery_root_symlink_refused(env):
     code = env.home / "code"
     code.mkdir()

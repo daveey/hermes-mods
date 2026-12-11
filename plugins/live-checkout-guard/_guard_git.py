@@ -180,8 +180,15 @@ def _git_worktree_sprawl(rest: list[str], cwd: str) -> Optional[str]:
         return None  # Git itself rejects a missing destination.
     target = operands[index]
     resolved = _resolve(target, cwd)
+    effective_target = target
+    # Git appends the source basename when moving into an existing directory.
+    # Check the resulting entry, not its managed parent (e.g. ~/code/_wt).
+    if rest[0] == "move" and resolved is not None and os.path.isdir(resolved):
+        basename = os.path.basename(os.path.normpath(operands[0]))
+        effective_target = os.path.join(target, basename)
+        resolved = _resolve(effective_target, cwd)
     code = os.path.realpath(os.path.expanduser("~/code"))
-    expanded = _expand(target)
+    expanded = _expand(effective_target)
     lexical = os.path.abspath(os.path.join(cwd, expanded)) if expanded is not None else None
     # Resolve the parent independently: an outward final symlink must not hide
     # a directory entry in code, even when code itself is reached via an alias.
