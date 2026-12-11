@@ -104,6 +104,9 @@ export const HEALTH_CSS = [
   `.hh-lens-items{margin:2px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--muted-foreground)}`,
   `.hh-lens-items li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`,
   `.hh-panel{border:1px solid var(--border);border-radius:11px;background:var(--card);overflow:hidden}`,
+  `.hh-lane-scroll{overflow-x:auto}.hh-lane-table{width:100%;border-collapse:collapse;font-size:11.5px;white-space:nowrap;text-align:right}`,
+  `.hh-lane-table th,.hh-lane-table td{padding:7px 12px;border-bottom:1px solid var(--border)}.hh-lane-table th:first-child,.hh-lane-table td:nth-child(2),.hh-lane-table th:nth-child(2),.hh-lane-table th:last-child,.hh-lane-table td:last-child{text-align:left}`,
+  `.hh-lane-table thead{color:var(--muted-foreground)}.hh-lane-table tbody tr:last-child>*{border-bottom:0}.hh-lane-table tbody tr:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}`,
   `.hh-panel-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--sidebar,var(--card)) 60%,var(--card))}`,
   `.hh-inc-row{width:100%;text-align:left;border:0;border-bottom:1px solid var(--border);background:transparent;color:var(--foreground);padding:10px 14px;display:grid;grid-template-columns:auto 1fr auto;gap:4px 12px;align-items:start;cursor:pointer}`,
   `.hh-inc-row:last-child{border-bottom:0}.hh-inc-row:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}`,
@@ -257,6 +260,68 @@ export function orderedDomains(snapshot, { unhealthyOnly = false } = {}) {
   const keys = [...CANONICAL_DOMAIN_ORDER.filter(k => map[k]), ...Object.keys(map).filter(k => !CANONICAL_DOMAIN_ORDER.includes(k))]
   const list = keys.map(k => ({ id: k, ...map[k] }))
   return unhealthyOnly ? list.filter(d => normalizeStatus(d.status) !== 'healthy') : list
+}
+
+// Unknown telemetry sorts ahead of healthy, but below confirmed degradation.
+const LANE_RANK = { healthy: 0, unknown: 1, degraded: 2, critical: 3 }
+const mqTone = queue => str(queue?.status).toLowerCase() === 'idle' ? 'healthy' : normalizeStatus(queue?.status)
+const laneRank = lane => Math.max(LANE_RANK[normalizeStatus(lane.status)], LANE_RANK[mqTone(lane.merge_queue)])
+const laneCount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '—'
+
+export function orderedLanes(snapshot, { unhealthyOnly = false } = {}) {
+  const lanes = Array.isArray(snapshot?.lanes) ? snapshot.lanes : []
+  return lanes.filter(l => l && typeof l.lane === 'string' && l.lane.trim() && (!unhealthyOnly || laneRank(l) > 0))
+    .sort((a, b) => laneRank(b) - laneRank(a) || a.lane.localeCompare(b.lane))
+}
+
+export function formatQueueAge(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '—'
+  const s = Math.floor(seconds)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`
+}
+
+export function LaneHealthTable({ snapshot, unhealthyOnly = false }) {
+  const lanes = orderedLanes(snapshot, { unhealthyOnly })
+  const columns = ['Lane', 'Status', 'Run/max', 'Ready', 'Blocked', 'Asks', 'MQ depth', 'Oldest MQ age', 'MQ status']
+  return jsxs('section', {
+    className: 'hh-panel', 'aria-label': 'Lane & Merge Queue Health', 'data-slot': 'health-lanes',
+    children: [
+      jsxs('div', { className: 'hh-panel-hd', children: [
+        jsx('strong', { children: 'Lane & Merge Queue Health' }),
+        jsx('span', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: `${lanes.length} lanes · unhealthy first` })
+      ] }),
+      lanes.length ? jsx('div', { className: 'hh-lane-scroll', children: jsxs('table', {
+        className: 'hh-lane-table hh-mono', 'aria-label': 'Lane & Merge Queue Health',
+        children: [
+          jsx('thead', { children: jsx('tr', { children: columns.map(label => jsx('th', { scope: 'col', children: label }, label)) }) }),
+          jsx('tbody', { children: lanes.map(lane => {
+            const queue = lane.merge_queue
+            const status = normalizeStatus(lane.status)
+            const queueStatus = mqTone(queue)
+            return jsxs('tr', { 'data-lane': lane.lane, children: [
+              jsx('th', { scope: 'row', title: str(lane.detail), children: lane.lane }),
+              jsx('td', { title: str(lane.detail), children: jsx('span', { className: 'hh-pill', 'data-tone': status, children: status.toUpperCase() }) }),
+              jsx('td', { children: `${laneCount(lane.running)}/${laneCount(lane.max_concurrency)}` }),
+              jsx('td', { children: laneCount(lane.ready) }),
+              jsx('td', { children: laneCount(lane.blocked) }),
+              jsx('td', { children: laneCount(lane.open_asks) }),
+              jsx('td', { children: laneCount(queue?.depth) }),
+              jsx('td', { children: formatQueueAge(queue?.oldest_age_seconds) }),
+              jsx('td', { title: str(queue?.detail), children: jsx('span', {
+                className: 'hh-pill', 'data-tone': queueStatus,
+                children: (str(queue?.status).toLowerCase() === 'idle' ? 'idle' : queueStatus).toUpperCase()
+              }) })
+            ] }, lane.lane)
+          }) })
+        ]
+      }) }) : jsx('div', { style: { padding: '12px 14px', color: 'var(--muted-foreground)' },
+        children: orderedLanes(snapshot).length ? 'No unhealthy lanes.' : 'Lane telemetry unavailable.' })
+    ]
+  })
 }
 
 export function formatAge(isoOrMs, nowMs = Date.now()) {
@@ -747,6 +812,8 @@ function HealthDashboardPane({ store, onClose }) {
               }, meta.id)
             })
           }),
+
+          jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly }),
 
           jsxs('section', {
             className: 'hh-panel', 'aria-label': 'Active Incidents',

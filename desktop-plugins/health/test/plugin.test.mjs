@@ -98,6 +98,58 @@ test('sortIncidents, orderedDomains, sparklineGeometry, and formatAge helpers', 
   assert.equal(m.formatAge(now - 3 * 3600_000, now), '3h 0m')
 })
 
+const treeNodes = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(treeNodes)]
+const treeText = node => node == null ? '' : typeof node !== 'object' ? String(node) : [node.props?.children].flat(Infinity).map(treeText).join('')
+
+test('lane health sorts worst lane or MQ status first without mutating the snapshot', () => {
+  const lanes = [
+    { lane: 'healthy', status: 'healthy', merge_queue: { status: 'idle' } },
+    { lane: 'unknown', status: 'unknown' },
+    { lane: 'warning', status: 'degraded' },
+    { lane: 'z-critical', status: 'critical' },
+    { lane: 'a-queue', status: 'healthy', merge_queue: { status: 'critical' } }
+  ]
+  const before = JSON.stringify(lanes)
+  assert.deepEqual(m.orderedLanes({ lanes }).map(l => l.lane), ['a-queue', 'z-critical', 'warning', 'unknown', 'healthy'])
+  assert.deepEqual(m.orderedLanes({ lanes }, { unhealthyOnly: true }).map(l => l.lane), ['a-queue', 'z-critical', 'warning', 'unknown'])
+  assert.equal(JSON.stringify(lanes), before)
+  for (const lanes of [undefined, null, {}, [null, 3, {}, { lane: '' }]]) assert.deepEqual(m.orderedLanes({ lanes }), [])
+})
+
+test('MQ ages are durations in seconds, preserving zero and rejecting missing/invalid values', () => {
+  for (const [value, text] of [[0, '0s'], [59.9, '59s'], [60, '1m'], [3600, '1h 0m'], [90000, '1d 1h'], [null, '—'], [undefined, '—'], [-1, '—'], [Infinity, '—'], ['60', '—']]) {
+    assert.equal(m.formatQueueAge(value), text)
+  }
+})
+
+test('lane table renders all snapshot fields, distinct MQ status, details and unknowns', () => {
+  const snapshot = { lanes: [
+    { lane: '<example>', status: 'critical', running: 2, max_concurrency: 4, ready: 3, blocked: 5, open_asks: 1,
+      detail: 'paused', merge_queue: { depth: 7, oldest_age_seconds: 3661, status: 'degraded', detail: 'queue held' } },
+    { lane: 'empty', status: 'healthy', running: 0, max_concurrency: null, ready: 0, blocked: 0, open_asks: 0,
+      merge_queue: { depth: 0, oldest_age_seconds: 0, status: 'idle' } },
+    { lane: 'missing', status: 'healthy' }
+  ] }
+  const nodes = treeNodes(m.LaneHealthTable({ snapshot }))
+  assert.deepEqual(nodes.filter(n => n.type === 'th' && n.props.scope === 'col').map(treeText),
+    ['Lane', 'Status', 'Run/max', 'Ready', 'Blocked', 'Asks', 'MQ depth', 'Oldest MQ age', 'MQ status'])
+  const rows = nodes.filter(n => n.type === 'tr' && n.props['data-lane'])
+  assert.deepEqual(rows.map(n => n.props['data-lane']), ['<example>', 'missing', 'empty'])
+  assert.deepEqual(treeNodes(rows[0]).filter(n => n.type === 'td').map(treeText),
+    ['CRITICAL', '2/4', '3', '5', '1', '7', '1h 1m', 'DEGRADED'])
+  assert.ok(treeNodes(rows[0]).some(n => n.props?.title === 'queue held'))
+  assert.ok(treeNodes(rows[0]).some(n => n.props?.title === 'paused'))
+  assert.deepEqual(treeNodes(rows[1]).filter(n => n.type === 'td').map(treeText),
+    ['HEALTHY', '—/—', '—', '—', '—', '—', '—', 'UNKNOWN'])
+  assert.deepEqual(treeNodes(rows[2]).filter(n => n.type === 'td').map(treeText),
+    ['HEALTHY', '0/—', '0', '0', '0', '0', '0s', 'IDLE'])
+  assert.equal(nodes.some(n => n.props?.dangerouslySetInnerHTML), false)
+  for (const snapshot of [{}, { lanes: [] }, m.buildFallbackSnapshot('offline')]) {
+    assert.match(treeText(m.LaneHealthTable({ snapshot })), /Lane telemetry unavailable/)
+  }
+  assert.match(treeText(m.LaneHealthTable({ snapshot: { lanes: [snapshot.lanes[1]] }, unhealthyOnly: true })), /No unhealthy lanes/)
+})
+
 test('register/dispose lifecycle wires chip, main pane, palette command, and polling fallback', async () => {
   host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
   const revealed = []
@@ -129,6 +181,8 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
         uptime_strip: Array(24).fill('healthy'),
         lenses: { crashes: {}, stuck: {}, slow: {} },
         incidents: [],
+        lanes: [{ lane: 'example', status: 'critical', running: 1, max_concurrency: 2, ready: 3, blocked: 4, open_asks: 5,
+          merge_queue: { depth: 6, oldest_age_seconds: 90, status: 'degraded' } }],
         domains: { 'aurora-cp': { id: 'aurora-cp', name: 'Aurora CP', status: 'healthy', checks: [] } }
       }
     }
@@ -164,6 +218,13 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   assert.equal(paneReg.data.placement, 'main')
   assert.equal(paneReg.data.dock, undefined, 'never sets dock.enforce')
   assert.equal(paneDisposed, 0)
+  const paneElement = paneReg.render()
+  const laneElement = treeNodes(paneElement.type(paneElement.props)).find(n => n.type === m.LaneHealthTable)
+  assert.ok(laneElement, 'registered dashboard includes the lane table')
+  assert.equal(laneElement.props.unhealthyOnly, false)
+  assert.match(treeText(m.LaneHealthTable(laneElement.props)), /exampleCRITICAL1\/234561mDEGRADED/)
+  paneElement.props.store.$unhealthyOnly.set(true)
+  assert.equal(treeNodes(paneElement.type(paneElement.props)).find(n => n.type === m.LaneHealthTable).props.unhealthyOnly, true)
 
   chipReg.data.onSelect()
   assert.equal(paneDisposed, 1, 'second click on titlebar chip collapses/disposes the pane')
