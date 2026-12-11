@@ -6,7 +6,7 @@ race with the sync and with each other. Work goes in a detached worktree; the re
 
 ```
 git -C ~/code/hermes-mods fetch origin
-git -C ~/code/hermes-mods worktree add --detach ~/code/wt-$(date +%s) origin/main
+git -C ~/code/hermes-mods worktree add --detach ~/code/_wt/mods-<slug> origin/main
 # edit, test, commit in the worktree
 git push origin HEAD:main
 git -C ~/code/hermes-mods worktree remove <worktree>
@@ -14,6 +14,19 @@ git -C ~/code/hermes-mods worktree remove <worktree>
 
 Kill switch: `LIVE_CHECKOUT_GUARD=0`. Paths are compared after `realpath`, so symlinks into the root
 (e.g. `~/.hermes/plugins/<name>`) count as inside it; worktrees outside the root are free.
+
+## Worktree placement and cleanup
+
+Tool-call checks reject `git worktree add` and `git worktree move` destinations directly
+under `~/code/`, including relative paths, option bundles and symlink aliases. Put ad-hoc
+linked trees in `~/code/_wt/<slug>`. Repository-internal managed `.worktrees/` and scratch
+fixtures elsewhere remain allowed. This is a tool-call guard, not a Git or OS sandbox;
+commands run outside guarded agent tools are not intercepted.
+
+After merge, the creator must remove its clean tree with `git -C <repo> worktree remove
+<path>`. Existing ownership/GC handles retained trees; this guard never deletes anything
+and does not force-remove dirty or active trees. Tests: `tests_core_root.py` exercises
+placement refusals, permitted managed destinations, cleanup commands and Claude hook entry.
 
 ## The live core checkout
 

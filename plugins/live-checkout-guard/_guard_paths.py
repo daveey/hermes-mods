@@ -225,7 +225,7 @@ def core_message(why: str) -> str:
             "  read another revision without moving HEAD:  "
             f"git -C {c} show origin/main:<path>\n"
             "  change core in a worktree:  ~/.hermes/bin/hermes-core-wt new <slug>   "
-            f"(or git -C {c} worktree add --detach <dir outside it> origin/main)\n"
+            f"(or git -C {c} worktree add --detach ~/code/_wt/core-<slug> origin/main)\n"
             "Allowed on the core checkout: reads (log/show/diff/status/grep), git fetch, git worktree add, and "
             "writes to gitignored runtime paths (logs, venv, build output; not node_modules). Updates go through "
             "the fenced core updater. Only for a git step the user explicitly asked for in the live tree (e.g. "
@@ -233,6 +233,12 @@ def core_message(why: str) -> str:
 
 
 def message(why: str) -> str:
+    if why.startswith("worktree discovery-root sprawl:"):
+        return (f"[live-checkout-guard] Refused: {why}.\n"
+                "Create ad-hoc linked worktrees under ~/code/_wt/<slug>, not directly in ~/code/. "
+                "Repository-internal managed .worktrees remain allowed. After merge, remove your clean "
+                "tree with `git -C <repo> worktree remove <path>`; do not force-remove dirty or active trees. "
+                "Existing worktree ownership/GC handles retained trees; this guard never deletes them.")
     if why.startswith(HOME_EXPORT_WHY):
         return home_export_message(why)
     if CORE_WHERE in why:
@@ -249,7 +255,7 @@ def message(why: str) -> str:
             f"{r} is the live checkout that the sync job and other agents load from; edit it in place and "
             "you break their view of it. Work in a detached worktree instead:\n"
             f"  git -C {r} fetch origin\n"
-            f"  git -C {r} worktree add --detach ~/code/wt-$(date +%s) origin/main   # any path outside {r}\n"
+            f"  git -C {r} worktree add --detach ~/code/_wt/mods-<slug> origin/main   # outside the live checkout\n"
             "  cd <that worktree>; edit, test, git commit\n"
             "  git push origin HEAD:main            # publish; the sync job fast-forwards the live checkout\n"
             f"  git -C {r} worktree remove <that worktree>   # when done\n"

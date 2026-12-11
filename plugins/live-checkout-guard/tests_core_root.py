@@ -131,6 +131,84 @@ def test_core_worktree_add_outside_allowed(env):
     assert not term(cmd, cwd=env.other)
 
 
+@pytest.mark.parametrize("cmd", [
+    "git worktree add --detach ~/code/new-tree origin/main",
+    "git worktree add -b feature ~/code/new-tree origin/main",
+    "git worktree add -Bfeature ~/code/new-tree origin/main",
+    "git worktree add -fb feature ~/code/new-tree origin/main",
+    "git worktree add --lock --reas keep ~/code/new-tree origin/main",
+    "git worktree add --lock --reason=keep ~/code/new-tree origin/main",
+    "git worktree move ~/code/_wt/old ~/code",
+    "git worktree add --lock --reason 'keep me' ~/code/new-tree origin/main",
+    "git worktree add -- ~/code/new-tree",
+    "git worktree add ~/code/_wt/../new-tree origin/main",
+    "git worktree move ~/code/_wt/old ~/code/new-tree",
+    "git -C ~/code worktree add new-tree origin/main",
+    "git -C ~/code worktree add -b feature -- new-tree origin/main",
+    "WT=~/code/new-tree; git worktree add \"$WT\" origin/main",
+    "bash -lc 'git worktree add ~/code/new-tree origin/main'",
+])
+def test_worktree_discovery_root_sprawl_refused(env, cmd):
+    result = term(cmd, cwd=env.other)
+    assert blocked(result), cmd
+    assert "~/code/_wt/<slug>" in result["message"]
+    assert "do not force-remove dirty or active trees" in result["message"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "git worktree add --detach ~/code/_wt/new-tree origin/main",
+    "git worktree add -b feature ~/code/_wt/new-tree origin/main",
+    "git worktree add --lock --reason keep ~/code/_wt/new-tree origin/main",
+    "git worktree move ~/code/old-tree ~/code/_wt/new-tree",
+    "git worktree add ~/code/repo/.worktrees/task origin/main",
+    "git worktree remove ~/code/old-tree",
+    "git worktree list --porcelain",
+    "git worktree prune",
+])
+def test_worktree_managed_destinations_and_cleanup_allowed(env, cmd):
+    assert not term(cmd, cwd=env.other), cmd
+
+
+def test_worktree_move_into_existing_managed_directory(env):
+    managed = env.home / "code" / "_wt"
+    managed.mkdir(parents=True)
+    source = env.other / "task"
+    git("worktree", "add", "--detach", str(source), "HEAD", cwd=env.core)
+    cmd = f"git -C {env.core} worktree move {source} {managed}"
+    assert not term(cmd, cwd=env.other)
+    git("worktree", "move", str(source), str(managed), cwd=env.core)
+    assert (managed / "task" / "hermes_cli" / "main.py").is_file()
+    # The same existing-directory form must still refuse a top-level entry.
+    assert blocked(term(f"git worktree move {managed}/task {managed.parent}", cwd=env.other))
+    alias = env.other / "managed-alias"
+    alias.symlink_to(managed, target_is_directory=True)
+    assert not term(f"git worktree move {env.other}/another {alias}", cwd=env.other)
+
+
+def test_worktree_discovery_root_symlink_refused(env):
+    code = env.home / "code"
+    code.mkdir()
+    alias = env.other / "alias"
+    alias.symlink_to(code, target_is_directory=True)
+    assert blocked(term(f"git worktree add {alias}/new-tree origin/main", cwd=env.other))
+    assert not term(f"git worktree add {alias}/_wt/new-tree origin/main", cwd=env.other)
+    assert blocked(term(f"git worktree move old {alias}", cwd=env.other))
+    outside = env.other / "empty"
+    outside.mkdir()
+    (code / "outward").symlink_to(outside, target_is_directory=True)
+    assert blocked(term(f"git worktree add --detach {alias}/outward HEAD", cwd=env.other))
+
+
+def test_worktree_sprawl_claude_hook(env):
+    import json
+    p = subprocess.run([sys.executable, str(HERE / "claude_hook.py")], input=json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "git worktree add ~/code/new-tree origin/main"},
+         "cwd": str(env.other)}), capture_output=True, text=True,
+        env={**os.environ, "HOME": str(env.home), "LIVE_CHECKOUT_ROOT": str(env.mods)})
+    assert p.returncode == 2
+    assert "discovery-root sprawl" in p.stderr
+
+
 def test_core_tracked_writes_refused(env):
     assert blocked(plugin._pre_tool_call("write_file", {"path": str(env.core / "hermes_cli" / "main.py"),
                                                         "content": "x"}))
