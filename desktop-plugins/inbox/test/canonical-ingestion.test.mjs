@@ -106,6 +106,79 @@ test('direct and canonical ordinary reads share one request and ingestion in eit
   }
 })
 
+test('standalone decision forces a read after a direct pre-write flight', async () => {
+  const previous = globalThis.window
+  globalThis.window = new EventTarget()
+  let requests = 0, release
+  const store = createStore({ rest: async path => {
+    if (path === '/decide') return { ok: true }
+    const pass = ++requests
+    if (pass === 1) await new Promise(resolve => { release = resolve })
+    return { items: [{ session_id: 'S', updated_at: pass }], asks: [], asks_ok: true, asks_configured: true }
+  } })
+  try {
+    const old = store.refresh()
+    await tick()
+    await store.decideAsk({ uid: 'ask:A', ask_id: 'A', source: 'aurora', session_id: 'S', gateway: 'local' }, { id: 'approve', action: 'release' })
+    release(); await old; await tick(); await tick()
+    assert.equal(requests, 2)
+    assert.equal(store.$items.get()[0].updated_at, 2)
+  } finally { store.dispose(); globalThis.window = previous }
+})
+
+test('direct and canonical ordinary model passes deduplicate in both orders', async () => {
+  for (const canonicalFirst of [false, true]) {
+    const previous = globalThis.window
+    const win = globalThis.window = new EventTarget()
+    let requests = 0, reductions = 0, release
+    host.state.focusedStoredSessionId = { get: () => 'S' }
+    host.state.focusedSessionOwner = { get: () => ({ connectionId: 'local', profile: 'default' }) }
+    win.hermesDesktop = { api: async () => {
+      requests++
+      await new Promise(resolve => { release = resolve })
+      return { feed: 'F', epoch: 'E', rev: 1, profile: 'default', bundles: { S: { session: 'S', model: model(1) } } }
+    } }
+    const changed = () => reductions++
+    models.modelSubs.add(changed)
+    const service = createCanonicalStore({ setInterval: () => 1, clearInterval: () => {} })
+    service.attach({ id: 'session-panel', state: models, refresh: models.feedPass, interval: 1 })
+    try {
+      const first = canonicalFirst ? service.read('session-panel') : models.feedPass()
+      await tick()
+      const second = canonicalFirst ? models.feedPass() : service.read('session-panel')
+      await tick(); release(); await first; await tick()
+      assert.equal(requests, 1)
+      await second
+      assert.equal(reductions, 1)
+    } finally { service.dispose(); models.modelSubs.delete(changed); models.resetProjectionForTests(); globalThis.window = previous }
+  }
+})
+
+test('model invalidation cannot join a direct pre-write model pass', async () => {
+  const previous = globalThis.window
+  const win = globalThis.window = new EventTarget()
+  let requests = 0, release
+  host.state.focusedStoredSessionId = { get: () => 'S' }
+  host.state.focusedSessionOwner = { get: () => ({ connectionId: 'local', profile: 'default' }) }
+  win.hermesDesktop = { api: async () => {
+    const pass = ++requests
+    if (pass === 1) await new Promise(resolve => { release = resolve })
+    return { feed: 'F', epoch: 'E', rev: pass, profile: 'default', bundles: { S: { session: 'S', model: model(pass) } } }
+  } }
+  const service = createCanonicalStore({ setInterval: () => 1, clearInterval: () => {} })
+  service.attach({ id: 'session-panel', state: models, refresh: models.feedPass,
+    reconcile: models.feedPassCommitted, interval: 1 })
+  try {
+    const old = models.feedPass()
+    await tick()
+    const after = service.invalidate('session-panel')
+    await tick(); assert.equal(requests, 1)
+    release(); await old; await after
+    assert.equal(requests, 2)
+    assert.equal(models.cachedModel({ connectionId: 'local', profile: 'default', session: 'S' }).revision, 2)
+  } finally { service.dispose(); models.resetProjectionForTests(); globalThis.window = previous }
+})
+
 test('post-write invalidation waits for pre-write ingestion and coalesces trailing reads', async () => {
   const service = createCanonicalStore({ setInterval: () => 1, clearInterval: () => {} })
   let reads = 0, reductions = 0

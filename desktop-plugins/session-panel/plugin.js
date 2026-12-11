@@ -217,6 +217,7 @@ import {
   feedIsLive,
   feedLog,
   feedPass,
+  feedPassCommitted,
   feedPeek,
   feedTargets,
   feedVouches,
@@ -261,6 +262,7 @@ export {
   PEEK_SLICE,
   feedPeek,
   feedPass,
+  feedPassCommitted,
   SIDEBAR_SETTLE_MS,
   watchSidebar,
   requestRefresh,
@@ -2334,7 +2336,7 @@ export default {
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const projection = createCanonicalStore({ subscribe, event: FEED_EVENT })
     projection.attach({ id: 'session-panel', state: { cachedModel, healthCache, feeds, modelSubs, requestRefresh },
-      refresh: feedPass, changed: onFeedEvent, interval: FEED_CATCHUP_MS })
+      refresh: feedPass, reconcile: feedPassCommitted, changed: onFeedEvent, interval: FEED_CATCHUP_MS })
     const facade = { active: true, version: VERSION, projection, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue, requestRefresh }
     const announce = () => { if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') window.dispatchEvent(new window.Event(CANONICAL_STORE_EVENT)) }
     if (typeof window !== 'undefined') window.__sessionPanel = facade

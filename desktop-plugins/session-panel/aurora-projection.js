@@ -79,7 +79,7 @@ export function feedVouches(route, nowMs = Date.now()) {
 const modelVersions = new Map()
 export const REFRESH_COOLDOWN_MS = 3_000
 const refreshCooldowns = new Map() // scope -> last decision-refresh timestamp (ms)
-export const resetProjectionForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); modelCache.clear(); healthCache.clear(); modelVersions.clear(); refreshCooldowns.clear() }
+export const resetProjectionForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); passFlights.clear(); modelCache.clear(); healthCache.clear(); modelVersions.clear(); refreshCooldowns.clear() }
 
 /** Cache only the model. Missing/unsupported models invalidate this exact scope; raw cards are never a fallback. */
 export function ingestBundle(connectionId, profile, b, version = null) {
@@ -302,9 +302,25 @@ export async function feedPeek(target, { timeoutMs = 5_000 } = {}) {
 /** Catch up every gateway once (the safety net, on load, and when the sidebar changes). A chat that joined the
  *  watched set since the last pass is read on its own: the cursor-bound catch-up returns only what changed after
  *  our revision, and its bundle may be older than that. */
-export async function feedPass() {
+// Ordinary whole-target reads share the committed reducer pass, including direct
+// callers outside the canonical facade. A changed watched set keeps its own pass.
+const passFlights = new Map()
+export function feedPass() {
+  const targets = feedTargets()
+  const key = JSON.stringify(targets.map(t => [t.connectionId, t.profile, [...t.sessions].sort()]).sort())
+  const prior = passFlights.get(key)
+  if (prior) return prior
+  const p = feedPassNow(targets).finally(() => { if (passFlights.get(key) === p) passFlights.delete(key) })
+  passFlights.set(key, p)
+  return p
+}
+export async function feedPassCommitted() {
+  await Promise.allSettled([...passFlights.values()])
+  return feedPass()
+}
+async function feedPassNow(targets) {
   const done = []
-  for (const t of feedTargets()) {
+  for (const t of targets) {
     const key = connKey(t.connectionId, t.profile), before = feeds.get(key)
     if (!(await feedCatchUp(t))) continue
     done.push(t)

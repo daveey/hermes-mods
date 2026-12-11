@@ -600,7 +600,7 @@ export function createStore(ctx) {
     advanceSelectionFrom,
     getReadGeneration,
     pendingAskDismissals,
-    refresh,
+    refresh: refreshCommitted,
     fetchLoopView,
     ctx,
     openDiscuss,
