@@ -158,8 +158,9 @@ class DesktopPluginCI(unittest.TestCase):
         # Valid historical links matter: dangling-link cleanup alone cannot retire
         # a plugin still pointing at an old checkout. Never delete real copies.
         retired = {
-            'plugins': ('prompt-coach', 'system-one', 'spin-out', 'owner-recommendation-guard'),
-            'desktop-plugins': ('prompt-coach', 'spin-out', 'owner-recommendation-guard'),
+            'plugins': ('prompt-coach', 'system-one', 'spin-out', 'owner-recommendation-guard',
+                        'pool-llm', 'llm-split', 'oauth-keepalive'),
+            'desktop-plugins': ('prompt-coach', 'spin-out', 'owner-recommendation-guard', 'llm-split'),
         }
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

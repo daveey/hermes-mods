@@ -298,3 +298,116 @@ class CPPostgresConnection:
         else:
             self.rollback()
 
+
+# ── Live-path Aurora CP store admission & transaction lock helpers ─────────────
+
+from functools import lru_cache  # noqa: E402
+import importlib.util  # noqa: E402
+import os  # noqa: E402
+from pathlib import Path  # noqa: E402
+import sys  # noqa: E402
+import uuid  # noqa: E402
+
+
+@lru_cache(maxsize=None)
+def _load_aurora_guard():
+    path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+    spec = importlib.util.spec_from_file_location("_pg_bridge_aurora_" + uuid.uuid4().hex, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load aurora_cp.py: " + str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        if sys.modules.get(spec.name) is mod:
+            sys.modules.pop(spec.name, None)
+        raise
+    return mod
+
+
+def namespace(path, relative) -> str:
+    """Stable archive partition for the default home or a named profile."""
+    home = Path(path).expanduser().resolve()
+    for _ in Path(relative).parts:
+        home = home.parent
+    return "profile:" + home.name if home.parent.name == "profiles" else "default"
+
+
+def config(path, relative, feature, *, require_token: bool = True) -> tuple[str, str]:
+    """Select only exact default/profile live paths; force flags cannot enroll fixtures."""
+    _ = feature
+    path = Path(path).expanduser().resolve()
+    roots = [
+        Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser().resolve(),
+        (Path.home() / ".hermes").resolve(),
+    ]
+    root = None
+    base = None
+    for candidate in roots:
+        if path == candidate / relative:
+            root = candidate
+            base = candidate.parent.parent if candidate.parent.name == "profiles" else candidate
+            break
+        try:
+            rel = path.relative_to(candidate / "profiles")
+        except ValueError:
+            continue
+        if len(rel.parts) >= 2 and Path(*rel.parts[1:]) == Path(relative):
+            base, root = candidate, candidate / "profiles" / rel.parts[0]
+            break
+    if root is None or base is None:
+        raise OperationalError("Aurora store requires an exact default/profile path")
+    guard = _load_aurora_guard()
+    layers = [os.environ]
+    for home in dict.fromkeys((root, base)):
+        layers.extend(guard._read_root_env_layers(home))
+
+    def resolve(keys, default=""):
+        return next(
+            (str(layer[k]).strip() for layer in layers for k in keys if str(layer.get(k) or "").strip()),
+            default,
+        )
+
+    url = resolve(guard.URL_KEYS, guard.DEFAULT_CP_URL).rstrip("/")
+    token = resolve(guard.TOKEN_KEYS)
+    if require_token and not token:
+        raise OperationalError("Aurora primary selected but CP token is missing")
+    return url, token
+
+
+@lru_cache(maxsize=1)
+def connection_type():
+    class Connection(CPPostgresConnection):
+        def _post(self, path, payload, **kwargs):
+            guard = _load_aurora_guard()
+            refusal = guard.live_cp_refusal_message(self.base_url)
+            if refusal:
+                raise OperationalError(refusal)
+            return super()._post(path, payload, **kwargs)
+
+        def begin(self, *, read_only=None):
+            if self.in_transaction:
+                return
+            super().begin(read_only=read_only)
+            if not self.read_only and read_only is not True:
+                try:
+                    self.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                        ("hermes-store:" + self.schema,),
+                    )
+                except BaseException:
+                    self.rollback()
+                    raise
+
+        def __enter__(self):
+            self.begin()
+            return self
+
+    return Connection
+
+
+def open_store(path, relative, feature, schema, *, read_only: bool = False, timeout: float = 10):
+    cfg = config(path, relative, feature)
+    return connection_type()(*cfg, schema=schema, read_only=read_only, timeout=timeout)
+

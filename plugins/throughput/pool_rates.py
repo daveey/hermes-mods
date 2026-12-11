@@ -49,9 +49,12 @@ def fetch(cp, store):
     minute = int(now // 60) * 60 - 60
     result = rates(None, now)
     try:
-        body = store._cp('GET', '/v1/stores/throughput/bucketed-sampled', params={
-            'since': minute, 'until': minute + 60, 'bucket_s': 60})
-        result = rates(body, now)
+        sums, sampled = store.bucketed_sampled(minute, minute + 60, 60)
+        rows = [
+            [g, m, 0, arr[0] if arr else None, (sampled.get((g, m)) or [0])[0]]
+            for (g, m), arr in sums.items()
+        ]
+        result = rates({'rows': rows}, now)
     except Exception:
         pass
     lanes = read(cp)

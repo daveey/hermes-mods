@@ -3,7 +3,6 @@
 # Expand this explicit scope only after reviewing each module's loading contract.
 include = [
   "plugins/compute-rentals/providers/ec2.py",
-  "plugins/pool-llm/router_v2.py",
   "plugins/runners/probes/lifecycle.py",
   "plugins/runners/service.py",
   "plugins/runners/store.py",

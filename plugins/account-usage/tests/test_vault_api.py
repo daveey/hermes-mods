@@ -149,7 +149,10 @@ def test_vault_proxy_routes_validation_and_secret_scrubbing(api, monkeypatch, va
     app.include_router(api.router)
     client = TestClient(app)
 
+    assert client.get("/").json()["ok"] is True
     assert "vault_proxy" in client.get("/ping").json()["features"]
+    for retired in ("/last", "/selection?session_id=s1", "/disabled", "/forecast"):
+        assert client.get(retired).status_code in (404, 405), retired
 
     listed = client.get("/vault/accounts")
     assert listed.status_code == 200

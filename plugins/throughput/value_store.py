@@ -23,7 +23,7 @@ from typing import Any, Iterable, Iterator, Optional
 from .overhead import classify_card_category
 from .store import _load_helper_vars
 
-_PG = _load_helper_vars(Path(__file__).with_name('sqlite_cp.py'))
+_PG = _load_helper_vars(Path(__file__).with_name('pg_bridge.py'))
 
 RETENTION_S = 14 * 24 * 3600  # 14 days for time-series events (covers 7d charts + regression lookbacks)
 ITEM_RETENTION_S = 90 * 24 * 3600  # 90 days for item metadata so past session values stay visible in Desktop

@@ -56,7 +56,6 @@ SUITE_WEIGHTS: dict[str, tuple[int, int]] = {
     "plugins/hub-status": (24, 23),
     "plugins/inbox": (52, 192),
     "plugins/live-checkout-guard": (335, 296),
-    "plugins/pool-llm": (61, 62),
     "plugins/project-work": (12, 17),
     "plugins/runners": (273, 275),
     "plugins/session-mentions": (49, 58),

@@ -1,19 +1,13 @@
 """Throughput dashboard REST routes (`/v1/series`, `/v1/value`, `/v1/sweeper`, `/v1/throttle*`, `/v1/budget`, `/v1/watch`).
 
-- `GET /v1/series?range=1h|6h|24h|7d[&by=gateway|model]`: single-flight per `(range, by)` for 15 s (SWR).
-  Token metrics (`tokens_io`, `tokens_cache`, per-model minutes) source directly from `hermes-llm` when active,
-  merging session rows from Aurora CP and preserving gateway-keyed wire compatibility for Desktop chips.
-- `GET / PUT /v1/throttle`, `PUT / DELETE /v1/throttle/burst`, `PUT /v1/throttle/pacing`: local throttle/pacing/burst
-  level (`../throttle.py`) and subscription pool runway (`../runway.py`), plus best-effort non-fatal mirroring of
-  operator mutations to `hermes-llm` `PUT /admin/v1/pacing`.
-- `GET /v1/budget[?factor=&hours=[&projection_only=1]]`: capacity model, 7d provider spend, and burst projection.
-- `POST /v1/watch`: register 5 min snapshot interest (`plugin.throughput.snapshot`) and return the catch-up snapshot.
-  `GET /v1/throttle` and `watch(advisory=True)` keep per-minute slot advisory flights alive (`../advisory.py`).
-  Payloads exceeding `PUSH_MAX_BYTES` send `series_keys` names only so clients refetch individual views.
-
-Loaded by path by the dashboard under a private module name (`hermes_throughput_plugin`).
-Requesting series starts the process-local sampler and value scorer if no peer holds the root lock.
-``feed`` (`host:pid`) is also attached to `GET /v1/throttle` so Desktop clients match push ownership.
+- `GET /v1/series?range=1h|6h|24h|7d[&by=gateway|model]`: single-flight per `(range, by)` for 15 s (SWR),
+  sourced directly from `hermes-llm` (`/v1/stats/throughput-store/*`) and Aurora CP card events.
+- `GET / PUT /v1/throttle`, `PUT / DELETE /v1/throttle/burst`, `PUT /v1/throttle/pacing`: fleet pacing,
+  burst, and subscription pool runway backed directly by `hermes-llm` (`/admin/v1/pacing`, `/v1/router/status`,
+  `/admin/v1/accounts`).
+- `GET /v1/budget[?factor=&hours=[&projection_only=1]]`: subscription pool overview, 7d provider token spend
+  history, and burst projection from `hermes-llm`.
+- `POST /v1/watch`: register 5 min snapshot interest (`plugin.throughput.snapshot`) and return catch-up snapshot.
 """
 from __future__ import annotations
 
@@ -98,21 +92,20 @@ def pkg():
 def _services():
     p = pkg()
     import importlib
-    sampler = importlib.import_module(p.__name__ + ".sampler")
     cards = importlib.import_module(p.__name__ + ".cards")
     series = importlib.import_module(p.__name__ + ".series")
     store_mod = importlib.import_module(p.__name__ + ".store")
     value_store_mod = importlib.import_module(p.__name__ + ".value_store")
     with _lock:
         if "store" not in _state:
-            root = sampler.hermes_root()
-            _state.update(root=root, store=store_mod.Store(sampler.series_path(root)),
+            root = store_mod.hermes_root()
+            _state.update(root=root, store=store_mod.Store(store_mod.series_path(root)),
                           cards=cards.Cards(root, known=_known_machines),
                           value_store=value_store_mod.ValueStore(value_store_mod.value_path(root)))
         else:
             if "value_store" not in _state and "root" in _state:
                 _state["value_store"] = value_store_mod.ValueStore(value_store_mod.value_path(_state["root"]))
-    return sampler, series
+    return store_mod, series
 
 
 def _registry():
@@ -161,8 +154,8 @@ def _aurora_workers():
 
 def _local_gateway(reg):
     import importlib
-    sampler = importlib.import_module(pkg().__name__ + '.sampler')
-    return sampler.local_name(_state.get('store'), reg)
+    store_mod = importlib.import_module(pkg().__name__ + '.store')
+    return store_mod.local_name(_state.get('store'), reg)
 
 
 def _known_machines():
@@ -192,14 +185,14 @@ def _series_machines(reg):
     return list(((reg or {}).get("machines") or {}).keys())
 
 
-def _control_plane(sampler, root):
-    """``get(path) -> dict`` against the Aurora Control Plane this gateway's throughput store uses (the same
-    config and transport as the sampler's Aurora reads), resolved once; None when the store is not on Aurora."""
-    store_mod = importlib.import_module(pkg().__name__ + ".store")  # pkg() takes _lock: resolve it first
+def _control_plane(store_helper, root):
+    """`get(path) -> dict` against Aurora Control Plane, resolved once; None when Aurora is unconfigured."""
+    _ = store_helper
+    store_mod = importlib.import_module(pkg().__name__ + ".store")
     with _lock:
         if "cp" not in _state:
             try:
-                cfg = store_mod._aurora_throughput_config(sampler.series_path(root))
+                cfg = store_mod._aurora_throughput_config(store_mod.series_path(root))
                 if cfg is None:
                     _state["cp"] = None
                 else:
@@ -214,6 +207,7 @@ def _control_plane(sampler, root):
 BYS = ("gateway", "model")
 _spend_payload, spend = importlib.import_module(pkg().__name__ + '.spend_api').register(router, globals())
 
+
 def _concurrency_guidance(
     *,
     now: float | None = None,
@@ -223,27 +217,18 @@ def _concurrency_guidance(
 ) -> Dict[str, Any] | None:
     try:
         import importlib
-        sampler, _ = _services()
+        store_mod, _ = _services()
         concurrency = importlib.import_module(pkg().__name__ + ".concurrency")
-        slotgate = importlib.import_module(pkg().__name__ + ".slotgate")
-        throttle = importlib.import_module(pkg().__name__ + ".throttle")
         root = _state["root"]
-        series_db = sampler.series_path(root)
+        series_db = store_mod.series_path(root)
         cur_now = time.time() if now is None else now
-        hub_db = throttle.hub_db_path()
-        st = throttle_status
-        if st is None:
-            st = throttle.status(root, series_db, cur_now, hub_db)
-        sg_cap = slotgate.fleet_allowance(root, st.get("cap_per_s"), cur_now)
         return concurrency.evaluate(
             root,
             series_db,
-            hub_db=hub_db,
             now=cur_now,
-            throttle_status=st,
+            throttle_status=throttle_status,
             value_summary=value_summary,
             product_summary=product_summary,
-            slotgate_allowed=sg_cap,
             persist=False,
         )
     except Exception:
@@ -302,11 +287,7 @@ def check_storage_consistency(
 
 
 def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
-    sampler, series = _services()
-    try:
-        sampler.start(_state["root"], replace_stale=False)  # no-op when a sampler thread already runs here
-    except Exception:
-        pass
+    _, series = _services()
     try:
         import importlib
         value_scorer = importlib.import_module(pkg().__name__ + ".value_scorer")
@@ -666,32 +647,118 @@ async def post_value_override(body: Dict[str, Any] = Body(...)) -> Dict[str, Any
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class BurstRefused(ValueError):
+    """Raised when a burst raise is requested while budget pacing is off or under a manual limit."""
+
+
+_PACING_SHADOW_LOCK = threading.Lock()
+_PACING_SHADOW: Dict[str, Dict[str, Any]] = {}
+
+
+def _read_effective_pacing(store_mod, root: Path) -> tuple[Dict[str, Any], Dict[str, Any] | None, list[dict[str, Any]] | None]:
+    st_body = store_mod.get_router_status()
+    pacing = store_mod.get_pacing()
+    if pacing is None and isinstance(st_body, dict) and isinstance(st_body.get("pacing"), dict):
+        pacing = dict(st_body["pacing"])
+    accounts = store_mod.get_vault_accounts()
+    key = str(root)
+    with _PACING_SHADOW_LOCK:
+        if isinstance(pacing, dict) and "mode" in pacing:
+            prev = _PACING_SHADOW.get(key) or {}
+            merged = {**prev, **pacing}
+            _PACING_SHADOW[key] = merged
+            return dict(merged), st_body, accounts
+        shadow = dict(_PACING_SHADOW.get(key) or {"mode": "auto_budget", "manual_tok_per_min": 0})
+    return shadow, st_body, accounts
+
+
+def _write_effective_pacing(store_mod, root: Path, payload: Dict[str, Any], *, extra: Dict[str, Any] | None = None) -> None:
+    now = time.time()
+    key = str(root)
+    res = store_mod.put_pacing(payload)
+    with _PACING_SHADOW_LOCK:
+        cur = dict(_PACING_SHADOW.get(key) or {})
+        cur.update(payload)
+        if isinstance(res, dict):
+            cur.update(res)
+        if extra:
+            cur.update(extra)
+        cur["set_at"] = now
+        _PACING_SHADOW[key] = cur
+
+
 def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[str, Any]:
-    """Local enforced level/cap and pool runway. Legacy fleet propagation is retired;
-    a leftover hub database is never proof that peers receive or obey this cap."""
-    sampler, _ = _services()
+    """Fleet pacing, burst, subscription pool runway, and concurrency guidance from `hermes-llm`."""
+    store_mod, _ = _services()
     import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    runway = importlib.import_module(pkg().__name__ + ".runway")
     root = _state["root"]
     now = time.time() if now is None else now
-    hub_db = throttle.hub_db_path()
+    if interest:
+        _touch_advisory_interest()
     reg = _registry()
     scope = _local_gateway(reg)
-    out = throttle.status(root, sampler.series_path(root), now, hub_db, me=scope)
-    out["scope"] = scope
-    out["fleet"] = False
-    out["gateways"] = throttle.gateways(root, hub_db, now, out["scope"])
-    out["pools"] = runway.pools(runway.pacing_path(root), now)
-    try:  # advisory (the Runners panel crosses out slots a limit will not let run): never fail the route
+    pacing, st_body, accounts = _read_effective_pacing(store_mod, root)
+    p_mode = str(pacing.get("mode") or "auto_budget")
+    ref_s = store_mod.reference_rate_per_s(_state["store"], now)
+
+    rates = ((st_body or {}).get("summary") or {}).get("rates") or {}
+    rate_s = round(float(rates["io_tok_per_min_1m"]) / 60.0, 2) if isinstance(rates.get("io_tok_per_min_1m"), (int, float)) else None
+
+    burst = store_mod.burst_from_pacing(pacing, now)
+    if p_mode == "pause_background":
+        mode, cap_s, user_cap_s, percent = "manual", 0.0, 0.0, 100.0
+        pacing_state = "off" if pacing.get("pacing_off") else "on"
+    elif p_mode == "manual_cap":
+        mode = "manual"
+        cap_s = round(max(0, int(pacing.get("manual_tok_per_min") or 0)) / 60.0, 2)
+        user_cap_s = cap_s
+        if isinstance(pacing.get("slider_percent"), (int, float)):
+            percent = float(pacing["slider_percent"])
+        else:
+            percent = 0.0 if ref_s <= 0 else round(max(0.001, min(100.0, (1.0 - cap_s / ref_s) * 100.0)), 3)
+        pacing_state = "off" if pacing.get("pacing_off") else "on"
+    elif p_mode == "unlimited":
+        mode, cap_s, user_cap_s, percent, pacing_state = "manual", None, None, 0.0, "off"
+    else:  # auto_budget or burst
+        mode, cap_s, user_cap_s, percent, pacing_state = "auto", None, None, 0.0, "on"
+
+    holding = cap_s == 0.0 or bool(cap_s is not None and rate_s is not None and rate_s >= cap_s)
+    set_at = store_mod.parse_iso_epoch(pacing.get("updated_at")) or pacing.get("set_at")
+    llm_live = st_body is not None or accounts is not None
+
+    out: Dict[str, Any] = {
+        "mode": mode,
+        "percent": percent,
+        "cap_per_s": cap_s,
+        "user_cap_per_s": user_cap_s,
+        "rate_per_s": rate_s,
+        "reference_per_s": ref_s,
+        "holding": holding,
+        "scope": scope,
+        "fleet": bool(llm_live),
+        "gateways": [{"name": scope, "seen": set_at is not None}],
+        "set_at": set_at,
+        "set_by": "hermes-llm" if llm_live else None,
+        "pacing": {
+            "state": pacing_state if (llm_live or set_at is not None) else "on",
+            "publisher": "hermes-llm" if pacing_state == "on" else None,
+            "budget_seen": True,
+        },
+        "burst": burst,
+        "budget": {"burst_factor": burst["factor"] if burst else 1.0, "state": "ok"} if mode == "auto" else None,
+        "pools": store_mod.pools_from_hermes_llm(accounts, st_body, p_mode),
+        "slots": None,
+        "slot_gate": None,
+    }
+    try:
         slots = importlib.import_module(pkg().__name__ + ".slots")
-        out["slots"] = slots.payload(root, sampler.series_path(root), out["cap_per_s"], cards=_state["cards"],
+        out["slots"] = slots.payload(root, store_mod.series_path(root), out["cap_per_s"], cards=_state["cards"],
                                      now=now, interest=interest)
     except Exception:
         out["slots"] = None
-    try:  # control-plane workers run cards from Aurora, not the Board replicas: their cost per slot comes from there
+    try:
         slots = importlib.import_module(pkg().__name__ + ".slots")
-        cp = _control_plane(sampler, root)
+        cp = _control_plane(store_mod, root)
         extra = slots.control_plane_payload(_state["store"], cp, out["cap_per_s"], now) if cp else None
         if extra:
             if out["slots"]:
@@ -701,20 +768,6 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
                 out["slots"] = extra
     except Exception:
         pass
-    try:  # this gateway's enforced slot limit (slotgate.py): what its start gate obeys
-        slotgate = importlib.import_module(pkg().__name__ + ".slotgate")
-        gate = slotgate.local(root, sampler.series_path(root), out["cap_per_s"], now)
-        gate["running"] = slotgate.active_runs()
-        out["slot_gate"] = gate
-        # This gateway's crossed-out slots are the ones its gate enforces; other rows stay advisory estimates
-        # (their held time is not published, so their cost per slot counts throttled slots too).
-        for name, row in ((out.get("slots") or {}).get("gateways") or {}).items():
-            row["enforced"] = name == out["scope"]
-            if row["enforced"]:
-                row.update(allowed=gate["allowed"], tokens_per_slot_per_s=gate["per_slot_per_s"],
-                           cost_source=gate["source"])
-    except Exception:
-        out["slot_gate"] = None
     out["concurrency_guidance"] = _concurrency_guidance(now=now, throttle_status=out)
     out["now"] = now
     out["feed"] = FEED_ID
@@ -738,45 +791,31 @@ async def get_concurrency() -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
-def _mirror_pacing(payload: Dict[str, Any]) -> None:
-    import importlib
-    importlib.import_module(pkg().__name__ + ".store").mirror_pacing(payload)
-
-
 def set_cap(cap_per_min: Any) -> Dict[str, Any]:
-    """A person sets the fleet's token cap in tokens per minute (None = no cap of their own; the budget alone
-    then caps on a budget fleet). Stored as a ``manual`` level stamped after the level in force."""
+    """Set fleet token cap in tokens/min (`None` restores `auto_budget` unless pacing was toggled off)."""
     if cap_per_min is not None and (isinstance(cap_per_min, bool) or not isinstance(cap_per_min, (int, float))
                                     or cap_per_min != cap_per_min or not 0 <= cap_per_min < 1e12):
         raise ValueError("cap_per_min must be a number of tokens per minute >= 0, or null for no cap")
-    sampler, _ = _services()
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    store_mod = importlib.import_module(pkg().__name__ + ".store")
-    root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    level = throttle.effective(root, hub_db, now)
-    stamp = max(now, level["set_at"] + 0.002)  # 2 ms: stamps round to 1 ms
-    throttle.write_cap(root, None if cap_per_min is None else cap_per_min / 60.0, stamp, level)
-    throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing(store_mod.pacing_for_cap(cap_per_min, pacing_off=throttle.pacing_off(level)))
+    store_mod, _ = _services()
+    root = _state["root"]
+    pacing, _, _ = _read_effective_pacing(store_mod, root)
+    pacing_off = pacing.get("mode") == "unlimited" or bool(pacing.get("pacing_off"))
+    payload = store_mod.pacing_for_cap(cap_per_min, pacing_off=pacing_off)
+    _write_effective_pacing(store_mod, root, payload, extra={"slider_percent": None, "pacing_off": pacing_off})
     return _refresh_throttle_cache(bump_gen=True)
 
 
 def set_throttle(percent: Any) -> Dict[str, Any]:
     if isinstance(percent, bool) or not isinstance(percent, (int, float)) or not 0 <= percent <= 100:
         raise ValueError("percent must be a number from 0 to 100")
-    sampler, _ = _services()
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    store_mod = importlib.import_module(pkg().__name__ + ".store")
-    root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    level = throttle.effective(root, hub_db, now)
-    stamp = _stamp_after(level, now)
-    ref = throttle.reference_rate(sampler.series_path(root), now)
-    throttle.set_level(root, level, percent, stamp, ref)
-    throttle.note_seen(root, hub_db, stamp)
-    base_ref = level.get("cap_per_s") if (level.get("mode") == throttle.AUTO and not throttle._budget_expired(level, now)) else ref
-    _mirror_pacing(store_mod.pacing_for_throttle(percent, pacing_off=throttle.pacing_off(level), ref_per_s=base_ref or ref))
+    store_mod, _ = _services()
+    root = _state["root"]
+    now = time.time()
+    pacing, _, _ = _read_effective_pacing(store_mod, root)
+    pacing_off = pacing.get("mode") == "unlimited" or bool(pacing.get("pacing_off"))
+    ref_s = store_mod.reference_rate_per_s(_state["store"], now)
+    payload = store_mod.pacing_for_throttle(float(percent), pacing_off=pacing_off, ref_per_s=ref_s)
+    _write_effective_pacing(store_mod, root, payload, extra={"slider_percent": float(percent), "pacing_off": pacing_off})
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -816,26 +855,7 @@ def _touch_advisory_interest() -> None:
 
 
 def _throttle_cache_key() -> tuple[str, str]:
-    return (str(_state.get("root") or ""), os.environ.get("HERMES_HUB_STATE") or "")
-
-
-def _hub_db_sig(hub_dir: str) -> tuple[int, int]:
-    if not hub_dir:
-        return (0, 0)
-    try:
-        st = (Path(hub_dir) / "hub.db").stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0)
-
-
-def _has_reference_cache() -> bool:
-    try:
-        import importlib
-        mod = importlib.import_module(pkg().__name__ + ".throttle")
-        return bool(getattr(mod, "_reference_cache", None))
-    except Exception:
-        return False
+    return (str(_state.get("root") or ""), os.environ.get("HERMES_LLM_URL") or "")
 
 
 def _refresh_throttle_cache(*, bump_gen: bool = False, interest: bool | None = None) -> Dict[str, Any]:
@@ -845,12 +865,10 @@ def _refresh_throttle_cache(*, bump_gen: bool = False, interest: bool | None = N
         if bump_gen:
             _THROTTLE_GEN += 1
         start_gen = _THROTTLE_GEN
-    hub_sig = _hub_db_sig(key[1])
     payload = throttle_payload() if interest is None else throttle_payload(interest=interest)
-    ref_present = _has_reference_cache()
     with _THROTTLE_CACHE_LOCK:
         if _THROTTLE_GEN == start_gen:
-            _THROTTLE_CACHE[key] = (time.monotonic(), payload, ref_present, hub_sig)
+            _THROTTLE_CACHE[key] = (time.monotonic(), payload, True, (0, 0))
             _evict_oldest_locked(_THROTTLE_CACHE, _THROTTLE_CACHE_MAX)
     return payload
 
@@ -876,12 +894,10 @@ def _schedule_throttle_refresh(key: tuple[str, str], *, interest: bool | None = 
 def _get_throttle_cached(*, interest: bool | None = None) -> Dict[str, Any]:
     key = _throttle_cache_key()
     now = time.monotonic()
-    ref_now = _has_reference_cache()
-    hub_sig = _hub_db_sig(key[1])
     stale_hit: Dict[str, Any] | None = None
     with _THROTTLE_CACHE_LOCK:
         hit = _THROTTLE_CACHE.get(key)
-        if hit is not None and not (hit[2] and not ref_now) and hit[3] == hub_sig:
+        if hit is not None:
             age = now - hit[0]
             if age < _THROTTLE_TTL_S:
                 if interest is not False:
@@ -906,17 +922,11 @@ async def get_throttle() -> Dict[str, Any]:
 @router.put("/v1/throttle")
 async def put_throttle(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:
-        if "cap_per_min" in body:  # a person's absolute cap (the Runners panel's tokens/min field, the CLI)
+        if "cap_per_min" in body:
             return await asyncio.to_thread(set_cap, body.get("cap_per_min"))
         return await asyncio.to_thread(set_throttle, body.get("percent"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-
-def _stamp_after(level, now: float) -> float:
-    """A ``set_at`` after the level in force (2 ms: stamps round to 1 ms), so a gateway whose clock runs ahead
-    cannot outrank this newer setting."""
-    return max(now, level["set_at"] + 0.002)
 
 
 def _burst_args(factor: Any, hours: Any) -> tuple[float, float]:
@@ -932,46 +942,40 @@ def _burst_args(factor: Any, hours: Any) -> tuple[float, float]:
 
 def set_burst(factor: Any, hours: Any) -> Dict[str, Any]:
     factor, hours = _burst_args(factor, hours)
-    _services()
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    level = throttle.effective(root, hub_db, now)
-    stamp = _stamp_after(level, now)
-    throttle.set_burst(root, level, factor, hours * 3600.0, stamp)  # BurstRefused on a manual or expired level
-    throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing({"mode": "burst", "burst_multiplier": factor, "burst_duration_sec": hours * 3600.0})
+    store_mod, _ = _services()
+    root = _state["root"]
+    pacing, _, _ = _read_effective_pacing(store_mod, root)
+    if str(pacing.get("mode") or "auto_budget") in ("manual_cap", "pause_background", "unlimited"):
+        raise BurstRefused("cannot raise a manual or disabled budget limit; switch to Budget first")
+    now = time.time()
+    until_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + hours * 3600.0))
+    _write_effective_pacing(
+        store_mod,
+        root,
+        {"mode": "burst", "burst_multiplier": factor, "burst_duration_sec": hours * 3600.0},
+        extra={"burst_until": until_iso, "pacing_off": False},
+    )
     return _refresh_throttle_cache(bump_gen=True)
 
 
 def clear_burst() -> Dict[str, Any]:
-    _services()
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    store_mod = importlib.import_module(pkg().__name__ + ".store")
-    root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    level = throttle.effective(root, hub_db, now)
-    stamp = _stamp_after(level, now)
-    if throttle.clear_burst(root, level, stamp):
-        throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing(store_mod.pacing_for_throttle(level.get("percent", 0), pacing_off=throttle.pacing_off(level),
-                                                 ref_per_s=level.get("cap_per_s")))
+    store_mod, _ = _services()
+    root = _state["root"]
+    _write_effective_pacing(store_mod, root, {"mode": "auto_budget"}, extra={"burst_until": None, "pacing_off": False})
     return _refresh_throttle_cache(bump_gen=True)
 
 
 def set_pacing(on: Any) -> Dict[str, Any]:
-    """Toggle budget pacing (`on=False` writes manual level; `on=True` queues publisher fold-in)."""
     if not isinstance(on, bool):
         raise ValueError("on must be true or false")
-    sampler, _ = _services()
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    root, hub_db, now = _state["root"], throttle.hub_db_path(), time.time()
-    level = throttle.effective(root, hub_db, now)
-    stamp = throttle.set_pacing(root, level, on, now, throttle.reference_rate(sampler.series_path(root), now))
-    if stamp is not None:
-        throttle.note_seen(root, hub_db, stamp)
-    _mirror_pacing({"mode": "auto_budget" if on else "unlimited"})
+    store_mod, _ = _services()
+    root = _state["root"]
+    _write_effective_pacing(
+        store_mod,
+        root,
+        {"mode": "auto_budget" if on else "unlimited"},
+        extra={"pacing_off": not on, "slider_percent": None, "burst_until": None},
+    )
     return _refresh_throttle_cache(bump_gen=True)
 
 
@@ -985,11 +989,9 @@ async def put_pacing(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 @router.put("/v1/throttle/burst")
 async def put_burst(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    import importlib
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
     try:
         return await asyncio.to_thread(set_burst, body.get("factor"), body.get("hours"))
-    except throttle.BurstRefused as exc:
+    except BurstRefused as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1000,54 +1002,39 @@ async def delete_burst() -> Dict[str, Any]:
     return await asyncio.to_thread(clear_burst)
 
 
-HISTORY_CACHE_S = 60.0  # the 7-day hourly history moves by one bucket an hour: re-read it at most once a minute
+HISTORY_CACHE_S = 60.0
 _history_lock = threading.Lock()
 _history_cache: Dict[str, tuple] = {}
 
 
-def cached_history(view, series_db, now: float, clock=time.monotonic) -> Dict[str, Any]:
-    """``budget_view.history`` for this process, re-read at most every ``HISTORY_CACHE_S`` per series db (single
-    flight: concurrent callers wait for one read)."""
-    key = str(series_db)
-    with _history_lock:  # the read is ~0.2 s on a large series; one at a time is fine for one panel
-        hit = _history_cache.get(key)
+def cached_history(store, key_id: str, now: float, clock=time.monotonic) -> Dict[str, Any]:
+    store_mod, _ = _services()
+    with _history_lock:
+        hit = _history_cache.get(key_id)
         if hit is not None and 0 <= clock() - hit[0] < HISTORY_CACHE_S:
             return hit[1]
-        value = view.history(series_db, now)
-        _history_cache[key] = (clock(), value)
+        value = store_mod.provider_history(store, now)
+        _history_cache[key_id] = (clock(), value)
         return value
 
 
 def budget_payload(factor: float | None = None, hours: float | None = None, now: float | None = None,
                    projection_only: bool = False) -> Dict[str, Any]:
-    """``{now, computed_at, margin_s, global_rate_tokens_per_s, pools, events, curve, history, burst, projection}``:
-    one read of this host's ``llm_pacing.json`` and the 7-day series slice (``cached_history``, at most once a
-    minute). ``projection`` is the cost of a ``factor`` x burst for ``hours`` (``budget_view.project``), or None when
-    no burst was asked about. ``projection_only``: just ``{now, computed_at, burst, projection}`` (the panel asks
-    this when only its burst pick changes; it reads no series)."""
-    sampler, _ = _services()
-    import importlib
-    import json
-    throttle = importlib.import_module(pkg().__name__ + ".throttle")
-    runway = importlib.import_module(pkg().__name__ + ".runway")
-    view = importlib.import_module(pkg().__name__ + ".budget_view")
+    """Subscription pool overview, 7d provider spend history, and burst projection from `hermes-llm`."""
+    store_mod, _ = _services()
     root = _state["root"]
     now = time.time() if now is None else now
-    try:
-        data = json.loads(runway.pacing_path(root).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        data = None
-    v2 = data.get("v2") if isinstance(data, dict) else None
-    chart = view.chart_v2(v2)
-    if projection_only:
-        out: Dict[str, Any] = {"now": now, "computed_at": chart["computed_at"]}
-    else:
-        out = {"now": now, **chart, "history": cached_history(view, sampler.series_path(root), now)}
-    out["burst"] = throttle.burst_status(throttle.effective(root, throttle.hub_db_path(), now), now)
-    out["projection"] = None
-    if factor is not None:
-        out["projection"] = {"factor": factor, "hours": hours, "pools": view.project(v2, factor, hours * 3600.0, now)}
-    return out
+    pacing, st_body, accounts = _read_effective_pacing(store_mod, root)
+    return store_mod.build_budget_overview(
+        pacing,
+        st_body,
+        accounts,
+        lambda: cached_history(_state["store"], str(store_mod.series_path(root)), now),
+        now=now,
+        factor=factor,
+        hours=hours,
+        projection_only=projection_only,
+    )
 
 
 @router.get("/v1/budget")

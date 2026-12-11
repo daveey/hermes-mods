@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from throughput_under_test import sampler as sampler_mod
 from throughput_under_test import store as store_mod
 from throughput_under_test import sweeper_series
 
@@ -204,7 +203,7 @@ def test_aurora_throughput_config_reads_aurora_cp_env_and_kanban(tmp_path: Path,
         monkeypatch.delenv(k, raising=False)
     store_mod._aurora_guard()["_ENV_FILE_CACHE"].clear()
 
-    series_db = sampler_mod.series_path(hermes_root)
+    series_db = store_mod.series_path(hermes_root)
     cfg = store_mod._aurora_throughput_config(series_db)
     assert cfg == ("http://127.0.0.1:18780", "tok-test-123", "default")
 

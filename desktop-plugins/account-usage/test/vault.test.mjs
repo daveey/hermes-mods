@@ -118,18 +118,27 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.equal(offlineStore.$state.get().vaultAvailable, false)
   assert.equal(offlineStore.$state.get().groups[0].accounts[0].id, 'c1')
 
+  const onlinePaths = []
+  let modelOptsCalls = 0
+  host.request = async () => { modelOptsCalls++; throw new Error('model.options must not be called when /vault/accounts succeeds') }
   const onlineStore = m.createStore({
     onDispose() {},
     async rest(path) {
+      onlinePaths.push(path)
       if (path === '/vault/accounts') {
         return { accounts: [{ id: 'codex-v1', label: 'vault-codex', provider: 'openai-codex', status: 'active', quota_snapshot: { remaining_5h_pct: 88, remaining_7d_pct: 70 } }] }
       }
-      return {}
+      throw new Error(`unexpected legacy endpoint ${path}`)
     }
   })
   await onlineStore.refresh()
   assert.equal(onlineStore.$state.get().vaultAvailable, true)
+  assert.equal(onlineStore.$state.get().error, null)
   assert.equal(onlineStore.$state.get().groups[0].accounts[0].vaultId, 'codex-v1')
+  assert.equal(onlineStore.$state.get().groups[0].forecast?.verdict, 'ok')
+  assert.equal(onlineStore.$state.get().groups[0].forecast?.left, 70)
+  assert.deepEqual(onlinePaths, ['/vault/accounts'])
+  assert.equal(modelOptsCalls, 0)
 })
 
 test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {

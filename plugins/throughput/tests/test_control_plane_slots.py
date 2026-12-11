@@ -46,7 +46,7 @@ def test_cost_per_slot_measured_from_control_plane_busy_time(tmp_path):
     row = got["gateways"]["worker-a3"]
     assert row["tokens_per_slot_per_s"] == 100.0 and row["cost_source"] == "measured"
     assert got["source"] == "control_plane" and got["pacing"] is None
-    assert cp.calls == [("/v1/workers/usage", {"window_s": SL.throttle.SHARE_WINDOW_S})]
+    assert cp.calls == [("/v1/workers/usage", {"window_s": SL.SHARE_WINDOW_S})]
 
 
 def test_nothing_busy_is_no_payload(tmp_path):

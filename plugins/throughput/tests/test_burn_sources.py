@@ -13,10 +13,9 @@ class CP:
 
 
 class Store:
-    def _cp(self, method, path, *, params):
-        assert method == 'GET'
-        assert path == '/v1/stores/throughput/bucketed-sampled'
-        return {'rows': []}
+    def bucketed_sampled(self, since, until, bucket_s):
+        assert (until - since, bucket_s) == (60, 60)
+        return {}, {}
 
 
 def test_live_spend_lanes_do_not_imply_token_reporting(monkeypatch):

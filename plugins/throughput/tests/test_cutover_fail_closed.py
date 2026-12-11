@@ -3,14 +3,12 @@ import sqlite3
 
 import pytest
 
-from throughput_under_test import sqlite_cp
+from throughput_under_test import pg_bridge
 from throughput_under_test.store import _aurora_throughput_config
 
 
 @pytest.mark.parametrize('relative,feature', [
     ('cache/throughput/value.sqlite', 'HERMES_AURORA_VALUE'),
-    ('account_usage_selection.sqlite3', 'HERMES_AURORA_ACCOUNT_USAGE'),
-    ('llm_pacing_history.sqlite', 'HERMES_AURORA_ACCOUNT_USAGE'),
 ])
 @pytest.mark.parametrize('enabled', ['0', 'unset'])
 def test_live_auxiliary_never_selects_sqlite(tmp_path, monkeypatch, relative, feature, enabled):
@@ -24,7 +22,7 @@ def test_live_auxiliary_never_selects_sqlite(tmp_path, monkeypatch, relative, fe
     # Either a CP configuration or a fail-closed exception is acceptable;
     # None would tell the caller to use its legacy SQLite implementation.
     try:
-        cfg = sqlite_cp.config(tmp_path / relative, relative, feature)
+        cfg = pg_bridge.config(tmp_path / relative, relative, feature)
     except RuntimeError:
         return
     assert cfg is not None
@@ -108,7 +106,7 @@ def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
         return nxt
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
-    conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='account_usage')
+    conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='throughput_value')
     conn.begin()
     assert conn._tx_id == 'tx-123'
     assert len(seen_paths) == 3
@@ -140,7 +138,7 @@ def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
         return nxt
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_ro)
-    ro_conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='account_usage', read_only=True)
+    ro_conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='throughput_value', read_only=True)
     row = ro_conn.execute('SELECT 1').fetchone()
     assert row[0] == 1
     assert len(ro_calls) == 2
