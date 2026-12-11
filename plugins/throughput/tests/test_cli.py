@@ -14,10 +14,6 @@ from throughput_under_test import throttle as T
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(S, "active_runs", lambda: 3)
-    # A healthy single-worker fleet, not a failed membership lookup. Slot
-    # allocation intentionally holds at zero when membership is unavailable.
-    monkeypatch.setattr(T, "usage_by_gateway", lambda *a, **k: {"fixture-worker": 0.0})
-    monkeypatch.setattr(T, "local_name", lambda *a, **k: "fixture-worker")
     return tmp_path
 
 
@@ -49,14 +45,6 @@ def test_set_stores_a_manual_cap_in_tokens_per_second_and_status_shows_it(home, 
     assert "this gateway:   3 running, 2 allowed" in out  # no estimate yet: UNMEASURED_SLOTS
     seen = json.loads(T.seen_path(home).read_text())
     assert seen["set_at"] == stored["set_at"]
-
-
-def test_manual_cap_status_holds_slots_when_membership_is_unavailable(home, capsys, monkeypatch):
-    monkeypatch.setattr(T, "usage_by_gateway", lambda *a, **k: None)
-    assert _run("set", "120k") == 0
-    out = capsys.readouterr().out
-    assert "cap in force:   120.0k/min" in out
-    assert "this gateway:   3 running, 0 allowed (share 0%" in out
 
 
 def test_set_off_removes_the_cap_and_a_bad_amount_changes_nothing(home, capsys):

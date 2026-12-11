@@ -5,7 +5,7 @@ import { TITLEBAR_SPAN, TOGGLE_EVENT } from './constants.js'
 import { CSS } from './styles.js'
 import { SessionValuePill } from './session-value.js'
 import { setGrafanaOs } from './grafana.js'
-// Desktop entrypoint and compatibility facade. Requires sibling-module-capable core.
+// Desktop entrypoint and compatibility facade (touches plugin.js so watchPreviewFile hot-reloads sibling modules). Requires sibling-module-capable core.
 import * as sdk from '@hermes/plugin-sdk'
 
 

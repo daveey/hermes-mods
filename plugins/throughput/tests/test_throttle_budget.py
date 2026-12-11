@@ -30,14 +30,11 @@ class Clock:
             self.on_sleep(len(self.sleeps))
 
 
-def _series(pool_minutes, root, rows=(), me="hub"):
+def _series(root, rows=(), me="hub"):
     root.mkdir(parents=True, exist_ok=True)
     st = Store(root / "series.sqlite")
-    pools = pool_minutes.setdefault(st.path.resolve(), {})
     for gateway, minute, value in rows:
         st.put(gateway, "tokens_io", [(minute, value)])
-        if value is not None:
-            pools.setdefault(("anthropic", "fixture-" + gateway, "io"), {})[minute] = value
     if me:
         st.set_meta("me:" + __import__("socket").gethostname().split(".")[0], me)
     return root / "series.sqlite"
@@ -74,8 +71,8 @@ def _pacing_file(root, v2):
 
 # --- the consuming side: Gate.plan and the middleware ------------------------------------------------------------
 
-def test_pool_cap_zero_holds_a_card_call_until_the_pool_has_a_rate_again(pool_minutes, tmp_path, monkeypatch):
-    db = _series(pool_minutes, tmp_path)
+def test_pool_cap_zero_holds_a_card_call_until_the_pool_has_a_rate_again(tmp_path, monkeypatch):
+    db = _series(tmp_path)
     _auto(tmp_path, pools={"anthropic": 0.0, "openai-codex": 600.0})
     gate, clock = _gate(tmp_path, db)
     assert gate.plan(NOW, "anthropic") == ("hold",)
@@ -88,8 +85,8 @@ def test_pool_cap_zero_holds_a_card_call_until_the_pool_has_a_rate_again(pool_mi
     assert len(clock.sleeps) == 2 and sent == [{"m": 1}]  # held two polls, released when the cap became null
 
 
-def test_cron_call_on_a_pool_at_reserve_waits_too(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_cron_call_on_a_pool_at_reserve_waits_too(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, pools={"anthropic": 0.0})
     gate, clock = _gate(tmp_path, db)
     clock.on_sleep = lambda n: _auto(tmp_path, pools={}, set_at=NOW - 50)
@@ -97,8 +94,8 @@ def test_cron_call_on_a_pool_at_reserve_waits_too(pool_minutes, tmp_path):
     assert clock.sleeps == [T.POLL_S]
 
 
-def test_chat_call_on_a_pool_capped_at_zero_passes(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_chat_call_on_a_pool_capped_at_zero_passes(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, percent=100, pools={"anthropic": 0.0})
     gate, clock = _gate(tmp_path, db)
     assert gate.middleware(next_call=lambda request: "chat", request={}, provider="anthropic",
@@ -106,16 +103,16 @@ def test_chat_call_on_a_pool_capped_at_zero_passes(pool_minutes, tmp_path):
     assert clock.sleeps == []
 
 
-def test_null_pool_cap_passes(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_null_pool_cap_passes(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, pools={"anthropic": None, "openai-codex": 0.0})
     gate, clock = _gate(tmp_path, db)
     assert gate.plan(NOW, "anthropic") == ("pass",)
     assert gate.wait(provider="anthropic") == 0.0 and clock.sleeps == []
 
 
-def test_ungoverned_provider_passes(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_ungoverned_provider_passes(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, pools={"anthropic": 0.0})
     gate, clock = _gate(tmp_path, db)
     assert gate.plan(NOW, "openrouter") == ("pass",)
@@ -123,8 +120,8 @@ def test_ungoverned_provider_passes(pool_minutes, tmp_path):
     assert gate.wait(provider="openrouter") == 0.0 and clock.sleeps == []
 
 
-def test_positive_pool_cap_paces_that_pool_on_its_own_slot(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)  # only this gateway: share 1.0; no use measured: 20k tokens a call
+def test_positive_pool_cap_paces_that_pool_on_its_own_slot(tmp_path):
+    db = _series(tmp_path)  # only this gateway: share 1.0; no use measured: 20k tokens a call
     _auto(tmp_path, pools={"anthropic": 400.0, "openai-codex": 100.0})
     gate, clock = _gate(tmp_path, db)
     assert gate.plan(NOW, "anthropic") == ("pace", pytest.approx(20_000 / 400.0), NOW - 100, "anthropic")
@@ -136,8 +133,8 @@ def test_positive_pool_cap_paces_that_pool_on_its_own_slot(pool_minutes, tmp_pat
     assert set(state["pools"]) == {"anthropic", "openai-codex"} and "last_start" not in state
 
 
-def test_percent_scales_global_and_pool_caps(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_percent_scales_global_and_pool_caps(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, percent=25, cap=1000.0, pools={"anthropic": 400.0, "openai-codex": 0.0, "xai-oauth": None})
     level = T.effective(tmp_path, None, NOW)
     b = T.budget(level, NOW)
@@ -153,35 +150,34 @@ def test_percent_scales_global_and_pool_caps(pool_minutes, tmp_path):
     assert T.status(tmp_path, db, NOW)["cap_per_s"] == 0.0 and gate.plan(NOW, "openrouter") == ("hold",)
 
 
-def _models(pool_minutes, root, rows, me="hub"):
-    """Resolved canonical rows: ``[(provider, model, minute, io_tokens)]``."""
-    db = _series(pool_minutes, root, me=me)
-    pools = pool_minutes[db.resolve()]
-    for provider, model, minute, value in rows:
-        minutes = pools.setdefault((provider, model, "io"), {})
-        minutes[minute] = minutes.get(minute, 0.0) + value
+def _models(root, rows, me="hub"):
+    """A series with per-model rows: ``[(gateway, model, minute, tokens)]`` (``tokens_io:<model>``)."""
+    db = _series(root, me=me)
+    st = Store(db)
+    for gateway, model, minute, value in rows:
+        st.put(gateway, f"tokens_io:{model}", [(minute, value)])
     return db
 
 
-def test_start_gate_holds_when_governed_pools_are_over_their_scaled_caps(pool_minutes, tmp_path):
+def test_start_gate_holds_when_governed_pools_are_over_their_scaled_caps(tmp_path):
     # anthropic 400/s + codex 200/s = 600/s on governed pools, against (400 + 600) x 0.5 = 500/s
-    rows = [("anthropic", "claude-opus-5-5", END - 60, 18_000.0), ("anthropic", "claude-sonnet-5-5", END - 60, 6_000.0),
-            ("openai-codex", "gpt-6-astra", END - 60, 12_000.0)]
-    db = _models(pool_minutes, tmp_path / "o", rows)
+    rows = [("hub", "claude-opus-5-5", END - 60, 18_000.0), ("worker-1", "claude-sonnet-5-5", END - 60, 6_000.0),
+            ("hub", "gpt-6-astra", END - 60, 12_000.0)]
+    db = _models(tmp_path / "o", rows)
     _auto(tmp_path / "o", percent=50, cap=1000.0)
     assert _gate(tmp_path / "o", db)[0].start_gate(**CARD) == {"hold": True, "reason": "token_throttle"}
     b = T.status(tmp_path / "o", db, NOW)["budget"]
     assert b["governed_rate_per_s"] == pytest.approx(600.0) and b["governed_cap_per_s"] == pytest.approx(500.0)
-    under = _models(pool_minutes, tmp_path / "u", rows)
+    under = _models(tmp_path / "u", rows)
     _auto(tmp_path / "u", percent=0, cap=1000.0)  # full budget: 1000/s
     assert _gate(tmp_path / "u", under)[0].start_gate(**CARD) is None
 
 
-def test_start_gate_ignores_ungoverned_and_chat_traffic(pool_minutes, tmp_path):
+def test_start_gate_ignores_ungoverned_and_chat_traffic(tmp_path):
     # 9M tokens/min on providers without a pool cap (an OpenRouter chat model, unattributed tokens), 60/s governed
-    rows = [("openrouter", "deepseek-v4", END - 60, 9e6), ("unknown", "unreported", END - 60, 9e6),
-            ("google", "gemini-3-pro", END - 60, 9e6), ("anthropic", "claude-opus-5-5", END - 60, 3_600.0)]
-    db = _models(pool_minutes, tmp_path, rows)
+    rows = [("hub", "deepseek-v4", END - 60, 9e6), ("hub", "unreported", END - 60, 9e6),
+            ("mini", "gemini-3-pro", END - 60, 9e6), ("hub", "claude-opus-5-5", END - 60, 3_600.0)]
+    db = _models(tmp_path, rows)
     Store(db).put("hub", "tokens_io", [(END - 60, 27e6 + 3_600.0)])  # the scalar the old gate compared
     _auto(tmp_path, cap=1000.0, pools={"anthropic": 100.0})
     out = T.status(tmp_path, db, NOW)
@@ -189,10 +185,10 @@ def test_start_gate_ignores_ungoverned_and_chat_traffic(pool_minutes, tmp_path):
     assert out["holding"] is False and _gate(tmp_path, db)[0].start_gate(**CARD) is None
 
 
-def test_reserve_plus_unknown_pools_never_hold_card_starts(pool_minutes, tmp_path):
+def test_reserve_plus_unknown_pools_never_hold_card_starts(tmp_path):
     # the global budget is 0 (anthropic at reserve, codex rate unknown) and the fleet is busy: starts still go
-    rows = [("anthropic", "claude-opus-5-5", END - 60, 60_000.0), ("openai-codex", "gpt-6-astra", END - 60, 60_000.0)]
-    db = _models(pool_minutes, tmp_path, rows)
+    rows = [("hub", "claude-opus-5-5", END - 60, 60_000.0), ("hub", "gpt-6-astra", END - 60, 60_000.0)]
+    db = _models(tmp_path, rows)
     Store(db).put("hub", "tokens_io", [(END - 60, 120_000.0)])  # 2000/s over a global budget of 0
     _auto(tmp_path, cap=0.0, pools={"anthropic": 0.0, "openai-codex": None})
     out = T.status(tmp_path, db, NOW)
@@ -207,24 +203,21 @@ def test_reserve_plus_unknown_pools_never_hold_card_starts(pool_minutes, tmp_pat
     assert T.status(tmp_path, db, NOW)["holding"] is True
 
 
-def test_provider_rates_use_explicit_provider_labels(pool_minutes, tmp_path):
-    rows = [("anthropic", "opaque-model-a", END - 60, 6_000.0), ("anthropic", "anthropic/claude-haiku-5-5", END - 120, 6_000.0),
-            ("openai-codex", "claude-via-codex", END - 60, 1_200.0), ("xai-oauth", "grok-4.7", END - 60, 600.0),
-            ("unknown", "unreported", END - 60, 9e9),
-            ("anthropic", "claude-opus-5-5", END, 9e9)]  # current minute: excluded
-    db = _models(pool_minutes, tmp_path, rows)
-    pool_minutes[db.resolve()][("anthropic", "cached", "cache")] = {END - 60: 9e9}
+def test_provider_rates_attribute_models_like_core(tmp_path):
+    rows = [("hub", "claude-opus-5-5", END - 60, 6_000.0), ("hub", "anthropic/claude-haiku-5-5", END - 120, 6_000.0),
+            ("hub", "gpt-6-luna", END - 60, 1_200.0), ("hub", "grok-4.7", END - 60, 600.0),
+            ("hub", "unreported", END - 60, 9e9), ("hub", "claude-opus-5-5", END, 9e9)]  # current minute: excluded
+    db = _models(tmp_path, rows)
     rates = T.provider_rates(db, NOW)
-    # Anthropic has two sampled minutes; other providers have one. Missing
-    # provider observations are unknown, not zero. Explicit unknown-provider IO counts.
-    assert rates == {"anthropic": pytest.approx(100.0), "openai-codex": pytest.approx(20.0),
-                     "xai-oauth": pytest.approx(10.0), "unknown": pytest.approx(150_000_000.0)}
+    # two sampled minutes (120 s): anthropic 12k, codex 1.2k, xai 0.6k
+    assert rates == {"anthropic": pytest.approx(100.0), "openai-codex": pytest.approx(10.0),
+                     "xai-oauth": pytest.approx(5.0)}
     assert T.provider_rates(tmp_path / "missing.sqlite", NOW) is None
-    assert T.provider_rates(_series(pool_minutes, tmp_path / "e"), NOW) is None
+    assert T.provider_rates(_series(tmp_path / "e"), NOW) is None
 
 
-def test_stale_budget_keeps_its_caps_between_20_and_60_minutes(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 48_000.0)])  # 800/s
+def test_stale_budget_keeps_its_caps_between_20_and_60_minutes(tmp_path):
+    db = _series(tmp_path, [("hub", END - 60, 48_000.0)])  # 800/s
     _auto(tmp_path, cap=500.0, pools={"anthropic": 0.0}, budget_at=NOW - 30 * 60)
     out = T.status(tmp_path, db, NOW)
     assert out["mode"] == "auto" and out["budget"]["state"] == "stale"
@@ -237,8 +230,8 @@ def test_stale_budget_keeps_its_caps_between_20_and_60_minutes(pool_minutes, tmp
     assert _gate(tmp_path, db)[0].plan(NOW, "anthropic") == ("hold",)
 
 
-def test_budget_older_than_60_minutes_fails_open_and_says_so(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 48_000.0)])  # 800/s, far over the old 500/s cap
+def test_budget_older_than_60_minutes_fails_open_and_says_so(tmp_path):
+    db = _series(tmp_path, [("hub", END - 60, 48_000.0)])  # 800/s, far over the old 500/s cap
     _auto(tmp_path, cap=500.0, pools={"anthropic": 0.0}, budget_at=NOW - 60 * 60 - 1)
     out = T.status(tmp_path, db, NOW)
     assert out["budget"]["state"] == "expired" and out["budget"]["age_s"] == pytest.approx(3601)
@@ -249,8 +242,8 @@ def test_budget_older_than_60_minutes_fails_open_and_says_so(pool_minutes, tmp_p
     assert T.status(tmp_path, db, NOW)["budget"]["state"] == "expired"
 
 
-def test_legacy_level_without_mode_behaves_as_before(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path, [("hub", END - 60, 48_000.0)])
+def test_legacy_level_without_mode_behaves_as_before(tmp_path):
+    db = _series(tmp_path, [("hub", END - 60, 48_000.0)])
     T.level_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     legacy = {"percent": 50, "cap_per_s": 1000.0, "set_at": NOW - 100,
               "pool_caps": {"anthropic": 0.0}, "budget_at": NOW}  # pool caps without mode: ignored
@@ -267,8 +260,8 @@ def test_legacy_level_without_mode_behaves_as_before(pool_minutes, tmp_path):
     assert gate.plan(NOW + 31, "openai-codex")[0] == "pace"
 
 
-def test_malformed_pool_caps_values_are_ignored(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_malformed_pool_caps_values_are_ignored(tmp_path):
+    db = _series(tmp_path)
     raw = {"anthropic": "0", "openai-codex": -5, "xai-oauth": float("nan"), "ok": 200.0, "nul": None, "t": True,
            "bad key!": 0.0, "x" * 65: 0.0, "": 0.0, "-lead": 0.0, "clé": 0.0}
     assert T.pool_caps_of(raw) == {"ok": 200.0, "nul": None}
@@ -428,8 +421,8 @@ def test_publisher_host_writes_from_the_sampler_loop_and_acknowledges_it(tmp_pat
 
 # --- the slider on a budget level ---------------------------------------------------------------------------------
 
-def test_slider_move_on_a_budget_level_keeps_the_pool_caps(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_slider_move_on_a_budget_level_keeps_the_pool_caps(tmp_path):
+    db = _series(tmp_path)
     _auto(tmp_path, percent=0, cap=1000.0, pools={"anthropic": 0.0, "openai-codex": 600.0}, budget_at=NOW - 60)
     level = T.effective(tmp_path, None, NOW)
     assert T.set_level(tmp_path, level, 40, NOW + 1, reference=5000.0) == 40.0
@@ -500,8 +493,8 @@ def test_publisher_skips_an_explicit_manual_level_and_folds_a_legacy_one(tmp_pat
 
 
 
-def test_set_pacing_off_then_on_round_trips_through_the_publisher(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_set_pacing_off_then_on_round_trips_through_the_publisher(tmp_path):
+    db = _series(tmp_path)
     pacing = _pacing_file(tmp_path, _v2(pools={"anthropic": {"rate_tokens_per_s": 0.0, "at_reserve": True},
                                                "openai-codex": {"rate_tokens_per_s": 600.0, "at_reserve": False}}))
     assert T.publish_budget(tmp_path, None, pacing, NOW)
@@ -543,8 +536,8 @@ def test_set_pacing_stamps_after_the_level_in_force_and_validates(tmp_path):
             T.set_pacing(tmp_path, T.effective(tmp_path, None, NOW), bad, NOW)
 
 
-def test_slider_and_a_persons_cap_on_an_off_level_keep_pacing_off(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_slider_and_a_persons_cap_on_an_off_level_keep_pacing_off(tmp_path):
+    db = _series(tmp_path)
     pacing = _pacing_file(tmp_path, _v2())
     _auto(tmp_path)
     T.set_pacing(tmp_path, T.effective(tmp_path, None, NOW), False, NOW, reference=2000.0)
@@ -572,8 +565,8 @@ def test_a_persons_cap_set_while_pacing_is_on_is_marked_for_the_fold(tmp_path):
         assert data["mode"] == "manual" and data["pool_caps"] == {} and not T.pacing_off(T.read_record(tmp_path))
 
 
-def test_status_pacing_states(pool_minutes, tmp_path):
-    db = _series(pool_minutes, tmp_path)
+def test_status_pacing_states(tmp_path):
+    db = _series(tmp_path)
     pacing = lambda now: T.status(tmp_path, db, now)["pacing"]  # noqa: E731
     # never set: no budget level anywhere (the panel hides the switch)
     assert pacing(NOW) == {"state": "unavailable", "publisher": None, "budget_seen": False}
@@ -598,11 +591,11 @@ def test_status_pacing_states(pool_minutes, tmp_path):
 
 
 
-def test_on_after_more_than_an_hour_off_stays_pending_while_the_fold_travels(pool_minutes, tmp_path):
+def test_on_after_more_than_an_hour_off_stays_pending_while_the_fold_travels(tmp_path):
     """Pacing was off for two hours (switched off on a laptop): the hub's last budget level has expired. A click on On
     on a worker stays pending for PENDING_MAX_S, the time a fold can take over the link, not PENDING_S."""
     worker = tmp_path / "w"
-    db = _series(pool_minutes, worker, me="worker-1")
+    db = _series(worker, me="worker-1")
     off_at = NOW - 2 * 3600
     budget = {"mode": "auto", "percent": 0, "cap_per_s": 1000.0, "pool_caps": {"anthropic": 400.0},
               "budget_at": off_at - 60, "set_at": off_at - 30}
@@ -616,7 +609,7 @@ def test_on_after_more_than_an_hour_off_stays_pending_while_the_fold_travels(poo
     # the same On where no budget (nor an Off) was seen in the last day: the On clicked here is itself the evidence
     # a publisher is expected (the switch stays visible, pending), until PENDING_MAX_S; then unavailable, unseen
     alone = tmp_path / "alone"
-    db2 = _series(pool_minutes, alone, me="solo")
+    db2 = _series(alone, me="solo")
     T.set_pacing(alone, {"mode": "manual", "percent": 0.0, "cap_per_s": None, "set_at": NOW - 2 * T.BUDGET_SEEN_S},
                  True, NOW)
     for t in (NOW + T.PENDING_S, NOW + T.PENDING_MAX_S - 1):
@@ -625,14 +618,14 @@ def test_on_after_more_than_an_hour_off_stays_pending_while_the_fold_travels(poo
                                                                          "budget_seen": False}
     # a gateway that did not click On, reading only that plain level, still goes unavailable after PENDING_S
     other = tmp_path / "other"
-    db3 = _series(pool_minutes, other, me="peer")
+    db3 = _series(other, me="peer")
     T._write_json(T.level_path(other), json.loads(T.level_path(alone).read_text()))
     assert T.status(other, db3, NOW + T.PENDING_S)["pacing"]["state"] == "unavailable"
 
 
-def test_off_without_a_reference_paces_at_this_gateways_own_reference(pool_minutes, tmp_path):
+def test_off_without_a_reference_paces_at_this_gateways_own_reference(tmp_path):
     bucket = (END - 6 * 3600) // 900 * 900
-    db = _series(pool_minutes, tmp_path, [("hub", bucket, 1_800_000.0)])  # 24-hour peak: 2000 tokens/s
+    db = _series(tmp_path, [("hub", bucket, 1_800_000.0)])  # 24-hour peak: 2000 tokens/s
     T.set_pacing(tmp_path, {"percent": 40.0, "cap_per_s": None, "set_at": NOW - 20, "mode": "manual",
                             "pool_caps": {}}, False, NOW - 10, reference=None)  # set where nothing was measured
     stored = json.loads(T.level_path(tmp_path).read_text())

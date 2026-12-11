@@ -1,68 +1,41 @@
 """Token throttle: one 0-100 % level for the whole fleet that caps model calls by the fleet's in+out token rate.
-
-* ``percent`` 0 = no cap, 100 = a cap of zero (every model call waits), between = ``(1 - percent/100) x reference``
-  tokens/s. ``reference`` is the peak fleet in+out rate over the last 24 hours (15-minute buckets) on the gateway
-  that takes the setting; the resulting cap is stored in tokens/s with the level, so every gateway enforces the
-  same number and the cap does not drift as the peak moves.
-* The level is written to ``<hermes root>/cache/throughput/throttle.json`` on the gateway whose panel set it
-  (``PUT /v1/throttle``). The hermes-hub link publishes that file in the gateway's own ``gateway/info`` record and
-  every gateway keeps a replica of the others' records (``~/.local/state/hermes-hub/hub.db``), so each gateway
-  reads every published level and obeys the newest one (``effective``). It arrives within the link's sync period
-  (about a minute each way). A gateway without the link, or without this plugin, is not throttled.
-* Each gateway acknowledges the level it obeys in ``throttle-seen.json`` (``note_seen``, once a minute from the
-  sampler); the link publishes that too, so the panel can list which gateways have the current level.
-* Enforcement is an ``llm_execution`` middleware (``Gate.middleware``) that paces model calls. Each gateway takes
-  a share of the cap (``local_share``: a quarter split evenly between the gateways that sampled tokens in the
-  last 15 minutes, the rest in proportion to what each used) and spaces its calls ``call_tokens / (share x cap)`` seconds
-  apart, where ``call_tokens`` is this gateway's measured in+out tokens per model call (every call is counted,
-  throttled or not, so the figure is ready when the slider moves). Calls on one gateway share
-  ``throttle-pace.json`` (a file lock orders every Hermes process on the root): a call starts only once
-  ``interval`` has passed since the last start (grant-at-start, ``Pacer.try_take``), so nothing is released in a
-  herd. Nothing is booked while a call waits: the earlier reserve-before-wait kept the slots of waits that ended
-  early and re-booked on every level change, so the queue ratcheted past the 600 s cap (waits of 763-966 s).
-* Only card runs (``HERMES_KANBAN_TASK`` / ``HERMES_KANBAN_WORKER_TASK`` set) and cron calls (``platform`` cron)
-  are throttled (``throttled``); an interactive chat's calls are counted but never wait. An earlier version held every call while the fleet rate was over the cap and released
-  them all when it dipped under: 2026-11-17, cap 76k tokens/min, the fleet averaged 116k with bursts to 794k.
-* Card starts follow the same cap: the dispatcher asks the ``kanban_start_gate`` hook before each claim
-  (``Gate.start_gate``) and a card stays ready while the fleet's measured rate is over the cap, so worker slots
-  are not filled with runs whose calls only queue. A core without that hook starts cards as before.
-* A waiting turn stays alive: core gives middleware no activity API, so the gate finds the agent behind the
-  call it wraps (``agent_of``) and stamps its activity clock every poll, the way core's own offline wait does.
-  That also renews a Kanban card's claim. A stop request from the user ends the wait at the next poll.
-* Auxiliary calls (titles, compression, vision ...) do not pass the execution middleware. In card runs and
-  other short-lived agent processes they wait in the ``pre_auxiliary_call`` hook instead (``Gate.aux_hold``),
-  which core bounds: a held auxiliary call goes ahead after ``AUX_HOLD_MAX_S`` at the latest, and core runs only
-  one bounded callback per turn at a time, so parallel auxiliary calls of one turn pass while one waits. The
-  hook is not registered in long-lived server processes (gateway, Desktop serve, dashboard): core fires it
-  synchronously for async callers too, so a hold there would freeze the server's event loop, including the
-  panel route that lowers the level. The dispatcher's admission judge (``AUX_NOT_HELD``) is never held.
-* Fail open: an unreadable level, no cap, or no measured rate never holds a call. Only 100 % holds without a
-  rate.
-* Budget mode (``mode: "auto"``): on the host whose core config sets ``kanban.llm_pacing.budget_publish`` the
-  sampler turns core's capacity model (``llm_pacing.json`` ``v2``) into the level once a minute
-  (``publish_budget``): ``cap_per_s`` is the fleet budget (``global_rate_tokens_per_s``) and ``pool_caps`` each
-  provider pool's (0 at reserve, None while its rate is unknown), stamped ``budget_at`` = ``v2.computed_at``. The
-  slider's ``percent`` stays the user's and scales every budget cap: ``budget x (1 - percent/100)``. Model calls
-  are paced per pool (``Gate.plan`` with the call's ``provider``): a pool cap of 0 holds, None or a provider without
-  a pool cap passes. Card starts hold while the governed pools' rate is over the sum of their positive scaled caps
-  (``governed_load``); the slider keeps a budget level a budget level (``set_level``). A budget older than
-  ``BUDGET_STALE_S`` is stale (caps kept), older than ``BUDGET_EXPIRE_S`` expired: no cap from it (fail open). A
-  level without ``mode`` is the slider level above, unchanged; ``mode: "manual"`` is a person's cap (``write_cap``)
-  or, without ``pool_caps``, budget pacing switched off (below).
-* Burst: a budget level may carry ``burst: {factor, until, set_at}`` (``1 < factor <= 4``, ``until`` at most 24 h
-  after ``set_at``). While ``now < until`` every budget cap (global and each positive pool cap) is multiplied by
-  ``factor`` on top of the slider's scaling; a pool cap of 0 (reserve) stays 0 and 100 % still holds everything.
-  It rides on the level (``set_burst`` / ``clear_burst``, newest wins like the slider); ``set_level`` and the
-  publisher keep it, a manual ``write_level`` drops it. An expired or malformed burst, or one on a manual level, is
-  ignored everywhere: expiry needs no action.
-* Budget pacing switch (``set_pacing``, the panel's On/Off): a ``mode: "manual"`` level without ``pool_caps`` means a
-  person switched budget pacing off (``pacing_off``): the publisher writes nothing while it is the level in force,
-  and it is otherwise an ordinary manual level (``cap_per_s`` = ``cap(percent, reference)``, no pool caps, no burst).
-  A person's cap (``write_cap``) set while pacing is not off carries ``pool_caps`` (the scaled budget pools, or ``{}``)
-  so the publisher still folds it in; set while pacing is off it carries none and pacing stays off. The hub link
-  carries only ``percent, cap_per_s, set_at, mode, budget_at, pool_caps, burst``, so the marker has to be one of them.
-  Turning it on writes a level without ``mode``, which the publisher folds into a budget level on its next pass.
-  ``status()["pacing"]`` = ``{state: on|off|pending|unavailable, publisher, budget_seen}`` (``pacing_status``).
+* ``percent`` 0 = no cap, 100 = a cap of zero (every model call waits), between = ``(1 - percent/100) x reference`` tokens/s.
+  ``reference`` is the peak fleet in+out rate over the last 24 hours (15-minute buckets) on the gateway that takes the setting;
+  the resulting cap is stored in tokens/s with the level, so every gateway enforces the same number without drift.
+* The level is written to ``<hermes root>/cache/throughput/throttle.json`` on the gateway whose panel set it (``PUT /v1/throttle``).
+  The hermes-hub link publishes that file in the gateway's ``gateway/info`` record and every gateway keeps a replica of the others'
+  records (``~/.local/state/hermes-hub/hub.db``), obeying the newest published level (``effective``) within ~1 minute.
+  A gateway without the link, or without this plugin, is not throttled.
+* Each gateway acknowledges the level it obeys in ``throttle-seen.json`` (``note_seen``, once a minute from the sampler);
+  the link publishes that too, so the panel can list which gateways have the current level.
+* Enforcement is an ``llm_execution`` middleware (``Gate.middleware``) that paces model calls. Each gateway takes a share of the cap
+  (``local_share``: a quarter split evenly between the gateways that sampled tokens in the last 15 minutes, the rest in proportion
+  to what each used) and spaces its calls ``call_tokens / (share x cap)`` seconds apart, where ``call_tokens`` is this gateway's
+  measured in+out tokens per model call (every call is counted, throttled or not, so the figure is ready when the slider moves).
+  Calls on one gateway share ``throttle-pace.json`` (a file lock orders every Hermes process on the root): a call starts only once
+  ``interval`` has passed since the last start (grant-at-start, ``Pacer.try_take``), so nothing is released in a herd and nothing is
+  booked while waiting (earlier reserve-before-wait ratcheted past the 600 s cap to 763-966 s).
+* Only card runs (``HERMES_KANBAN_TASK`` / ``HERMES_KANBAN_WORKER_TASK`` set) and cron calls (``platform`` cron) are throttled
+  (``throttled``); an interactive chat's calls are counted but never wait.
+* Card starts follow the same cap: the dispatcher asks the ``kanban_start_gate`` hook before each claim (``Gate.start_gate``) and a
+  card stays ready while the fleet's measured rate is over the cap, so worker slots are not filled with runs whose calls only queue.
+* A waiting turn stays alive: core gives middleware no activity API, so the gate finds the agent behind the call it wraps
+  (``agent_of``) and stamps its activity clock every poll, renewing a Kanban card's claim until a user stop ends the wait.
+* Auxiliary calls (titles, compression, vision ...) wait in the ``pre_auxiliary_call`` hook instead (``Gate.aux_hold``), bounded by
+  ``AUX_HOLD_MAX_S``; not registered in long-lived server processes (gateway, Desktop serve, dashboard) so a hold cannot freeze the
+  server's event loop. The dispatcher's admission judge (``AUX_NOT_HELD``) is never held.
+* Fail open: an unreadable level, no cap, or no measured rate never holds a call. Only 100 % holds without a rate.
+* Budget mode (``mode: "auto"``): on the host whose core config sets ``kanban.llm_pacing.budget_publish`` the sampler turns core's
+  capacity model (``llm_pacing.json`` ``v2``) into the level once a minute (``publish_budget``): ``cap_per_s`` is the fleet budget
+  (``global_rate_tokens_per_s``) and ``pool_caps`` each provider pool's (0 at reserve, None while unknown), stamped ``budget_at``.
+  ``percent`` scales every budget cap by ``1 - percent/100``. Model calls are paced per pool (``Gate.plan``); card starts hold while
+  governed pools exceed their positive scaled caps (``governed_load``). Budgets older than ``BUDGET_STALE_S`` are stale, older than
+  ``BUDGET_EXPIRE_S`` expired (fail open). ``mode: "manual"`` is a person's cap (``write_cap``) or budget pacing off (below).
+* Burst: a budget level may carry ``burst: {factor, until, set_at}`` (``1 < factor <= 4``, ``until <= set_at + 24 h``). While
+  ``now < until`` every positive budget cap is multiplied by ``factor`` on top of slider scaling (0 stays 0; 100 % still holds).
+* Budget pacing switch (``set_pacing``, the panel's On/Off): a ``mode: "manual"`` level without ``pool_caps`` means budget pacing is
+  off (``pacing_off``); ``write_cap`` set while pacing is not off keeps ``pool_caps`` so the publisher still folds it in. Turning it
+  on writes a level without ``mode`` for the publisher's next pass. ``status()["pacing"]`` comes from ``pacing_status``.
 """
 from __future__ import annotations
 
@@ -507,12 +480,15 @@ def _fleet_minutes(series_db: Path, since: int, until: int) -> dict[int, float]:
     """Fleet in+out tokens per sampled minute in ``[since, until)`` (read-only; a missing db has no minutes)."""
     from . import store as _store_mod
     try:
-        rows = _store_mod.Store(Path(series_db)).pool_minutes(int(since), int(until))
+        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
         out: dict[int, float] = {}
-        for (_, _, kind), per in rows.items():
-            if kind == "io":
-                for minute, value in per.items():
-                    out[minute] = out.get(minute, 0.0) + float(value)
+        for (_, metric), arr in sums.items():
+            if metric != "tokens_io":
+                continue
+            for i, val in enumerate(arr):
+                if val is not None:
+                    m = int(since) + i * 60
+                    out[m] = out.get(m, 0.0) + float(val)
         return out
     except Exception:
         return {}
@@ -609,14 +585,25 @@ def provider_of_model(model) -> str:
 
 
 def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:
-    """Pool in+out tokens/s over sampled minutes, using the resolved provider, never model prefixes."""
+    """Fleet in+out tokens/s per provider now: the series' per-model rows (``tokens_io:<model>``, every gateway)
+    over the sampled minutes among the last ``RATE_MINUTES``, attributed by ``provider_of_model``. ``unreported``
+    and ``other`` tokens belong to no provider. None when no minute in the window was sampled by model."""
     from . import store as _store_mod
     until = int(now) // 60 * 60
     try:
-        rows = _store_mod.Store(Path(series_db)).pool_minutes(until - RATE_MINUTES * 60, until)
+        io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
     except Exception:
         return None
-    return _store_mod.pool_provider_rates(rows)
+    minutes = {int(m) for per_m in io.values() for m in per_m}
+    if not minutes:
+        return None
+    totals: dict[str, float] = {}
+    for model, per_m in io.items():
+        if model in ("unreported", "other"):
+            continue
+        provider = provider_of_model(model)
+        totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
+    return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
 
 
 def governed_load(level: dict, series_db: Path, now: float) -> tuple[Optional[float], Optional[float]]:
@@ -628,8 +615,8 @@ def governed_load(level: dict, series_db: Path, now: float) -> tuple[Optional[fl
     if not caps:
         return None, None
     rates = provider_rates(series_db, now)
-    observed = {} if rates is None else {p: v for p, v in caps.items() if p in rates}
-    return (sum(rates[p] for p in observed), sum(observed.values())) if observed else (None, None)
+    rate = None if rates is None else sum(rates.get(p, 0.0) for p in caps)
+    return rate, sum(caps.values())
 
 
 def pacing_status(root: Path, level: dict, records: dict, now: float, me: Optional[str] = None) -> dict:
@@ -740,32 +727,32 @@ def local_name(series_db: Path) -> Optional[str]:
         return None
 
 
-def usage_by_gateway(series_db: Path, now: float) -> Optional[dict[str, Optional[float]]]:
-    """CP occupancy weights; unknown observations never become zero."""
-    from .store import gateway_usage
-    return gateway_usage(series_db, now, SHARE_WINDOW_S)
+def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
+    """In+out tokens each gateway used in the last ``SHARE_WINDOW_S`` (gateways with a sampled minute only)."""
+    from . import store as _store_mod
+    until = int(now) // 60 * 60
+    try:
+        sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
+        return {
+            str(gw): float(arr[0] or 0.0)
+            for (gw, metric), arr in sums.items()
+            if metric == "tokens_io" and arr and arr[0] is not None
+        }
+    except Exception:
+        return {}
 
 
-def local_share(usage: Optional[dict[str, Optional[float]]], me: Optional[str]) -> float:
-    """This gateway's occupancy-weighted share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
+def local_share(usage: dict[str, float], me: Optional[str]) -> float:
+    """This gateway's share of the cap, 0..1: ``EVEN_SHARE`` of it split evenly between the gateways in ``usage``
     (and this one), the rest in proportion to use (an even half left the fleet at half its cap on 2026-11-17: idle
     gateways held shares they did not use). Every gateway computes the same shares from the same series, so they sum to 1; a
-    gateway that used nothing keeps its even part, so it can start. If any known
-    gateway's occupancy is unknown, split evenly across the known fleet instead
-    of silently dropping that gateway or treating its missing observation as zero."""
-    # Invalid membership must not look like an empty fleet granting a whole cap.
-    if usage is None:
-        return 0.0
+    gateway that used nothing keeps its even half, so it can start."""
     names = set(usage) | ({me} if me else set())
     if not names:
         return 1.0
     even = 1.0 / len(names)
-    weights = {name: _number(value) for name, value in usage.items()}
-    if any(value is None or value < 0 for value in weights.values()):
-        return even
-    measured = {name: value for name, value in weights.items() if value is not None}
-    total = sum(measured.values())
-    mine = measured.get(me, 0.0) if me else 0.0
+    total = sum(usage.values())
+    mine = usage.get(me, 0.0) if me else 0.0
     return even if total <= 0 else EVEN_SHARE * even + (1 - EVEN_SHARE) * mine / total
 
 
@@ -932,10 +919,7 @@ class Gate:
         me = local_name(self.series_db)
         usage = usage_by_gateway(self.series_db, now)
         share = local_share(usage, me)
-        # Fleet pool counters cannot measure tokens per local pacer pass. Keep
-        # the established conservative default instead of mixing occupancy units
-        # or another gateway's tokens into this process's call estimate.
-        tokens = float(DEFAULT_CALL_TOKENS)
+        tokens = call_tokens(usage.get(me, 0.0) if me else 0.0, self._pacer.passes(now))
         with self._lock:
             self._rate = (now, share, tokens)
         return share, tokens
@@ -963,14 +947,10 @@ class Gate:
                     if pool <= 0:
                         return ("hold",)  # that pool is at reserve
                     share, tokens = self._share_and_tokens(now)
-                    if share <= 0:
-                        return ("hold",)
                     return ("pace", min(MAX_INTERVAL_S, tokens / (share * pool)), level["set_at"], provider)
                 if limit is None:
                     return ("pass",)  # a person removed their cap and no budget host folds it: no throttle
                 share, tokens = self._share_and_tokens(now)
-                if share <= 0:
-                    return ("hold",)
                 return ("pace", min(MAX_INTERVAL_S, tokens / (share * limit)), level["set_at"])
             if percent <= 0:
                 return ("pass",)

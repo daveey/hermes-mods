@@ -39,8 +39,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
   const visibleTabs = PANEL_TABS.filter(([id]) => id !== 'controls' || showControlsTab)
   const tab = rawTab === 'controls' && !showControlsTab ? 'overview' : rawTab
 
-  const tokenGroupingToggle = h(Seg, { label: 'Token grouping', value: view.by || 'gateway', options: GROUPS, onPick: set('by'),
-    render: (by) => by === 'gateway' && payload?.token_scope === 'fleet' ? 'fleet pool' : by })
+  const tokenGroupingToggle = h(Seg, { label: 'Token grouping', value: view.by || 'gateway', options: GROUPS, onPick: set('by') })
 
   return h('div', { className: 'hermes-tp', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-tp-top' },
