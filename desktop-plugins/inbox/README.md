@@ -31,9 +31,23 @@ Dependency direction: entry -> views -> client implementation; Lane Deck also
 uses the shared stale-ask banner from asks-list. Supporting modules never import
 their own public facade. Every store is still created by registration, not at
 module scope. Sibling imports share their evaluated client module within one
-plugin graph (59 modules, below the installed loader's 128-file limit).
-Cross-plugin sharing/session-panel migration is a separate slice; this
-extraction does not change session-panel or its refresh behavior.
+plugin graph (below the installed loader's 128-file limit).
+
+## Aurora push invalidation
+
+`plugin.session-panel.aurora` gateway notifications with payload topics `cards`,
+`lanes`, `workers`, `sessions`, or `null` (resync) invalidate Inbox items, the
+loop portfolio, and the selected lane/campaign detail. `entity_id` is a hint,
+not a reliable lane mapping: notifications refresh the aggregate rather than
+patching rows. `client-aurora-invalidation.js` coalesces bursts on a 400ms
+leading-edge timer and serializes push passes, retaining one trailing pass for
+notifications received during a read. Hidden windows defer until shown.
+Portfolio refresh uses `refresh=1` to invalidate backend portfolio/detail TTL
+caches before reading selected detail; older in-flight reads are awaited first.
+Disposal removes the subscription, cancels the timer, and fences queued reads.
+
+Existing 5-minute Inbox and 20-second visible loop safety polls remain unchanged:
+CP push does not cover non-CP inputs, and silence is not transport health proof.
 
 Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported
@@ -50,3 +64,7 @@ rendering, and actionable stale-ask retry. Existing
 suites retain action, optimistic rollback, concurrency, routing, pane layout,
 visibility/push refresh, and disposal coverage. `desktop-plugin-tests.yml`
 collects these automatically; the fast contract suite must remain under 3s.
+
+`test/aurora-push.test.mjs` exercises all topics/resync, burst coalescing,
+selected campaign refresh, hidden/show, trailing invalidations, older poll races,
+disposal fencing, actual plugin event subscription, and unchanged fallback polls.

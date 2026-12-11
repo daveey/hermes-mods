@@ -11,6 +11,7 @@ import {
 
 import {
   ATTENTION_PATH,
+  AURORA_EVENT,
   CHANGED_EVENT,
   ID,
   INBOX_REFRESH_EVENT,
@@ -81,6 +82,8 @@ export default {
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
     const offPanel = typeof subscribe === 'function' ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
+    const offAurora = typeof subscribe === 'function' ? subscribe(AURORA_EVENT, store.onAuroraChanged) : null
+    if (typeof offAurora === 'function') ctx.onDispose?.(offAurora)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
     let loopsOffRouteTicks = 0
@@ -353,6 +356,7 @@ export default {
 
 export {
   CHANGED_EVENT,
+  AURORA_EVENT,
   SESSION_PANEL_CHANGED_EVENT,
   ROUTES_AREA,
   TITLEBAR_CENTER_AREA,

@@ -1,8 +1,11 @@
 // Public client exports and per-store composition.
 import { atom } from '@hermes/plugin-sdk'
+import { str } from './client-shared.js'
 import { currentHashPath } from './client-desktop-layout.js'
 import { createAttentionState } from './client-attention-state.js'
 import { createFeedStore } from './client-feed-store.js'
+import { createAuroraInvalidation } from './client-aurora-invalidation.js'
+export { AURORA_EVENT } from './client-aurora-invalidation.js'
 import { createNavigation } from './client-navigation.js'
 import { createLoopReads } from './client-loop-reads.js'
 import { createLaneSessions } from './client-lane-sessions.js'
@@ -270,7 +273,7 @@ export function createStore(ctx) {
     markRead,
     onChanged,
     onPanelChanged,
-    onShow,
+    onShow: showFeed,
     pendingAskDismissals,
     refresh,
     refreshGateway
@@ -608,7 +611,18 @@ export function createStore(ctx) {
 
   const { fetchCardVetting, toggleCardVettingExpanded } = createVettingStore({ ctx, $cardVettingCache, $cardVettingExpanded })
 
+  const auroraInvalidation = createAuroraInvalidation({
+    refresh, fetchLoops, fetchLoopView,
+    selectedLane: () => str($selectedLoopLane.get()).trim(),
+    selectedCampaign: () => $selectedLoopCampaign.get()
+  })
+  const onShow = () => {
+    auroraInvalidation.onShow()
+    return showFeed()
+  }
+
   const dispose = () => {
+    auroraInvalidation.dispose()
     disableSpecRefresh()
     clearThrottleSliders()
     clearFeedTimer()
@@ -684,6 +698,7 @@ export function createStore(ctx) {
     refreshGateway,
     onChanged,
     onPanelChanged,
+    onAuroraChanged: auroraInvalidation.onEvent,
     onGatewayEvent,
     onShow,
     open,

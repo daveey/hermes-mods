@@ -1,0 +1,129 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { m, sleep } from '../test-support/attention-inbox.mjs'
+
+function setup() {
+  const calls = []
+  const pending = []
+  let hold = false
+  const ctx = {
+    storage: { get: (k, f) => f, set() {} },
+    rest: async path => {
+      calls.push(path)
+      if (hold && path.startsWith('/loops')) await new Promise(resolve => pending.push(resolve))
+      if (path.startsWith('/loops/view')) return { lane: 'alpha', telemetry: { cards: [] } }
+      if (path.startsWith('/loops')) return { available: true, loops: [], workers: [] }
+      return { items: [], asks: [], asks_ok: true }
+    }
+  }
+  const store = m.createStore(ctx)
+  store.$selectedLoopLane.set('alpha')
+  store.$selectedLoopCampaign.set('campaign-a')
+  return { store, calls, pending, hold: value => { hold = value } }
+}
+const notify = (store, topic) => store.onAuroraChanged({ payload: { topic, entity_id: 'entity-a' } })
+const counts = calls => [calls.filter(p => p === '/items').length, calls.filter(p => p === '/loops' || p.startsWith('/loops?')).length, calls.filter(p => p.startsWith('/loops/view')).length]
+
+test('all CP topics and null resync invalidate items, portfolio and selected campaign; bursts coalesce', async () => {
+  const { store, calls } = setup()
+  try {
+    for (const topic of ['cards', 'lanes', 'workers', 'sessions', null]) {
+      calls.length = 0
+      for (let i = 0; i < 10; i++) notify(store, topic)
+      await sleep(460)
+      assert.deepEqual(counts(calls), [1, 1, 1], `topic ${topic}`)
+      assert.ok(calls.includes('/loops?refresh=1'), 'push invalidates backend TTL caches')
+      assert.ok(calls.includes('/loops/view?lane=alpha&campaign=campaign-a'))
+    }
+    calls.length = 0
+    for (const topic of [undefined, 'health', 'unknown']) notify(store, topic)
+    store.onAuroraChanged({})
+    await sleep(460)
+    assert.deepEqual(calls, [])
+  } finally { store.dispose() }
+})
+
+test('hidden invalidations wait for visibility; selected lane is resolved at flush', async () => {
+  globalThis.document = { hidden: true }
+  const { store, calls } = setup()
+  try {
+    notify(store, 'cards')
+    await sleep(450)
+    assert.deepEqual(calls, [])
+    store.$selectedLoopLane.set('beta')
+    globalThis.document.hidden = false
+    await store.onShow()
+    await sleep(460)
+    assert.ok(calls.includes('/loops/view?lane=beta&campaign=campaign-a'))
+    assert.equal(counts(calls)[1], 1)
+  } finally { store.dispose(); delete globalThis.document }
+})
+
+test('event during push refresh gets one trailing pass; dispose cancels trailing work', async () => {
+  const { store, calls, hold, pending } = setup()
+  try {
+    hold(true)
+    notify(store, 'cards')
+    await sleep(460)
+    assert.deepEqual(counts(calls), [1, 1, 0])
+    for (let i = 0; i < 20; i++) notify(store, 'workers')
+    await sleep(460)
+    assert.deepEqual(counts(calls), [1, 1, 0], 'no overlapping push passes')
+    hold(false)
+    pending.splice(0).forEach(resolve => resolve())
+    await sleep(460)
+    assert.deepEqual(counts(calls), [2, 2, 2])
+    notify(store, null)
+    store.dispose()
+    await sleep(460)
+    assert.deepEqual(counts(calls), [2, 2, 2])
+    notify(store, 'cards')
+    await store.onShow()
+    await sleep(460)
+    assert.equal(counts(calls)[1], 2, 'disposed subscriber cannot schedule loops')
+  } finally { store.dispose() }
+})
+
+test('push waits out older poll snapshots and makes a fresh read; dispose cancels queued reads', async () => {
+  for (const dispose of [false, true]) {
+    const { store, calls, hold, pending } = setup()
+    try {
+      hold(true)
+      const older = Promise.all([store.fetchLoops({ silent: true }), store.fetchLoopView('alpha', { campaign: 'campaign-a', silent: true })])
+      notify(store, 'sessions')
+      await sleep(460)
+      assert.deepEqual(counts(calls), [1, 1, 1])
+      if (dispose) store.dispose()
+      hold(false)
+      pending.splice(0).forEach(resolve => resolve())
+      await older
+      await sleep(80)
+      assert.deepEqual(counts(calls), dispose ? [1, 1, 1] : [1, 2, 2])
+    } finally { store.dispose() }
+  }
+})
+
+test('plugin subscription delivers Aurora events and unregisters on disposal without changing fallback polls', async () => {
+  const callbacks = new Map()
+  const disposers = []
+  const intervals = []
+  const calls = []
+  m.default.register({
+    storage: { get: (k, f) => f, set() {} },
+    rest: async path => { calls.push(path); return { items: [], asks: [], available: true, loops: [] } },
+    onEvent: (type, callback) => { callbacks.set(type, callback); return () => callbacks.delete(type) },
+    onDispose: callback => disposers.push(callback),
+    setInterval: (fn, ms) => intervals.push({ fn, ms }),
+    register() {}
+  })
+  try {
+    await sleep(20)
+    calls.length = 0
+    assert.equal(typeof callbacks.get(m.AURORA_EVENT), 'function')
+    callbacks.get(m.AURORA_EVENT)({ payload: { topic: 'lanes', entity_id: 'alpha' } })
+    await sleep(460)
+    assert.deepEqual(counts(calls), [1, 1, 0])
+    assert.deepEqual(intervals.map(i => i.ms), [300_000, 20_000])
+  } finally { disposers.forEach(fn => fn()) }
+  assert.equal(callbacks.size, 0)
+})

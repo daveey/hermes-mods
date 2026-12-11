@@ -60,6 +60,7 @@ def feed():
                 board = getattr(core.PROCESS_FEED, '_board_lane', None)
                 if board is not None:
                     board.start_service()
+            _start_aurora(core.PROCESS_FEED)
             return core.PROCESS_FEED
 
 
@@ -79,7 +80,7 @@ def _quiesce(f, timeout=25.0):
             if getattr(f, '_resume_unused_readers', ()):
                 return False
             threads.update(getattr(f, name, None) for name in
-                           ('_feed_thread', '_decision_thread', '_board_thread', '_cold_thread', '_watch_thread'))
+                           ('_feed_thread', '_decision_thread', '_board_thread', '_cold_thread', '_watch_thread', '_aurora_thread'))
             owner = getattr(f, '_board_lane', None)
         finally:
             f.lock.release()

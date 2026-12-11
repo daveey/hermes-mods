@@ -97,7 +97,14 @@ export function createLoopReads({
 
   let lastAskDriftRefreshAt = 0
 
-  const fetchLoops = async ({ silent = false, window = null, force = false } = {}) => {
+  const fetchLoops = async ({ silent = false, window = null, force = false, afterInflight = false, signal = null } = {}) => {
+    if (signal?.aborted) return null
+    // An invalidation needs a snapshot newer than any read already in flight.
+    // Ordinary polls still coalesce; explicit force refreshes bypass caches.
+    if (afterInflight && loopsInflight) {
+      await loopsInflight
+      return fetchLoops({ silent, window, force, signal })
+    }
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
     if (!force && loopsInflight && loopsInflightWin === win) {
@@ -222,11 +229,16 @@ export function createLoopReads({
 
   const loopViewInFlight = new Map()
 
-  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false } = {}) => {
+  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false, afterInflight = false, signal = null } = {}) => {
+    if (signal?.aborted) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const campKey = str(campaign).trim()
     const inflightKey = `${laneKey}|${campKey}`
+    if (afterInflight && loopViewInFlight.has(inflightKey)) {
+      await loopViewInFlight.get(inflightKey)
+      return fetchLoopView(laneKey, { campaign, silent, coalesce: true, signal })
+    }
     if (coalesce && loopViewInFlight.has(inflightKey)) {
       return loopViewInFlight.get(inflightKey)
     }
