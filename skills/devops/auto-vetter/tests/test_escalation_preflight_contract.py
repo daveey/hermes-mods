@@ -26,6 +26,14 @@ class EscalationPreflightContract(unittest.TestCase):
         self.assertIn("at least 20 characters", text)
         self.assertIn("Truncation is not absence", text)
 
+    def test_companion_guide_preserves_equivalence_and_human_gates(self):
+        text = (ROOT / "references/worker-escalation-guide.md").read_text()
+        self.assertNotIn("ALWAYS auto-resolved", text)
+        self.assertNotIn("Ask only when no live owner exists", text)
+        self.assertIn("partial overlap is not archive authority", text)
+        self.assertIn("explicit user restrictions", text)
+        self.assertIn("all five human-only categories", text)
+
     def test_historical_replays_preserve_guarded_order_and_boundaries(self):
         text = (ROOT / "references/escalation-preflight.md").read_text()
         for fixture in ("t_29cb607f43e74c98", "t_ebd92e9a5f234c9e"):
