@@ -81,7 +81,7 @@ python3 -B $S --run-id 41967431576 --expect 41967436628:native-guard=failure   #
 Exact-run mode (`--run-id ID`, `--expect ID:JOB=CONCLUSION`, both repeatable; ids in `--expect` join the list;
 CONCLUSION is success|failure|skipped|cancelled): exit 0 only when every listed run completed and every expected job
 ended with exactly that conclusion (a skipped job matches only an expected skip); a run with no `--expect` must end
-`success`. Exit 1 at once with `no runs to wait on` for an empty manifest (also a blank `--run-id "$IDS"`), for a run id
+`success`. If an inherited organization workflow reports “run not found” because `gh run view` receives 404 for a repository-local `/actions/workflows/<id>` URL, do not infer that its required check is missing. Read `commits/<exact-head>/check-runs` and the run/jobs APIs directly, retaining exact head, context name and app identity; keep all required checks enforced and report the wrapper failure. Exit 1 at once with `no runs to wait on` for an empty manifest (also a blank `--run-id "$IDS"`), for a run id
 gh can't find, a job that ended otherwise, or an expected job missing from a completed run. `--once` gives 2 while
 anything is queued or running. Pass `--gh-repo OWNER/NAME` (dispatches often target helper branches of another repo).
 
