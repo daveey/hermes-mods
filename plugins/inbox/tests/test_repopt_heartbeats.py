@@ -513,7 +513,12 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
 
 def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path):
     import json, time
-    import repopt_bridge
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
+    spec = importlib.util.spec_from_file_location("_delivery_warning_bridge", path)
+    assert spec is not None and spec.loader is not None
+    repopt_bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(repopt_bridge)
 
     cron_dir = tmp_path / "cron"
     cron_dir.mkdir(parents=True)

@@ -856,7 +856,7 @@ def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, m
 
 
 def test_inbox_list_skips_session_db_reader_when_no_open_items(tmp_path):
-    import store as store_mod
+    # Use this file's explicit loader; no dependence on another file's sys.path edits.
     reader_calls = []
 
     def _boom_reader():
