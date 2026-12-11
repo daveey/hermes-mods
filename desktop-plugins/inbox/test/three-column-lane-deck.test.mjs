@@ -815,6 +815,18 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(activeApproval('critic_promoter').props['data-option'], 15)
     assert.equal(activeApproval('vetter').props['data-option'], 30)
 
+    // A newer portfolio pause wins over a cached detail resume.
+    store.$loopsData.set({ ...prevLoopsSnap, gateway,
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear' ? { ...l, paused: true, pause_epoch: 9 } : l)
+    })
+    assert.equal(text(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')), '▶ Resume')
+    // At the same epoch, the resumed surface wins over a delayed paused one.
+    store.$loopsData.set({ ...prevLoopsSnap, gateway,
+      loops: prevLoopsSnap.loops.map(l => l.lane === 'babybear' ? { ...l, paused: false, pause_epoch: 9 } : l)
+    })
+    withLifecycle(true, 9)
+    assert.equal(text(byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')), '⏸ Pause')
+    store.$loopsData.set(prevLoopsSnap)
     withLifecycle(true, 8)
     const resumeBtn = byDrawerAction(render(m.LaneDeckRightPane({ store })), 'throttle-mode-pause')
     assert.equal(text(resumeBtn), '▶ Resume')

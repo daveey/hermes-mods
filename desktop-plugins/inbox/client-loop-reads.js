@@ -62,7 +62,10 @@ export function createLoopReads({
     if (!row) return row
     const key = JSON.stringify([gateway, lane])
     const accepted = lifecycleStates.get(key)
-    if (accepted && (!Number.isSafeInteger(row.pause_epoch) || row.pause_epoch < accepted.pause_epoch)) {
+    // Resume retains its pause epoch. Within an epoch, an acknowledged resume
+    // cannot be reversed by a delayed paused read; a new pause advances epoch.
+    if (accepted && (!Number.isSafeInteger(row.pause_epoch) || row.pause_epoch < accepted.pause_epoch ||
+        (row.pause_epoch === accepted.pause_epoch && accepted.paused === false))) {
       return applyControlPatch(row, accepted)
     }
     if (Number.isSafeInteger(row.pause_epoch) && typeof row.paused === 'boolean') {

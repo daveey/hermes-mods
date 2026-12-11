@@ -96,8 +96,12 @@ export function LaneDeckRightPane({ store }) {
   const throtOv = localThrottleOv[laneKey] || null
   const effectiveCap = throtOv && throtOv.cap !== undefined ? throtOv.cap : row.maxSlots
   const concAttr = row.concAttr || describeConcurrencyAttribution(loop || {})
-  const viewHasLifecycle = view?.gateway === selectedGateway && typeof view?.lane_summary?.paused === 'boolean'
+  const detailHasLifecycle = view?.gateway === selectedGateway && typeof view?.lane_summary?.paused === 'boolean'
   const listOwnsLane = loopsData?.gateway === selectedGateway && row.lane === laneKey
+  const listHasLifecycle = listOwnsLane && Number.isSafeInteger(row.pauseEpoch)
+  const viewHasLifecycle = detailHasLifecycle && (!listHasLifecycle ||
+    view.lane_summary.pause_epoch > row.pauseEpoch ||
+    (view.lane_summary.pause_epoch === row.pauseEpoch && view.lane_summary.paused === false))
   const effectivePaused = viewHasLifecycle ? view.lane_summary.paused : listOwnsLane && row.isPaused
   const pauseEpoch = viewHasLifecycle ? view.lane_summary.pause_epoch : listOwnsLane ? row.pauseEpoch : undefined
   const lifecycleReady = viewHasLifecycle || (listOwnsLane && Number.isSafeInteger(row.pauseEpoch))

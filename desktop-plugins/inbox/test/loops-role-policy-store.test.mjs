@@ -385,12 +385,13 @@ test('detail coalescing stays on the selected gateway while another gateway is p
   }
 })
 
-for (const surface of ['detail', 'list']) {
+for (const surface of ['detail', 'list', 'same-epoch-detail', 'same-epoch-list']) {
   test(`${surface} preserves the highest lifecycle epoch through 7 → 8 → 7`, async () => {
+    const sameEpoch = surface.startsWith('same-epoch-')
     let epoch = 7
     const store = m.createStore({ rest: async (path, opts = {}) => {
       if (opts.method === 'POST') return { ok: true, lane: { paused: false, pause_epoch: 7 } }
-      const state = { paused: epoch === 8, pause_epoch: epoch }
+      const state = { paused: epoch === 8, pause_epoch: sameEpoch ? 7 : epoch }
       return path.startsWith('/loops/view')
         ? { lane_summary: state, governor: state }
         : { available: true, loops: [{ lane: 'babybear', ...state }],
@@ -400,19 +401,23 @@ for (const surface of ['detail', 'list']) {
     try {
       store.$loopsGateway.set('')
       await store.setLaneThrottle('babybear', { mode: 'resume', expectedEpoch: 7, renderedGateway: '' })
-      const refresh = () => surface === 'detail' ? store.fetchLoopView('babybear') : store.fetchLoops({ force: true })
+      const refresh = () => surface.endsWith('detail') ? store.fetchLoopView('babybear') : store.fetchLoops({ force: true })
       await refresh()
       epoch = 8
       await refresh()
+      if (sameEpoch) {
+        const observed = surface.endsWith('detail') ? store.$loopViewByLane.get().babybear.lane_summary : store.$loopsData.get().loops[0]
+        assert.equal(observed.paused, false)
+      }
       epoch = 7
       await refresh()
-      const rows = surface === 'detail'
+      const rows = surface.endsWith('detail')
         ? [store.$loopViewByLane.get().babybear.lane_summary, store.$loopViewByLane.get().babybear.governor]
         : [store.$loopsData.get().loops[0], store.$loopsData.get().project_role_mixes[0],
             store.$loopsData.get().lanes_without_loop[0], store.$loopsData.get().aurora_lanes.babybear]
       for (const row of rows) {
-        assert.equal(row.pause_epoch, 8)
-        assert.equal(row.paused, true)
+        assert.equal(row.pause_epoch, sameEpoch ? 7 : 8)
+        assert.equal(row.paused, !sameEpoch)
       }
     } finally { store.dispose() }
   })
@@ -455,5 +460,38 @@ test('an acknowledged policy save with unconfirmed refresh reports success and w
   } finally {
     store.dispose()
     host.notify = previousNotify
+  }
+})
+
+test('visible policy refreshes without overlap and cancels on unmount', async () => {
+  const { useLanePolicy } = await import('../deck-role-policy.js')
+  const previous = { effect: globalThis.__onUseEffect, interval: globalThis.setInterval, clear: globalThis.clearInterval }
+  let tick, cleanup, cleared, finish, calls = 0
+  globalThis.__onUseEffect = fn => { cleanup = fn() }
+  globalThis.setInterval = (fn, ms) => { assert.equal(ms, 15_000); tick = fn; return 42 }
+  globalThis.clearInterval = id => { cleared = id }
+  const store = { $loopsGateway: { get: () => 'test' }, $lanePolicies: { get: () => ({}) },
+    fetchLanePolicy: async lane => { assert.equal(lane, 'example'); calls++; await new Promise(resolve => { finish = resolve }) }
+  }
+  try {
+    useLanePolicy(store, 'example')
+    assert.equal(calls, 1)
+    await tick()
+    assert.equal(calls, 1)
+    finish()
+    await new Promise(resolve => setImmediate(resolve))
+    const next = tick()
+    assert.equal(calls, 2)
+    finish()
+    await next
+    cleanup()
+    assert.equal(cleared, 42)
+    tick = null
+    useLanePolicy(store, '')
+    assert.equal(tick, null)
+  } finally {
+    globalThis.__onUseEffect = previous.effect
+    globalThis.setInterval = previous.interval
+    globalThis.clearInterval = previous.clear
   }
 })

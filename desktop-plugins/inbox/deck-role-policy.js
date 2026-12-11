@@ -10,7 +10,16 @@ export function useLanePolicy(store, lane) {
   const gateway = useValue(store?.$loopsGateway || FALLBACK_BOOL_ATOM)
   const snapshots = useValue(store?.$lanePolicies || FALLBACK_BOOL_ATOM)
   useEffect(() => {
-    if (lane) void store?.fetchLanePolicy?.(lane)
+    if (!lane || !store?.fetchLanePolicy) return
+    let pending = false
+    const refresh = async () => {
+      if (pending) return
+      pending = true
+      try { await store.fetchLanePolicy(lane) } catch {} finally { pending = false }
+    }
+    void refresh()
+    const timer = setInterval(refresh, 15_000)
+    return () => clearInterval(timer)
   }, [store, gateway, lane])
   return snapshots?.[JSON.stringify([gateway, lane])]
 }
