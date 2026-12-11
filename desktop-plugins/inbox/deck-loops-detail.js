@@ -95,7 +95,7 @@ export function renderLoopsDetail({
     allCards.filter(c => cardSt(c) === 'merge_queue' || str(c.wait?.kind).toLowerCase() === 'merge_queue').length
   ) || 0
   const inCiCount = Number(pipeline.in_ci_mq ?? metrics.in_ci_mq ?? (prCiCount + mqCount)) || 0
-  const maxConc = Number(header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? 4) || 4
+  const maxConc = header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? null
   const total = Math.max(settled + running, Number(metrics.total ?? header.total ?? 0) || 0)
   const pct = total > 0 ? Math.round((settled / total) * 100) : 0
   const cbTripped = Number(metrics.cbTrippedCount ?? metrics.cb_tripped ?? 0) || 0

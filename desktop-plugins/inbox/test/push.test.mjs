@@ -105,7 +105,7 @@ test('register: subscribes to the push, polls every 5 min only while visible, re
       onDispose: fn => disposers.push(fn)
     })
     await sleep(10)
-    assert.deepEqual(subs, [m.CHANGED_EVENT, m.SESSION_PANEL_CHANGED_EVENT, '*'])
+    assert.deepEqual(subs, [m.CHANGED_EVENT, m.SESSION_PANEL_CHANGED_EVENT, m.AURORA_EVENT, '*'])
     assert.deepEqual(intervals.map(i => i.ms), [5 * 60_000, 20_000])
     const base = reads
     doc.hidden = true

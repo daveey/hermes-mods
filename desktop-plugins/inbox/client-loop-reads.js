@@ -40,6 +40,13 @@ export function createLoopReads({
     return token
   }
 
+  const applyControlPatch = (row, patch) => {
+    const merged = { ...row, ...patch }
+    // paused is canonical; invalidate only a stale paused status alias on resume.
+    if (patch.paused === false && merged.status === 'paused') merged.status = null
+    return merged
+  }
+
   const mergeLaneControls = (lane, row, snapshot, surface) => {
     const ack = laneControlAcks.get(lane)
     if (!ack) return row
@@ -52,7 +59,7 @@ export function createLoopReads({
       : key in row)
     const matches = keys.length > 0 && keys.every(key => row[key] === ack.patch[key])
     if (snapshot.get(lane) === ack && matches) ack[surface] = false
-    return snapshot.get(lane) !== ack || ack[surface] ? { ...row, ...ack.patch } : row
+    return snapshot.get(lane) !== ack || ack[surface] ? applyControlPatch(row, ack.patch) : row
   }
 
   const mergeControlList = (rows, snapshot, surface = 'listPending') => Array.isArray(rows)
@@ -60,7 +67,7 @@ export function createLoopReads({
 
   const acknowledgeLaneControl = (lane, res, token) => {
     if (laneWriteTokens.get(lane) !== token) return
-    const row = res?.lane
+    const row = res?.lane && typeof res.lane === 'object' ? res.lane : res
     if (!row || typeof row !== 'object') return
     const patch = {}
     for (const [key, value] of Object.entries(row)) {
@@ -72,18 +79,18 @@ export function createLoopReads({
     // Only the written lane changes here; other lanes may already have accepted
     // newer authoritative values after their own acknowledgements converged.
     const patchRows = rows => Array.isArray(rows) ? rows.map(row =>
-      str(row?.lane || row?.name) === lane ? { ...row, ...patch } : row) : []
+      str(row?.lane || row?.name) === lane ? applyControlPatch(row, patch) : row) : []
     $loopsData.set({ ...data,
       loops: patchRows(data.loops),
       project_role_mixes: patchRows(data.project_role_mixes),
       lanes_without_loop: patchRows(data.lanes_without_loop),
-      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? { ...value, ...patch } : value]))
+      aurora_lanes: Object.fromEntries(Object.entries(data.aurora_lanes || {}).map(([key, value]) => [key, key === lane ? applyControlPatch(value, patch) : value]))
     })
     const views = $loopViewByLane.get() || {}
     const view = views[lane] || { lane }
     $loopViewByLane.set({ ...views, [lane]: { ...view,
-      lane_summary: { ...(view.lane_summary || {}), ...patch },
-      governor: { ...(view.governor || {}), ...patch }
+      lane_summary: applyControlPatch(view.lane_summary || {}, patch),
+      governor: applyControlPatch(view.governor || {}, patch)
     } })
   }
 
@@ -97,7 +104,14 @@ export function createLoopReads({
 
   let lastAskDriftRefreshAt = 0
 
-  const fetchLoops = async ({ silent = false, window = null, force = false } = {}) => {
+  const fetchLoops = async ({ silent = false, window = null, force = false, afterInflight = false, signal = null } = {}) => {
+    if (signal?.aborted) return null
+    // An invalidation needs a snapshot newer than any read already in flight.
+    // Ordinary polls still coalesce; explicit force refreshes bypass caches.
+    if (afterInflight && loopsInflight) {
+      await loopsInflight
+      return fetchLoops({ silent, window, force, signal })
+    }
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
     if (!force && loopsInflight && loopsInflightWin === win) {
@@ -128,7 +142,7 @@ export function createLoopReads({
         try {
           const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 35_000 } : { timeoutMs: 35_000 }
           const res = await ctx.rest(loopsPath, opts)
-          if (seq !== loopsFetchSeq) return $loopsData.get()
+          if (signal?.aborted || seq !== loopsFetchSeq) return $loopsData.get()
           if (res && typeof res === 'object') {
             const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
             const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
@@ -148,7 +162,7 @@ export function createLoopReads({
           lastErr = e
         }
       }
-      if (seq !== loopsFetchSeq) return $loopsData.get()
+      if (signal?.aborted || seq !== loopsFetchSeq) return $loopsData.get()
       if (chosen) {
         const rawPresets = (chosen.role_policy_presets && typeof chosen.role_policy_presets === 'object')
           ? chosen.role_policy_presets
@@ -222,11 +236,16 @@ export function createLoopReads({
 
   const loopViewInFlight = new Map()
 
-  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false } = {}) => {
+  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false, afterInflight = false, signal = null } = {}) => {
+    if (signal?.aborted) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
     const campKey = str(campaign).trim()
     const inflightKey = `${laneKey}|${campKey}`
+    if (afterInflight && loopViewInFlight.has(inflightKey)) {
+      await loopViewInFlight.get(inflightKey)
+      return fetchLoopView(laneKey, { campaign, silent, coalesce: true, signal })
+    }
     if (coalesce && loopViewInFlight.has(inflightKey)) {
       return loopViewInFlight.get(inflightKey)
     }
@@ -240,7 +259,7 @@ export function createLoopReads({
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
         const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 25_000 }))
-        if (seq !== loopViewFetchSeq.get(laneKey)) return null
+        if (signal?.aborted || seq !== loopViewFetchSeq.get(laneKey)) return null
         if (res && typeof res === 'object') {
           $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: { ...res, lane_summary: mergeLaneControls(laneKey, res.lane_summary, controlSnapshot, 'viewPending'), governor: mergeLaneControls(laneKey, res.governor, controlSnapshot, 'governorPending') } })
         }
@@ -252,6 +271,7 @@ export function createLoopReads({
         }
         return res
       } catch (e) {
+        if (signal?.aborted) return null
         const msg = str(e?.message || e)
         $loopViewError.set(msg)
         if (seq === loopViewFetchSeq.get(laneKey)) {

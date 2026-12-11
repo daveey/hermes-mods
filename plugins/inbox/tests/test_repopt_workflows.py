@@ -42,6 +42,37 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         self.assertEqual(calls[0][2]["body"], {"actor": "operator:desktop", "reason": "canary pause"})
 
 
+    def test_update_lane_governor_forwards_explicit_clear_and_pause(self) -> None:
+        calls = []
+
+        row = {"name": "alpha", "max_concurrent_runs": 4, "paused": False, "pause_epoch": 3}
+        def request(base, token, method, path, *, body=None, **kwargs):
+            calls.append((method, path, body))
+            if method == "GET" and path.endswith("/policy"):
+                return {"revision": 7}
+            if method == "PATCH":
+                self.assertEqual(body["changes"], {"throttle.mode": "elastic", "throttle.cap": None})
+                self.assertEqual(body["expected_revision"], 7)
+                row["max_concurrent_runs"] = None
+                return {"policy": {"revision": 8}}
+            if method == "POST":
+                row["paused"] = path.endswith("/pause")
+                if path.endswith("/resume"):
+                    self.assertEqual(body["expected_epoch"], 3)
+                return {"lane": dict(row)}
+            return {"lanes": [dict(row)]}
+
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), request_json=request)
+        with mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp):
+            for paused in (True, False):
+                out = self.bridge.update_lane_governor(self.hermes_home, "alpha", {
+                    "max_concurrent_runs": None, "clear_max_concurrent_runs": True, "paused": paused,
+                })
+                self.assertIsNone(out["lane"]["max_concurrent_runs"])
+                self.assertEqual(out["lane"]["paused"], paused)
+                self.assertEqual(calls[-1][:2], ("GET", "/v1/lanes"))
+                self.assertFalse(any(method == "PUT" for method, _, _ in calls))
+
     def test_preview_bootstrap_and_rejects_external_paths(self) -> None:
         repos = self._setup_sample_repos()
         with mock.patch.object(self.bridge, "_code_root", return_value=self.code_root):

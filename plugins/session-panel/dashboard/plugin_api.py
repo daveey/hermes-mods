@@ -24,6 +24,7 @@ _API_COMPONENTS = (
     'api_card_details.py',
     'api_readers.py',
     'api_serialization.py',
+    'api_aurora.py',
     'api_lifecycle.py',
     'api_watch.py',
     'api_producer.py',
