@@ -126,6 +126,33 @@ test('standalone decision forces a read after a direct pre-write flight', async 
   } finally { store.dispose(); globalThis.window = previous }
 })
 
+for (const action of ['archive', 'accept', 'junk', 'act']) {
+  test(`${action} reconciles after a pending pre-write card read`, async () => {
+    const previous = globalThis.window
+    globalThis.window = new EventTarget()
+    let requests = 0, release, committed = false
+    const store = createStore({ rest: async (path, opts) => {
+      if (opts?.method === 'POST') { committed = true; return { ok: true } }
+      assert.equal(path, '/items')
+      const pass = ++requests
+      const items = committed ? [] : [{ session_id: 'S', updated_at: 1 }]
+      if (pass === 2) await new Promise(resolve => { release = resolve })
+      return { items, asks: [], asks_ok: true, asks_configured: true }
+    } })
+    try {
+      await store.refresh()
+      const item = store.$items.get()[0]
+      const old = store.refresh()
+      await tick()
+      if (action === 'archive' || action === 'accept') await store[action](item)
+      else await store.act(item, { id: action, kind: action === 'junk' ? 'junk' : 'task' })
+      release(); await old; await tick(); await tick()
+      assert.equal(requests, 3, 'write requires a new read after the stale pass')
+      assert.deepEqual(store.$items.get(), [], 'stale pre-write answer cannot remain painted')
+    } finally { store.dispose(); globalThis.window = previous }
+  })
+}
+
 test('direct and canonical ordinary model passes deduplicate in both orders', async () => {
   for (const canonicalFirst of [false, true]) {
     const previous = globalThis.window

@@ -534,7 +534,7 @@ export function createStore(ctx) {
     ctx,
     $items,
     $busy,
-    refresh,
+    refresh: refreshCommitted,
     submitSessionPrompt,
     open,
     localRiffs,
