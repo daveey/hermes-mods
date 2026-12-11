@@ -258,8 +258,7 @@ test('plugin retires composer.top Bar while keeping read-only LegacySocialCard f
 })
 
 test('BTN style keeps button labels nowrap by default', async () => {
-  const src = (await import('node:fs')).readFileSync(new URL('../plugin.js', import.meta.url), 'utf8')
-  const btn = /const BTN =\s*'([^']*)'/.exec(src)[1]
+  const { BTN: btn } = await import('../aurora-client.js')
   assert.match(btn, /\bwhitespace-nowrap\b/)
   assert.match(btn, /\bshrink-0\b/)
 })
