@@ -137,8 +137,22 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.equal(onlineStore.$state.get().groups[0].accounts[0].vaultId, 'codex-v1')
   assert.equal(onlineStore.$state.get().groups[0].forecast?.verdict, 'ok')
   assert.equal(onlineStore.$state.get().groups[0].forecast?.left, 70)
+  assert.equal(onlineStore.$state.get().groups[0].forecast?.curve?.length, 169)
   assert.deepEqual(onlinePaths, ['/vault/accounts'])
   assert.equal(modelOptsCalls, 0)
+
+  const nowMs = Date.UTC(2026, 11, 11, 12, 0, 0)
+  const burnFc = m.vaultForecast({
+    ready: 2,
+    accounts: [
+      { disabled: false, state: 'ready', windows: [{ label: 'week', used_percent: 60, reset_at: new Date(nowMs + 48 * 3600_000).toISOString() }] },
+      { disabled: false, state: 'ready', windows: [{ label: 'week', used_percent: 20, reset_at: new Date(nowMs + 96 * 3600_000).toISOString() }] },
+    ],
+  }, nowMs)
+  assert.equal(burnFc.curve.length, 169)
+  assert.ok(burnFc.burn_per_h > 0)
+  assert.deepEqual(burnFc.resets_h, [48, 96])
+  assert.ok(m.Sparkline({ f: burnFc, w: 64, h: 14 }) !== null)
 })
 
 test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {
