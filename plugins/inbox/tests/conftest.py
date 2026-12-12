@@ -102,7 +102,7 @@ def joined_inbox_watchers(monkeypatch):
 def isolated_stores(tmp_path, monkeypatch, joined_inbox_watchers):
     """Every test, including parser/error paths, gets private stores before executing."""
     for key in list(os.environ):
-        if key.startswith(("HERMES_AURORA", "HERMES_CP_", "HERMES_CONTROL_PLANE")):
+        if key.startswith(("HERMES_AURORA", "HERMES_CP_", "HERMES_CONTROL_PLANE", "HERMES_LLM_")):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))

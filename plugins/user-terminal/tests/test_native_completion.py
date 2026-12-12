@@ -217,6 +217,9 @@ def test_disabled_backend_refuses_native_job_before_gateway(tmp_path, monkeypatc
     from hermes_cli import plugins
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_USER_TERMINAL_DIR', str(tmp_path / 'jobs'))
+    # Explicit legacy-provider control, independent of core's pytest default.
+    import persistence_assembly
+    monkeypatch.setattr(persistence_assembly, '_test_default_provider', 'sqlite', raising=False)
     monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
     monkeypatch.setattr(ut, 'confirm_mode', lambda: 'off')
     monkeypatch.setattr(plugins, '_published_gateway_message_injector', (object(), None))
