@@ -2,7 +2,7 @@
 // Gateway workers (card runs) and CI workers (GitHub Actions) from GET /v1/fleet.
 import { createElement as h, useEffect, useMemo, useState } from 'react'
 import { PALETTE_AREA, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, useQuery } from '@hermes/plugin-sdk'
-import { Runners, useNow, useVisible } from './controls.js'
+import { Runners, WorkersTroubleChip, useNow, useVisible } from './controls.js'
 import { CiChip, CiPanel, ciModel } from './ci.js'
 import { BAR, createRepairClient, text, transportFor } from './core.js'
 import { RUNNERS_VERSION } from './scaler-client.js'
@@ -13,7 +13,7 @@ export { BACKOFF_MAX_MS, FLEET_EVENT, POLL_CLOSED_MS, POLL_OPEN_MS, PUSH_TRUST_M
 export { CI_GROUPS, CI_HISTORY_MAX_MS, CI_STALE_MS, CiChip, CiPanel, EVENT_WORDS, TIMELINE_GAP, TIMELINE_LANES, TIMELINE_WINDOW_MS, Timeline, ciCategory, ciModel, clockTime, eventTip, groupCi, timelineAxis, timelineTicks, timelineX } from './ci.js'
 export { RUNNERS_VERSION, SCALER_COMMIT_MS, SCALER_MAX_WORKERS, SCALER_PEER_WAIT_MS, SCALER_READ_TIMEOUT_MS, createScalerClient } from './scaler-client.js'
 export { createCapsClient } from './caps.js'
-export { Panel, PipChip, Runners, ScalerControls, WorkerTroubleSparkline, meterTone, onPush, pipGroups } from './controls.js'
+export { Panel, PipChip, Runners, ScalerControls, WorkerTroubleSparkline, WorkersTroubleChip, meterTone, onPush, pipGroups } from './controls.js'
 export { CSS } from './styles.js'
 
 export function CI({ ctx }) {
@@ -55,6 +55,7 @@ export default {
     style.textContent = CSS
     document.head.append(style)
     ctx.onDispose(() => style.remove())
+    ctx.register({ id: 'workers-trouble-chip', area: STATUSBAR_AREAS.right, order: 5, render: () => h(WorkersTroubleChip, { ctx }) })
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 6, render: () => h(Runners, { ctx }) })
     ctx.register({ id: 'ci-chip', area: STATUSBAR_AREAS.right, order: 7, render: () => h(CI, { ctx }) })
     ctx.register({ id: 'show-ci', area: PALETTE_AREA, data: {
