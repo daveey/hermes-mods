@@ -33,19 +33,11 @@ def _fetch_hermes_llm_lane_rates(home: Path) -> dict[str, float]:
     """Fetch per-lane live tokens_io/min from hermes-llm (/v1/stats/series?range=15m&by=lane)."""
     url = (os.environ.get("HERMES_LLM_URL") or "").strip().rstrip("/")
     tok = (os.environ.get("HERMES_LLM_TOKEN") or "").strip()
+    cp = _aurora_cp()
     if not url:
-        for fname in ("aurora-cp.env", ".env"):
-            fpath = home / fname
-            if fpath.is_file():
-                try:
-                    for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        s = line.strip()
-                        if s.startswith("HERMES_LLM_URL="):
-                            url = s.split("=", 1)[1].strip().strip("\"'").rstrip("/")
-                        elif not tok and s.startswith("HERMES_LLM_TOKEN="):
-                            tok = s.split("=", 1)[1].strip().strip("\"'")
-                except OSError:
-                    pass
+        url = cp.env_value("HERMES_LLM_URL", home).rstrip("/")
+    if not tok:
+        tok = cp.env_value("HERMES_LLM_TOKEN", home)
     if not url:
         return {}
     if not tok:
