@@ -2003,7 +2003,6 @@ class Feed:
             return len(self._publish({}, heartbeat=True))
         started = time.monotonic()
         pushed, pending, tried = 0, set(dirty), set()
-        # One shared read scope for the whole pass, every chunk (readers without one keep per-chunk scopes).
         pass_scope = getattr(self.readers, 'pass_scope', None)
         with self.lock:
             self._active_refresh = set(refresh_due)
@@ -2096,8 +2095,6 @@ class Feed:
                     'failures': {s: dict(f) for s, f in self.failures.items()}, 'last_tick_s': round(self.last_tick_s, 3), 'timing': dict(getattr(self, 'timing', {})),
                     'decision_failures': sorted(self._decision_failures),
                     'stopped': self.stopped.is_set()}
-
-
 def with_terminal_history(tasks: list[dict], history: list[dict], ids: Iterable[str]) -> list[dict]:
     """Union live session tasks with core's receipt projection, so `done` includes settled remote receipts."""
     def identity(row):
