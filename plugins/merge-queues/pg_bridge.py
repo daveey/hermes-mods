@@ -90,13 +90,19 @@ def aurora_config(path):
 
 def _load_transport():
     import importlib.util
+    import sys
+    import uuid
     from pathlib import Path
     path = Path(__file__).resolve().parents[1] / "pg_schema_transport.py"
-    spec = importlib.util.spec_from_file_location("_pg_schema_transport", path)
+    spec = importlib.util.spec_from_file_location("_pg_schema_transport_" + uuid.uuid4().hex, path)
     if spec is None or spec.loader is None:
         raise ImportError("cannot load stateless PG transport")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
     return module
 
 
