@@ -137,6 +137,29 @@ def test_relisted_retired_identity_is_skipped_not_fatal(tmp_path):
         assert store.get('Runner', ghost['id']) is None
 
 
+@pytest.mark.parametrize('name', ['blacksmith-4vcpu-old', 'nsc-old', 'asg-ci-i-0123-old'])
+@pytest.mark.parametrize('missing', [False, True])
+def test_prune_elastic_ttl_without_complete_scope_enumeration(tmp_path, name, missing):
+    from plugins.runners.health import State
+    from plugins.runners.store import Store
+    now = 200_000
+    gone = runner(1, display_name=name)
+    fixed = runner(2, display_name='fixed-mac')
+    bound = runner(3, display_name=name, host_id=HOST)
+    recent = runner(4, display_name=name)
+    busy = runner(5, display_name=name)
+    with Store(tmp_path / 'state.sqlite') as store:
+        _seed(store, [gone, fixed, bound, busy], at=now - 86401)
+        _seed(store, [recent], at=now - 60)
+        store.save_health(gone['id'], State(registration='missing' if missing else 'online',
+                          at=now - 86401, processed_at=now))
+        store.put('Job', dict(F['Job'], id='obj_' + _hex(9), assigned_runner_id=busy['id'], status='running'), at=now)
+        assert store.prune(now=now) >= 1
+        assert store.get('Runner', gone['id']) is None
+        assert store.tombstone(gone['id']) is not None
+        assert {r['id'] for r in store.active('Runner')} == {r['id'] for r in [fixed, bound, recent, busy]}
+
+
 def test_retire_after_is_validated():
     from plugins.runners.collector import Collector
     for bad in (0, -1, True, '3600'):

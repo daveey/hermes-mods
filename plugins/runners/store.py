@@ -344,6 +344,9 @@ class Store:
 
     def prune(self, *, now=None, observations_days=30, audit_days=90, retired_days=30,
               raw_observation_days=2, churn_days=1):
+        # CP also retires unbound elastic registrations last seen >1 hour ago,
+        # even when their scope has not received complete absence enumerations.
+        # Fixed machines and active work/reservations are excluded server-side.
         stamp = _timestamp(now)
         for value in (observations_days, audit_days, retired_days, raw_observation_days, churn_days):
             if type(value) is not int or value < 1:
