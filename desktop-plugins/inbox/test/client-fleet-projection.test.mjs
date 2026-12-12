@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, render, text, slot, FLEET_BODY } from './helpers/loops-ui.mjs'
+import { m, host, render, text, slot, FLEET_BODY } from './helpers/loops-ui.mjs'
 
 const { projectFleet, createFleetReader, EMPTY_FLEET } = await import('../client-fleet-projection.js')
 const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } }
@@ -216,4 +216,21 @@ test('an accepted snapshot is retired when it crosses its freshness bound', asyn
   assert.equal($fleet.get().available, true)
   await new Promise(r => setTimeout(r, 120))
   assert.deepEqual([$fleet.get().available, $fleet.get().reason], [false, 'fleet_capacity_stale'])
+})
+
+test('fleet follows the gateway that last served Loops, not the routed one, once a read picked another', async () => {
+  const prev = [host.activeConnectionId, host.state.gateways]
+  host.activeConnectionId = () => 'a'
+  host.state.gateways = { get: () => [{ id: 'a', kind: 'ssh' }, { id: 'b', kind: 'ssh' }] }
+  try {
+    const seen = []
+    const store = m.createStore({
+      api: async r => { seen.push(r.connectionId); return FLEET_BODY },
+      rest: async (_p, o) => { if (o.connectionId === 'a') throw new Error('down'); return { available: true, loops: [{ id: 1 }], workers: [] } }
+    })
+    await store.fetchLoops()
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(store.$loopsGateway.get(), 'b')
+    assert.equal(seen[seen.length - 1], 'b')
+  } finally { [host.activeConnectionId, host.state.gateways] = prev }
 })
