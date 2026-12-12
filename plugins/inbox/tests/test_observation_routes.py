@@ -34,7 +34,7 @@ def test_observation_is_explicit_and_does_not_enter_transactions(monkeypatch):
     assert conn.observed_version() == 7
     assert calls[0] == ('/v1/stores/pg-schema/inbox/observe', {'namespace': 'namespace-a'})
     assert not conn.in_transaction
-    conn._tx_id = 'fixture'
+    conn._pending = []
     with pytest.raises(storage.ProgrammingError):
         conn.observed_version()
     assert len(calls) == 1

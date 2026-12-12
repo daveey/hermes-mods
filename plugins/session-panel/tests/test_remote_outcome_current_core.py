@@ -122,7 +122,7 @@ def test_remote_outcome_single_many_runtime_initial_and_copy(remote):
     many['chat']['outcome_json']['status']['kind'] = 'corrupted'
     assert reader.decision_inputs('chat', ['chat'])['outcome_json'] == expected
     assert seen == [('POST', '/v1/sessions/batch', 'Bearer ' + token[0]),
-                    ('POST', '/v1/stores/pg-schema/compute_rentals/tx/begin', 'Bearer ' + token[0])]
+                    ('POST', '/v1/stores/pg-schema/compute_rentals/exec', 'Bearer ' + token[0])]
     assert cp.requests[0][2] == {'session_ids': ['chat'], 'profile_name': 'default'}
 
 

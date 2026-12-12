@@ -98,6 +98,42 @@ class PGCursor:
         return iter(self.fetchall())
 
 
+class _DeferredCursor:
+    """Result of a buffered write: observing it (rowcount, rows) sends the pending batch."""
+
+    def __init__(self, conn: Any):
+        self._conn = conn
+        self._real: Optional[PGCursor] = None
+
+    def _fill(self, item: dict[str, Any], use_row_factory: bool) -> None:
+        self._real = PGCursor(item.get("columns", []), item.get("rows", []), item.get("rowcount", -1), use_row_factory)
+        self._conn = None
+
+    def _resolve(self) -> PGCursor:
+        if self._real is None and self._conn is not None:
+            self._conn._flush()
+        if self._real is None:
+            raise OperationalError("statement was discarded before it was sent")
+        return self._real
+
+    @property
+    def rowcount(self) -> int:
+        return self._resolve().rowcount
+
+    @property
+    def description(self) -> Any:
+        return self._resolve().description
+
+    def fetchone(self) -> Any:
+        return self._resolve().fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return self._resolve().fetchall()
+
+    def __iter__(self):
+        return iter(self._resolve().fetchall())
+
+
 _BEGIN_RE = re.compile(r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*;?\s*$", re.I)
 _COMMIT_RE = re.compile(r"^\s*COMMIT\s*;?\s*$", re.I)
 _ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\s*;?\s*$", re.I)
@@ -142,13 +178,14 @@ class CPPostgresConnection:
         self.timeout = timeout
         self.row_factory: Any = PGRow
         self.isolation_level: Any = None
-        self._tx_id: Optional[str] = None
+        self._pending: Optional[list[dict[str, Any]]] = None
+        self._slots: list[_DeferredCursor] = []
         self._closed = False
         self.touched_sessions: set[str] = set()
 
     @property
     def in_transaction(self) -> bool:
-        return self._tx_id is not None
+        return self._pending is not None
 
     def _post(self, path: str, payload: dict[str, Any], *, retry_transient: bool = False) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
@@ -174,8 +211,6 @@ class CPPostgresConnection:
                     err = {"detail": body_text}
                 ecls = err.get("error_class")
                 detail = err.get("detail") or body_text
-                if detail == "transaction_not_found":
-                    self._tx_id = None
                 if ecls == "IntegrityError" or exc.code == 409:
                     raise IntegrityError(detail) from None
                 raise OperationalError(detail) from None
@@ -190,15 +225,26 @@ class CPPostgresConnection:
         return self.row_factory is PGRow
 
     def begin(self, *, read_only: Optional[bool] = None) -> None:
-        if self._tx_id is not None:
-            return
+        """Buffer writes until commit(); the CP keeps no transaction between requests."""
         ro = self.read_only if read_only is None else read_only
-        res = self._post(
-            f"/v1/stores/pg-schema/{self.schema}/tx/begin",
-            {"read_only": ro},
-            retry_transient=True,
-        )
-        self._tx_id = res["tx_id"]
+        if self._pending is None and not ro:
+            self._pending = []
+
+    def _flush(self) -> None:
+        """Send all buffered writes as ONE atomic CP /exec batch."""
+        pending, slots = self._pending, self._slots
+        if not pending:
+            return
+        self._pending, self._slots = [], []
+        res = self._post(f"/v1/stores/pg-schema/{self.schema}/exec", {"read_only": False, "statements": pending})
+        for slot, item in zip(slots, res.get("results") or []):
+            slot._fill(item, self._use_row_factory())
+
+    def _buffer(self, statement: dict[str, Any]) -> Any:
+        slot = _DeferredCursor(self)
+        self._pending.append(statement)
+        self._slots.append(slot)
+        return slot
 
     def _track_touched(self, sql: str, params: list[Any]) -> None:
         if self.read_only or self.schema != "user_steps":
@@ -232,14 +278,16 @@ class CPPostgresConnection:
 
         params = list(parameters) if parameters is not None else []
         self._track_touched(sql, params)
-        if self._tx_id is not None:
-            res = self._post(
-                f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
-                {"sql": sql, "params": params},
-            )
-            return PGCursor(res.get("columns", []), res.get("rows", []), res.get("rowcount", -1), self._use_row_factory())
-
-        # Single-shot fast path (no lingering server tx!)
+        if self._pending is not None:
+            first_word = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+            if first_word not in ("SELECT", "WITH", "PRAGMA"):
+                return self._buffer({"sql": sql, "params": params})
+            if self._pending:
+                # A read after buffered writes goes out in the same atomic batch.
+                slot = self._buffer({"sql": sql, "params": params})
+                self._flush()
+                return slot._resolve()
+        # Single-shot request (the CP keeps no transaction)
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params": params}]},
@@ -252,12 +300,8 @@ class CPPostgresConnection:
         plist = [list(p) for p in seq_of_parameters]
         if not plist:
             return PGCursor([], [], 0, self._use_row_factory())
-        if self._tx_id is not None:
-            res = self._post(
-                f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
-                {"sql": sql, "params_list": plist},
-            )
-            return PGCursor([], [], res.get("rowcount", len(plist)), self._use_row_factory())
+        if self._pending is not None:
+            return self._buffer({"sql": sql, "params_list": plist})
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params_list": plist}]},
@@ -270,19 +314,15 @@ class CPPostgresConnection:
         return PGCursor([], [], 0, self._use_row_factory())
 
     def commit(self) -> None:
-        if self._tx_id is not None:
-            tx_id = self._tx_id
-            self._tx_id = None
-            self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{tx_id}/commit", {})
+        try:
+            self._flush()
+        finally:
+            self._pending, self._slots = None, []
 
     def rollback(self) -> None:
-        if self._tx_id is not None:
-            tx_id = self._tx_id
-            self._tx_id = None
-            try:
-                self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{tx_id}/rollback", {})
-            except Exception:
-                pass
+        for slot in self._slots:
+            slot._conn = None
+        self._pending, self._slots = None, []
 
     def close(self) -> None:
         if not self._closed:

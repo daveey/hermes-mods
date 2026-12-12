@@ -91,37 +91,46 @@ def test_pg_bridge_retries_transient_begin_and_readonly_exec(monkeypatch):
         def __exit__(self, *args):
             return False
 
-    begin_outcomes = [
-        http.client.RemoteDisconnected('CP restarting'),
-        urllib.error.HTTPError('http://cp', 503, 'Unavailable', {}, io.BytesIO(b'{"detail":"restarting"}')),
-        _Resp({'tx_id': 'tx-123'}),
-    ]
-    seen_paths = []
+    seen = []
 
     def fake_urlopen(req, timeout=30):
-        seen_paths.append(req.full_url)
-        nxt = begin_outcomes.pop(0)
-        if isinstance(nxt, BaseException):
-            raise nxt
-        return nxt
+        seen.append((req.full_url, json.loads(req.data)))
+        return _Resp({'results': [{'columns': [], 'rows': [], 'rowcount': 1}] * 2})
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
     conn = pg_bridge.CPPostgresConnection('http://127.0.0.1:8780', 'tok', schema='throughput_value')
-    conn.begin()
-    assert conn._tx_id == 'tx-123'
-    assert len(seen_paths) == 3
+    with conn:
+        conn.begin()
+        first = conn.execute('INSERT INTO t VALUES (?)', (1,))
+        conn.execute('UPDATE t SET a=?', (2,))
+        assert seen == []  # nothing is sent (and no server tx exists) until the with-body exits
+    assert len(seen) == 1 and seen[0][0].endswith('/pg-schema/throughput_value/exec')
+    assert [st['sql'] for st in seen[0][1]['statements']] == ['INSERT INTO t VALUES (?)', 'UPDATE t SET a=?']
+    assert first.rowcount == 1
+    assert not any('/tx/' in u for u, _ in seen)
 
-    # Non-idempotent tx/exec must NOT retry on RemoteDisconnected.
-    exec_calls = []
+    # A rolled-back with-body sends nothing.
+    seen.clear()
+    with pytest.raises(ValueError):
+        with conn:
+            conn.begin()
+            conn.execute('INSERT INTO t VALUES (?)', (3,))
+            raise ValueError('boom')
+    assert seen == []
+
+    # The buffered batch is never replayed on a disconnect.
+    calls = []
 
     def fail_once(req, timeout=30):
-        exec_calls.append(req.full_url)
-        raise http.client.RemoteDisconnected('mid-tx disconnect')
+        calls.append(req.full_url)
+        raise http.client.RemoteDisconnected('mid-batch disconnect')
 
     monkeypatch.setattr(urllib.request, 'urlopen', fail_once)
     with pytest.raises(RuntimeError):
-        conn.execute('SELECT 1')
-    assert len(exec_calls) == 1
+        with conn:
+            conn.begin()
+            conn.execute('INSERT INTO t VALUES (?)', (4,))
+    assert len(calls) == 1
 
     # Single-shot read-only exec DOES retry on transient 502/RemoteDisconnected.
     ro_outcomes = [

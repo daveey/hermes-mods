@@ -180,22 +180,29 @@ class _Posting:
                                   poster=named)
             db.create_session(sid, "desktop", model=model, cwd=routed or str(Path.home()))
             _set_session_hidden(db, sid, True)
-            conn.execute("INSERT INTO inbox.items(session_id,key,title,poster,accept_prompt,"
-                         "created_at,updated_at,state,type,fields_json,actions_json,cwd_explicit,ask_json,"
-                         "origin_session) VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
-                         (sid, key, title, poster, accept_prompt, now, now, snap["name"],
-                          json.dumps(fvals), json.dumps(snap), int(cwd is not None),
-                          json.dumps(ask) if ask else None, origin))
+            # The CP holds no transaction between requests, so the check-then-write is one
+            # guarded statement: a concurrent winner makes this insert a no-op.
+            won = conn.execute("INSERT INTO inbox.items(session_id,key,title,poster,accept_prompt,"
+                               "created_at,updated_at,state,type,fields_json,actions_json,cwd_explicit,ask_json,"
+                               "origin_session) SELECT ?,?,?,?,?,?,?,'open',?,?,?,?,?,? "
+                               "WHERE NOT EXISTS (SELECT 1 FROM inbox.items WHERE key IS ?)",
+                               (sid, key, title, poster, accept_prompt, now, now, snap["name"],
+                                json.dumps(fvals), json.dumps(snap), int(cwd is not None),
+                                json.dumps(ask) if ask else None, origin, key)).rowcount == 1
+            if not won:
+                _set_session_archived(db, sid, True)  # hidden orphan from the lost race
+                return {"applied": False, "reason": "exists", "snapshot": self._snapshot(conn, key, db)}
             text = (_post_text(title, body, accept_prompt, poster, prompt_label) if legacy else
                     _typed_post_text(title, body, poster, snap, fvals, sid))
         else:
             sid = current["session_id"]
             _aurora_refuse_active_turn(db, sid)
-            conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
-                         "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
-                         "origin_session=COALESCE(origin_session,?) WHERE session_id=?",
-                         (title, poster, accept_prompt, now, snap["name"], json.dumps(fvals),
-                          json.dumps(snap), json.dumps(ask) if ask else None, origin, sid))
+            if conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
+                            "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
+                            "origin_session=COALESCE(origin_session,?) WHERE session_id=? AND state='open'",
+                            (title, poster, accept_prompt, now, snap["name"], json.dumps(fvals),
+                             json.dumps(snap), json.dumps(ask) if ask else None, origin, sid)).rowcount != 1:
+                return {"applied": False, "reason": "changed", "snapshot": self._snapshot(conn, key, db)}
             text = (_update_text(body, accept_prompt, now, prompt_label) if legacy else
                     _typed_update_text(body, snap, fvals, now, sid))
         db.append_message(sid, "assistant", text)

@@ -102,7 +102,7 @@ def test_real_cp_value_semantics_and_atomic_overrides(local_cp):
     assert not (local_cp / 'cache/throughput/value.sqlite').exists()
 
 
-def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch):
+def test_pg_bridge_wraps_timeout_and_disconnect(monkeypatch):
     import http.client
     import io
     import json as _json
@@ -125,17 +125,6 @@ def test_pg_bridge_wraps_timeout_and_disconnect_and_clears_stale_tx(monkeypatch)
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_disconnect)
     with pytest.raises(RuntimeError, match='Remote end closed connection'):
         conn._post('/exec', {'sql': 'SELECT 1'})
-
-    conn._tx_id = 'tx_stale_123'
-
-    def _raise_tx_not_found(req, timeout=None):
-        body = io.BytesIO(_json.dumps({'detail': 'transaction_not_found'}).encode('utf-8'))
-        raise urllib.error.HTTPError(req.full_url, 404, 'Not Found', hdrs=None, fp=body)
-
-    monkeypatch.setattr(urllib.request, 'urlopen', _raise_tx_not_found)
-    with pytest.raises(RuntimeError, match='transaction_not_found'):
-        conn._post('/tx/tx_stale_123/exec', {'sql': 'SELECT 1'})
-    assert conn._tx_id is None
 
     # Idempotent single-shot writes (ValueStore.upsert_item/record_event/set_meta) retry transient timeouts once.
     attempts = 0

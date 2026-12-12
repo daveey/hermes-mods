@@ -76,7 +76,7 @@ def test_configured_profiles_route_without_legacy_file(live, monkeypatch):
         con.close()
 
 
-def test_atomic_uses_remote_transaction_without_sqlite(live, monkeypatch):
+def test_atomic_sends_one_stateless_batch_without_sqlite(live, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     class Sessions:
         _aurora_primary = True
@@ -87,15 +87,18 @@ def test_atomic_uses_remote_transaction_without_sqlite(live, monkeypatch):
     calls = []
     def post(self, path, payload):
         calls.append((path, payload))
-        if path.endswith('/tx/begin'):
-            return {'tx_id': 'fixture-tx'}
-        return {'columns': ['locked'], 'rows': [[True]], 'rowcount': 1}
+        assert '/tx/' not in path
+        return {'results': [{'columns': ['locked'], 'rows': [[True]], 'rowcount': 1}] * len(payload['statements'])}
     monkeypatch.setattr(bridge.Connection, '_post', post)
     with inbox._atomic() as (conn, db):
         assert isinstance(conn, bridge.Connection)
         conn.execute('SELECT * FROM inbox.items')
-    assert any(path.endswith('/commit') for path, _ in calls)
-    assert any('pg_advisory_xact_lock' in p.get('sql', '') for _, p in calls)
+        conn.execute("UPDATE inbox.items SET state='archived' WHERE session_id='s'")
+    writes = [p for _, p in calls if len(p['statements']) > 1]
+    assert len(writes) == 1, calls  # the buffered write is ONE atomic stateless /exec batch
+    assert 'pg_advisory_xact_lock' in writes[0]['statements'][0]['sql']
+    assert 'UPDATE items' in writes[0]['statements'][1]['sql']
+    assert not any('/tx/' in path for path, _ in calls)
     assert not inbox.path.exists()
 
 

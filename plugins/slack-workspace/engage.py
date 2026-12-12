@@ -148,17 +148,28 @@ class Engagements:
             c.execute("DELETE FROM eng_turn_failures WHERE engagement=?", (eid,))
 
     def record_turn_failure(self, eid: str, fingerprint: str, now: float) -> dict:
-        with self.store._conn() as c:
-            c.execute("BEGIN IMMEDIATE")
-            row = c.execute("SELECT * FROM eng_turn_failures WHERE engagement=?", (eid,)).fetchone()
+        # Optimistic compare-and-swap: the CP holds no transaction between requests, so each
+        # attempt reads the row and writes with a guard on exactly what it read.
+        for _ in range(8):
+            with self.store._conn() as c:
+                row = c.execute("SELECT * FROM eng_turn_failures WHERE engagement=?", (eid,)).fetchone()
             same = row is not None and row["fingerprint"] == fingerprint
             n = row["consecutive"] + 1 if same else 1
             signaled = bool(row["signaled"]) if same else False
             signal = n >= 3 and not signaled
             delay = 60 if n < 3 else min(3600, 300 * 2 ** min(n - 3, 4))
-            c.execute("INSERT OR REPLACE INTO eng_turn_failures VALUES (?,?,?,?,?)",
-                      (eid, fingerprint, n, now + delay, int(signaled or signal)))
-        return {"consecutive": n, "next_at": now + delay, "signal": signal}
+            values = (fingerprint, n, now + delay, int(signaled or signal))
+            with self.store._conn() as c:
+                if row is None:
+                    won = c.execute("INSERT INTO eng_turn_failures VALUES (?,?,?,?,?) "
+                                    "ON CONFLICT(engagement) DO NOTHING", (eid, *values)).rowcount == 1
+                else:
+                    won = c.execute("UPDATE eng_turn_failures SET fingerprint=?,consecutive=?,next_at=?,signaled=? "
+                                    "WHERE engagement=? AND fingerprint=? AND consecutive=? AND signaled=?",
+                                    (*values, eid, row["fingerprint"], row["consecutive"], row["signaled"])).rowcount == 1
+            if won:
+                return {"consecutive": n, "next_at": now + delay, "signal": signal}
+        raise RuntimeError("record_turn_failure: contended")
 
     # ---- batches --------------------------------------------------------------------------------
     def in_scope(self, e: dict, row: dict) -> bool:

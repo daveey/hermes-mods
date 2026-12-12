@@ -210,17 +210,11 @@ class Connection(_base.CPPostgresConnection):
         except (KeyError, IndexError, TypeError, ValueError):
             raise storage.OperationalError('invalid Inbox change observation') from None
 
-    def begin(self, *, read_only=None):
-        if self.in_transaction:
-            return
-        super().begin(read_only=read_only)
-        try:
-            # Match BEGIN IMMEDIATE's cross-process serialization before any
-            # conditional read, including when there is not yet a matching row.
-            super().execute("SELECT pg_advisory_xact_lock(hashtextextended('inbox:' || current_setting('hermes.store_namespace'), 0))")
-        except BaseException:
-            self.rollback()
-            raise
+    def _segment_prefix(self):
+        # Serialize the buffered write segment per namespace, like BEGIN IMMEDIATE did. The lock
+        # lives only for the one atomic /exec request; reads before it are not covered, so
+        # read-check-write callers must use guarded statements (WHERE state=... + rowcount).
+        return [{"sql": "SELECT pg_advisory_xact_lock(hashtextextended('inbox:' || current_setting('hermes.store_namespace'), 0))", "params": []}]
 
     def execute(self, sql, parameters=()):
         # Attached SQLite references become this connection's CP search_path;

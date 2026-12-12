@@ -96,10 +96,10 @@ def test_invalid_or_nonadvancing_pages_fail_closed(bridge, monkeypatch, page):
 def test_transaction_closed_and_live_test_guards(bridge, monkeypatch):
     monkeypatch.setattr(bridge.urllib.request, 'urlopen', lambda *a, **kw: pytest.fail('transport reached'))
     conn = bridge.Connection('http://127.0.0.1:1', 'fixture', 'ns')
-    conn._tx_id = 'tx'
+    conn._pending = []
     with pytest.raises(bridge.storage.ProgrammingError):
         conn.list_items()
-    conn._tx_id = None
+    conn._pending = None
     conn._closed = True
     with pytest.raises(bridge.storage.ProgrammingError):
         conn.get_item('a')
