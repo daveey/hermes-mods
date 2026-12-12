@@ -1,3 +1,4 @@
+import { renderFleetStrip } from './deck-fleet-strip.js'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   ACCENT,
@@ -15,6 +16,7 @@ import { renderRolesTab } from './deck-role-roi.js'
 import { extractPrNum, loopToneColor } from './deck-status.js'
 
 export function renderLoopsDetail({
+  fleet,
   loopViewByLane,
   selectedGateway,
   selectedLane,
@@ -109,7 +111,6 @@ export function renderLoopsDetail({
   const nextGateHumanHold = Boolean(nextGate?.hasHumanHold)
   const rootBlockers = Array.isArray(telemetry.rootBlockers) ? telemetry.rootBlockers : []
   const spineServices = Array.isArray(telemetry.spineServices) ? telemetry.spineServices : []
-  const workers = Array.isArray(telemetry.workers) ? telemetry.workers : []
   const groups = Array.isArray(telemetry.groups) ? telemetry.groups : []
   const inFlight = Array.isArray(view?.active) && view.active.length ? view.active : allCards.filter(c => ['running', 'in_progress', 'blocked', 'ci', 'merge_queue'].includes(cardSt(c)))
   const kaizen = telemetry.kaizen || {}
@@ -254,7 +255,7 @@ export function renderLoopsDetail({
         paused,
         selectedGateway,
         running,
-        workers
+        fleet
       }),
 
       // Lane Guardian Panel (mode toggle, manual triggers, retro meter, bottlenecks/suggestions, recent actions)
@@ -533,7 +534,7 @@ function renderDetailHeader({
   paused,
   selectedGateway,
   running,
-  workers
+  fleet
 }) {
   const detailLoop = loops.find(l => str(l?.lane) === selectedLane) || null
   const detailProjMix = projectRoleMixes.find(p => str(p?.lane) === selectedLane) || null
@@ -630,18 +631,7 @@ function renderDetailHeader({
           })
         ]
       }),
-      workers.length > 0
-        ? jsxs('div', {
-            'data-slot': 'loops-worker-fleet',
-            style: { display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: '0.65rem', color: C.muted },
-            children: workers.map((w, idx) =>
-              jsx('span', {
-                style: { padding: '1px 5px', borderRadius: 4, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
-                children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
-              }, idx)
-            )
-          })
-        : null
+      renderFleetStrip({ fleet, slotName: 'loops-worker-fleet', pad: '1px 5px', labelSize: '0.6rem', fontSize: '0.65rem', gap: 4 })
     ]
   })
 }

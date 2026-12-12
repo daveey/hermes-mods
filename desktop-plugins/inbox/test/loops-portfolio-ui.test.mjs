@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { m, host, render, all, text, slot, byAction, SAMPLE_LOOPS, SAMPLE_VIEW } from './helpers/loops-ui.mjs'
+import { m, host, render, all, text, slot, byAction, SAMPLE_LOOPS, SAMPLE_VIEW, FLEET_BODY } from './helpers/loops-ui.mjs'
 
 test('LoopsPage covers exact v2 build_unified_view schema across portfolio, detail (4 tabs), setup wizard, and matchLoopForEntry', async () => {
   const restCalls = []
@@ -8,7 +8,9 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   const prevNav = host.navigate
   host.navigate = p => navCalls.push(p)
 
+  const fleetCalls = []
   const ctx = {
+    api: async req => { fleetCalls.push(req); return FLEET_BODY },
     rest: async (path, opts = {}) => {
       restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
       if (path === '/loops' || path.startsWith('/loops?')) return SAMPLE_LOOPS
@@ -25,6 +27,10 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   try {
     // 1. Portfolio mode (unified deduplicated expandable rows, minimizable 1-line Role Mix, 1h/1d/7d/30d switcher, stuck badges)
     await store.fetchLoops()
+    await new Promise(r => setTimeout(r, 20)) // fetchLoops starts the fleet read in the background
+    const fleetReads = fleetCalls.filter(r => r.path.startsWith('/api/plugins/runners/'))
+    assert.equal(fleetReads.length, 1, 'fetchLoops triggers exactly one fleet read')
+    assert.equal(fleetReads[0].path, '/api/plugins/runners/v1/fleet?profile=default')
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')
     assert.equal(slot(portTree, 'loops-portfolio-kpis').length, 1)
@@ -32,6 +38,10 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(slot(portTree, 'portfolio-kpi-throughput')[0]), /\+18 today/)
     assert.match(text(slot(portTree, 'portfolio-kpi-health')[0]), /2 CB tripped/)
     assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /worker-a2 12\/16/)
+    assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /worker-a3 0\/4 \(draining\)/)
+    assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /2 unmatched ready/)
+    assert.doesNotMatch(text(slot(portTree, 'portfolio-worker-fleet')[0]), /legacy-loop-worker|registry-only/)
+    assert.match(text(slot(portTree, 'portfolio-kpi-execution')[0]), /12\/20 active/)
     assert.equal(byAction(portTree, 'open-add-repo').length, 1)
 
     // Timescale switcher (1h | 1d | 7d | 30d)
@@ -481,8 +491,10 @@ test('Aurora-only lanes and uncapped loops display live counts and roll into Liv
     await store.fetchLoops()
     const tree = render(m.LoopsPage({ store }))
     const kpiExec = text(slot(tree, 'portfolio-kpi-execution')[0])
-    // 9 (babybear) + 5 (hermes) + 1 (zero-capped) + 6 (default) + 3 (fresh-active) + 2 (capped-lane) = 26 active out of 16 + 0 + 8 = 24 capped slots
-    assert.match(kpiExec, /26\/24 active/)
+    // 9 (babybear) + 5 (hermes) + 1 (zero-capped) + 6 (default) + 3 (fresh-active) + 2 (capped-lane) = 26 running.
+    // Lane caps are never summed into capacity; without a fleet projection the KPI says so.
+    assert.match(kpiExec, /26 active · fleet unavailable/)
+    assert.doesNotMatch(kpiExec, /26\/24/)
     // scheduled: 2 + 2 + 1 = 5; blocked: 10 + 21 + 31 = 62
     assert.match(kpiExec, /5 scheduled · 62 blocked/)
 

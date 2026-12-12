@@ -1,3 +1,4 @@
+import { renderFleetStrip } from './deck-fleet-strip.js'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   ACCENT,
@@ -27,7 +28,7 @@ export function renderLoopsPortfolio({
   loopsError,
   renderHealthBanner,
   actionBusy,
-  portfolioWorkers,
+  fleet,
   roleMixMinimized,
   setRoleMixMinimized,
   expandedProjects,
@@ -49,8 +50,6 @@ export function renderLoopsPortfolio({
   }
   const totalRunning = loops.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
     + extraAuroraLanes.reduce((s, l) => s + (Number(l.running ?? l.active_runs ?? 0) || 0), 0)
-  const totalMaxSlots = loops.reduce((s, l) => s + (parseMaxCap(l.max_concurrent_runs) ?? 0), 0)
-    + extraAuroraLanes.reduce((s, l) => s + (parseMaxCap(l.max_concurrent_runs) ?? 0), 0)
   const totalScheduled = loops.reduce((s, l) => s + (Number(l.scheduled ?? 0) || 0), 0)
     + extraAuroraLanes.reduce((s, l) => s + (Number(l.scheduled ?? 0) || 0), 0)
   const totalBlocked = loops.reduce((s, l) => s + (Number(l.blocked ?? 0) || 0), 0)
@@ -265,7 +264,7 @@ export function renderLoopsPortfolio({
           totalRunning,
           totalRemaining,
           loops,
-          totalMaxSlots,
+          fleet,
           totalScheduled,
           totalBlocked,
           activeWin,
@@ -282,22 +281,8 @@ export function renderLoopsPortfolio({
         })
         : null,
 
-      // Shared Worker Fleet Strip
-      portfolioWorkers.length > 0
-        ? jsxs('div', {
-            'data-slot': 'portfolio-worker-fleet',
-            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, fontSize: '0.7rem', color: C.muted },
-            children: [
-              jsx('span', { style: { fontWeight: 650, textTransform: 'uppercase', fontSize: '0.65rem', marginRight: 2 }, children: 'Fleet:' }),
-              ...portfolioWorkers.map((w, idx) =>
-                jsx('span', {
-                  style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
-                  children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
-                }, idx)
-              )
-            ]
-          })
-        : null,
+      // Shared Worker Fleet Strip (canonical fleet-capacity/v1 projection)
+      renderFleetStrip({ fleet, slotName: 'portfolio-worker-fleet' }),
 
       // Minimizable Global Work Mix by Role (defaults to 1-line summary; click to expand full table)
       portfolioRoleMix
@@ -425,7 +410,7 @@ function renderPortfolioKpis({
   totalRunning,
   totalRemaining,
   loops,
-  totalMaxSlots,
+  fleet,
   totalScheduled,
   totalBlocked,
   activeWin,
@@ -465,7 +450,7 @@ function renderPortfolioKpis({
         style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)', display: 'flex', flexDirection: 'column', gap: 6 },
         children: [
           jsx('div', { style: { fontSize: '0.68rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
-          jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: totalRunning > 0 ? '#22c55e' : 'inherit' }, children: totalMaxSlots > 0 ? `${totalRunning}/${totalMaxSlots} active` : `${totalRunning} active` }),
+          jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: (fleet?.available ? fleet.totals.busy : totalRunning) > 0 ? '#22c55e' : 'inherit' }, children: fleet?.available ? `${fleet.totals.busy}/${fleet.totals.schedulable} active` : `${totalRunning} active · fleet unavailable` }),
           jsx('div', { style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${totalScheduled} scheduled · ${totalBlocked} blocked` })
         ]
       }),

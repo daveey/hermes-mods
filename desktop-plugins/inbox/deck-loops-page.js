@@ -14,6 +14,7 @@ import { renderLoopsPortfolio } from './deck-loops-portfolio.js'
 
 export function LoopsPage({ store }) {
   const loopsData = useValue(store.$loopsData)
+  const fleet = useValue(store.$loopsFleet || FALLBACK_BOOL_ATOM)
   const loopsWindow = useValue(store.$loopsWindow || EMPTY_LOOPS_ATOM)
   const loopsLoading = useValue(store.$loopsLoading)
   const loopsError = useValue(store.$loopsError)
@@ -55,7 +56,6 @@ export function LoopsPage({ store }) {
     return () => store.setOnLoopsRoute?.(false)
   }, [store])
   const loops = Array.isArray(loopsData?.loops) ? loopsData.loops : []
-  const portfolioWorkers = Array.isArray(loopsData?.workers) ? loopsData.workers : []
   const portfolioRoleMix = loopsData?.role_mix && typeof loopsData.role_mix === 'object' ? loopsData.role_mix : null
   const projectRoleMixes = Array.isArray(loopsData?.project_role_mixes) ? loopsData.project_role_mixes : []
   const rolePolicyPresets = loopsData?.role_policy_presets ?? loopsData?.rolePolicyPresets ?? null
@@ -107,6 +107,7 @@ export function LoopsPage({ store }) {
   // ── Per-Repo / Campaign Flight Deck (`mode === 'detail'`) ────────────────
   if (mode === 'detail' && selectedLane) {
     return renderLoopsDetail({
+      fleet,
       loopViewByLane,
       selectedGateway: store.selectedLoopsGateway?.() ?? loopsGateway,
       selectedLane,
@@ -164,7 +165,7 @@ export function LoopsPage({ store }) {
     loopsError,
     renderHealthBanner,
     actionBusy,
-    portfolioWorkers,
+    fleet,
     roleMixMinimized,
     setRoleMixMinimized,
     expandedProjects,
