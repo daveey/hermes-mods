@@ -1315,3 +1315,33 @@ def test_aurora_cp_gateway_section_uses_canonical_counts_without_ready_scan(api,
     assert section['unmatched_ready_by_reason'] == {'resource': 2}
     assert set(paths) == {'/v1/workers', '/v1/views/fleet'}
 
+
+def test_fleet_view_memoizes_digest_per_cached_body(disk_api, monkeypatch):
+    """Cache hits reuse the fleet digest without re-serializing the body; invalidation recomputes it."""
+    module, _, _, _, _, _ = disk_api
+    module.FLEET_CACHE_S = 60
+    builds = 0
+    def fake_build(profile):
+        nonlocal builds
+        builds += 1
+        return dict(contract_version=1, profile=profile, generated_at='2026-12-01T00:00:00Z',
+                    gateways=dict(state='ready', machines=[dict(name='hub', slots=builds, running=[])]),
+                    ci=dict(state='ready', machines=[]))
+    digest_calls = 0
+    real_digest = module.fleet_digest
+    def counting_digest(body):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digest(body)
+    monkeypatch.setattr(module, '_build_fleet', fake_build)
+    monkeypatch.setattr(module, 'fleet_digest', counting_digest)
+    first = module.fleet_view()
+    second = module.fleet_view()
+    assert first['hash'] == second['hash']
+    assert builds == 1 and digest_calls == 1
+    module._fleet_invalidate()
+    third = module.fleet_view()
+    assert third['hash'] != first['hash']
+    assert builds == 2 and digest_calls == 2
+
+
