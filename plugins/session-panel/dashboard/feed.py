@@ -1056,11 +1056,9 @@ class Feed:
         try:
             with batch(sessions) if sessions and callable(batch) else nullcontext():
                 for s in sessions:
-                    near = getattr(self.readers, 'pass_near_deadline', None)
-                    if refresh and callable(near) and near():
-                        with self.lock:
-                            self._retry.add(s)  # unattempted work is deferred, not a source failure
-                            self._attempted.discard(s)
+                    if refresh and callable(getattr(self.readers, 'pass_near_deadline', None)) and self.readers.pass_near_deadline():
+                        with self.lock:  # unattempted work is deferred, not a source failure
+                            self._retry.add(s), self._attempted.discard(s), self.__dict__.setdefault('_deferred', set()).add(s)
                         continue
                     with self.lock:
                         flight = self._flights.get(s)
@@ -1858,6 +1856,8 @@ class Feed:
             unsettled = {s for s in self._attempted if s in self._retry and s in self.interest}
             waiting = {s for s in self._retry | set(self.failures) if s in self.interest}
         self._hydrate_retry_at = self._spend('hydrate', unsettled, keep=waiting)
+        if self.__dict__.pop('_deferred', set()).intersection(self.interest):  # unstarted: no retry spent
+            self._hydrate_retry_at = min(self._hydrate_retry_at or 1e18, self.clock() + 0.1)
         return result
 
     def _tick(self) -> int:

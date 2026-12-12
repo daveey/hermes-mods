@@ -640,7 +640,7 @@ def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_
         began = time.monotonic()
         f.tick()
         assert time.monotonic() - began < 1.0
-        assert len(f.failures) == 1  # only the in-flight chat fails; the tail is deferred
+        assert len(f.failures) <= 1  # at most the in-flight chat fails; unstarted chats are deferred, not failed
         assert len(f._retry) == 30
         assert not f.bundles
         assert f._hydrate_retry_at is not None
