@@ -929,3 +929,47 @@ def test_standalone_batch_uses_board_batch_budget_while_pass_scope_keeps_pass_bu
         client = r._batch_scope()['aurora_client']
         remaining = client.deadline - t1
         assert remaining < 1.5
+
+
+def test_tick_with_many_watched_sessions_fits_pass_budget_at_realistic_cp_latency(monkeypatch, tmp_path):
+    """20+ watched chats at ~150ms/request must hydrate in one Feed.tick() without a single
+    'Aurora panel pass deadline exceeded' failure (the fixed 0.85s pass budget used to expire mid-sweep)."""
+    sessions = 24
+    cp = CountingCP(sessions)
+    cp.delay = 0.15
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(sessions)])
+    began = time.monotonic()
+    f.tick()
+    elapsed = time.monotonic() - began
+    try:
+        assert not f.failures, {s: v['error'] for s, v in f.failures.items()}
+        assert len(f.bundles) == sessions
+        # Real transport latency dominated: the pass is bounded by its (scaled) budget, not unbounded.
+        assert elapsed < api._AURORA_BOARD_BATCH_BUDGET_S + 1.0
+    finally:
+        if r._aurora_io is not None:
+            r._aurora_io.pool.shutdown(wait=True)
+
+
+def test_pass_budget_scales_with_dirty_sessions_but_is_capped(monkeypatch, tmp_path):
+    cp = CountingCP(2)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.5)
+    monkeypatch.setattr(api, '_AURORA_PASS_BASE_SESSIONS', 5)
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 2.0)
+    with r.pass_scope():
+        held = r._local.pass_reads
+        t0 = time.monotonic()
+        assert held['deadline'] - t0 < 0.6
+        r.extend_pass_budget(5)  # the base budget already covers 5 chats
+        assert held['deadline'] - time.monotonic() <= 0.5
+        r.extend_pass_budget(10)  # 2x the chats -> 2x the budget
+        assert 0.9 < held['deadline'] - time.monotonic() <= 1.0
+        before = held['deadline']
+        r.extend_pass_budget(2)  # never shrinks
+        assert held['deadline'] >= before
+        r.extend_pass_budget(1000)  # capped at the board-batch budget
+        assert 1.8 < held['deadline'] - time.monotonic() <= 2.0
