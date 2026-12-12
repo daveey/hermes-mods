@@ -2,7 +2,7 @@
  * Session Mentions — @-mention, read, and message sessions on ANY connected gateway.
  *
  * 1. Typeahead. In the composer:
- *      @photo        sessions on every connected gateway whose title matches
+ *      @photo        sessions on the primary gateway whose title matches
  *      @photo-gal    "-", "_", "." act as spaces (the @ token can't hold a space)
  *      @session:     the most recent sessions
  *    Sessions on the active gateway insert `@session:<profile>/<id>`; sessions on another
@@ -15,11 +15,11 @@
  * 4. Agent messaging. Courier loop: drains `cross_session` requests from every connected
  *    gateway that has the agent plugin (GET /api/plugins/session-mentions/outbox, with this Mac's
  *    device name + every gateway name it can reach, so a request for one Mac goes to that Mac),
- *    performs list/read/send on the target gateway's own connection (routed RPCs name the target
- *    profile), posts the result back.
+ *    reads and sends on the target gateway's own connection (routed RPCs name the target profile),
+ *    and posts the result back. Lists query the primary unless the caller names a gateway.
  *
- * 5. Kanban tasks. `@task:` / `@<title words>` / `@t_1a2b` complete tasks from every board on
- *    every gateway, inserting `@task:<board>/<id>` (this gateway) or
+ * 5. Kanban tasks. `@task:` / `@<title words>` / `@t_1a2b` complete tasks from boards on
+ *    the primary gateway, inserting `@task:<board>/<id>` (this gateway) or
  *    `@task:<board>@<gateway>/<id>`. The courier also serves the agent's `cross_task` tool
  *    (task_list / task_read / task_comment over each gateway's kanban REST router).
  *
@@ -164,7 +164,7 @@ const tokenize = text =>
 
 /** 0 = no match; higher is better. Every query token must hit the title (word-prefix beats
  *  substring, which may start mid-word); preview, gateway name, and id are weaker fallbacks. */
-// Typeahead scores every cached row (tens of thousands across gateways) on each keystroke, so
+// Typeahead scores every cached primary row on each keystroke, so
 // each row's lowercased/tokenized fields are computed once and kept until the row object goes.
 const prepCache = new WeakMap()
 function prepared(row) {
@@ -209,6 +209,7 @@ export function score(row, query, { noPreview = false } = {}) {
 // ── gateways (Desktop connection registry) ───────────────────────────────────
 
 let connCache = { at: 0, rows: [] }
+let discoveryConnCache = { at: 0, rows: [] }
 
 export function gatewayKeys(conns, device = null, registry = {}) {
   // Prefer the slugged label (`nous-1`); fall back to the id when labels collide. This Mac's own
@@ -242,6 +243,13 @@ function noteRegistryName(connectionId, ping) {
   registryCache.set(connectionId, { at: Date.now(), ttl: REGISTRY_TTL_MS, name: slug(ping.gateway) })
 }
 
+// Aggregate discovery is owned by the primary gateway; secondaries never fan out.
+// Primary = the flagged row, else the fleet hub (`hermes-hub` / the one non-local "hub"); never active/first.
+export const primaryGateway = conns => {
+  const rows = Array.isArray(conns) ? conns : []
+  const hubs = rows.filter(c => c.kind !== 'local' && c.id !== 'local' && /\bhub\b/i.test(`${c.id} ${c.label || ''}`))
+  return rows.find(c => c.primary) || rows.find(c => c.id === 'hermes-hub') || (hubs.length === 1 ? hubs[0] : null)
+}
 async function registryNames(conns) {
   await Promise.all(
     conns.map(async c => {
@@ -291,21 +299,31 @@ export function reachNames(conns) {
 
 const FALLBACK_CONNS = [{ id: 'local', label: 'This device', kind: 'local', primary: true }]
 
-async function connections(force = false) {
-  if (!force && Date.now() - connCache.at < STALE_MS && connCache.rows.length) return connCache.rows
+async function connections(force = false, primaryOnly = false) {
+  const cache = primaryOnly ? discoveryConnCache : connCache
+  if (!force && Date.now() - cache.at < STALE_MS && (cache.rows.length || (primaryOnly && cache.at)) && (primaryOnly || deviceCache.info)) return cache.rows
   try {
-    const rows = typeof host.connections === 'function' ? await host.connections() : []
+    const rows = typeof host.connections === 'function' ? await host.connections() : FALLBACK_CONNS
     const list = (Array.isArray(rows) ? rows : [])
       .filter(r => r && r.id)
       .map(r => ({ id: String(r.id), label: String(r.label || r.name || r.id), kind: String(r.kind || ''), primary: !!r.primary }))
-    const base = list.length ? list : FALLBACK_CONNS
-    const device = await deviceInfo(base).catch(() => null)
-    const registry = await registryNames(base).catch(() => ({}))
-    connCache = { at: Date.now(), rows: gatewayKeys(base, device, registry) }
+    if (primaryOnly) {
+      const next = gatewayKeys(list, deviceCache.info)
+      if (JSON.stringify(next) !== JSON.stringify(cache.rows)) { cache.rows = next; notifyChanged() }
+    } else {
+      const base = list.length ? list : FALLBACK_CONNS
+      const device = await deviceInfo(base).catch(() => null)
+      const registry = await registryNames(base).catch(() => ({}))
+      cache.rows = gatewayKeys(base, device, registry)
+    }
+    cache.at = Date.now()
   } catch {
-    if (!connCache.rows.length) connCache = { at: Date.now(), rows: gatewayKeys(FALLBACK_CONNS) }
+    if (!primaryOnly && !cache.rows.length) {
+      cache.rows = gatewayKeys(FALLBACK_CONNS)
+      cache.at = Date.now()
+    }
   }
-  return connCache.rows
+  return cache.rows
 }
 
 function activeConnectionId(conns = connCache.rows) {
@@ -487,8 +505,9 @@ export function loadWarm(storage = safeStorage()) {
   for (const [cache, rows] of [[rowCache, data.sessions], [taskCache, data.tasks]]) {
     for (const [id, list] of Object.entries(rows || {})) {
       if (!Array.isArray(list) || cache.has(id)) continue
-      cache.set(id, { at: 0, rows: list, warm: true })
-      n += list.length
+      const owned = list.filter(r => r?._conn === id)
+      cache.set(id, { at: 0, rows: owned, warm: true })
+      n += owned.length
     }
   }
   return n
@@ -504,9 +523,8 @@ function scheduleWarmSave() {
 
 /** Gateways a popover should mention: still loading with nothing cached, or failing. */
 export function fetchStatus(cache, inflight, errors, conns) {
-  const label = id => conns.find(c => c.id === id)?.label || id
   const loading = conns.filter(c => inflight.has(c.id) && !cache.get(c.id)?.rows?.length).map(c => c.label)
-  const failed = [...errors].map(([id, error]) => ({ label: label(id), error }))
+  const failed = conns.filter(c => errors.has(c.id)).map(c => ({ label: c.label, error: errors.get(c.id) }))
   return { loading, failed }
 }
 
@@ -516,12 +534,11 @@ export function fetchStatus(cache, inflight, errors, conns) {
  *  `connection_id`, rows from the primary (base) aggregate carry none. Trusting the
  *  requesting connection instead labelled every local session as living on each
  *  remote gateway too (triplicated typeahead, `@session:…@nous-1/<id>` refs that 404). */
-export function tagRows(rows, requested, conns = []) {
-  const primary = conns.find(c => c.primary)?.id || 'local'
+export function tagRows(rows, requested, conns = [], untaggedOwner = conns.find(c => c.primary)?.id || 'local') {
   return (Array.isArray(rows) ? rows : [])
     .filter(r => r && r.id && !HIDDEN_SOURCES.has(String(r.source || '').toLowerCase()) && !r.hidden)
     .map(r => {
-      const ownerId = String(r.connection_id || '').trim() || primary
+      const ownerId = String(r.connection_id || '').trim() || untaggedOwner
       const owner = conns.find(c => c.id === ownerId) || (ownerId === requested.id ? requested : null) || { id: ownerId, label: ownerId, key: ownerId }
       return { ...r, _conn: owner.id, _gwLabel: owner.label, _gwKey: owner.key || owner.id }
     })
@@ -554,7 +571,7 @@ export async function fetchAllSessionPages(connectionId, request = api) {
     try {
       res = await request(
         connectionId,
-        `/api/profiles/sessions?limit=${SESSION_PAGE}&offset=${offset}&order=recent&profile=all&min_messages=1&archived=exclude&exclude_sources=${exclude}`
+        `/api/plugins/${PLUGIN_ID}/sessions?limit=${SESSION_PAGE}&offset=${offset}&exclude_sources=${exclude}`
       )
     } catch (error) {
       if (!out.length) throw error
@@ -574,7 +591,7 @@ function fetchRows(conn, force = false) {
   if (rowInflight.has(conn.id)) return rowInflight.get(conn.id)
   const p = fetchAllSessionPages(conn.id)
     .then(sessions => {
-      const rows = tagRows(sessions, conn, connCache.rows)
+      const rows = dedupeRows(tagRows(sessions, conn, [conn], conn.id).filter(r => r._conn === conn.id))
       rowCache.set(conn.id, { at: Date.now(), rows })
       rowErrors.delete(conn.id)
       notifyChanged()
@@ -595,32 +612,17 @@ function fetchRows(conn, force = false) {
   return p
 }
 
-async function allRows(force = false) {
-  const conns = await connections(force)
-  const lists = await Promise.all(conns.map(c => fetchRows(c, force)))
-  return dedupeRows(lists.flat())
-}
-
-// Merged + deduped rows, rebuilt only when some connection's row list is replaced: provide()
-// runs on every keystroke and re-merging ~30k rows each time cost tens of ms.
-let mergedRows = { lists: [], rows: [] }
-function cachedRows() {
-  const lists = [...rowCache.values()].map(e => e.rows)
-  if (lists.length === mergedRows.lists.length && lists.every((l, i) => l === mergedRows.lists[i])) return mergedRows.rows
-  const out = []
-  for (const rows of lists) out.push(...rows)
-  mergedRows = { lists, rows: dedupeRows(out) }
-  return mergedRows.rows
-}
-
 // While someone types @ and sessions keep changing, re-read the list at most this often.
 export const TYPING_REFRESH_MIN_MS = 5_000
 
-// Set by register(): refreshes the active connection now if a sessions.changed is pending.
+// Set by register(): refreshes the primary now if a sessions.changed is pending.
 let flushPendingChange = () => {}
 
-function refreshStale() {
-  void connections().then(conns => conns.forEach(c => void fetchRows(c)))
+function refreshStale(force = false) {
+  void connections(false, true).then(conns => {
+    const primary = primaryGateway(conns)
+    if (primary) void fetchRows(primary, force)
+  })
 }
 
 async function routeFor(connectionId, profile) {
@@ -1040,19 +1042,11 @@ function fetchTasks(conn, force = false) {
   return p
 }
 
-async function allTasks(force = false) {
-  const conns = await connections(force)
-  return (await Promise.all(conns.map(c => fetchTasks(c, force)))).flat()
-}
-
-function cachedTasks() {
-  const out = []
-  for (const { rows } of taskCache.values()) out.push(...rows)
-  return out
-}
-
 function refreshStaleTasks() {
-  void connections().then(conns => conns.forEach(c => void fetchTasks(c)))
+  void connections(false, true).then(conns => {
+    const primary = primaryGateway(conns)
+    if (primary) void fetchTasks(primary)
+  })
 }
 
 /** Title-first match score for a task row; `loose` also matches assignee, board, status, gateway. */
@@ -1240,11 +1234,16 @@ async function performTaskRequest(req, origin, conns) {
   const action = req.action
 
   if (action === 'task_list') {
-    let rows = await allTasks(true)
-    if (args.gateway) {
-      const gw = findGateway(conns, args.gateway)
-      if (!gw) return { ok: false, error: `unknown gateway "${args.gateway}" — connected: ${conns.map(c => c.key).join(', ')}` }
-      rows = rows.filter(r => r._conn === gw.id)
+    const gw = args.gateway ? findGateway(conns, args.gateway) : primaryGateway(await connections(true, true))
+    if (!gw) {
+      const error = args.gateway
+        ? `unknown gateway "${args.gateway}" — connected: ${conns.map(c => c.key).join(', ')}`
+        : 'primary gateway is unavailable'
+      return { ok: false, error }
+    }
+    let rows = await fetchTasks(gw, true)
+    if (args.gateway && taskErrors.has(gw.id)) {
+      return { ok: false, error: `could not list tasks on ${gw.key}: ${taskErrors.get(gw.id)}` }
     }
     if (args.status) {
       const want = new Set(String(args.status).toLowerCase().split(/[\s,|]+/).filter(Boolean))
@@ -1478,11 +1477,16 @@ export async function performRequest(req, origin, conns) {
   if (action === 'user_terminal') return performUserTerminal(req, origin, conns)
 
   if (action === 'list') {
-    let rows = await allRows(true)
-    if (args.gateway) {
-      const gw = findGateway(conns, args.gateway)
-      if (!gw) return { ok: false, error: `unknown gateway "${args.gateway}" — connected: ${conns.map(c => c.key).join(', ')}` }
-      rows = rows.filter(r => r._conn === gw.id)
+    const gw = args.gateway ? findGateway(conns, args.gateway) : primaryGateway(await connections(true, true))
+    if (!gw) {
+      const error = args.gateway
+        ? `unknown gateway "${args.gateway}" — connected: ${conns.map(c => c.key).join(', ')}`
+        : 'primary gateway is unavailable'
+      return { ok: false, error }
+    }
+    const rows = await fetchRows(gw, true)
+    if (args.gateway && rowErrors.has(gw.id)) {
+      return { ok: false, error: `could not list sessions on ${gw.key}: ${rowErrors.get(gw.id)}` }
     }
     const limit = Math.max(1, Math.min(100, Number(args.limit) || 20))
     const recency = (a, b) => Number(b.last_active || 0) - Number(a.last_active || 0)
@@ -2043,6 +2047,7 @@ export default {
     lastPingAt.clear()
     lastHomeBeat = 0
     connCache = { at: 0, rows: [] }
+    discoveryConnCache = { at: 0, rows: [] }
     deviceCache = { at: 0, info: null }
     // Once per module: a disable/enable re-registers the SAME code, so the disk read then is not it.
     if (!pluginStamp.loadedAt) void refreshPluginStamp({ loaded: true })
@@ -2063,24 +2068,16 @@ export default {
     if (stopWorker) ctx.onDispose(stopWorker)
     else every(() => void courierTick(), COURIER_INTERVAL_MS)
 
-    // sessions.changed fires every ~1-2 s while any turn streams, and a forced fetch of the
-    // active (primary) connection makes Desktop main fan /api/sessions out to EVERY connected
-    // gateway, up to 5 pages each: ~1,500 backend list reads per 40 s on a 20-gateway Desktop
-    // (laptop-1 2026-10-30). Capping that at one idle refresh per 30 s still polled: on a gateway
-    // where some session changes every second it was 74% of the hub's /api/profiles/sessions
-    // requests (2026-11-26), with nobody typing @. The @ list only needs to be fresh when it is
-    // used, so a change arms no timer: it marks rows pending and provide() refreshes them, at most
-    // once per TYPING_REFRESH_MIN_MS while changes keep arriving. A lost event is covered by
-    // refreshStale() in provide(), which re-reads rows older than STALE_MS.
+    // sessions.changed fires every ~1-2 s while a turn streams. Only refresh pending changes
+    // when typeahead is used, at most once per TYPING_REFRESH_MIN_MS. refreshStale() in
+    // provide() covers lost events by re-reading rows older than STALE_MS.
     let lastForcedAt = 0
     let changePending = false
     flushPendingChange = () => {
       if (!changePending || Date.now() - lastForcedAt < TYPING_REFRESH_MIN_MS) return
       changePending = false
       lastForcedAt = Date.now()
-      const active = activeConnectionId()
-      const conn = connCache.rows.find(c => c.id === active)
-      if (conn) void fetchRows(conn, true)
+      refreshStale(true)
     }
     const onChanged = () => {
       changePending = true
@@ -2135,9 +2132,10 @@ export default {
         provide: query => {
           flushPendingChange()
           refreshStale()
-          const conns = connCache.rows
-          const status = fetchStatus(rowCache, rowInflight, rowErrors, conns)
-          return sessionItems(cachedRows(), query, { active: activeConnectionId(conns), conns, exclude: focusedIds(), status })
+          const conns = discoveryConnCache.rows
+          const primary = primaryGateway(conns)
+          const status = fetchStatus(rowCache, rowInflight, rowErrors, primary ? [primary] : [])
+          return sessionItems(rowCache.get(primary?.id)?.rows || [], query, { active: activeConnectionId(conns), conns, exclude: focusedIds(), status })
         },
         // Titles have spaces: core keeps the popover open across one while rows still match.
         multiWord: true,
@@ -2151,9 +2149,10 @@ export default {
       data: {
         provide: query => {
           refreshStaleTasks()
-          const conns = connCache.rows
-          const status = fetchStatus(taskCache, taskInflight, taskErrors, conns)
-          return taskItems(cachedTasks(), query, { active: activeConnectionId(conns), conns, status })
+          const conns = discoveryConnCache.rows
+          const primary = primaryGateway(conns)
+          const status = fetchStatus(taskCache, taskInflight, taskErrors, primary ? [primary] : [])
+          return taskItems(taskCache.get(primary?.id)?.rows || [], query, { active: activeConnectionId(conns), conns, status })
         },
         multiWord: true,
         subscribe: subscribeRows

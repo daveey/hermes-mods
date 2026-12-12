@@ -379,3 +379,27 @@ test('unconfigured Aurora setups never show stale banner, and failed fallback pr
     assert.equal(store.$asksHealthy.get().mini, false)
   } finally { delete globalThis.document }
 })
+
+test('forced refresh bypasses a warm secondary items cache and still skips asks', async () => {
+  const { ctx, store } = setup()
+  let canonical = [{ session_id: 'cached', updated_at: 1 }]
+  let cached
+  const reads = []
+  ctx.rest = async (path, { connectionId = 'local' }) => {
+    if (connectionId === 'local') return { items: [], asks_ok: true, asks_configured: true }
+    const { searchParams } = new URL(path, 'http://inbox')
+    reads.push(searchParams.get('include_asks'))
+    if (!cached || searchParams.get('refresh') === '1') cached = canonical
+    return { items: cached, asks: [], feed: 'feed-mini' }
+  }
+  try {
+    await store.refresh()
+    assert.deepEqual(store.$items.get().map(i => i.session_id), ['cached'])
+    canonical = [{ session_id: 'fresh', updated_at: 2 }]
+    await store.refresh({ force: true })
+    assert.deepEqual(store.$items.get().map(i => i.session_id), ['fresh'])
+    assert.deepEqual(reads, ['0', '0'])
+  } finally {
+    store.dispose()
+  }
+})

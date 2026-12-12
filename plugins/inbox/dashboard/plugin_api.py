@@ -44,7 +44,7 @@ import time
 from types import SimpleNamespace
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 from fastapi import APIRouter, Body, HTTPException, Request
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
@@ -480,8 +480,8 @@ _ITEMS_CACHE_MAX = 64
 _ITEMS_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 _ITEMS_CACHE_LOCK = threading.Lock()
 _ITEMS_GEN = 0
-_ITEMS_CACHE: dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
-_ITEMS_REFRESHING: set[tuple[str, str]] = set()
+ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
+_ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
 
 
 def _items_swr_enabled() -> bool:
@@ -538,10 +538,10 @@ def _items_payload_fingerprint(payload: Optional[Dict[str, Any]]) -> tuple:
     return (items, asks)
 
 
-def _refresh_items_cache(key: tuple[str, str], *, prev_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
-    payload = _gather_items_payload()
+    payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload()
     stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
@@ -556,7 +556,7 @@ def _refresh_items_cache(key: tuple[str, str], *, prev_payload: Optional[Dict[st
     return payload
 
 
-def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict[str, Any]] = None) -> None:
+def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> None:
     with _ITEMS_CACHE_LOCK:
         if key in _ITEMS_REFRESHING:
             return
@@ -577,11 +577,9 @@ def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict
 
 def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
     global _ITEMS_GEN
-    if not include_asks:
-        return _gather_items_payload(include_asks=False)
     if not snapshot and not _items_swr_enabled():
-        return _gather_items_payload()
-    key = _items_cache_key()
+        return _gather_items_payload(include_asks=include_asks)
+    key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
     if refresh:
         # An SSE invalidation requires a canonical read even inside the warm TTL.
         # Fence older in-flight refreshes without evicting unrelated cached keys.

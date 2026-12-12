@@ -19,7 +19,8 @@ sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location('desktop_contract_api', ROOT / 'plugins/runners/dashboard/plugin_api.py')
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
-state = dict(mode='healthy', calls=[], min=1, max=3)
+state = dict(mode='healthy', calls=[], min=1, max=3,
+             throttle=dict(user_cap_per_s=None, rate_per_s=10, pools=[]))
 api.active_profile = lambda: 'default'
 api._local_cap = lambda: None
 api.FLEET_CACHE_S = 0.1
