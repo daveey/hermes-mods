@@ -1,0 +1,47 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { m, render, text, slot, FLEET_BODY } from './helpers/loops-ui.mjs'
+
+const { projectFleet, createFleetReader, EMPTY_FLEET } = await import('../client-fleet-projection.js')
+const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } }
+const withGateway = (patch) => ({ ...FLEET_BODY, gateways: { ...FLEET_BODY.gateways, ...patch } })
+
+test('projects canonical fleet-capacity/v1 fields without any slot arithmetic', () => {
+  const f = projectFleet(FLEET_BODY)
+  assert.equal(f.available, true)
+  assert.deepEqual(f.totals, { busy: 12, schedulable: 20, free: 8, online: 24, unmatchedReady: 2 })
+  assert.deepEqual(f.workers.map(w => [w.name, w.busy, w.schedulable, w.waiting, w.troubleReason]),
+    [['worker-a2', 12, 16, 5, null], ['worker-a3', 0, 4, 0, 'draining']])
+})
+
+test('non-canonical, incomplete or non-ready fleets are unavailable, never inferred', () => {
+  assert.equal(projectFleet(null).available, false)
+  assert.equal(projectFleet(withGateway({ capacity_schema: undefined })).reason, 'capacity_schema_unsupported')
+  assert.equal(projectFleet(withGateway({ state: 'stale', reason: 'fleet_capacity_stale' })).reason, 'fleet_capacity_stale')
+  assert.equal(projectFleet(withGateway({ total_busy_slots: 'x' })).reason, 'capacity_incomplete')
+  assert.deepEqual(projectFleet(withGateway({ machines: [{ name: 'w', slots: 4, running: [] }] })).workers, [])
+})
+
+test('reader coalesces, rate-limits and reports failure as unavailable', async () => {
+  let calls = 0, t = 0
+  const $fleet = atom(EMPTY_FLEET)
+  const ctx = { api: async () => { calls++; if (calls === 2) throw new Error('boom'); return FLEET_BODY } }
+  const read = createFleetReader(ctx, $fleet, { now: () => t })
+  await Promise.all([read(), read()])
+  assert.equal(calls, 1)
+  assert.equal($fleet.get().available, true)
+  await read()
+  assert.equal(calls, 1, 'repeat inside the minimum gap is served from the store')
+  t = 60_000
+  await read()
+  assert.equal(calls, 2)
+  assert.deepEqual([$fleet.get().available, $fleet.get().reason], [false, 'fleet_read_failed'])
+})
+
+test('worker strip shows unavailable instead of lane or loop worker data', async () => {
+  const store = m.createStore({ rest: async () => ({ available: true, loops: [], workers: [{ name: 'legacy', active: 1, max: 9 }] }) })
+  await store.fetchLoops()
+  const t = text(slot(render(m.LoopsPage({ store })), 'portfolio-worker-fleet')[0])
+  assert.match(t, /unavailable/)
+  assert.doesNotMatch(t, /legacy/)
+})

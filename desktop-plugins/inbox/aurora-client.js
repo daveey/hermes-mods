@@ -9,6 +9,7 @@ import { createAuroraInvalidation } from './client-aurora-invalidation.js'
 export { AURORA_EVENT } from './client-aurora-invalidation.js'
 import { createNavigation } from './client-navigation.js'
 import { createLoopReads } from './client-loop-reads.js'
+import { createFleetReader, EMPTY_FLEET } from './client-fleet-projection.js'
 import { createLaneSessions } from './client-lane-sessions.js'
 import { createLoopWork } from './client-loop-work.js'
 import { createLaneNavigation } from './client-lane-navigation.js'
@@ -211,6 +212,7 @@ export function createStore(ctx) {
 
   // Unified Repo & Campaign Loops state (single-segment /loops route)
   const $loopsData = atom({ available: false, cp_available: false, window: '7d', loops: [], workers: [], role_mix: null, factory_share: null, project_role_mixes: [], role_policy_presets: null, rolePolicyPresets: null, lanes_without_loop: [], aurora_lanes: {}, unconfigured_repos: [], system_health: null })
+  const $loopsFleet = atom(EMPTY_FLEET)
   const $loopsWindow = atom('7d') // '1h' | '1d' | '7d' | '30d'
   const $loopsGateway = atom('')
   const $lanePolicies = atom({})
@@ -311,6 +313,8 @@ export function createStore(ctx) {
     $loopsGateway
   })
 
+  const refreshFleet = createFleetReader(ctx, $loopsFleet)
+
   const {
     acknowledgeLaneControl,
     beginLaneControl,
@@ -338,7 +342,8 @@ export function createStore(ctx) {
     $selectedLoopCampaign,
     $loopActionBusy
   }, {
-    get hydrateThreeColumnAfterLoops() { return hydrateThreeColumnAfterLoops }
+    get hydrateThreeColumnAfterLoops() { return hydrateThreeColumnAfterLoops },
+    refreshFleet
   })
 
   const {
@@ -673,6 +678,7 @@ export function createStore(ctx) {
     $localRoleOverrides,
     $localThrottleOverrides,
     $loopsData,
+    $loopsFleet,
     $loopsWindow,
     $loopsGateway,
     $loopsLoading,
@@ -714,6 +720,7 @@ export function createStore(ctx) {
     selectFromDrawer,
     setOnLoopsRoute,
     fetchLoops,
+    refreshFleet,
     setLoopsWindow,
     fetchLoopView,
     selectedLoopsGateway,

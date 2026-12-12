@@ -51,7 +51,7 @@ const byAction = (tree, a) => all(tree, n => n.props && n.props['data-action'] =
 const SAMPLE_LOOPS = {
   available: true,
   cp_available: true,
-  workers: [{ name: 'worker-a2', active: 12, max: 16 }],
+  workers: [{ name: 'legacy-loop-worker', active: 99, max: 99 }],
   role_mix: {
     window_days: 7,
     totals: { runs: 120, active_minutes: 600, tokens: 25_000_000, cost_usd: 42.5 },
@@ -216,7 +216,7 @@ const SAMPLE_VIEW = {
       { label: 'Now', scope: 100, done: 41, rem: 59, closedWindow: 7, addedWindow: 0 }
     ],
     spineServices: [{ id: 'aurora-cp', label: 'Aurora CP', ok: true }, { id: 'merge-train', name: 'merge-train', status: 'warn', ok: false }],
-    workers: [{ name: 'worker-a2', active: 12, max: 16 }],
+    workers: [{ name: 'legacy-view-worker', active: 98, max: 98 }],
     groups: [
       { id: 'scheduler', name: 'Scheduler' },
       { id: 'runtime', name: 'Runtime' }
@@ -284,4 +284,20 @@ const SAMPLE_VIEW = {
   }
 }
 
-export { m, host, render, all, text, slot, byAction, SAMPLE_LOOPS, SAMPLE_VIEW }
+const FLEET_BODY = {
+  contract_version: 1,
+  ci: { state: 'ready', machines: [] },
+  gateways: {
+    state: 'ready', capacity_schema: 'fleet-capacity/v1', complete: true,
+    online_worker_slots: 24, total_busy_slots: 12, total_schedulable_slots: 20, total_free_schedulable_slots: 8,
+    unmatched_ready_cards: 2,
+    // Deliberately inconsistent with any max/slots arithmetic: the UI must show the contract values.
+    machines: [
+      { name: 'worker-a2', slots_source: 'fleet-capacity/v1', slots: 16, max_slots: 24, busy_slots: 12, schedulable_slots: 16, free_schedulable_slots: 4, waiting: 5, trouble_reason: null },
+      { name: 'worker-a3', slots_source: 'fleet-capacity/v1', slots: 8, max_slots: 8, busy_slots: 0, schedulable_slots: 4, free_schedulable_slots: 4, waiting: 0, trouble_reason: 'draining' },
+      { name: 'registry-only', slots: 99, running: [{}], state: 'active' }
+    ]
+  }
+}
+
+export { m, host, render, all, text, slot, byAction, SAMPLE_LOOPS, SAMPLE_VIEW, FLEET_BODY }

@@ -213,6 +213,7 @@ export function createLoopReads({
           ? chosen.role_policy_presets
           : null
         $loopsGateway.set(chosenGw)
+        void deferred.refreshFleet?.(chosenGw)
         $loopsData.set({
           gateway: chosenGw,
           available: Boolean(chosen.available),
