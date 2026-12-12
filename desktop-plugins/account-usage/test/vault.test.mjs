@@ -153,6 +153,20 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.ok(burnFc.burn_per_h > 0)
   assert.deepEqual(burnFc.resets_h, [48, 96])
   assert.ok(m.Sparkline({ f: burnFc, w: 64, h: 14 }) !== null)
+
+  // Codex-style accounts expose only a 5h window (no week window); vaultForecast must
+  // still compute burn_per_h and a sloping curve instead of a flat 100% line.
+  const codexFc = m.vaultForecast({
+    ready: 2,
+    accounts: [
+      { disabled: false, state: 'ready', windows: [{ label: '5h', used_percent: 20, reset_at: new Date(nowMs + 120 * 3600_000).toISOString() }] },
+      { disabled: false, state: 'ready', windows: [{ label: '5h', used_percent: 10, reset_at: new Date(nowMs + 120 * 3600_000).toISOString() }] },
+    ],
+  }, nowMs)
+  assert.equal(codexFc.left, 170)
+  assert.ok(codexFc.burn_per_h > 0)
+  assert.ok(codexFc.curve[10] < codexFc.curve[0])
+  assert.deepEqual(codexFc.resets_h, [120])
 })
 
 test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {

@@ -653,7 +653,8 @@ export function vaultForecast(g, now = Date.now()) {
   let left = 0, counted = 0, burnPerH = 0
   const resets = []
   for (const a of enabled) {
-    const w = pickWindow(a.windows, 'week')
+    const weekW = pickWindow(a.windows, 'week')
+    const w = weekW || pickWindow(a.windows, 'session')
     let rem = null
     if (w && Number.isFinite(Number(w.used_percent))) {
       rem = Math.max(0, Math.min(100, 100 - Number(w.used_percent)))
@@ -671,7 +672,8 @@ export function vaultForecast(g, now = Date.now()) {
       if (h <= HORIZON_H) {
         resetH = Math.max(1, Math.min(HORIZON_H, Math.round(h)))
         resets.push(resetH)
-        const elapsedH = Math.max(1, HORIZON_H - h)
+        const spanH = (weekW || h > 5) ? HORIZON_H : 5
+        const elapsedH = Math.max(spanH === 5 ? 0.25 : 1, spanH - h)
         burnPerH += Math.max(0, 100 - rem) / elapsedH
       }
     }
