@@ -77,26 +77,21 @@ async function hubConnectionId() {
 
 /** Reader that writes the projection into `$fleet`; coalesces in-flight reads and rapid repeats. */
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
-  const inflight = new Map() // target -> promise: coalesce only reads of the same connection
-  const lastAt = new Map() // target -> time of last read start
-  const owners = new Map() // target -> requesting connection ids waiting on its in-flight read
-  const cache = new Map() // target -> last projection for that connection
-  let seq = 0 // taken synchronously per call: only the newest call may publish
-  let current // connection of the newest call
+  const inflight = new Map() // resolved target -> promise: coalesce only reads of the same connection
+  const lastAt = new Map() // resolved target -> time of last read start
+  const cache = new Map() // resolved target -> last projection for that connection
+  let seq = 0 // taken synchronously per call; only the newest call selects what is shown
+  let shown // resolved target whose projection $fleet currently displays
+  const show = key => { shown = key; $fleet.set(cache.get(key) ?? EMPTY_FLEET) }
   return async function refreshFleet(connectionId) {
     const mine = ++seq
-    // Never show another connection's capacity as live while this one resolves.
-    if (connectionId !== current) $fleet.set(cache.get(connectionId ?? '') ?? EMPTY_FLEET)
-    current = connectionId
     const target = (await hubConnectionId()) || connectionId || undefined
     const key = target ?? ''
-    if (mine !== seq) return $fleet.get() // superseded by a newer call while resolving the hub
-    if (cache.has(key) && !inflight.has(key)) $fleet.set(cache.get(key))
-    if (inflight.has(key)) { owners.get(key).add(connectionId ?? ''); return inflight.get(key) }
+    if (mine === seq && key !== shown) show(key) // never show another connection's capacity as live
+    if (inflight.has(key)) return inflight.get(key)
     if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) return $fleet.get()
     lastAt.set(key, now())
-    owners.set(key, new Set([connectionId ?? '']))
-    const publish = next => { cache.set(key, next); cache.set(connectionId ?? '', next); if (owners.get(key).has(current ?? '')) $fleet.set(next) }
+    const publish = next => { cache.set(key, next); if (shown === key) $fleet.set(next) }
     const run = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null

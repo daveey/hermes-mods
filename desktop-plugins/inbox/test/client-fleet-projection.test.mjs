@@ -169,3 +169,24 @@ test('overlapping hub discovery cannot publish an older connection over a newer 
     assert.equal($fleet.get().totals.busy, 7)
   } finally { delete globalThis.window }
 })
+
+test('hub removal falls back to the spoke without leaving hub capacity displayed', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  let release
+  const slow = new Promise(r => { release = r })
+  globalThis.window = { hermesDesktop: { connections: [{ id: 'my-hub', label: 'hub' }] } }
+  try {
+    const api = async r => { if (r.connectionId === 'spoke') await slow; return withGateway({ total_busy_slots: r.connectionId === 'spoke' ? 2 : 12 }) }
+    let t = 0
+    const read = createFleetReader({ api }, $fleet, { now: () => t })
+    await read('spoke')
+    assert.equal($fleet.get().totals.busy, 12)
+    window.hermesDesktop.connections = []
+    t = 60_000
+    const p = read('spoke')
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal($fleet.get().available, false)
+    release(); await p
+    assert.equal($fleet.get().totals.busy, 2)
+  } finally { delete globalThis.window }
+})
