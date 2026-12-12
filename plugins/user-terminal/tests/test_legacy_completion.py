@@ -203,6 +203,9 @@ def test_sqlite_inline_is_unsupported_without_manufactured_authority(legacy_home
     import sqlite3
     from contextlib import closing
 
+    # This negative control models the explicitly unsupported legacy provider.
+    import persistence_assembly
+    monkeypatch.setattr(persistence_assembly, '_test_default_provider', 'sqlite', raising=False)
     monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
     monkeypatch.setattr(plugins, '_published_gateway_message_injector',
                         (object(), None) if published else None)
