@@ -273,8 +273,8 @@ export function statusHint(g, a) {
 export function vaultToAccount(v, existing = null) {
   const q = (v && v.quota_snapshot) || {}
   const qWins = []
-  if (q.remaining_5h_pct != null) qWins.push({ label: '5h session', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_5h_pct))), resets_at: q.resets_5h_at || null })
-  if (q.remaining_7d_pct != null) qWins.push({ label: 'Weekly', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_7d_pct))), resets_at: q.resets_7d_at || null })
+  if (q.remaining_5h_pct != null) qWins.push({ label: '5h session', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_5h_pct))), resets_at: q.reset_5h_at || q.resets_5h_at || null })
+  if (q.remaining_7d_pct != null) qWins.push({ label: 'Weekly', scope: 'account', used_percent: Math.max(0, Math.min(100, 100 - Number(q.remaining_7d_pct))), resets_at: q.reset_7d_at || q.resets_7d_at || null })
   const windows = qWins.length ? qWins : (existing?.windows || [])
   const paused = v.status === 'paused', spentWins = windows.filter(w => poolWindow(w) && Number(w.used_percent) >= 100)
   const spent = spentWins.length > 0, spentResets = spentWins.map(w => w.resets_at).filter(Boolean)
@@ -664,7 +664,7 @@ export function vaultForecast(g, now = Date.now()) {
     }
     if (rem == null) continue
     left += rem
-    const resetMs = parseResetMs(w?.reset_at)
+    const resetMs = parseResetMs(w?.resets_at ?? w?.reset_at)
     let resetH = null
     if (resetMs != null && resetMs > now) {
       const h = (resetMs - now) / 3600_000
