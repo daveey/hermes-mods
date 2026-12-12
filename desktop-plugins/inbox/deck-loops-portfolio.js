@@ -450,7 +450,7 @@ function renderPortfolioKpis({
         style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)', display: 'flex', flexDirection: 'column', gap: 6 },
         children: [
           jsx('div', { style: { fontSize: '0.68rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
-          jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: totalRunning > 0 ? '#22c55e' : 'inherit' }, children: fleet?.available ? `${fleet.totals.busy}/${fleet.totals.schedulable} active` : `${totalRunning} active · fleet unavailable` }),
+          jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: (fleet?.available ? fleet.totals.busy : totalRunning) > 0 ? '#22c55e' : 'inherit' }, children: fleet?.available ? `${fleet.totals.busy}/${fleet.totals.schedulable} active` : `${totalRunning} active · fleet unavailable` }),
           jsx('div', { style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${totalScheduled} scheduled · ${totalBlocked} blocked` })
         ]
       }),

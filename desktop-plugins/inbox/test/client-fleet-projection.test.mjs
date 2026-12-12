@@ -45,3 +45,28 @@ test('worker strip shows unavailable instead of lane or loop worker data', async
   assert.match(t, /unavailable/)
   assert.doesNotMatch(t, /legacy/)
 })
+
+test('a synchronous bridge failure does not wedge later reads', async () => {
+  let t = 0
+  const $fleet = atom(EMPTY_FLEET)
+  const ctx = {}
+  const read = createFleetReader(ctx, $fleet, { now: () => t })
+  await read()
+  assert.equal($fleet.get().reason, 'fleet_read_failed')
+  ctx.api = async () => FLEET_BODY
+  t = 60_000
+  await read()
+  assert.equal($fleet.get().available, true)
+})
+
+test('a failing Loops read does not block the independent fleet read', async () => {
+  const calls = []
+  const store = m.createStore({
+    api: async req => { calls.push(req.path); return withGateway({ total_busy_slots: 0 }) },
+    rest: async () => { throw new Error('loops down') }
+  })
+  await store.fetchLoops()
+  await store.refreshFleet()
+  assert.ok(calls.some(p => p.startsWith('/api/plugins/runners/v1/fleet')))
+  assert.equal(store.$loopsFleet.get().available, true)
+})

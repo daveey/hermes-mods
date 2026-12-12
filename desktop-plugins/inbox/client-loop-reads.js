@@ -174,6 +174,8 @@ export function createLoopReads({
     $loopsError.set('')
     const run = (async () => {
       const routed = routedGateway()
+      // Fleet capacity is its own contract: read it even when the Loops read fails.
+      void deferred.refreshFleet?.(routed)
       const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
       const qs = []
       if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
@@ -213,7 +215,6 @@ export function createLoopReads({
           ? chosen.role_policy_presets
           : null
         $loopsGateway.set(chosenGw)
-        void deferred.refreshFleet?.(chosenGw)
         $loopsData.set({
           gateway: chosenGw,
           available: Boolean(chosen.available),

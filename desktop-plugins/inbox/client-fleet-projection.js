@@ -44,6 +44,14 @@ export function projectFleet(body) {
 
 export const workerLabel = w => `${w.name} ${w.busy}/${w.schedulable}${w.troubleReason ? ` (${w.troubleReason})` : ''}`
 
+// Same hub selection as the runners plugin: the literal hub id, else a non-local connection named hub.
+function hubConnectionId() {
+  const items = (host.state.gateways?.get?.() ?? []).filter(g => g && typeof g.id === 'string' && g.id.trim())
+  const exact = items.find(g => g.id === 'hermes-hub')
+  if (exact) return exact.id
+  return items.find(g => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`))?.id || null
+}
+
 /** Reader that writes the projection into `$fleet`; coalesces in-flight reads and rapid repeats. */
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   let inflight = null
@@ -57,17 +65,14 @@ export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
         const win = typeof window !== 'undefined' ? window : null
         const api = typeof win?.hermesDesktop?.api === 'function' ? win.hermesDesktop.api : ctx?.api
         if (typeof api !== 'function') throw new Error('bridge_unavailable')
-        const hub = (host.state.gateways?.get?.() ?? []).find(g => g?.id === 'hermes-hub')?.id
-        const target = hub || connectionId
+        const target = hubConnectionId() || connectionId
         const body = await api({ path: FLEET_PATH, method: 'GET', timeoutMs: 8_000, ...(target ? { connectionId: target } : {}) })
         $fleet.set(projectFleet(body))
       } catch {
         $fleet.set(unavailable('fleet_read_failed'))
-      } finally {
-        inflight = null
       }
       return $fleet.get()
-    })()
+    })().finally(() => { inflight = null })
     return inflight
   }
 }

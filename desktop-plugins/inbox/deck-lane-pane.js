@@ -596,7 +596,7 @@ function renderLaneFleet({ rows, store }) {
               jsxs('div', {
                 style: { display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.69rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
                 children: [
-                  jsx('span', { style: { color: r.running > 0 ? '#22c55e' : C.muted, fontWeight: 600 }, children: `${r.running}/${r.maxSlots ?? '∞'} slots` }),
+                  jsx('span', { style: { color: r.running > 0 ? '#22c55e' : C.muted, fontWeight: 600 }, children: `${r.running}/${r.maxSlots ?? '∞'} lane limit` }),
                   jsx('span', { children: `${r.ready} ready` }),
                   r.needsYou > 0
                     ? jsx('span', { style: { color: '#ef4444', fontWeight: 700 }, children: `${r.needsYou} waiting on you` })
