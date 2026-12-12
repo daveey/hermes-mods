@@ -257,3 +257,37 @@ test('fleet returns to the primary gateway when it recovers after a fallback', a
     assert.equal(store.$loopsFleet.get().totals.busy, 1)
   } finally { [host.activeConnectionId, host.state.gateways] = prev }
 })
+
+test('the Loops poll tick refreshes fleet on its own cadence, even when Loops polling is gated', async () => {
+  const prev = [host.state.focusedStoredSessionId, host.state.gateways, Date.now]
+  const ticks = []
+  const handlers = {}
+  let fleetReads = 0
+  let t = Date.now()
+  Date.now = () => t
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { hash: '#/loops' }, hermesDesktop: { api: async r => { if (r.path.startsWith('/api/plugins/runners/v1/fleet')) fleetReads++; return FLEET_BODY } } }
+  try {
+    host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
+    m.default.register({
+      storage: { get: (k, f) => f, set() {} },
+      rest: async () => ({ items: [] }),
+      setInterval: fn => ticks.push(fn),
+      onEvent: (name, fn) => { handlers[name] = fn; return () => {} },
+      register() {},
+      onDispose() {}
+    })
+    const poll = ticks[ticks.length - 1]
+    // A healthy Aurora lease on the routed gateway gates Loops safety polls to one per minute.
+    handlers['plugin.session-panel.aurora']({ connectionId: 'local', payload: { topic: 'health', healthy: true } })
+    poll(); await new Promise(r => setTimeout(r, 20))
+    const first = fleetReads
+    t += 10_000
+    handlers['plugin.session-panel.aurora']({ connectionId: 'local', payload: { topic: 'health', healthy: true } })
+    poll(); await new Promise(r => setTimeout(r, 20))
+    assert.ok(first >= 1)
+    assert.ok(fleetReads > first, 'fleet is read on the second tick although Loops polling is gated')
+  } finally {
+    delete globalThis.window
+    ;[host.state.focusedStoredSessionId, host.state.gateways, Date.now] = prev
+  }
+})

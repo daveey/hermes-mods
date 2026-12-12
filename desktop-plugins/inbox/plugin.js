@@ -98,6 +98,8 @@ export default {
         const deckActive = Boolean(store.$laneDeckOpen.get() && !store.$laneDeckAutoHidden.get())
         if (currentHashPath() === LOOPS_PATH || deckActive) {
           loopsOffRouteTicks = 0
+          // Fleet capacity expires after 30s, so while it is on screen it polls on its own cadence, not the Aurora-gated Loops one.
+          void store.refreshFleet?.(store.selectedLoopsGateway?.())
           if (!store.shouldPollLoops()) return
           void store.fetchLoops({ silent: true })
           const selLane = str(store.$selectedLoopLane.get() || '').trim()
