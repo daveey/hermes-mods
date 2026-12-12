@@ -464,7 +464,13 @@ class BoardLane:
             if not shutting_down:
                 with f.lock:
                     f._board_failures.add(session)
-                log.warning('session-panel board hydration failed: %s', session, exc_info=True)
+                if isinstance(exc, TimeoutError):
+                    # Expected bounded read failure, not a missing card or a fresh
+                    # snapshot. Keep the failure/backoff path, without a traceback
+                    # for every chat that reaches the shared pass deadline.
+                    log.warning('session-panel board hydration timed out: %s (%s)', session, error)
+                else:
+                    log.warning('session-panel board hydration failed: %s', session, exc_info=True)
         finally:
             if rd is not None and reader is None:
                 rd.release()  # a batch releases its shared reader once, after its last chat
