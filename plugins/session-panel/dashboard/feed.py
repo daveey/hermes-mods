@@ -1056,6 +1056,12 @@ class Feed:
         try:
             with batch(sessions) if sessions and callable(batch) else nullcontext():
                 for s in sessions:
+                    near = getattr(self.readers, 'pass_near_deadline', None)
+                    if refresh and callable(near) and near():
+                        with self.lock:
+                            self._retry.add(s)  # unattempted work is deferred, not a source failure
+                            self._attempted.discard(s)
+                        continue
                     with self.lock:
                         flight = self._flights.get(s)
                         if flight is not None:
@@ -1874,8 +1880,6 @@ class Feed:
             self._expire(now)
         self._drain()
         self._drain_panel_updates(now)
-        # Consumed here, whatever this pass goes on to do: a due retry time that outlived its chats
-        # must never keep the idle loop awake.
         retry_at = getattr(self, '_reconcile_retry_at', None)
         redo: set = set()
         if retry_at is not None and now >= retry_at:
@@ -2008,13 +2012,10 @@ class Feed:
             self._active_refresh = set(refresh_due)
         try:
             with _model_pass():
-                extend = getattr(self.readers, 'extend_pass_budget', None)
-                if callable(extend):
-                    extend(len(pending))  # the shared deadline must fit every chat this sweep reads
                 prepare = getattr(self.readers, 'prepare_pass', None)
                 if callable(prepare):
                     prepare(sorted(pending))
-                pushed = self._sweep(pending, tried, priority=sorted(refresh_due | visible_due))
+                pushed = self._sweep(pending, tried, priority=[*sorted(refresh_due | visible_due), *sorted(retry)])
         finally:
             with self.lock:
                 self._active_refresh.clear()
@@ -2052,7 +2053,6 @@ class Feed:
             pushed += len(self._publish(self._compute_all(chunk, refresh=True), heartbeat=True))
         return pushed
 
-    # ── catch-up ────────────────────────────────────────────────────────────
     def changes(self, sessions: Iterable[str], *, since: int = 0, epoch: Optional[str] = None) -> dict:
         """Watch `sessions` and return every bundle of theirs newer than `since` (all of them when `epoch` is not
         this process's: the client's revisions mean nothing here). Missing bundles are computed now (and pushed, so

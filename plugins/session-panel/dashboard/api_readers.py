@@ -271,6 +271,10 @@ class CoreReaders(_CardDetailReaders):
         if client is not None:
             client.deadline = max(client.deadline, deadline)
 
+    def pass_near_deadline(self) -> bool:
+        held = getattr(self._local, 'pass_reads', None)
+        return held is not None and held['deadline'] - time.monotonic() < min(0.5, _AURORA_PASS_BUDGET_S / 2)
+
     def prepare_pass(self, sessions):
         # Warm all watched membership/details, not just the first tiny UI chunk.
         # Reduction and publication remain serial on the Feed owner thread.
