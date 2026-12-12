@@ -1,6 +1,6 @@
 // Split from runners/view.js: controls
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
-import { Popover, PopoverContent, PopoverTrigger, host, useQuery, useQueryClient } from '@hermes/plugin-sdk'
+import { Popover, PopoverContent, PopoverTrigger, StatusDot, host, useQuery, useQueryClient } from '@hermes/plugin-sdk'
 import { BAR, FLEET_EVENT, GatewayHead, POLL_CLOSED_MS, POLL_OPEN_MS, PUSH_TRUST_MS, SAFETY_MS, SNAPSHOT_EVENT, SNAPSHOT_STALE_MS, THROTTLE_PATH, ThrottleBar, ago, bridge, busySlots, canonicalMachine, createRepairClient, gatewaySnapshotNow, isHub, isLaunching, limitRow, problematicWorkerCount, slotLimit, summarize, text, transportFor, workerTroubleSeries, workerTroubleSummary } from './core.js'
 import { RUNNERS_VERSION, SCALER_COMMIT_MS, SCALER_MAX_WORKERS, createScalerClient } from './scaler-client.js'
 import { CapsControls, createCapsClient, useCaps } from './caps.js'
@@ -336,21 +336,16 @@ export function Runners({ ctx }) {
 
   const s = view ? summarize(view, throttle, now) : null
   const groups = view ? pipGroups(view, throttle, now) : []
-  const troubleSeries = view ? workerTroubleSeries(view, now) : null
-  const problematicCount = view ? problematicWorkerCount(view, now) : 0
   const launching = groups.filter((g) => g.state === 'launching').map((g) => `${g.name} launching`)
   const label = s
-    ? `workers ${problematicCount} problematic · hub ${s.hub.busy}/${s.hub.slots} · workers ${s.workers.busy}/${s.workers.slots}${launching.length ? ` · ${launching.join(' · ')}` : ''}`
+    ? `hub ${s.hub.busy}/${s.hub.slots} · workers ${s.workers.busy}/${s.workers.slots}${launching.length ? ` · ${launching.join(' · ')}` : ''}`
     : 'Runners …'
-  const peak12h = troubleSeries ? Math.max(...troubleSeries.map((p) => p.count)) : 0
-  const detailTitle = groups.map((g) => g.title).join(' · ')
-  const title = s
-    ? `workers: ${problematicCount} problematic (12h peak ${peak12h})${detailTitle ? ` · ${detailTitle}` : ''}`
-    : 'Loading runners'
+  const title = s ? groups.map((g) => g.title).join(' · ') : 'Loading runners'
   return h(Popover, { open, onOpenChange: setOpen },
     h(PopoverTrigger, { asChild: true },
       h('button', { type: 'button', className: BAR, 'data-slot': 'runners-chip', 'aria-label': `Show runners: ${label}`, title },
-        s ? h(WorkerTroubleSparkline, { series: troubleSeries, count: problematicCount, tone: s.tone })
+        s && (s.tone === 'bad' || s.tone === 'warn') ? h(StatusDot, { tone: s.tone }) : null,
+        s ? (groups.length ? h(PipChip, { groups }) : h('span', null, 'Workers 0'))
           : h('span', null, label))),
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Runners',
@@ -359,4 +354,33 @@ export function Runners({ ctx }) {
       style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
     }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient, capsClient, refreshing, onRefresh: triggerRefresh }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
+}
+
+export function WorkersTroubleChip({ ctx }) {
+  const visible = useVisible()
+  const now = useNow(visible)
+  const transport = useMemo(() => transportFor(ctx), [ctx])
+  const query = useQuery({
+    queryKey: ['runners', 'fleet'],
+    queryFn: () => transport.poll(),
+    refetchInterval: false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 5000
+  })
+  const view = query.data || transport.view()
+  const s = view ? summarize(view, null, now) : null
+  const series = view ? workerTroubleSeries(view, now) : null
+  const count = view ? problematicWorkerCount(view, now) : 0
+  const peak12h = series ? Math.max(...series.map((p) => p.count)) : 0
+  const title = s ? `workers: ${count} problematic (12h peak ${peak12h})` : 'Loading workers health'
+  return h('button', {
+    type: 'button',
+    className: BAR,
+    'data-slot': 'workers-trouble-chip',
+    'aria-label': `Show workers: ${count} problematic`,
+    title,
+    onClick: () => window.dispatchEvent(new window.Event('hermes-show-runners'))
+  }, s ? h(WorkerTroubleSparkline, { series, count, tone: s.tone }) : h('span', { className: 'hermes-workers-chip-label' }, 'workers …'))
 }

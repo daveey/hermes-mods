@@ -93,10 +93,10 @@ test('Runners: fleet and throttle pushes update the chip; the throttle poll slow
   const ui = await mount(React.createElement(P.Runners, { ctx }))
   try {
     const chip = () => document.querySelector('[data-slot="runners-chip"]')
-    assert.match(chip().getAttribute('aria-label'), /workers 0\/3/)
+    assert.equal(chip().querySelectorAll('[data-pip-machine="worker-1"] .is-busy').length, 0)
     await React.act(async () => listeners.get(P.FLEET_EVENT)({ payload: push(2) }))
     await ui.flush()
-    assert.match(chip().getAttribute('aria-label'), /workers 2\/3/, 'pushed fleet drawn')
+    assert.equal(chip().querySelectorAll('[data-pip-machine="worker-1"] .is-busy').length, 2, 'pushed fleet drawn')
     const tq = () => ui.client.getQueryCache().find({ queryKey: ['runners', 'throttle'] })
     assert.equal(tq().observers[0].options.refetchInterval, P.POLL_OPEN_MS)
     const throttle = { percent: 100, cap_per_s: 60, feed: FEED, slots: { gateways: { 'worker-1': { allowed: 1, cap_per_s: 60, tokens_per_slot_per_s: 60 } } } }
@@ -105,7 +105,7 @@ test('Runners: fleet and throttle pushes update the chip; the throttle poll slow
     await React.act(async () => listeners.get(P.SNAPSHOT_EVENT)({ payload: { feed: FEED, throttle } }))
     await ui.flush()
     assert.equal(tq().state.data.cap_per_s, 60)
-    assert.match(chip().title, /2 throttled/, 'the throttled slots beyond the pushed limit are reflected in the chip tooltip')
+    assert.equal(chip().querySelectorAll('[data-pip-machine="worker-1"] .is-thr').length, 1, 'the free slot beyond the pushed limit hatches')
     assert.equal(tq().observers[0].options.refetchInterval, P.SAFETY_MS, 'live: only the safety read')
     Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
     await React.act(async () => document.dispatchEvent(new window.Event('visibilitychange')))
