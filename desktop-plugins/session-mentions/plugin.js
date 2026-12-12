@@ -244,16 +244,11 @@ function noteRegistryName(connectionId, ping) {
 }
 
 // Aggregate discovery is owned by the primary gateway; secondaries never fan out.
-// The registry may flag `primary` per row, or (older Desktop builds) report none; then the fleet hub
-// (`hermes-hub`, else the one non-local "hub" connection) is the primary. Never the active/first row.
+// Primary = the flagged row, else the fleet hub (`hermes-hub` / the one non-local "hub"); never active/first.
 export const primaryGateway = conns => {
   const rows = Array.isArray(conns) ? conns : []
-  const flagged = rows.find(c => c.primary)
-  if (flagged) return flagged
-  const exact = rows.find(c => c.id === 'hermes-hub')
-  if (exact) return exact
-  const hubs = rows.filter(c => c.kind !== 'local' && c.id !== 'local' && /\\bhub\\b/i.test(`${c.id} ${c.label || ''}`))
-  return hubs.length === 1 ? hubs[0] : null
+  const hubs = rows.filter(c => c.kind !== 'local' && c.id !== 'local' && /\bhub\b/i.test(`${c.id} ${c.label || ''}`))
+  return rows.find(c => c.primary) || rows.find(c => c.id === 'hermes-hub') || (hubs.length === 1 ? hubs[0] : null)
 }
 async function registryNames(conns) {
   await Promise.all(
