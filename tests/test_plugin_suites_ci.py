@@ -582,7 +582,7 @@ class SuiteSelection(unittest.TestCase):
     def test_skill_and_desktop_paths_map_to_their_suites(self):
         picked = self.pick("skills/devops/github-ci-wait/SKILL.md")
         self.assertIn("skills/devops/github-ci-wait", picked)
-        self.assertIn("plugins/inbox", self.pick("desktop-plugins/inbox/plugin.js"))
+        self.assertIn("plugins/inbox", self.pick("desktop-plugins/workspace/inbox/view.js"))
 
     def test_skill_dependency_closure_excludes_unrelated_suite(self):
         # Keep negative coverage independent of the evolving repository graph.

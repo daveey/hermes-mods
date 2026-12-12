@@ -73,26 +73,29 @@ class DesktopPluginCI(unittest.TestCase):
                         '@tanstack/react-query@5.104.1', 'radix-ui@1.7.0'):
             self.assertIn(package, self.text)
         self.assertIn('HERMES_DESKTOP_PACKAGE=$HERMES_DESKTOP_DIR/package.json', self.text)
-        globs = 'desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs plugins/*/tests/*.test.mjs'
+        globs = 'desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs desktop-plugins/workspace/*/test/*.mjs desktop-plugins/workspace/*/tests/*.test.mjs plugins/*/tests/*.test.mjs'
         self.assertIn(f'          node --test --test-concurrency=1 {globs}\n', self.text)
         # node --test's TAP output does not name files: the job lists what it collected.
         self.assertIn(f"          printf 'collected: %s\\n' {globs}\n", self.text)
         files = list(ROOT.glob('desktop-plugins/*/test/*.mjs'))
         files += ROOT.glob('desktop-plugins/*/tests/*.test.mjs')
+        files += ROOT.glob('desktop-plugins/workspace/*/test/*.mjs')
+        files += ROOT.glob('desktop-plugins/workspace/*/tests/*.test.mjs')
         files += ROOT.glob('plugins/*/tests/*.test.mjs')
-        self.assertIn(ROOT / 'desktop-plugins/session-panel/test/hub-model.test.mjs', files)
-        self.assertIn(ROOT / 'desktop-plugins/runners/tests/fleet.test.mjs', files)
+        self.assertIn(ROOT / 'desktop-plugins/workspace/session-panel/test/hub-model.test.mjs', files)
+        self.assertIn(ROOT / 'desktop-plugins/workspace/runners/tests/fleet.test.mjs', files)
         # Agent-plugin dirs carry node suites for their desktop half; CI once collected none of them.
         self.assertIn(ROOT / 'plugins/session-mentions/tests/user-terminal.test.mjs', files)
 
     def test_every_node_test_file_is_globbed(self):
         globbed = set(ROOT.glob('desktop-plugins/*/test/*.mjs')) | set(ROOT.glob('desktop-plugins/*/tests/*.test.mjs'))
+        globbed |= set(ROOT.glob('desktop-plugins/workspace/*/test/*.mjs')) | set(ROOT.glob('desktop-plugins/workspace/*/tests/*.test.mjs'))
         globbed |= set(ROOT.glob('plugins/*/tests/*.test.mjs'))
-        for pattern in ('desktop-plugins/*/test*/*.test.mjs', 'plugins/**/*.test.mjs'):
+        for pattern in ('desktop-plugins/*/test*/*.test.mjs', 'desktop-plugins/workspace/*/test*/*.test.mjs', 'plugins/**/*.test.mjs'):
             for f in ROOT.glob(pattern):
                 self.assertIn(f, globbed)
-        self.assertIn(ROOT / 'desktop-plugins/session-panel/test/direct-aurora-decide.test.mjs', globbed)
-        self.assertIn(ROOT / 'desktop-plugins/session-panel/test/health-and-resolve.test.mjs', globbed)
+        self.assertIn(ROOT / 'desktop-plugins/workspace/session-panel/test/direct-aurora-decide.test.mjs', globbed)
+        self.assertIn(ROOT / 'desktop-plugins/workspace/session-panel/test/health-and-resolve.test.mjs', globbed)
 
     def test_no_node_suite_hides_outside_the_ci_globs(self):
         # A *.test.mjs is collected only at exactly desktop-plugins/<n>/test(s)/ or plugins/<n>/tests/:
@@ -101,7 +104,7 @@ class DesktopPluginCI(unittest.TestCase):
         found = sorted(f.relative_to(ROOT).as_posix()
                        for pattern in ('desktop-plugins/**/*.test.mjs', 'plugins/**/*.test.mjs')
                        for f in ROOT.glob(pattern) if 'node_modules' not in f.parts)
-        self.assertIn('desktop-plugins/session-panel/test/direct-aurora-decide.test.mjs', found)
+        self.assertIn('desktop-plugins/workspace/session-panel/test/direct-aurora-decide.test.mjs', found)
         self.assertEqual(uncollected_node_tests(found, ci_node_globs(self.text)), [],
                          'move these into desktop-plugins/<n>/test/ so node-tests runs them')
 
@@ -146,7 +149,7 @@ class DesktopPluginCI(unittest.TestCase):
             self.assertFalse((home / 'desktop-plugins' / 'blocked-panel').is_symlink())
             self.assertFalse((home / 'desktop-plugins' / 'user-steps').is_symlink())
             self.assertFalse((home / 'desktop-plugins' / 'dangling-old').is_symlink())
-            self.assertTrue((home / 'desktop-plugins' / 'session-panel').is_symlink())
+            self.assertTrue((home / 'desktop-plugins' / 'workspace').is_symlink())
             calls = log_file.read_text()
             self.assertIn('hermes plugins disable blocked-panel', calls)
             self.assertIn('hermes plugins disable user-steps', calls)
@@ -224,7 +227,9 @@ class DesktopPluginCI(unittest.TestCase):
 
     def test_guard_globs_come_from_the_workflow(self):
         self.assertEqual(ci_node_globs(self.text), [
-            'desktop-plugins/*/test/*.mjs', 'desktop-plugins/*/tests/*.test.mjs', 'plugins/*/tests/*.test.mjs'])
+            'desktop-plugins/*/test/*.mjs', 'desktop-plugins/*/tests/*.test.mjs',
+            'desktop-plugins/workspace/*/test/*.mjs', 'desktop-plugins/workspace/*/tests/*.test.mjs',
+            'plugins/*/tests/*.test.mjs'])
 
     def test_guard_rejects_files_the_ci_globs_miss(self):
         collected = ['desktop-plugins/n/test/a.test.mjs', 'desktop-plugins/n/tests/a.test.mjs',
