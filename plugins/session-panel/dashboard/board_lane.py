@@ -450,7 +450,7 @@ class BoardLane:
             with f.lock:
                 f.timing['board_recent'] = (f.timing.get('board_recent', []) + [entry])[-256:]
         except Exception as exc:
-            error = str(exc)
+            error = str(exc) or type(exc).__name__
             with f.lock:
                 f._board_failures.add(session)
             log.warning('session-panel board hydration failed: %s', session, exc_info=True)

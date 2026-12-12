@@ -535,3 +535,35 @@ def test_expired_batch_deadline_after_progress_hands_back_remaining_chats(monkey
         assert not lane.retries
     finally:
         lane.close()
+
+
+def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_backoff(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1', 'S2'))
+    lane.cooldown = 0.0
+    class ExpiringBatchReaders(BatchReaders):
+        def __init__(self):
+            super().__init__()
+            self.expired = False
+
+        def batch_deadline_expired(self):
+            return self.expired
+
+    lane.reader_factory = ExpiringBatchReaders
+    calls = []
+    def compute(session, **kw):
+        calls.append(session)
+        rd = kw.get('readers')
+        if rd is not None:
+            rd.expired = True
+        raise TimeoutError()
+    f.compute = compute
+    try:
+        lane.pending.update(S1=1.0, S2=2.0)
+        lane.service()
+        settle(lane)
+        assert calls == ['S1', 'S2']
+        assert len(BatchReaders.made) == 1  # did not hand S2 back into a spin-retry batch
+        assert 'S1' in lane.retries and 'S2' in lane.retries
+        assert {'S1', 'S2'} <= f._board_failures
+    finally:
+        lane.close()
