@@ -35,7 +35,7 @@ _AURORA_PASS_BUDGET_S = 0.85
 # mid-pass and failed most of them at once. The hydration budget grows with the chats about to be
 # read, up to _AURORA_BOARD_BATCH_BUDGET_S (the same ceiling BoardLane batches use).
 # The base budget covers this many chats; each further chat adds base/this to the deadline.
-_AURORA_PASS_BASE_SESSIONS = 5
+_AURORA_PASS_BASE_SESSIONS = 1
 # Background BoardLane batches hydrate up to BATCH_MAX (16) sessions on a
 # dedicated worker thread outside Feed.tick(), where a 0.85s tick budget causes
 # healthy multi-session batches to expire mid-batch and thrash on retries.

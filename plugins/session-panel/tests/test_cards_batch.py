@@ -624,6 +624,7 @@ def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_
     cp = CountingCP(30)
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
     monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.08)
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 0.08)
     release = threading.Event()
     original = cp.list_cards
 
@@ -648,6 +649,7 @@ def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_
     r._aurora_io = None
     cp.list_cards = original
     monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.75)
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 6.0)
     f.tick()  # no source stamp change is needed to recover failed hydration
     assert not f.failures
     assert len(f.bundles) == 30
