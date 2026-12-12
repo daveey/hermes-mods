@@ -103,7 +103,7 @@ class _DeferredCursor:
         if self._real is None and self._conn is not None:
             self._conn._flush()
         if self._real is None:
-            raise OperationalError("statement was discarded before it was sent")
+            raise storage.OperationalError("statement was discarded before it was sent")
         return self._real
 
     @property
@@ -195,11 +195,11 @@ class CPPostgresConnection:
             detail = err.get("detail") or body_text
             if ecls == "IntegrityError" or exc.code == 409:
                 raise storage.IntegrityError(detail) from None
-            error = OperationalError(detail)
+            error = storage.OperationalError(detail)
             error.http_status = exc.code
             raise error from None
         except urllib.error.URLError as exc:
-            raise OperationalError(str(exc)) from None
+            raise storage.OperationalError(str(exc)) from None
 
     def _use_row_factory(self) -> bool:
         return self.row_factory is storage.Row
