@@ -102,7 +102,7 @@ for (const action of ['list', 'task_list']) {
 }
 
 test('typeahead only shows primary results even with a secondary warm cache', async t => {
-  const { m, calls, completions, register } = await boot(t, ({ path }) => {
+  const { calls, completions, register } = await boot(t, ({ path }) => {
     if (path.includes('/sessions?')) return { sessions: [{ id: 'hub-session', title: 'Hub session' }] }
     if (path === '/api/plugins/kanban/boards') return { boards: [] }
     throw Error('unexpected path ' + path)
