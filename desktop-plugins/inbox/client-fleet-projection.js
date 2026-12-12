@@ -79,23 +79,31 @@ async function hubConnectionId() {
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   const inflight = new Map() // target -> promise: coalesce only reads of the same connection
   const lastAt = new Map() // target -> time of last read start
+  const cache = new Map() // target -> last projection for that connection
   let latest = 0 // only the most recently started read may publish
   return async function refreshFleet(connectionId) {
     const target = (await hubConnectionId()) || connectionId || undefined
     const key = target ?? ''
     if (inflight.has(key)) return inflight.get(key)
-    if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) return $fleet.get()
-    lastAt.set(key, now())
     const seq = ++latest
+    if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) {
+      if (cache.has(key)) $fleet.set(cache.get(key))
+      return $fleet.get()
+    }
+    lastAt.set(key, now())
     const run = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null
         const api = typeof win?.hermesDesktop?.api === 'function' ? win.hermesDesktop.api : ctx?.api
         if (typeof api !== 'function') throw new Error('bridge_unavailable')
         const body = await api({ path: FLEET_PATH, method: 'GET', timeoutMs: 8_000, ...(target ? { connectionId: target } : {}) })
-        if (seq === latest) $fleet.set(projectFleet(body))
+        const next = projectFleet(body)
+        cache.set(key, next)
+        if (seq === latest) $fleet.set(next)
       } catch {
-        if (seq === latest) $fleet.set(unavailable('fleet_read_failed'))
+        const next = unavailable('fleet_read_failed')
+        cache.set(key, next)
+        if (seq === latest) $fleet.set(next)
       }
       return $fleet.get()
     })().finally(() => { inflight.delete(key) })

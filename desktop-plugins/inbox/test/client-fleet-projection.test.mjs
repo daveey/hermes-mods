@@ -114,3 +114,11 @@ test('a stale response cannot overwrite a newer connection and limits are per co
   await read('new')
   assert.deepEqual(seen, ['old', 'new'])
 })
+
+test('A -> B -> A inside the rate limit shows A\'s own fleet', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  const api = async r => withGateway({ total_busy_slots: r.connectionId === 'a' ? 1 : 7 })
+  const read = createFleetReader({ api }, $fleet, { now: () => 0 })
+  await read('a'); await read('b'); await read('a')
+  assert.equal($fleet.get().totals.busy, 1)
+})
