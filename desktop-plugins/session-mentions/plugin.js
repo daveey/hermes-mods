@@ -242,6 +242,12 @@ function noteRegistryName(connectionId, ping) {
   registryCache.set(connectionId, { at: Date.now(), ttl: REGISTRY_TTL_MS, name: slug(ping.gateway) })
 }
 
+// Aggregate discovery is owned by the primary Aurora gateway. Secondary
+// connections remain available for explicit deep links/couriers, never fanout.
+export function primaryGateway(conns) {
+  return conns.find(c => c.primary) || conns[0] || FALLBACK_CONNS[0]
+}
+
 async function registryNames(conns) {
   await Promise.all(
     conns.map(async c => {
@@ -291,14 +297,19 @@ export function reachNames(conns) {
 
 const FALLBACK_CONNS = [{ id: 'local', label: 'This device', kind: 'local', primary: true }]
 
-async function connections(force = false) {
-  if (!force && Date.now() - connCache.at < STALE_MS && connCache.rows.length) return connCache.rows
+async function connections(force = false, primaryOnly = false) {
+  if (!force && Date.now() - connCache.at < STALE_MS && connCache.rows.length && (primaryOnly || deviceCache.info)) return connCache.rows
   try {
     const rows = typeof host.connections === 'function' ? await host.connections() : []
     const list = (Array.isArray(rows) ? rows : [])
       .filter(r => r && r.id)
       .map(r => ({ id: String(r.id), label: String(r.label || r.name || r.id), kind: String(r.kind || ''), primary: !!r.primary }))
     const base = list.length ? list : FALLBACK_CONNS
+    // Discovery is canonical; physical courier identity is a separate path.
+    if (primaryOnly) {
+      connCache = { at: Date.now(), rows: gatewayKeys(base, deviceCache.info) }
+      return connCache.rows
+    }
     const device = await deviceInfo(base).catch(() => null)
     const registry = await registryNames(base).catch(() => ({}))
     connCache = { at: Date.now(), rows: gatewayKeys(base, device, registry) }
@@ -596,8 +607,8 @@ function fetchRows(conn, force = false) {
 }
 
 async function allRows(force = false) {
-  const conns = await connections(force)
-  const lists = await Promise.all(conns.map(c => fetchRows(c, force)))
+  const conns = await connections(force, true)
+  const lists = [await fetchRows(primaryGateway(conns), force)]
   return dedupeRows(lists.flat())
 }
 
@@ -620,7 +631,7 @@ export const TYPING_REFRESH_MIN_MS = 5_000
 let flushPendingChange = () => {}
 
 function refreshStale() {
-  void connections().then(conns => conns.forEach(c => void fetchRows(c)))
+  void connections(false, true).then(conns => void fetchRows(primaryGateway(conns)))
 }
 
 async function routeFor(connectionId, profile) {
@@ -1041,8 +1052,8 @@ function fetchTasks(conn, force = false) {
 }
 
 async function allTasks(force = false) {
-  const conns = await connections(force)
-  return (await Promise.all(conns.map(c => fetchTasks(c, force)))).flat()
+  const conns = await connections(force, true)
+  return fetchTasks(primaryGateway(conns), force)
 }
 
 function cachedTasks() {
@@ -1052,7 +1063,7 @@ function cachedTasks() {
 }
 
 function refreshStaleTasks() {
-  void connections().then(conns => conns.forEach(c => void fetchTasks(c)))
+  void connections(false, true).then(conns => void fetchTasks(primaryGateway(conns)))
 }
 
 /** Title-first match score for a task row; `loose` also matches assignee, board, status, gateway. */
@@ -2078,8 +2089,7 @@ export default {
       if (!changePending || Date.now() - lastForcedAt < TYPING_REFRESH_MIN_MS) return
       changePending = false
       lastForcedAt = Date.now()
-      const active = activeConnectionId()
-      const conn = connCache.rows.find(c => c.id === active)
+      const conn = primaryGateway(connCache.rows)
       if (conn) void fetchRows(conn, true)
     }
     const onChanged = () => {
