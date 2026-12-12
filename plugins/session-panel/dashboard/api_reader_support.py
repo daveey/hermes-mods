@@ -205,10 +205,15 @@ class _AuroraPassReads:
         Never use a truncated terminal list as authority for open membership.
         """
         for ids in lineages:
+            if self._stopped.is_set():
+                return
             ids = tuple(ids)
             if ids not in self._warming:
                 self._warming.add(ids)
-                self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
+                try:
+                    self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
+                except RuntimeError:
+                    return
 
     def _warm_once(self, key, fetch):
         # A speculative follower need not wait for the owner's result. Otherwise

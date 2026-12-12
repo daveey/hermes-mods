@@ -194,13 +194,11 @@ def _model():
         held['model'] = mod
     return mod
 
-
-
 _board_spec = importlib.util.spec_from_file_location('_session_panel_board_lane', Path(__file__).with_name('board_lane.py'))
 _board_module = importlib.util.module_from_spec(_board_spec)
 sys.modules[_board_spec.name] = _board_module
 exec(compile(Path(_board_spec.origin).read_bytes(), _board_spec.origin, 'exec'), _board_module.__dict__)
-BoardLane = _board_module.BoardLane
+BoardLane, _is_shutdown_futures_error = _board_module.BoardLane, _board_module.is_shutdown_futures_error
 
 
 def decision_projection(bundle):
@@ -1056,6 +1054,7 @@ class Feed:
         try:
             with batch(sessions) if sessions and callable(batch) else nullcontext():
                 for s in sessions:
+                    if self.stopped.is_set(): break
                     if refresh and callable(getattr(self.readers, 'pass_near_deadline', None)) and self.readers.pass_near_deadline():
                         with self.lock:  # unattempted work is deferred, not a source failure
                             self._retry.add(s), self._attempted.discard(s), self.__dict__.setdefault('_deferred', set()).add(s)
@@ -1076,6 +1075,7 @@ class Feed:
                         with self.lock:
                             self.failures.pop(s, None)
                     except Exception as e:
+                        if _is_shutdown_futures_error(e, self.stopped.is_set()): break
                         with self.lock:
                             f = self.failures.setdefault(s, {'count': 0})
                             f.update(count=f['count'] + 1, error=f'{type(e).__name__}: {e}'[:300], at=self.clock())
