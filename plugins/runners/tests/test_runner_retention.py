@@ -137,14 +137,14 @@ def test_relisted_retired_identity_is_skipped_not_fatal(tmp_path):
         assert store.get('Runner', ghost['id']) is None
 
 
-@pytest.mark.parametrize('name', ['blacksmith-4vcpu-old', 'nsc-old', 'asg-ci-i-0123-old'])
+@pytest.mark.parametrize('name', ['blacksmith-4vcpu-old', 'nsc-old', 'asg-ci-i-01234567-old', 'tfgar-probe_i-01036fc4371112a7f'])
 @pytest.mark.parametrize('missing', [False, True])
 def test_prune_elastic_ttl_without_complete_scope_enumeration(tmp_path, name, missing):
     from plugins.runners.health import State
     from plugins.runners.store import Store
     now = 200_000
     gone = runner(1, display_name=name)
-    fixed = runner(2, display_name='fixed-mac')
+    fixed = runner(2, display_name='fixed-i-builder')
     bound = runner(3, display_name=name, host_id=HOST)
     recent = runner(4, display_name=name)
     busy = runner(5, display_name=name)
