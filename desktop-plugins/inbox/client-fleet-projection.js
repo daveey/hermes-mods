@@ -43,7 +43,7 @@ export function projectFleet(body, nowMs = Date.now()) {
       troubleReason: typeof m.trouble_reason === 'string' && m.trouble_reason ? m.trouble_reason : null
     })
   }
-  return { available: true, reason: null, workers, totals }
+  return { available: true, reason: null, workers, totals, expiresAt: producerMs + MAX_SNAPSHOT_AGE_MS }
 }
 
 export const workerLabel = w => `${w.name} ${w.busy}/${w.schedulable}${w.troubleReason ? ` (${w.troubleReason})` : ''}`
@@ -83,6 +83,7 @@ async function hubConnectionId() {
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   const inflight = new Map() // resolved target -> promise: coalesce only reads of the same connection
   const lastAt = new Map() // resolved target -> time of last read start
+  const expiry = new Map() // resolved target -> timer that retires an expired snapshot
   const cache = new Map() // resolved target -> last projection for that connection
   let seq = 0 // taken synchronously per call; only the newest call selects what is shown
   let shown // resolved target whose projection $fleet currently displays
@@ -95,7 +96,21 @@ export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
     if (inflight.has(key)) return inflight.get(key)
     if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) return $fleet.get()
     lastAt.set(key, now())
-    const publish = next => { cache.set(key, next); if (shown === key) $fleet.set(next) }
+    const publish = next => {
+      cache.set(key, next)
+      if (shown === key) $fleet.set(next)
+      clearTimeout(expiry.get(key))
+      if (next.available) {
+        // An accepted snapshot must not outlive its freshness bound while waiting for the next poll.
+        const timer = setTimeout(() => {
+          const stale = unavailable('fleet_capacity_stale')
+          cache.set(key, stale)
+          if (shown === key) $fleet.set(stale)
+        }, Math.min(MAX_SNAPSHOT_AGE_MS, Math.max(0, next.expiresAt - now())))
+        timer.unref?.()
+        expiry.set(key, timer)
+      }
+    }
     const run = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null

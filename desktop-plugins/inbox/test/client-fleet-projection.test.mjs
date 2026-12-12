@@ -207,3 +207,13 @@ test('a cached ready section whose producer snapshot is old is unavailable', () 
   assert.equal(projectFleet(withGateway({ snapshot_at: old })).reason, 'fleet_capacity_stale')
   assert.equal(projectFleet(withGateway({ snapshot_at: undefined })).reason, 'fleet_capacity_stale')
 })
+
+test('an accepted snapshot is retired when it crosses its freshness bound', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  const soon = new Date(Date.now() - 29_950).toISOString() // expires in ~50ms
+  const read = createFleetReader({ api: async () => withGateway({ snapshot_at: soon }) }, $fleet)
+  await read('a')
+  assert.equal($fleet.get().available, true)
+  await new Promise(r => setTimeout(r, 120))
+  assert.deepEqual([$fleet.get().available, $fleet.get().reason], [false, 'fleet_capacity_stale'])
+})
