@@ -201,12 +201,13 @@ class CPPostgresConnection:
         self.timeout = timeout
         self.row_factory: Any = None
         self.isolation_level: Any = None
-        self._tx_id: Optional[str] = None
+        self._pending: Optional[list[dict[str, Any]]] = None
+        self._marks: dict[str, int] = {}
         self._closed = False
 
     @property
     def in_transaction(self) -> bool:
-        return self._tx_id is not None
+        return self._pending is not None
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if _SHARED['is_real_urlopen'](urllib.request.urlopen):
@@ -239,26 +240,33 @@ class CPPostgresConnection:
         return self.row_factory is storage.Row
 
     def begin(self, *, read_only: Optional[bool] = None) -> None:
-        if self._tx_id is not None:
-            return
-        ro = self.read_only if read_only is None else read_only
-        res = self._post(f"/v1/stores/pg-schema/{self.schema}/tx/begin", {"read_only": ro})
-        self._tx_id = res["tx_id"]
+        """Start buffering writes; ``commit`` sends them as ONE atomic stateless ``exec`` batch."""
+        if self._pending is None and not (self.read_only if read_only is None else read_only):
+            self._pending = []
+            self._marks = {}
+
+    def _discard(self) -> None:
+        self._pending = None
+        self._marks = {}
 
     def execute(self, sql: str, parameters: Iterable[Any] = ()) -> PGCursor:
         savepoint = re.fullmatch(r"\s*(SAVEPOINT|ROLLBACK TO(?: SAVEPOINT)?|RELEASE(?: SAVEPOINT)?)\s+([a-z][a-z0-9_]{0,47})\s*;?\s*", sql, re.I)
         if savepoint:
-            if self._tx_id is None:
-                self.begin()
-            verb, name = savepoint.groups()
-            action = 'rollback' if verb.upper().startswith('ROLLBACK') else ('release' if verb.upper().startswith('RELEASE') else 'savepoint')
-            self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/savepoint", {'action': action, 'name': name.lower()})
+            # Buffered statements: a savepoint is an index into the batch.
+            verb, name = savepoint.group(1).upper(), savepoint.group(2).lower()
+            if self._pending is None:
+                raise storage.OperationalError("savepoint outside a buffered transaction")
+            if verb == "SAVEPOINT":
+                self._marks[name] = len(self._pending)
+            elif name not in self._marks:
+                raise storage.OperationalError("no such savepoint")
+            elif verb.startswith("ROLLBACK"):
+                del self._pending[self._marks[name]:]
+            else:
+                self._marks.pop(name)
             return PGCursor([], [], 0, self._use_row_factory())
         if _BEGIN_RE.match(sql):
-            if not self.read_only:
-                self.begin(read_only=False)
-                if self.schema == 'worker_scaler' and 'IMMEDIATE' in sql.upper():
-                    self.execute("SELECT k FROM slot WHERE k='slot' FOR UPDATE")
+            self.begin(read_only=False)
             return PGCursor([], [], 0, self._use_row_factory())
         if _COMMIT_RE.match(sql):
             self.commit()
@@ -274,14 +282,11 @@ class CPPostgresConnection:
             return PGCursor(["encoding"], [["UTF-8"]], 1, self._use_row_factory())
 
         params = list(parameters) if parameters is not None else []
-        if self._tx_id is not None:
-            res = self._post(
-                f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
-                {"sql": sql, "params": params},
-            )
-            return PGCursor(res.get("columns", []), res.get("rows", []), res.get("rowcount", -1), self._use_row_factory())
-
-        # Single-shot fast path (no lingering server tx!)
+        if self._pending is not None and sql.lstrip().split(None, 1)[0].upper() not in ("SELECT", "WITH"):
+            self._pending.append({"sql": sql, "params": params})
+            return PGCursor([], [], -1, self._use_row_factory())
+        if self._pending:
+            raise storage.OperationalError("read after buffered write in one atomic batch")
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params": params}]},
@@ -293,12 +298,9 @@ class CPPostgresConnection:
         plist = [list(p) for p in seq_of_parameters]
         if not plist:
             return PGCursor([], [], 0, self._use_row_factory())
-        if self._tx_id is not None:
-            res = self._post(
-                f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
-                {"sql": sql, "params_list": plist},
-            )
-            return PGCursor([], [], res.get("rowcount", len(plist)), self._use_row_factory())
+        if self._pending is not None:
+            self._pending.append({"sql": sql, "params_list": plist})
+            return PGCursor([], [], len(plist), self._use_row_factory())
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params_list": plist}]},
@@ -313,27 +315,21 @@ class CPPostgresConnection:
         return PGCursor([], [], 0, self._use_row_factory())
 
     def commit(self) -> None:
-        if self._tx_id is not None:
-            tx_id = self._tx_id
-            self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{tx_id}/commit", {})
-            self._tx_id = None
+        pending, self._pending = self._pending, None
+        self._marks = {}
+        if not pending:
+            return
+        self._post(f"/v1/stores/pg-schema/{self.schema}/exec", {"read_only": False, "statements": pending})
 
     def rollback(self) -> None:
-        if self._tx_id is not None:
-            tx_id = self._tx_id
-            self._tx_id = None
-            try:
-                self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{tx_id}/rollback", {})
-            except Exception:
-                pass
+        self._discard()
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            self.rollback()
+            self._discard()
 
     def __enter__(self) -> "CPPostgresConnection":
-        self.begin()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
