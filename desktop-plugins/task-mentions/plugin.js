@@ -176,13 +176,30 @@ async function loadTaskOn(id, conn, preferBoard) {
   return null
 }
 
+/** The primary hub's connection id among `conns`, or null (hub-less install). */
+export function hubConnection(conns) {
+  const rows = Array.isArray(conns) ? conns : []
+  const exact = rows.find(c => c.id === 'hermes-hub')
+  if (exact) return exact.id
+  return rows.find(c => c.id !== 'local' && /\bhub\b/i.test(`${c.id} ${c.label || ''}`))?.id || null
+}
+
+/** Connections to search for a task id. A gateway-qualified ref names its gateway; otherwise tasks are
+ *  discovered on the primary hub only (never the active chat gateway or every peer). */
+export function taskSearchOrder(conns, active, named, known) {
+  if (named) return [named]
+  const hub = hubConnection(conns)
+  if (hub) return [hub]
+  return [...new Set([known, active, ...conns.map(c => c.id)].filter(Boolean))]
+}
+
 async function loadTask(id) {
   const conns = await connections()
   const active = activeConnection()
   const hint = hintOf.get(id)
   const named = hint?.gateway ? findConnection(conns, hint.gateway) : null
   if (hint?.gateway && !named) throw new Error(`gateway "${hint.gateway}" is not connected`)
-  const order = named ? [named] : [...new Set([connOf.get(id), active, ...conns.map(c => c.id)].filter(Boolean))]
+  const order = taskSearchOrder(conns, active, named, connOf.get(id))
   let lastError = null
   for (const conn of order) {
     try {

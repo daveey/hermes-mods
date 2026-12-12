@@ -1,5 +1,5 @@
 import { host } from '@hermes/plugin-sdk'
-import { gatewayIds, routedGateway } from './client-feeds.js'
+import { gatewayIds, hubGateway, routedGateway } from './client-feeds.js'
 import { normalizeLoopSpecs } from './client-lane-model.js'
 import { str } from './client-shared.js'
 
@@ -173,8 +173,10 @@ export function createLoopReads({
     if (!silent) $loopsLoading.set(true)
     $loopsError.set('')
     const run = (async () => {
-      const routed = routedGateway()
-      const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
+      const hub = hubGateway()
+      // Central loops are observed only through the primary hub; never follow the active chat gateway or probe peers.
+      const routed = hub || routedGateway()
+      const gws = hub ? [hub] : [routed, ...gatewayIds().filter(g => g !== routed)]
       const qs = []
       if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
       if (force) qs.push('refresh=1')

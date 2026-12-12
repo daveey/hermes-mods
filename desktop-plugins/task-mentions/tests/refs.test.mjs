@@ -82,3 +82,10 @@ test('findTaskIds links whole current 16-hex ids and legacy 8-hex ids, never a p
   // cards made minutes apart share their first 8 hex; each keeps its own id
   assert.deepEqual(m.findTaskIds('t_01a19e09ae7c3790 t_01a19e09aec77ab4').map(x => x.id), ['t_01a19e09ae7c3790', 't_01a19e09aec77ab4'])
 })
+
+test('unqualified task lookup searches the primary hub only; qualified refs and hub-less installs keep their routes', () => {
+  const conns = [{ id: 'local', label: 'This device' }, { id: 'mini', label: 'Mini' }, { id: 'hermes-hub', label: 'Hub' }]
+  assert.deepEqual(m.taskSearchOrder(conns, 'mini', null, 'mini'), ['hermes-hub'])
+  assert.deepEqual(m.taskSearchOrder(conns, 'mini', 'mini', null), ['mini'])
+  assert.deepEqual(m.taskSearchOrder(conns.slice(0, 2), 'mini', null, null), ['mini', 'local'])
+})
