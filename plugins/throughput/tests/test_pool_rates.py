@@ -128,3 +128,45 @@ def test_burn_tokens_rest_route_only_reads_cp_and_never_writes_controls(monkeypa
     assert response.json()['lanes'] == {'alpha': None, 'beta': None}
     assert cp.calls == ['/v1/usage/spend']
     assert store.calls == [(120, 180, 60)]
+
+
+class RatedCP:
+    def __init__(self, lanes):
+        self.lanes = lanes
+
+    def __call__(self, path):
+        assert path == '/v1/usage/spend'
+        return {'source': 'cp_run_usage', 'lanes': self.lanes}
+
+
+def test_lane_rates_come_only_from_cp_complete_token_projection():
+    lanes = [
+        {'lane': 'alpha', 'tokens_per_min': 600.0, 'token_coverage': 'complete',
+         'coverage': 'incomplete', 'usd_per_hour': None},
+        {'lane': 'zero', 'tokens_per_min': 0, 'token_coverage': 'complete'},
+        {'lane': 'beta', 'tokens_per_min': None, 'known_tokens_per_min': 50.0,
+         'token_coverage': 'incomplete'},
+        {'lane': 'old', 'coverage': 'complete', 'usd_per_hour': 0},  # older CP, no token fields
+    ]
+    result = p.fetch(RatedCP(lanes), Store())
+    assert result['lanes'] == {'alpha': 600.0, 'zero': 0, 'beta': None, 'old': None}
+    assert result['lane_coverage'] == {'alpha': 'complete', 'zero': 'complete',
+                                       'beta': 'unknown', 'old': 'unknown'}
+
+
+@pytest.mark.parametrize('rate', [True, -1, float('nan'), float('inf'), 10**400, '5', [1]])
+def test_malformed_lane_rate_is_unknown(rate):
+    lanes = [{'lane': 'alpha', 'tokens_per_min': rate, 'token_coverage': 'complete'}]
+    result = p.fetch(RatedCP(lanes), Store())
+    assert result['lanes'] == {'alpha': None}
+    assert result['lane_coverage'] == {'alpha': 'unknown'}
+
+
+def test_rate_without_complete_coverage_or_duplicate_lane_is_unknown():
+    lanes = [{'lane': 'a', 'tokens_per_min': 5},
+             {'lane': 'b', 'tokens_per_min': 5, 'token_coverage': 'incomplete'},
+             {'lane': 'c', 'tokens_per_min': 5, 'token_coverage': 'complete'},
+             {'lane': 'c', 'tokens_per_min': 7, 'token_coverage': 'complete'}]
+    result = p.fetch(RatedCP(lanes), Store())
+    assert result['lanes'] == {'a': None, 'b': None, 'c': None}
+    assert set(result['lane_coverage'].values()) == {'unknown'}
