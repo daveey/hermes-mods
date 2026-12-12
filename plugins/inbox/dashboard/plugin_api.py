@@ -575,11 +575,11 @@ def _schedule_items_refresh(key: tuple[str, str], *, prev_payload: Optional[Dict
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
 
 
-def _get_items_cached(*, include_asks: bool = True, refresh: bool = False) -> Dict[str, Any]:
+def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
     global _ITEMS_GEN
     if not include_asks:
         return _gather_items_payload(include_asks=False)
-    if not _items_swr_enabled():
+    if not snapshot and not _items_swr_enabled():
         return _gather_items_payload()
     key = _items_cache_key()
     if refresh:
@@ -595,39 +595,21 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False) -> Di
         if hit is not None:
             age = now - hit[0]
             if age < _ITEMS_TTL_S:
-                return hit[1]
-            if age < _ITEMS_STALE_TTL_S:
-                stale_hit = hit[1]
+                return {**hit[1], "cache_state": "fresh"} if snapshot else hit[1]
+            stale_hit = hit[1] if age < _ITEMS_STALE_TTL_S or snapshot else None
     if stale_hit is not None:
         _schedule_items_refresh(key, prev_payload=stale_hit)
-        return stale_hit
-    return _refresh_items_cache(key)
-
-
-def _items_snapshot() -> Dict[str, Any]:
-    """Bounded UI read: return last good data while a single refresh runs."""
-    key = _items_cache_key()
-    with _ITEMS_CACHE_LOCK:
-        hit = _ITEMS_CACHE.get(key)
-    if hit is not None and time.monotonic() - hit[0] < _ITEMS_TTL_S:
-        return {**hit[1], "cache_state": "fresh"}
-    _schedule_items_refresh(key, prev_payload=hit[1] if hit else None)
-    if hit is not None:
-        return {**hit[1], "cache_state": "stale"}
-    return {"items": [], "asks": [], "asks_ok": False,
-            "social_sessions": [], "discussions": {}, "profile": _profile(),
-            "feed": FEED_ID, "cache_state": "warming"}
+        return {**stale_hit, "cache_state": "stale"} if snapshot else stale_hit
+    if not snapshot:
+        return _refresh_items_cache(key)
+    _schedule_items_refresh(key, prev_payload=None)  # cold: never wait on the gather
+    return {"items": [], "asks": [], "asks_ok": False, "profile": _profile(), "feed": FEED_ID, "cache_state": "warming"}
 
 
 @router.get("/items")
 async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dict[str, Any]:
-    want_asks = bool(include_asks)
-    if cached and want_asks and not refresh:
-        payload = await asyncio.to_thread(_items_snapshot)
-    else:
-        payload = await asyncio.to_thread(_get_items_cached, include_asks=want_asks, refresh=bool(refresh))
-    watcher = _watch()
-    if watcher.thread is None:
+    payload = await asyncio.to_thread(_get_items_cached, include_asks=bool(include_asks), refresh=bool(refresh), snapshot=bool(cached))
+    if (watcher := _watch()).thread is None:
         await asyncio.to_thread(watcher.start)
     return payload
 
