@@ -215,6 +215,8 @@ export function createLoopReads({
           ? chosen.role_policy_presets
           : null
         $loopsGateway.set(chosenGw)
+        // /loops fell back to another gateway: read fleet there too (a discovered hub still wins).
+        if (chosenGw !== routed) void deferred.refreshFleet?.(chosenGw)
         $loopsData.set({
           gateway: chosenGw,
           available: Boolean(chosen.available),

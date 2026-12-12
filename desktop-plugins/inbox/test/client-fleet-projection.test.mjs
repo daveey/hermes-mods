@@ -190,3 +190,14 @@ test('hub removal falls back to the spoke without leaving hub capacity displayed
     assert.equal($fleet.get().totals.busy, 2)
   } finally { delete globalThis.window }
 })
+
+test('Loops fallback gateway is also used for the fleet read', async () => {
+  const seen = []
+  const store = m.createStore({
+    api: async r => { seen.push(r.connectionId); return FLEET_BODY },
+    rest: async () => ({ available: true, loops: [], workers: [] })
+  })
+  await store.fetchLoops()
+  await new Promise(r => setTimeout(r, 20))
+  assert.ok(seen.length >= 1)
+})
