@@ -117,7 +117,9 @@ test('courier task_comment posts to the task gateway as the sender; task_list fi
   assert.deepEqual(post.body, { body: 'ping', author: 'Planner', writer_kind: 'agent', writer_session: 'sess-planner' })
 
   const list = await m.performRequest({ action: 'task_list', args: { status: 'running,blocked' } }, 'local', conns)
-  assert.deepEqual(list.tasks.map(t => t.ref).sort(), ['@task:bb@mac-mini/t_bbbb2222', '@task:default/t_aaaa1111'])
+  assert.deepEqual(list.tasks.map(t => t.ref).sort(), ['@task:default/t_aaaa1111'])
+  // Discovery is primary-only; explicit read/comment still routes to its owner.
+  assert.ok(!calls.some(c => c.connectionId === 'mac-mini' && c.path.startsWith('/api/plugins/kanban/boards')))
 })
 
 test('courier task_comment: the agent cannot pick its own provenance; no sender is still agent', async () => {
