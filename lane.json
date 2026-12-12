@@ -1,14 +1,33 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {},
- "last": {
-  "action": "leave",
-  "at": "2026-12-11T05:19:47Z",
-  "branch": "feat/card-burn-hud",
-  "host": "hermes-hub"
+ "entries": {
+  "split-hub": {
+   "enqueued_at": "2026-12-12T06:06:46Z",
+   "files": [
+    "plugins/runners/dashboard/plugin_api.py",
+    "plugins/runners/tests/test_controller_visibility.py"
+   ],
+   "head": "1c68786f34590adce6e2272a3830b72ab1627710",
+   "host": "hermes-worker-a2",
+   "owner_board": null,
+   "pr": 1099,
+   "renewed_at": "2026-12-12T06:06:46Z",
+   "task": "t_4c3a1b4e48a944b2",
+   "ticket": 4,
+   "turn_at": "2026-12-12T06:06:46Z",
+   "turn_head": null,
+   "yielded_at": null,
+   "yielded_why": null
+  }
  },
- "next_ticket": 4,
+ "last": {
+  "action": "turn",
+  "at": "2026-12-12T06:06:46Z",
+  "branch": "split-hub",
+  "host": "hermes-worker-a2"
+ },
+ "next_ticket": 5,
  "version": 1,
  "writer_version": 2
 }
