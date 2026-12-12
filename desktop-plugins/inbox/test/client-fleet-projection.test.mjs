@@ -83,3 +83,12 @@ test('a hub resolved after a spoke read is not suppressed by the rate limit', as
     assert.deepEqual(seen, ['spoke', 'my-hub'])
   } finally { delete globalThis.window }
 })
+
+test('switching fallback connections is not suppressed and joins only same-target reads', async () => {
+  const seen = []
+  const $fleet = atom(EMPTY_FLEET)
+  const read = createFleetReader({ api: async r => { seen.push(r.connectionId); return FLEET_BODY } }, $fleet, { now: () => 0 })
+  await Promise.all([read('a'), read('a')])
+  await read('b')
+  assert.deepEqual(seen, ['a', 'b'])
+})

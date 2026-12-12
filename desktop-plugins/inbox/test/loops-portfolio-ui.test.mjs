@@ -27,9 +27,9 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
   try {
     // 1. Portfolio mode (unified deduplicated expandable rows, minimizable 1-line Role Mix, 1h/1d/7d/30d switcher, stuck badges)
     await store.fetchLoops()
-    await store.refreshFleet()
+    await new Promise(r => setTimeout(r, 20)) // fetchLoops starts the fleet read in the background
     const fleetReads = fleetCalls.filter(r => r.path.startsWith('/api/plugins/runners/'))
-    assert.equal(fleetReads.length, 1, 'fetchLoops and refreshFleet share one fleet read')
+    assert.equal(fleetReads.length, 1, 'fetchLoops triggers exactly one fleet read')
     assert.equal(fleetReads[0].path, '/api/plugins/runners/v1/fleet?profile=default')
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')

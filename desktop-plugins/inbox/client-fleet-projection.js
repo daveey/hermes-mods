@@ -77,30 +77,29 @@ async function hubConnectionId() {
 
 /** Reader that writes the projection into `$fleet`; coalesces in-flight reads and rapid repeats. */
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
-  let inflight = null
-  let lastAt = -Infinity
+  const inflight = new Map() // target -> promise: coalesce only reads of the same connection
   let lastKey
-  return function refreshFleet(connectionId) {
-    if (inflight) return inflight
-    inflight = (async () => {
+  let lastAt = -Infinity
+  return async function refreshFleet(connectionId) {
+    const target = (await hubConnectionId()) || connectionId || undefined
+    const key = target ?? ''
+    if (inflight.has(key)) return inflight.get(key)
+    if (key === lastKey && now() - lastAt < MIN_GAP_MS) return $fleet.get()
+    lastKey = key
+    lastAt = now()
+    const run = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null
         const api = typeof win?.hermesDesktop?.api === 'function' ? win.hermesDesktop.api : ctx?.api
         if (typeof api !== 'function') throw new Error('bridge_unavailable')
-        const hub = await hubConnectionId()
-        const target = hub || connectionId || undefined
-        const key = hub || 'fallback'
-        // Rate-limit per target so a newly resolved hub is never suppressed by an earlier spoke read.
-        if (key === lastKey && now() - lastAt < MIN_GAP_MS) return $fleet.get()
-        lastAt = now()
-        lastKey = key
         const body = await api({ path: FLEET_PATH, method: 'GET', timeoutMs: 8_000, ...(target ? { connectionId: target } : {}) })
         $fleet.set(projectFleet(body))
       } catch {
         $fleet.set(unavailable('fleet_read_failed'))
       }
       return $fleet.get()
-    })().finally(() => { inflight = null })
-    return inflight
+    })().finally(() => { inflight.delete(key) })
+    inflight.set(key, run)
+    return run
   }
 }
