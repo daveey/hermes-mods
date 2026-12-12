@@ -153,3 +153,19 @@ test('switching connection clears the previous connection while the new read is 
   release(); await b
   assert.equal($fleet.get().available, true)
 })
+
+test('overlapping hub discovery cannot publish an older connection over a newer one', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  const gate = {}
+  const p = new Promise(r => { gate.go = r })
+  globalThis.window = { hermesDesktop: { connections: { list: async () => { await p; return [] } } } }
+  try {
+    const api = async r => withGateway({ total_busy_slots: r.connectionId === 'a' ? 12 : 7 })
+    const read = createFleetReader({ api }, $fleet, { now: () => 0 })
+    const a = read('a')
+    const b = read('b')
+    gate.go()
+    await Promise.all([a, b])
+    assert.equal($fleet.get().totals.busy, 7)
+  } finally { delete globalThis.window }
+})

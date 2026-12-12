@@ -79,32 +79,33 @@ async function hubConnectionId() {
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   const inflight = new Map() // target -> promise: coalesce only reads of the same connection
   const lastAt = new Map() // target -> time of last read start
+  const owners = new Map() // target -> requesting connection ids waiting on its in-flight read
   const cache = new Map() // target -> last projection for that connection
-  let current // connection most recently requested; only its reads may publish
+  let seq = 0 // taken synchronously per call: only the newest call may publish
+  let current // connection of the newest call
   return async function refreshFleet(connectionId) {
+    const mine = ++seq
+    // Never show another connection's capacity as live while this one resolves.
+    if (connectionId !== current) $fleet.set(cache.get(connectionId ?? '') ?? EMPTY_FLEET)
+    current = connectionId
     const target = (await hubConnectionId()) || connectionId || undefined
     const key = target ?? ''
-    if (key !== current) $fleet.set(cache.get(key) ?? EMPTY_FLEET) // never show another connection's capacity as live
-    current = key
-    if (inflight.has(key)) return inflight.get(key)
-    if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) {
-      if (cache.has(key)) $fleet.set(cache.get(key))
-      return $fleet.get()
-    }
+    if (mine !== seq) return $fleet.get() // superseded by a newer call while resolving the hub
+    if (cache.has(key) && !inflight.has(key)) $fleet.set(cache.get(key))
+    if (inflight.has(key)) { owners.get(key).add(connectionId ?? ''); return inflight.get(key) }
+    if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) return $fleet.get()
     lastAt.set(key, now())
+    owners.set(key, new Set([connectionId ?? '']))
+    const publish = next => { cache.set(key, next); cache.set(connectionId ?? '', next); if (owners.get(key).has(current ?? '')) $fleet.set(next) }
     const run = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null
         const api = typeof win?.hermesDesktop?.api === 'function' ? win.hermesDesktop.api : ctx?.api
         if (typeof api !== 'function') throw new Error('bridge_unavailable')
         const body = await api({ path: FLEET_PATH, method: 'GET', timeoutMs: 8_000, ...(target ? { connectionId: target } : {}) })
-        const next = projectFleet(body)
-        cache.set(key, next)
-        if (key === current) $fleet.set(next)
+        publish(projectFleet(body))
       } catch {
-        const next = unavailable('fleet_read_failed')
-        cache.set(key, next)
-        if (key === current) $fleet.set(next)
+        publish(unavailable('fleet_read_failed'))
       }
       return $fleet.get()
     })().finally(() => { inflight.delete(key) })
