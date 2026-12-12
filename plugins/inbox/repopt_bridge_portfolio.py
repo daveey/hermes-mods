@@ -24,8 +24,64 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional
 import urllib.error
 import urllib.parse
+import urllib.request
 
 log = logging.getLogger("inbox.repopt_bridge")
+
+
+def _fetch_hermes_llm_lane_rates(home: Path) -> dict[str, float]:
+    """Fetch per-lane live tokens_io/min from hermes-llm (/v1/stats/series?range=15m&by=lane)."""
+    url = (os.environ.get("HERMES_LLM_URL") or "").strip().rstrip("/")
+    tok = (os.environ.get("HERMES_LLM_TOKEN") or "").strip()
+    if not url:
+        for fname in ("aurora-cp.env", ".env"):
+            fpath = home / fname
+            if fpath.is_file():
+                try:
+                    for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = line.strip()
+                        if s.startswith("HERMES_LLM_URL="):
+                            url = s.split("=", 1)[1].strip().strip("\"'").rstrip("/")
+                        elif not tok and s.startswith("HERMES_LLM_TOKEN="):
+                            tok = s.split("=", 1)[1].strip().strip("\"'")
+                except OSError:
+                    pass
+    if not url:
+        return {}
+    if not tok:
+        for p in (home.parent / ".config" / "hermes-llm" / "token", Path.home() / ".config" / "hermes-llm" / "token"):
+            if p.is_file():
+                try:
+                    tok = p.read_text(encoding="utf-8").strip()
+                    if tok:
+                        break
+                except OSError:
+                    pass
+    try:
+        headers = {"Accept": "application/json"}
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(f"{url}/v1/stats/series?range=15m&by=lane", headers=headers)
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return {}
+    pts = data.get("points")
+    if not isinstance(pts, list) or not pts:
+        return {}
+    tail = pts[-6:-1] if len(pts) >= 6 else pts[-5:]
+    step_min = max(1.0, float(data.get("step_seconds") or 60.0) / 60.0)
+    denom = max(1.0, len(tail) * step_min)
+    totals: dict[str, float] = {}
+    for pt in tail:
+        by_key = pt.get("by_key") if isinstance(pt, dict) else None
+        if not isinstance(by_key, dict):
+            continue
+        for lane_key, stats in by_key.items():
+            if not isinstance(stats, dict):
+                continue
+            totals[str(lane_key)] = totals.get(str(lane_key), 0.0) + float(stats.get("io_tokens") or 0.0)
+    return {k: round(v / denom, 1) for k, v in totals.items() if v > 0}
 
 def _ask_lane(ask: dict[str, Any]) -> str:
     ctx_obj = ask.get("context") if isinstance(ask.get("context"), dict) else {}
@@ -302,6 +358,7 @@ def _compute_loops_and_repos(
 
     tokens_per_sec_by_lane: dict[str, float] = {}
     tokens_per_min_by_lane: dict[str, float] = {}
+    llm_tpm_by_lane = _fetch_hermes_llm_lane_rates(home)
     for lname, rmix in role_mix_by_lane.items():
         pts = rmix.get("series") if isinstance(rmix.get("series"), list) else []
         if pts and isinstance(pts[-1], dict):
@@ -317,6 +374,10 @@ def _compute_loops_and_repos(
                 raw_tps = tot_tok / (float(win_hours) * 3600.0)
                 tokens_per_sec_by_lane[lname] = round(raw_tps, 1)
                 tokens_per_min_by_lane[lname] = round(raw_tps * 60.0, 1)
+    for lname, llm_tpm in llm_tpm_by_lane.items():
+        if llm_tpm > 0:
+            tokens_per_min_by_lane[lname] = round(llm_tpm, 1)
+            tokens_per_sec_by_lane[lname] = round(llm_tpm / 60.0, 1)
 
     loops_by_lane: dict[str, dict[str, Any]] = {}
     for entry in loops:

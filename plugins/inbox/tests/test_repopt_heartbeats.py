@@ -544,5 +544,34 @@ def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path
     assert "ran, but" in alerts[0]["detail"]
 
 
+def test_hermes_llm_lane_rates_override_cp_role_mix(tmp_path: Path) -> None:
+    from plugins.inbox import repopt_bridge_portfolio as port
+    import urllib.request
+
+    (tmp_path / "aurora-cp.env").write_text("HERMES_LLM_URL=http://127.0.0.1:8765\nHERMES_LLM_TOKEN=tok\n", encoding="utf-8")
+    payload = json.dumps({
+        "step_seconds": 60,
+        "points": [
+            {"ts": 1, "by_key": {"hermes": {"io_tokens": 1_200_000}, "craftmax": {"io_tokens": 600_000}}},
+            {"ts": 2, "by_key": {"hermes": {"io_tokens": 1_800_000}, "craftmax": {"io_tokens": 1_200_000}}},
+            {"ts": 3, "by_key": {"hermes": {"io_tokens": 999_999}}},
+        ],
+    }).encode("utf-8")
+
+    class _Resp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return payload
+
+    with mock.patch.object(urllib.request, "urlopen", return_value=_Resp()):
+        rates = port._fetch_hermes_llm_lane_rates(tmp_path)
+    # Only 3 points (<6), so all 3 points are averaged over 3 minutes:
+    assert rates["hermes"] == round((1_200_000 + 1_800_000 + 999_999) / 3.0, 1)
+    assert rates["craftmax"] == 600_000.0
+
+
 if __name__ == "__main__":
     unittest.main()
