@@ -177,7 +177,8 @@ export function createLoopReads({
       // Central loops are observed only through the primary hub; never follow the active chat gateway or probe peers.
       const routed = hub || routedGateway()
       // Fleet capacity is its own contract: read it even when the Loops read fails.
-      void deferred.refreshFleet?.(hub || selectedLoopsGateway()) // keep the gateway that last served Loops until a read picks another
+      const fleetGw = hub || selectedLoopsGateway() // keep the gateway that last served Loops until a read picks another
+      void deferred.refreshFleet?.(fleetGw)
       const gws = hub ? [hub] : [routed, ...gatewayIds().filter(g => g !== routed)]
       const qs = []
       if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
@@ -218,7 +219,7 @@ export function createLoopReads({
           : null
         $loopsGateway.set(chosenGw)
         // /loops fell back to another gateway: read fleet there too (a discovered hub still wins).
-        if (chosenGw !== routed) void deferred.refreshFleet?.(chosenGw)
+        if (chosenGw !== fleetGw) void deferred.refreshFleet?.(chosenGw)
         $loopsData.set({
           gateway: chosenGw,
           available: Boolean(chosen.available),

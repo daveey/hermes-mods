@@ -234,3 +234,26 @@ test('fleet follows the gateway that last served Loops, not the routed one, once
     assert.equal(seen[seen.length - 1], 'b')
   } finally { [host.activeConnectionId, host.state.gateways] = prev }
 })
+
+test('fleet returns to the primary gateway when it recovers after a fallback', async () => {
+  const prev = [host.activeConnectionId, host.state.gateways]
+  host.activeConnectionId = () => 'a'
+  host.state.gateways = { get: () => [{ id: 'a', kind: 'ssh' }, { id: 'b', kind: 'ssh' }] }
+  try {
+    let aDown = true
+    const seen = []
+    const store = m.createStore({
+      api: async r => { seen.push(r.connectionId); return withGateway({ total_busy_slots: r.connectionId === 'a' ? 1 : 2 }) },
+      rest: async (_p, o) => { if (o.connectionId === 'a' && aDown) throw new Error('down'); return { available: true, loops: [{ id: 1 }], workers: [] } }
+    })
+    await store.fetchLoops()
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(store.$loopsGateway.get(), 'b')
+    assert.equal(store.$loopsFleet.get().totals.busy, 2)
+    aDown = false
+    await store.fetchLoops({ force: true })
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(store.$loopsGateway.get(), 'a')
+    assert.equal(store.$loopsFleet.get().totals.busy, 1)
+  } finally { [host.activeConnectionId, host.state.gateways] = prev }
+})
