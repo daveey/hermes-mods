@@ -143,11 +143,11 @@ def test_prune_elastic_ttl_without_complete_scope_enumeration(tmp_path, name, mi
     from plugins.runners.health import State
     from plugins.runners.store import Store
     now = 200_000
-    gone = runner(1, display_name=name)
-    fixed = runner(2, display_name='fixed-i-builder')
-    bound = runner(3, display_name=name, host_id=HOST)
-    recent = runner(4, display_name=name)
-    busy = runner(5, display_name=name)
+    gone = runner(1, display_name=name, lifecycle='ephemeral')
+    fixed = runner(2, display_name=name, lifecycle='persistent')
+    bound = runner(3, display_name=name, host_id=HOST, lifecycle='ephemeral')
+    recent = runner(4, display_name=name, lifecycle='ephemeral')
+    busy = runner(5, display_name=name, lifecycle='ephemeral')
     with Store(tmp_path / 'state.sqlite') as store:
         _seed(store, [gone, fixed, bound, busy], at=now - 86401)
         _seed(store, [recent], at=now - 60)
