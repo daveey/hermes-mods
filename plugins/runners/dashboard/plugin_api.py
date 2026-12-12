@@ -330,6 +330,9 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     machines = {}
     metadata = {str(w['worker_id']): w for w in workers if isinstance(w, dict) and w.get('worker_id')} if isinstance(workers, list) else {}
     for wid, canonical in counts.items():
+        # Zero-slot controllers are governance services, not compute workers.
+        if canonical['max_slots'] == 0:
+            continue
         w = metadata.get(wid, {})
         seen_s = parse_ts(w.get('last_seen_at'))
         drain_at_s = parse_ts(w.get('drain_requested_at'))
