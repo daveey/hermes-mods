@@ -245,8 +245,9 @@ test('polls every 15s open or closed, updates the open panel in place, stops whi
   assert.equal(row(), node, 'same DOM row, updated in place')
   assert.equal(row().querySelectorAll('.is-busy').length, 1)
   const chip = document.querySelector('[data-slot="runners-chip"]')
-  assert.match(chip.getAttribute('aria-label'), /hub 1\/4 · workers 1\/3/)
-  assert.equal(chip.querySelectorAll('[data-pip-machine="worker-1"] .is-busy').length, 1, 'pips updated in place')
+  assert.match(chip.getAttribute('aria-label'), /workers 0 problematic · hub 1\/4 · workers 1\/3/)
+  assert.equal(chip.querySelectorAll('[data-spark="workers-trouble"] rect[data-spark-bar]').length, 12, '12-item trouble sparkline rendered')
+  assert.equal(chip.querySelector('[data-workers-trouble-count]')?.textContent, '0')
   assert.equal(ctx.calls.length, 3, 'one request per poll')
   // Hidden window: polling stops (no interval left running).
   Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
@@ -324,12 +325,10 @@ test('status bar: per-machine slot pips; green with room, red when the pool is f
   const ui = await mount(React.createElement(P.Runners, { ctx: ctxWith([full]) }))
   try {
     const chip = document.querySelector('[data-slot="runners-chip"]')
-    const hub = chip.querySelector('[data-pip-machine="hub"]'), workers = chip.querySelector('[data-pip-machine="worker-1"]')
-    assert.equal(hub.querySelectorAll('.is-busy').length, 1)
-    assert.equal(hub.querySelectorAll('.is-free').length, 3)
-    assert.equal(workers.querySelectorAll('.is-lost').length, 3)
-    assert.equal(chip.textContent, '', 'no Hub/Workers text labels')
-    assert.equal(chip.title, 'hub: 1/4 busy · worker-1: 3/3 busy')
+    assert.equal(chip.querySelector('.hermes-workers-chip-label')?.textContent, 'workers')
+    assert.equal(chip.querySelectorAll('[data-spark="workers-trouble"] rect[data-spark-bar]').length, 12)
+    assert.equal(chip.querySelector('[data-workers-trouble-count]')?.textContent, '0')
+    assert.match(chip.title, /workers: 0 problematic \(12h peak 0\) · hub: 1\/4 busy · worker-1: 3\/3 busy/)
   } finally { await ui.close() }
 
   const empty = fleet()
@@ -337,7 +336,8 @@ test('status bar: per-machine slot pips; green with room, red when the pool is f
   const uiEmpty = await mount(React.createElement(P.Runners, { ctx: ctxWith([empty]) }))
   try {
     const emptyChip = document.querySelector('[data-slot="runners-chip"]')
-    assert.equal(emptyChip.textContent, 'Workers 0', 'chip stays visible when every worker is stopped')
+    assert.equal(emptyChip.querySelector('.hermes-workers-chip-label')?.textContent, 'workers', 'chip stays visible when every worker is stopped')
+    assert.equal(emptyChip.querySelector('[data-workers-trouble-count]')?.textContent, '0')
   } finally { await uiEmpty.close() }
 })
 

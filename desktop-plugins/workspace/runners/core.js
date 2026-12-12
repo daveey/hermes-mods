@@ -436,6 +436,41 @@ export function gatewaySnapshotNow(view, now = Date.now()) {
 export const canonicalMachine = m => m.slots_source === 'fleet-capacity/v1'
 export const busySlots = m => canonicalMachine(m) ? m.busy_slots : m.running.length
 
+export const TROUBLE_SPARKLINE_HOURS = 12
+const HOUR_MS = 3_600_000
+
+export function problematicWorkerCount(view, now = view?.at ?? Date.now()) {
+  const g = (view?.gateways?.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m))
+  const troubleNow = gatewaySnapshotNow(view, now)
+  return g.filter((m) => m.state === 'lost' || workerTroubleSummary(m, troubleNow) != null).length
+}
+
+/**
+ * 12-item hourly series (oldest -> newest) of problematic worker counts.
+ * Past buckets come from `view.gateways.trouble_history` (when provided by the backend),
+ * left-padded with zeros to 12 items; the newest bucket always reflects the live count.
+ */
+export function workerTroubleSeries(view, now = view?.at ?? Date.now()) {
+  const current = problematicWorkerCount(view, now)
+  const raw = Array.isArray(view?.gateways?.trouble_history) ? view.gateways.trouble_history : []
+  const nowHour = Math.floor(now / HOUR_MS) * HOUR_MS
+  const counts = raw
+    .slice(-TROUBLE_SPARKLINE_HOURS)
+    .map((item) => {
+      if (typeof item === 'number' && Number.isFinite(item)) return Math.max(0, Math.round(item))
+      if (item && typeof item === 'object' && typeof item.count === 'number' && Number.isFinite(item.count)) {
+        return Math.max(0, Math.round(item.count))
+      }
+      return 0
+    })
+  while (counts.length < TROUBLE_SPARKLINE_HOURS) counts.unshift(0)
+  counts[TROUBLE_SPARKLINE_HOURS - 1] = current
+  return counts.map((count, i) => ({
+    at: nowHour - (TROUBLE_SPARKLINE_HOURS - 1 - i) * HOUR_MS,
+    count
+  }))
+}
+
 export function summarize(view, throttle = null, now = view?.at ?? Date.now()) {
   // A stopped machine (held and off) has no capacity: it is left out of every slot total.
   const g = (view.gateways.machines || []).filter((m) => m.state !== 'stopped' && !isLaunching(m)), c = view.ci.machines || []

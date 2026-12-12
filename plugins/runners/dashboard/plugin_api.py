@@ -16,11 +16,13 @@ and registered service tokens can omit Origin, but never send a foreign Origin.
 from contextlib import asynccontextmanager
 from copy import deepcopy
 import importlib.util
+import json
+import os
 from pathlib import Path
-
 import sys
 import threading
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -402,13 +404,126 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         section[key] = capacity[key]
     section.update(source='aurora_cp', capacity_schema='fleet-capacity/v1', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
                    unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
-                   snapshot_at=capacity.get('snapshot_at'))
+                   snapshot_at=capacity.get('snapshot_at'),
+                   trouble_history=_record_and_build_trouble_history(section['machines'], now_ms))
     age = capacity.get('snapshot_age_seconds')
     snapshot_s = parse_ts(capacity.get('snapshot_at'))
     if (type(age) not in (int, float) or not 0 <= age <= 30
             or snapshot_s is None or not -30 <= now_ms / 1000 - snapshot_s <= 30):
         section.update(state='stale', reason='fleet_capacity_stale')
     return section
+
+
+_TROUBLE_HOURS = 12
+_HOUR_MS = 3_600_000
+_trouble_history_lock = threading.Lock()
+_trouble_history_buckets: dict[int, int] = {}
+_trouble_history_loaded = False
+_trouble_vm_cache: dict[str, Any] = {'at': 0.0, 'buckets': {}}
+
+
+def _trouble_history_path() -> Path:
+    return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes') / 'cache' / 'runners-trouble-history.json'
+
+
+def _is_machine_problematic(m: dict[str, Any], now_ms: int) -> bool:
+    if m.get('state') in ('stopped', 'launching'):
+        return False
+    if m.get('state') == 'lost':
+        return True
+    hg = m.get('health_guard') if isinstance(m.get('health_guard'), dict) else {}
+    for key in ('claim_blocked_reason', 'claim_hold_reason', 'ambiguous_claim_hold'):
+        val = m.get(key) if m.get(key) is not None else hg.get(key)
+        if val not in (None, False, '', 0):
+            return True
+    errs = m.get('claim_errors') if m.get('claim_errors') is not None else hg.get('claim_errors')
+    if isinstance(errs, dict) and (errs.get('count') or 0) > 0:
+        return True
+    if isinstance(errs, (int, float)) and errs > 0:
+        return True
+    metrics = m.get('metrics') if isinstance(m.get('metrics'), dict) else None
+    if metrics:
+        disk_gb = metrics.get('disk_free_gb')
+        if isinstance(disk_gb, (int, float)) and disk_gb < 30:
+            return True
+        at = metrics.get('at')
+        if isinstance(at, (int, float)) and (now_ms - at) > 600_000:
+            return True
+    return False
+
+
+def _query_vm_trouble_buckets(now_ms: int) -> dict[int, int]:
+    now_s = time.monotonic()
+    if now_s - _trouble_vm_cache['at'] < 60.0:
+        return dict(_trouble_vm_cache['buckets'])
+    vm_url = (os.environ.get('HERMES_VM_URL') or 'http://127.0.0.1:8428').rstrip('/')
+    end_s = int(now_ms // 1000)
+    start_s = end_s - _TROUBLE_HOURS * 3600
+    expr = 'count((hermes_worker_disk_free_ratio < 0.2) or (hermes_worker_unit_failed > 0) or (hermes_worker_metrics_age_seconds > 600))'
+    buckets: dict[int, int] = {}
+    try:
+        import urllib.parse
+        import urllib.request
+        qs = urllib.parse.urlencode({'query': expr, 'start': start_s, 'end': end_s, 'step': '3600'})
+        with urllib.request.urlopen(f'{vm_url}/api/v1/query_range?{qs}', timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
+        for series in (payload.get('data') or {}).get('result') or []:
+            for ts, raw_val in series.get('values') or []:
+                try:
+                    hour_ms = (int(float(ts) * 1000) // _HOUR_MS) * _HOUR_MS
+                    val = max(0, int(round(float(raw_val))))
+                    buckets[hour_ms] = max(buckets.get(hour_ms, 0), val)
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+    _trouble_vm_cache['at'] = now_s
+    _trouble_vm_cache['buckets'] = buckets
+    return dict(buckets)
+
+
+def _record_and_build_trouble_history(machines: list[dict[str, Any]], now_ms: int) -> list[dict[str, int]]:
+    global _trouble_history_loaded
+    current = sum(1 for m in machines if _is_machine_problematic(m, now_ms))
+    now_hour = (now_ms // _HOUR_MS) * _HOUR_MS
+    cutoff = now_hour - (_TROUBLE_HOURS - 1) * _HOUR_MS
+    vm_buckets = _query_vm_trouble_buckets(now_ms)
+    with _trouble_history_lock:
+        if not _trouble_history_loaded:
+            _trouble_history_loaded = True
+            try:
+                raw = json.loads(_trouble_history_path().read_text('utf-8'))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        h_ms = int(k)
+                        if h_ms >= cutoff and isinstance(v, int) and v >= 0:
+                            _trouble_history_buckets[h_ms] = max(_trouble_history_buckets.get(h_ms, 0), v)
+            except Exception:
+                pass
+        prev_peak = _trouble_history_buckets.get(now_hour, 0)
+        new_peak = max(prev_peak, current)
+        changed = new_peak != prev_peak or any(k < cutoff for k in _trouble_history_buckets)
+        _trouble_history_buckets[now_hour] = new_peak
+        for k in [k for k in _trouble_history_buckets if k < cutoff]:
+            del _trouble_history_buckets[k]
+        if changed:
+            try:
+                p = _trouble_history_path()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_suffix('.tmp')
+                tmp.write_text(json.dumps({str(k): v for k, v in _trouble_history_buckets.items()}), 'utf-8')
+                tmp.replace(p)
+            except Exception:
+                pass
+        series = []
+        for i in range(_TROUBLE_HOURS):
+            h_ms = cutoff + i * _HOUR_MS
+            if i == _TROUBLE_HOURS - 1:
+                cnt = current
+            else:
+                cnt = max(_trouble_history_buckets.get(h_ms, 0), vm_buckets.get(h_ms, 0))
+            series.append({'at': h_ms, 'count': cnt})
+        return series
 
 
 def _gateway_section(*, queue_classifier=None):
