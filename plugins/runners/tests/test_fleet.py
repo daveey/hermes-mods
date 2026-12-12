@@ -193,6 +193,22 @@ def test_waiting_unknown_is_not_zero():
     assert out['machines'][0]['waiting'] is None
 
 
+@pytest.mark.parametrize('freshness', ['fresh', 'stale', 'unknown'])
+def test_ci_compacts_only_finished_elastic_registrations(freshness):
+    names = ['blacksmith-4vcpu-test', 'nsc-test', 'ci_i-0123456789abcdef', 'mini-1']
+    states = [('offline', 'unknown'), ('online', 'idle'), ('online', 'busy'), ('unknown', 'unknown')]
+    rows = [dict(id=f'{i}-{j}', display_name=f'{name}-{j}' if i != 2 else name,
+                 registration=registration, activity=activity, freshness=freshness, labels=[])
+            for i, name in enumerate(names) for j, (registration, activity) in enumerate(states)]
+    out = fleet.ci_workers(dict(meta=dict(freshness=freshness), data=dict(runners=rows)))
+    assert out['hidden_finished'] == 6
+    slots = [s for m in out['machines'] for s in m['slots']]
+    assert len(slots) == 10  # two retained per elastic provider, all four fixed slots
+    assert {s['id'] for s in slots} == {f'{i}-{j}' for i in range(4) for j in range(4)
+                                         if i == 3 or j >= 2}
+    assert len(rows) == 16  # projection never mutates inventory
+
+
 def test_ci_runners_grouped_into_machines_with_one_slot_each():
     entity = 'runner_' + 'ab' * 16
     def row(name, registration='online', activity='idle', labels=('self-hosted', 'Linux', 'X64'), **kw):
@@ -202,7 +218,7 @@ def test_ci_runners_grouped_into_machines_with_one_slot_each():
         row('ec2-gwgen-1', id=entity, activity='busy', labels=('self-hosted', 'Linux', 'ci-capacity-slot-1', 'ci-fast')),
         row('ec2-gwgen-2', labels=('self-hosted', 'Linux', 'ci-capacity-slot-2', 'ci-fast')),
         row('metta4', registration='offline'), row('metta4-12', registration='offline'),
-        row('asg-ci-i-0a6c6cfc48937944e-e38f2300'),
+        row('asg-ci-i-0a6c6cfc48937944e-e38f2300', activity='busy'),
         row('tfgar-probe_i-01036fc4371112a7f', registration='missing'),
         row('mac-mini', labels=('self-hosted', 'macOS', 'bb-sign'), readiness='fail',
             readiness_evidence=dict(failed=['tool:xcode']))]))

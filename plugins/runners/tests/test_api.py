@@ -655,6 +655,32 @@ def test_fleet_route_reports_each_section_and_isolates_failures(disk_api, monkey
     assert 'machines' in body['ci']
 
 
+def test_fleet_thousand_finished_blacksmith_registrations_fit_push_budget(api, monkeypatch):
+    module, client, backend = api
+    rows = [dict(id=f'runner_{i}', display_name=f'blacksmith-4vcpu-{i:08x}',
+                 registration='offline' if i % 2 else 'online', activity='idle',
+                 freshness='fresh', labels=['self-hosted', 'Linux', 'X64']) for i in range(1000)]
+    inventory = dict(meta=dict(freshness='fresh', observed_at='2026-11-20T04:09:25Z'),
+                     data=dict(runners=rows))
+    monkeypatch.setattr(module, 'service', lambda **kw: backend)
+    monkeypatch.setattr(backend, 'inventory', lambda **kw: inventory)
+    monkeypatch.setattr(backend, '_snapshot', lambda: {})
+    monkeypatch.setattr(module, '_gateway_section', lambda: dict(state='ready', machines=[]))
+    module._fleet_invalidate()
+    response = client.get(PREFIX + '/fleet', headers=TOKEN)
+    assert response.status_code == 200
+    body = response.json()
+    assert body['ci']['hidden_finished'] == 1000
+    assert body['ci']['machines'] == []
+    assert len(response.content) < module.FLEET_PUSH_MAX_BYTES // 4
+    sent = []
+    pusher = module.FleetPusher(sent.append, lambda: ('example', body))
+    pusher.note()
+    pushed = pusher.step()
+    assert pushed['fleet']['ci']['hidden_finished'] == 1000
+    assert len(json.dumps(pushed).encode()) < module.FLEET_PUSH_MAX_BYTES // 4
+
+
 def _cp_fleet_fixture(module, monkeypatch, *, running=(), ready=()):
     import time
     from datetime import datetime, timezone

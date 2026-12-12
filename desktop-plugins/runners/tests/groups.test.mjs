@@ -126,6 +126,20 @@ test('CI panel: Mac then Linux, online rows, provider sizes, offline and hidden 
   } finally { await ui.close() }
 })
 
+test('compacted and legacy elastic history share the footer count', async () => {
+  const view = fixture()
+  const legacy = P.ciModel(view.ci, NOW)
+  view.ci.hidden_finished = 675
+  view.ci.machines = view.ci.machines.filter((m) => m.name !== 'cloud-history')
+  const model = P.ciModel(view.ci, NOW)
+  assert.equal(model.hidden, legacy.hidden)
+  assert.equal(model.total, legacy.total)
+  assert.equal(model.title, legacy.title)
+  const ui = await mount(React.createElement(P.CiPanel, { view, now: NOW }))
+  try { assert.match(ui.container.textContent, /676 finished elastic registrations/) }
+  finally { await ui.close() }
+})
+
 test('warning ordering and stale/error sources do not masquerade as fresh', () => {
   const view = fixture('trouble'), model = P.ciModel(view.ci, NOW)
   assert.equal(model.sections[0].fixed[0].runner, 'mini-2')
