@@ -2009,6 +2009,9 @@ class Feed:
             self._active_refresh = set(refresh_due)
         try:
             with _model_pass(), pass_scope() if callable(pass_scope) else nullcontext():
+                extend = getattr(self.readers, 'extend_pass_budget', None)
+                if callable(extend):
+                    extend(len(pending))  # the shared deadline must fit every chat this sweep reads
                 prepare = getattr(self.readers, 'prepare_pass', None)
                 if callable(prepare):
                     prepare(sorted(pending))

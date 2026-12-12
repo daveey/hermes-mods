@@ -253,6 +253,23 @@ class CoreReaders(_CardDetailReaders):
             finally:
                 self._local.pass_reads = None
 
+    def extend_pass_budget(self, session_count: int) -> None:
+        """Grow the current pass's deadline to fit `session_count` chats about to be hydrated.
+
+        The budget is measured from now (admission reads already spent theirs), scales with the
+        chat count and is capped at the board-batch budget; it never shrinks an existing deadline.
+        """
+        held = getattr(self._local, 'pass_reads', None)
+        if held is None:
+            return
+        scale = max(1.0, int(session_count) / _AURORA_PASS_BASE_SESSIONS)
+        budget = min(max(_AURORA_BOARD_BATCH_BUDGET_S, _AURORA_PASS_BUDGET_S), _AURORA_PASS_BUDGET_S * scale)
+        deadline = max(held['deadline'], time.monotonic() + budget)
+        held['deadline'] = deadline
+        client = held.get('aurora_client')
+        if client is not None:
+            client.deadline = max(client.deadline, deadline)
+
     def prepare_pass(self, sessions):
         # Warm all watched membership/details, not just the first tiny UI chunk.
         # Reduction and publication remain serial on the Feed owner thread.
