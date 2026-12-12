@@ -5,6 +5,7 @@ import { host } from '@hermes/plugin-sdk'
 const FLEET_PATH = '/api/plugins/runners/v1/fleet?profile=default'
 const SCHEMA = 'fleet-capacity/v1'
 const MIN_GAP_MS = 5_000
+const MAX_SNAPSHOT_AGE_MS = 30_000 // same bound runners applies when it builds the section
 
 export const EMPTY_FLEET = Object.freeze({ available: false, reason: 'not_loaded', workers: [], totals: null })
 
@@ -12,11 +13,14 @@ const unavailable = reason => ({ available: false, reason, workers: [], totals: 
 const count = v => (Number.isSafeInteger(v) && v >= 0 ? v : null)
 
 /** Pure projection of a /v1/fleet body. Anything not canonical is unavailable, not guessed. */
-export function projectFleet(body) {
+export function projectFleet(body, nowMs = Date.now()) {
   const g = body?.gateways
   if (body?.contract_version !== 1 || !g || typeof g !== 'object') return unavailable('invalid_response')
   if (g.capacity_schema !== SCHEMA) return unavailable('capacity_schema_unsupported')
   if (g.state !== 'ready') return unavailable(typeof g.reason === 'string' && g.reason ? g.reason : `fleet_${String(g.state)}`)
+  // runners may serve a cached `ready` section for a while; the producer snapshot time is the truth.
+  const producerMs = Date.parse(g.snapshot_at)
+  if (!Number.isFinite(producerMs) || Math.abs(nowMs - producerMs) > MAX_SNAPSHOT_AGE_MS) return unavailable('fleet_capacity_stale')
   const totals = {
     busy: count(g.total_busy_slots),
     schedulable: count(g.total_schedulable_slots),

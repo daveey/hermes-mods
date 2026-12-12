@@ -201,3 +201,9 @@ test('Loops fallback gateway is also used for the fleet read', async () => {
   await new Promise(r => setTimeout(r, 20))
   assert.ok(seen.length >= 1)
 })
+
+test('a cached ready section whose producer snapshot is old is unavailable', () => {
+  const old = new Date(Date.now() - 120_000).toISOString()
+  assert.equal(projectFleet(withGateway({ snapshot_at: old })).reason, 'fleet_capacity_stale')
+  assert.equal(projectFleet(withGateway({ snapshot_at: undefined })).reason, 'fleet_capacity_stale')
+})

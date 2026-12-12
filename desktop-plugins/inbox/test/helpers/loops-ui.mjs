@@ -291,6 +291,7 @@ const FLEET_BODY = {
     state: 'ready', capacity_schema: 'fleet-capacity/v1', complete: true,
     online_worker_slots: 24, total_busy_slots: 12, total_schedulable_slots: 20, total_free_schedulable_slots: 8,
     unmatched_ready_cards: 2,
+    get snapshot_at() { return new Date().toISOString() },
     // Deliberately inconsistent with any max/slots arithmetic: the UI must show the contract values.
     machines: [
       { name: 'worker-a2', slots_source: 'fleet-capacity/v1', slots: 16, max_slots: 24, busy_slots: 12, schedulable_slots: 16, free_schedulable_slots: 4, waiting: 5, trouble_reason: null },
