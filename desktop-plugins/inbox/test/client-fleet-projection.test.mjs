@@ -92,3 +92,25 @@ test('switching fallback connections is not suppressed and joins only same-targe
   await read('b')
   assert.deepEqual(seen, ['a', 'b'])
 })
+
+test('a stale response cannot overwrite a newer connection and limits are per connection', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  let release
+  const slow = new Promise(r => { release = r })
+  const seen = []
+  const api = async r => {
+    seen.push(r.connectionId)
+    if (r.connectionId === 'old') { await slow; throw new Error('late failure') }
+    return FLEET_BODY
+  }
+  const read = createFleetReader({ api }, $fleet, { now: () => 0 })
+  const first = read('old')
+  await new Promise(r => setTimeout(r, 5))
+  await read('new')
+  release()
+  await first
+  assert.equal($fleet.get().available, true, 'late failure from the older read is discarded')
+  await read('old') // old read started at t=0 is still inside the gap
+  await read('new')
+  assert.deepEqual(seen, ['old', 'new'])
+})
