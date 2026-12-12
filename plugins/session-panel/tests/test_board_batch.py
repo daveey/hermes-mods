@@ -501,3 +501,69 @@ def test_a_visible_chat_re_admitted_during_its_own_read_does_not_cut_the_hidden_
         gate.set()
         lane.pending.clear()
         lane.close()
+
+
+def test_expired_batch_deadline_after_progress_hands_back_remaining_chats(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1', 'S2', 'S3'))
+    lane.cooldown = 0.0
+    expired_once = []
+    class ExpiringBatchReaders(BatchReaders):
+        def __init__(self):
+            super().__init__()
+            self.expired = False
+
+        def batch_deadline_expired(self):
+            return self.expired
+
+    lane.reader_factory = ExpiringBatchReaders
+    real, order = f.compute, []
+    def compute(session, **kw):
+        order.append(session)
+        rd = kw.get('readers')
+        if session == 'S1' and not expired_once and rd is not None:
+            expired_once.append(True)
+            rd.expired = True
+        return real(session, **kw)
+    f.compute = compute
+    try:
+        lane.pending.update(S1=1.0, S2=2.0, S3=3.0)
+        lane.service()
+        settle(lane)
+        assert order == ['S1', 'S2', 'S3']
+        assert len(BatchReaders.made) == 2  # S1 in batch 1, S2+S3 handed back cleanly to batch 2
+        assert not f._board_failures
+        assert not lane.retries
+    finally:
+        lane.close()
+
+
+def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_backoff(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1', 'S2'))
+    lane.cooldown = 0.0
+    class ExpiringBatchReaders(BatchReaders):
+        def __init__(self):
+            super().__init__()
+            self.expired = False
+
+        def batch_deadline_expired(self):
+            return self.expired
+
+    lane.reader_factory = ExpiringBatchReaders
+    calls = []
+    def compute(session, **kw):
+        calls.append(session)
+        rd = kw.get('readers')
+        if rd is not None:
+            rd.expired = True
+        raise TimeoutError()
+    f.compute = compute
+    try:
+        lane.pending.update(S1=1.0, S2=2.0)
+        lane.service()
+        settle(lane)
+        assert calls == ['S1', 'S2']
+        assert len(BatchReaders.made) == 1  # did not hand S2 back into a spin-retry batch
+        assert 'S1' in lane.retries and 'S2' in lane.retries
+        assert {'S1', 'S2'} <= f._board_failures
+    finally:
+        lane.close()
