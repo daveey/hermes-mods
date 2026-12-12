@@ -153,7 +153,7 @@ export function tone(account) {
 }
 
 export function fmtReset(iso, now = Date.now()) {
-  if (iso == null || iso === '') return '—'
+  if (iso == null || iso === '' || iso === 0) return '—'
   const t = parseResetMs(iso)
   if (!Number.isFinite(t)) return '—'
   const ms = t - now
@@ -182,7 +182,7 @@ export function describe(account, now = Date.now()) {
   } else if (account.state === 'unavailable') {
     parts.push(account.signedOut ? 'signed out · removed from the pool' : account.reason === 'auth' ? 'sign-in needed' : 'unavailable')
   }
-  const models = (account.model_cooldowns || []).filter(m => m && m.model && Date.parse(m.until) > now)
+  const models = (account.model_cooldowns || []).filter(m => m && m.model && (parseResetMs(m.until) || 0) > now)
   if (models.length) parts.push(models.map(m => `${m.model} cooling ${fmtReset(m.until, now)}`).join(', '))
   return parts.join(' · ')
 }
@@ -197,9 +197,9 @@ export function fableColumn(g) {
 
 function fableUntil(account, now) {
   const live = (account.model_cooldowns || [])
-    .filter(m => m && FABLE_MODEL.test(String(m.model || '')) && Date.parse(m.until) > now)
+    .filter(m => m && FABLE_MODEL.test(String(m.model || '')) && (parseResetMs(m.until) || 0) > now)
     .map(m => m.until)
-  return live.length ? live.reduce((a, b) => (Date.parse(a) >= Date.parse(b) ? a : b)) : null
+  return live.length ? live.reduce((a, b) => ((parseResetMs(a) || 0) >= (parseResetMs(b) || 0) ? a : b)) : null
 }
 
 // {tone, text}: 'ok' when this account can serve Fable now, its Fable reset when benched for Fable,
@@ -325,7 +325,8 @@ export function summarize(payload, last = {}, now = Date.now(), disabled = null,
     const off_ = accounts.filter(a => a.disabled).length
     const cooling = accounts.filter(a => tone(a) === 'cooldown').length
     const limited = accounts.filter(a => tone(a) === 'limited').length
-    const nextBack = accounts.filter(a => a.state === 'limited' && !a.disabled && a.resets_at).map(a => a.resets_at).sort()[0] || null
+    const nextBack = accounts.filter(a => a.state === 'limited' && !a.disabled && a.resets_at).map(a => a.resets_at)
+      .sort((a, b) => (parseResetMs(a) ?? Infinity) - (parseResetMs(b) ?? Infinity))[0] || null
     let rec = last && last[p.slug]
     if (!rec && vRows && vRows.length) {
       const live = vRows.filter(v => v.active_streams > 0 || v.last_used_at).sort((a, b) => (b.active_streams - a.active_streams) || ((Date.parse(b.last_used_at) || 0) - (Date.parse(a.last_used_at) || 0)))[0]
@@ -636,7 +637,8 @@ function ForecastTable({ groups, hl, onPick }) {
 // ── state ─────────────────────────────────────────────────────────────────
 
 function parseResetMs(raw) {
-  if (raw == null || raw === '') return null
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null
+  if (raw === '') return null
   if (typeof raw === 'number') return Number.isFinite(raw) ? (raw < 1e12 ? raw * 1000 : raw) : null
   const num = Number(raw)
   if (Number.isFinite(num) && String(raw).trim() !== '') return num < 1e12 ? num * 1000 : num
