@@ -167,6 +167,44 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.ok(codexFc.burn_per_h > 0)
   assert.ok(codexFc.curve[10] < codexFc.curve[0])
   assert.deepEqual(codexFc.resets_h, [120])
+
+  // Real hermes-llm quota_snapshot payloads use reset_5h_at / reset_7d_at (singular)
+  // and vaultToAccount maps them onto windows[].resets_at; summarize -> vaultForecast
+  // must preserve reset timestamps and compute a non-zero burn rate and sloping curve.
+  const liveGroups = m.summarize({}, {}, nowMs, null, [
+    {
+      id: 'ant-live',
+      provider: 'anthropic',
+      label: 'live-ant',
+      status: 'active',
+      quota_snapshot: {
+        remaining_5h_pct: 24,
+        reset_5h_at: new Date(nowMs + 2 * 3600_000).toISOString(),
+        remaining_7d_pct: 80,
+        reset_7d_at: new Date(nowMs + 120 * 3600_000).toISOString(),
+      },
+    },
+    {
+      id: 'codex-live',
+      provider: 'openai-codex',
+      label: 'live-codex',
+      status: 'active',
+      quota_snapshot: {
+        remaining_5h_pct: 85,
+        reset_5h_at: Math.floor((nowMs + 140 * 3600_000) / 1000),
+      },
+    },
+  ])
+  const liveAntFc = m.vaultForecast(liveGroups.find(g => g.slug === 'anthropic'), nowMs)
+  assert.ok(liveAntFc.burn_per_h > 0)
+  assert.ok(liveAntFc.pace > 0)
+  assert.ok(liveAntFc.curve[10] < liveAntFc.curve[0])
+  assert.deepEqual(liveAntFc.resets_h, [120])
+  const liveGptFc = m.vaultForecast(liveGroups.find(g => g.slug === 'openai-codex'), nowMs)
+  assert.ok(liveGptFc.burn_per_h > 0)
+  assert.ok(liveGptFc.pace > 0)
+  assert.ok(liveGptFc.curve[10] < liveGptFc.curve[0])
+  assert.deepEqual(liveGptFc.resets_h, [140])
 })
 
 test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {
