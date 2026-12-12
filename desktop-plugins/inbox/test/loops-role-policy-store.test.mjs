@@ -57,7 +57,7 @@ test('fetchLoops does not short-circuit on non-repopt gateway that only has proj
   }
 })
 
-test('fetchLoops preserves primary gateway timeout/5xx error instead of overwriting with fallback 404', async () => {
+test('fetchLoops surfaces the primary hub timeout/5xx error and never probes peer gateways', async () => {
   const prevState = host.state
   const prevActive = host.activeConnectionId
   host.activeConnectionId = () => 'hermes-hub'
@@ -76,7 +76,7 @@ test('fetchLoops preserves primary gateway timeout/5xx error instead of overwrit
   try {
     await store.fetchLoops()
     assert.equal(store.$loopsError.get(), 'Request timed out')
-    assert.equal(timeoutsSeen.length, 2)
+    assert.equal(timeoutsSeen.length, 1, 'primary hub only; no peer fallback')
     assert.ok(timeoutsSeen.every(t => t >= 20_000))
   } finally {
     store.dispose()

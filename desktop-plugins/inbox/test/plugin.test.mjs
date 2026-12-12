@@ -601,3 +601,18 @@ test('closing a card that is not the open chat never navigates; archive of the o
   assert.equal(await b.store.act(XPOST, { id: 'archive', kind: 'archive' }), true)
   assert.deepEqual(opened, ['n2'])
 })
+
+test('fetchLoops reads only the primary hub, even when another gateway is the active chat route', async () => {
+  const prev = [host.activeConnectionId, host.state.gateways]
+  host.activeConnectionId = () => 'mini'
+  host.state.gateways = { get: () => [{ id: 'mini', kind: 'ssh' }, { id: 'hermes-hub', kind: 'ssh' }, { id: 'old', kind: 'ssh' }] }
+  try {
+    const ctx = fakeCtx((path, opts) => opts.connectionId === 'hermes-hub'
+      ? { available: false, cp_available: false, loops: [] } : { available: true, loops: [{ lane: 'wrong' }] })
+    const store = m.createStore(ctx)
+    await store.fetchLoops()
+    assert.deepEqual(ctx.calls.map(c => c[1].connectionId), ['hermes-hub'])
+    assert.equal(store.$loopsData.get().gateway, 'hermes-hub')
+    assert.deepEqual(store.$loopsData.get().loops, [])
+  } finally { [host.activeConnectionId, host.state.gateways] = prev }
+})

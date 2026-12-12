@@ -211,3 +211,19 @@ export function gatewayIds() {
   const ids = (host.state.gateways?.get?.() ?? []).map(g => g.id)
   return ids.length < 2 ? [routed] : [routed, ...ids.filter(id => id !== routed)]
 }
+
+// The one gateway that owns central observation (loops, fleet): the primary hub, or null on a hub-less install.
+export function pickHubConnectionId(list) {
+  const items = Array.isArray(list)
+    ? list.map(g => (typeof g === 'string' ? { id: g } : g)).filter(g => g && typeof g.id === 'string' && g.id.trim())
+    : []
+  const exact = items.find(g => g.id === 'hermes-hub')
+  if (exact) return exact.id
+  const named = items.find(g => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' &&
+    /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`))
+  return named ? named.id : null
+}
+
+export function hubGateway() {
+  try { return pickHubConnectionId(host.state.gateways?.get?.() ?? []) } catch { return null }
+}
