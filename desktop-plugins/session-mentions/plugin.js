@@ -242,12 +242,8 @@ function noteRegistryName(connectionId, ping) {
   registryCache.set(connectionId, { at: Date.now(), ttl: REGISTRY_TTL_MS, name: slug(ping.gateway) })
 }
 
-// Aggregate discovery is owned by the primary Aurora gateway. Secondary
-// connections remain available for explicit deep links/couriers, never fanout.
-export function primaryGateway(conns) {
-  return conns.find(c => c.primary) || conns[0] || FALLBACK_CONNS[0]
-}
-
+// Aggregate discovery is owned by the primary gateway; secondaries never fan out.
+export const primaryGateway = conns => conns.find(c => c.primary) || conns[0] || FALLBACK_CONNS[0]
 async function registryNames(conns) {
   await Promise.all(
     conns.map(async c => {
@@ -305,11 +301,7 @@ async function connections(force = false, primaryOnly = false) {
       .filter(r => r && r.id)
       .map(r => ({ id: String(r.id), label: String(r.label || r.name || r.id), kind: String(r.kind || ''), primary: !!r.primary }))
     const base = list.length ? list : FALLBACK_CONNS
-    // Discovery is canonical; physical courier identity is a separate path.
-    if (primaryOnly) {
-      connCache = { at: Date.now(), rows: gatewayKeys(base, deviceCache.info) }
-      return connCache.rows
-    }
+    if (primaryOnly) return (connCache = { at: Date.now(), rows: gatewayKeys(base, deviceCache.info) }).rows
     const device = await deviceInfo(base).catch(() => null)
     const registry = await registryNames(base).catch(() => ({}))
     connCache = { at: Date.now(), rows: gatewayKeys(base, device, registry) }
@@ -608,8 +600,7 @@ function fetchRows(conn, force = false) {
 
 async function allRows(force = false) {
   const conns = await connections(force, true)
-  const lists = [await fetchRows(primaryGateway(conns), force)]
-  return dedupeRows(lists.flat())
+  return dedupeRows(await fetchRows(primaryGateway(conns), force))
 }
 
 // Merged + deduped rows, rebuilt only when some connection's row list is replaced: provide()
@@ -2089,8 +2080,7 @@ export default {
       if (!changePending || Date.now() - lastForcedAt < TYPING_REFRESH_MIN_MS) return
       changePending = false
       lastForcedAt = Date.now()
-      const conn = primaryGateway(connCache.rows)
-      if (conn) void fetchRows(conn, true)
+      void fetchRows(primaryGateway(connCache.rows), true)
     }
     const onChanged = () => {
       changePending = true
