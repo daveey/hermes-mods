@@ -205,6 +205,7 @@ test('createStore uses /vault/accounts when available and falls back cleanly whe
   assert.ok(liveGptFc.pace > 0)
   assert.ok(liveGptFc.curve[10] < liveGptFc.curve[0])
   assert.deepEqual(liveGptFc.resets_h, [140])
+  assert.notEqual(m.fmtReset(Math.floor((nowMs + 2 * 3600_000) / 1000), nowMs), '—')
 })
 
 test('createVaultStore and AccountRow execute Pause 2h, Pause, Resume, Remove, Add, hide pool-only actions on vault-only rows, and clear on scope change', async () => {
