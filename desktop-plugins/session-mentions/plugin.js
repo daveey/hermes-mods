@@ -301,15 +301,15 @@ const FALLBACK_CONNS = [{ id: 'local', label: 'This device', kind: 'local', prim
 
 async function connections(force = false, primaryOnly = false) {
   const cache = primaryOnly ? discoveryConnCache : connCache
-  if (!force && Date.now() - cache.at < STALE_MS && cache.rows.length && (primaryOnly || deviceCache.info)) return cache.rows
+  if (!force && Date.now() - cache.at < STALE_MS && (cache.rows.length || (primaryOnly && cache.at)) && (primaryOnly || deviceCache.info)) return cache.rows
   try {
     const rows = typeof host.connections === 'function' ? await host.connections() : FALLBACK_CONNS
     const list = (Array.isArray(rows) ? rows : [])
       .filter(r => r && r.id)
       .map(r => ({ id: String(r.id), label: String(r.label || r.name || r.id), kind: String(r.kind || ''), primary: !!r.primary }))
     if (primaryOnly) {
-      cache.rows = gatewayKeys(list, deviceCache.info)
-      notifyChanged()
+      const next = gatewayKeys(list, deviceCache.info)
+      if (JSON.stringify(next) !== JSON.stringify(cache.rows)) { cache.rows = next; notifyChanged() }
     } else {
       const base = list.length ? list : FALLBACK_CONNS
       const device = await deviceInfo(base).catch(() => null)

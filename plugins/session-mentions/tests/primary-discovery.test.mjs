@@ -152,3 +152,16 @@ test('live registry shape (no row flagged primary, local first, secondary active
   assert.equal(m.primaryGateway([{ id: 'local', kind: 'local' }, { id: 'a' }, { id: 'b' }]), null)
   assert.equal(m.primaryGateway([{ id: 'x', primary: true }, { id: 'hermes-hub' }]).id, 'x')
 })
+
+test('empty gateway registry does not re-notify typeahead subscribers on every lookup', async () => {
+  globalThis.__primaryDiscoveryHost = { state: {}, connections: async () => [] }
+  globalThis.window = { hermesDesktop: { api: async () => ({}) } }
+  const code = source.replace("import { COMPOSER_AREAS, host } from '@hermes/plugin-sdk'", 'const host = globalThis.__primaryDiscoveryHost; const COMPOSER_AREAS = {}')
+  const m = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64') + '#empty-registry')
+  let n = 0
+  const dispose = m.subscribeRows(() => { n++ })
+  for (let i = 0; i < 5; i++) { await m.performRequest({ action: 'list', args: {} }, 'local', []); await new Promise(r => setTimeout(r, 60)) }
+  await new Promise(r => setTimeout(r, 150))
+  dispose()
+  assert.ok(n <= 1, `notified ${n} times`)
+})
