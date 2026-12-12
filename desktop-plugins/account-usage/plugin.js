@@ -325,8 +325,7 @@ export function summarize(payload, last = {}, now = Date.now(), disabled = null,
     const off_ = accounts.filter(a => a.disabled).length
     const cooling = accounts.filter(a => tone(a) === 'cooldown').length
     const limited = accounts.filter(a => tone(a) === 'limited').length
-    const nextBack = accounts.filter(a => a.state === 'limited' && !a.disabled && a.resets_at).map(a => a.resets_at)
-      .sort((a, b) => (parseResetMs(a) ?? Infinity) - (parseResetMs(b) ?? Infinity))[0] || null
+    const nextBack = accounts.filter(a => a.state === 'limited' && !a.disabled && a.resets_at).map(a => a.resets_at).sort((a, b) => (parseResetMs(a) ?? Infinity) - (parseResetMs(b) ?? Infinity))[0] || null
     let rec = last && last[p.slug]
     if (!rec && vRows && vRows.length) {
       const live = vRows.filter(v => v.active_streams > 0 || v.last_used_at).sort((a, b) => (b.active_streams - a.active_streams) || ((Date.parse(b.last_used_at) || 0) - (Date.parse(a.last_used_at) || 0)))[0]
@@ -637,8 +636,7 @@ function ForecastTable({ groups, hl, onPick }) {
 // ── state ─────────────────────────────────────────────────────────────────
 
 function parseResetMs(raw) {
-  if (typeof raw !== 'number' && typeof raw !== 'string') return null
-  if (raw === '') return null
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || raw === '') return null
   if (typeof raw === 'number') return Number.isFinite(raw) ? (raw < 1e12 ? raw * 1000 : raw) : null
   const num = Number(raw)
   if (Number.isFinite(num) && String(raw).trim() !== '') return num < 1e12 ? num * 1000 : num
