@@ -34,11 +34,11 @@ def _cp_persistence_reader(home):
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
     target = scope.profile_dir
-    if not target.is_dir():
-        raise FileNotFoundError(target)
     # Core selects SQLite for explicit file targets regardless of provider.
     if target.name == 'state.db' or target.is_file() or store_location(scope) is not None:
         raise RuntimeError('Aurora persistence is required; local session readers retired')
+    if not target.is_dir():
+        raise FileNotFoundError(target)
     return open_persistence_reader(target)
 
 
