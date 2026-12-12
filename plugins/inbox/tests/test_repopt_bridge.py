@@ -9,11 +9,15 @@ from unittest import mock
 
 if __package__:
     from .repopt_test_helpers import (
+        BRIDGE_PATH,
         RepoptBridgeFixture,
+        _load_module,
     )
 else:
     from repopt_test_helpers import (
+        BRIDGE_PATH,
         RepoptBridgeFixture,
+        _load_module,
     )
 
 
@@ -428,7 +432,7 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
 
 
 def test_get_loop_view_serves_stale_while_revalidating_in_background(tmp_path) -> None:
-    import repopt_bridge as bridge
+    bridge = _load_module("repopt_bridge", BRIDGE_PATH)
     bridge.invalidate_cache()
     home = tmp_path / "hermes"
     home.mkdir()
