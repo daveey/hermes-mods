@@ -414,8 +414,8 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay
     cp = CountingCP(30)
     cp.delay = 0.04
     api = _load_api()
-    # Keep a short injected ceiling for the stalled-transport control; normal\n    # 30-session passes scale beyond the old 0.85s deadline in production.
-    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 0.85)
+    # Keep a short injected ceiling only for the stalled-transport control.
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 0.85 if session_delay > 1 else 6.0)
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     io = api._AuroraReadPool()
 
@@ -475,7 +475,7 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay
             with pytest.raises(TimeoutError):
                 f.tick()
         elapsed = time.monotonic() - began
-        assert elapsed < 1.0, elapsed
+        assert elapsed < (1.0 if session_delay > 1 else 6.0), elapsed
         assert len(session_calls) == 1
         assert set(session_calls[0]) == {f'S{i}' for i in range(30)}
         if session_delay < 1:
@@ -640,7 +640,8 @@ def test_tick_deadline_is_failure_not_fresh_empty_and_recovers(monkeypatch, tmp_
         began = time.monotonic()
         f.tick()
         assert time.monotonic() - began < 1.0
-        assert len(f.failures) == 30
+        assert len(f.failures) <= 1  # at most the in-flight chat fails; unstarted chats are deferred, not failed
+        assert len(f._retry) == 30
         assert not f.bundles
         assert f._hydrate_retry_at is not None
     finally:
@@ -963,6 +964,35 @@ def test_tick_with_many_watched_sessions_fits_pass_budget_at_realistic_cp_latenc
     finally:
         if r._aurora_io is not None:
             r._aurora_io.pool.shutdown(wait=True)
+
+
+def test_tick_defers_tail_before_deadline_without_failure_or_starvation(monkeypatch, tmp_path):
+    cp = CountingCP(24)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    feed = api._load_feed()
+    f = feed.Feed(r, emit=lambda _: None)
+    f.watch([f'S{i}' for i in range(24)])
+    original_compute = f.compute
+    remaining = [4]
+    order = []
+    def near():
+        return remaining[0] <= 0
+    def compute(session, **kwargs):
+        remaining[0] -= 1
+        order.append(session)
+        return original_compute(session, **kwargs)
+    monkeypatch.setattr(r, 'pass_near_deadline', near)
+    monkeypatch.setattr(f, 'compute', compute)
+    f.tick()
+    assert len(f.bundles) == 4
+    assert not f.failures
+    assert len(f._retry) == 20
+    deferred = set(f._retry)
+    remaining[0] = 100
+    f.tick()
+    assert not f.failures and len(f.bundles) == 24
+    assert not f._retry
+    assert order[4] in deferred
 
 
 def test_pass_budget_scales_with_dirty_sessions_but_is_capped(monkeypatch, tmp_path):
