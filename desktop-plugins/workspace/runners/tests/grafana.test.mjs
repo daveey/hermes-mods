@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 
-const source = await readFile(new URL('../view.js', import.meta.url), 'utf8')
+const source = await readFile(new URL('../grafana.js', import.meta.url), 'utf8')
 // Disk plugins cannot share relative imports: exercise the exact embedded helper
 // in each plugin, with hook state and the real click handler (no browser launch).
 const helper = source.slice(source.indexOf('// Desktop disk plugins'), source.indexOf('// End Grafana link'))
@@ -43,8 +43,8 @@ test('Grafana: shared local config, correct UID, no launch before click, externa
   assert.equal(h.render().children[1].props.role, 'alert')
   fail = false; await link.props.onClick(event)
   assert.equal(h.render().children[1], null)
-  assert.match(source, /grafanaOs = ctx.os/)
-  assert.match(source, /(?:h\(GrafanaLink|jsx\(GrafanaLink)/)
+  assert.match(await readFile(new URL('../view.js', import.meta.url), 'utf8'), /setGrafanaOs\(ctx.os\)/)
+  assert.match(await readFile(new URL('../controls.js', import.meta.url), 'utf8'), /(?:h\(GrafanaLink|jsx\(GrafanaLink)/)
   h.dispose()
 })
 test('Grafana: absent, failed and credential-bearing configs never produce a link', async () => {

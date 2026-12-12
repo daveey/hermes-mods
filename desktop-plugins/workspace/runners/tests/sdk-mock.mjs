@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import { readFile } from 'node:fs/promises'
+import { readModuleGraph } from '../../throughput/tests/module-graph.mjs'
 import { pathToFileURL } from 'node:url'
 const require = createRequire(
   process.env.HERMES_DESKTOP_PACKAGE || new URL('./package.json', import.meta.url)
@@ -92,13 +92,24 @@ const sdkURL = `data:text/javascript;base64,${Buffer.from(
     .map((k) => `export const ${k}=globalThis.__runnersSdk.${k}`)
     .join(';')
 ).toString('base64')}`
-export async function loadPlugin() {
-  let source = await readFile(new URL('../view.js', import.meta.url), 'utf8')
-  source = source.replace(
-    /from ['"](@hermes\/plugin-sdk|react)['"]/g,
-    (_, s) => `from '${s === 'react' ? pathToFileURL(require.resolve('react')).href : sdkURL}'`
-  )
-  return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+// Cache by canonical file identity: diamond imports and repeated loads share module state.
+const moduleURLs = new Map()
+export async function loadPlugin(file = new URL('../view.js', import.meta.url)) {
+  const graph = await readModuleGraph(file)
+  for (const module of graph.values()) {
+    if (moduleURLs.has(module.file)) continue
+    let source = module.source
+    // Rewrite back-to-front so offsets still refer to the original source.
+    for (const dependency of [...module.imports].sort((a, b) => b.start - a.start)) {
+      const url = dependency.file ? moduleURLs.get(dependency.file)
+        : dependency.specifier === '@hermes/plugin-sdk' ? sdkURL
+        : pathToFileURL(require.resolve(dependency.specifier)).href
+      source = source.slice(0, dependency.start) + JSON.stringify(url) + source.slice(dependency.end)
+    }
+    source += `\n//# sourceURL=${module.url.href}\n`
+    moduleURLs.set(module.file, `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  }
+  return import(moduleURLs.get([...graph.values()].at(-1).file))
 }
 export async function mount(component) {
   const container = document.createElement('div')

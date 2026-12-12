@@ -358,7 +358,7 @@ test('draining: hover text carries the hold reason, holder and age; the row show
   assert.doesNotMatch(spare.textContent, /disk cleanup|operator-a|on hold/)
   assert.equal(spare.querySelector('.hermes-fleet-drain-label')?.textContent, 'draining')
   assert.equal(spare.querySelector('.hermes-fleet-machine-name')?.textContent, 'spare')
-  const css = (await import('node:fs')).readFileSync(new URL('../view.js', import.meta.url), 'utf8')
+  const css = (await import('node:fs')).readFileSync(new URL('../styles.js', import.meta.url), 'utf8')
   assert.match(css, /\.hermes-fleet-drain-label\{flex-shrink:0/)
   assert.match(css, /max-width:min\(480px,calc\(100vw - 32px\)\);overflow-wrap:anywhere/)
   const slots = [...spare.querySelectorAll('.hermes-fleet-slot.is-draining')]
@@ -434,10 +434,10 @@ test('gateway rows: one grid line each in a shared column grid, no Investigate c
   assert.doesNotMatch(ui.container.textContent, /Investigat/)
   assert.equal(ui.container.querySelector('[data-investigate]'), null)
   // The shared columns come from the stylesheet: rows are subgrids of one gateway grid, on one grid row.
-  const css = (await import('node:fs')).readFileSync(new URL('../view.js', import.meta.url), 'utf8')
+  const css = (await import('node:fs')).readFileSync(new URL('../styles.js', import.meta.url), 'utf8')
   assert.match(css, /\n\.hermes-fleet-gw\{display:grid;/)
   assert.match(css, /\.hermes-fleet-info:hover::after,[^{]*\{content:attr\(data-tip\)/)
-  assert.match(css, /scrollbarGutter: 'stable'/)
+  assert.match((await import('node:fs')).readFileSync(new URL('../controls.js', import.meta.url), 'utf8'), /scrollbarGutter: 'stable'/)
   assert.match(css, /\n\.hermes-fleet-gw>\.hermes-fleet-row,\.hermes-fleet-cols\{[^}]*grid-template-columns:subgrid[^}]*white-space:nowrap/)
   assert.match(css, /\n\.hermes-fleet-gw>\.hermes-fleet-row>\*\{grid-row:1\}/)
   await ui.close()
