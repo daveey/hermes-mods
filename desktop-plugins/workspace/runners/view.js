@@ -9,11 +9,11 @@ import { RUNNERS_VERSION } from './scaler-client.js'
 import { setGrafanaOs } from './grafana.js'
 import { CSS } from './styles.js'
 export { GRAFANA_UID, GrafanaLink, grafanaDashboardUrl, setGrafanaOs } from './grafana.js'
-export { BACKOFF_MAX_MS, FLEET_EVENT, POLL_CLOSED_MS, POLL_OPEN_MS, PUSH_TRUST_MS, REQUEST_TIMEOUT_MS, SAFETY_MS, SNAPSHOT_EVENT, SNAPSHOT_STALE_MS, THROTTLE_PATH, ThrottleBar, ago, createRepairClient, createTransport, fmtTokens, gatewaySnapshotNow, holdWord, limitRow, loadParts, merge, parseCapK, pickHubConnectionId, resolveFleetConnectionId, slotLimit, summarize, throttleLine, transportFor, workerTroubleSummary, workerTroubles } from './core.js'
+export { BACKOFF_MAX_MS, FLEET_EVENT, POLL_CLOSED_MS, POLL_OPEN_MS, PUSH_TRUST_MS, REQUEST_TIMEOUT_MS, SAFETY_MS, SNAPSHOT_EVENT, SNAPSHOT_STALE_MS, THROTTLE_PATH, TROUBLE_SPARKLINE_HOURS, ThrottleBar, ago, createRepairClient, createTransport, fmtTokens, gatewaySnapshotNow, holdWord, limitRow, loadParts, merge, parseCapK, pickHubConnectionId, problematicWorkerCount, resolveFleetConnectionId, slotLimit, summarize, throttleLine, transportFor, workerTroubleSeries, workerTroubleSummary, workerTroubles } from './core.js'
 export { CI_GROUPS, CI_HISTORY_MAX_MS, CI_STALE_MS, CiChip, CiPanel, EVENT_WORDS, TIMELINE_GAP, TIMELINE_LANES, TIMELINE_WINDOW_MS, Timeline, ciCategory, ciModel, clockTime, eventTip, groupCi, timelineAxis, timelineTicks, timelineX } from './ci.js'
 export { RUNNERS_VERSION, SCALER_COMMIT_MS, SCALER_MAX_WORKERS, SCALER_PEER_WAIT_MS, SCALER_READ_TIMEOUT_MS, createScalerClient } from './scaler-client.js'
 export { createCapsClient } from './caps.js'
-export { Panel, PipChip, Runners, ScalerControls, meterTone, onPush, pipGroups } from './controls.js'
+export { Panel, PipChip, Runners, ScalerControls, WorkerTroubleSparkline, meterTone, onPush, pipGroups } from './controls.js'
 export { CSS } from './styles.js'
 
 export function CI({ ctx }) {

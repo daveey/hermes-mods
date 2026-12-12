@@ -297,8 +297,8 @@ def _aurora_cp():
 
 def _aurora_cp_gateway_section(fleet, now_ms):
     """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
-    import socket
-    import logging
+    from concurrent.futures import ThreadPoolExecutor
+    import logging, socket
     cp = _aurora_cp()
     hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
     cfg = cp['config'](hermes_root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
@@ -306,22 +306,23 @@ def _aurora_cp_gateway_section(fleet, now_ms):
         return None
     base_url, token = cfg
     # CP owns placement/admission. Fetch independent views concurrently; never scan ready cards.
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    th = _load_helper_vars(Path(__file__).resolve().parents[1] / 'trouble_history.py')
+    with ThreadPoolExecutor(max_workers=4) as pool:
         registry_job = pool.submit(cp['get'], base_url, token, '/v1/workers', timeout=2.0)
         capacity_job = pool.submit(cp['get'], base_url, token, '/v1/views/fleet', timeout=2.0)
         runs_job = pool.submit(cp['list_cards'], base_url, token, status='running', limit=500, timeout=2.0)
+        vm_job = pool.submit(th['query_vm_trouble_buckets'], now_ms)
         capacity = capacity_job.result()
         try:
             resp = registry_job.result()
         except Exception:
-            resp = {}  # Optional display metadata never controls canonical capacity.
+            resp = {}
         try:
             running = runs_job.result()
         except Exception as exc:
-            import logging
             logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
             running = []
+        vm_buckets = vm_job.result()
     workers = resp.get('workers') if isinstance(resp, dict) else []
     validate_capacity = _load_helper_vars(Path(__file__).resolve().parents[1] / 'canonical.py')['fleet_capacity']
     capacity = validate_capacity(capacity)
@@ -401,8 +402,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     for key in ('online_worker_slots', 'total_busy_slots', 'total_schedulable_slots', 'total_free_schedulable_slots'):
         section[key] = capacity[key]
     section.update(source='aurora_cp', capacity_schema='fleet-capacity/v1', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
-                   unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
-                   snapshot_at=capacity.get('snapshot_at'))
+                   unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}), snapshot_at=capacity.get('snapshot_at'), trouble_history=th['record_and_build_trouble_history'](section['machines'], now_ms, vm_buckets=vm_buckets))
     age = capacity.get('snapshot_age_seconds')
     snapshot_s = parse_ts(capacity.get('snapshot_at'))
     if (type(age) not in (int, float) or not 0 <= age <= 30

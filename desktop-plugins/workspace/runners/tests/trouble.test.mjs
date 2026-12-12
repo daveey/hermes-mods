@@ -306,3 +306,42 @@ test('stale cached snapshot does not falsely paint healthy workers with per-work
     await uiPushIdle.close()
   }
 })
+
+test('WorkerTroubleSparkline renders "workers", 12-item sparkline, and problematic count with scaling height', async () => {
+  const history = [0, 0, 1, 0, 0, 3, 2, 0, 0, 1, 2, 0]
+  const view = {
+    at: NOW,
+    gateways: {
+      state: 'ready',
+      at: NOW,
+      trouble_history: history.map((count, i) => ({ at: NOW - (11 - i) * 3_600_000, count })),
+      machines: [
+        baseMachine('w-1', { claim_hold_reason: 'claim_reply_lost_or_ambiguous' }),
+        baseMachine('w-2', { claim_blocked_reason: 'high_load' }),
+        baseMachine('w-ok')
+      ]
+    },
+    ci: { state: 'ready', machines: [] }
+  }
+  const series = P.workerTroubleSeries(view, NOW)
+  assert.equal(series.length, 12)
+  assert.equal(series[11].count, 2, 'newest bucket reflects live problematic worker count')
+  assert.equal(series[5].count, 3, 'historical peak preserved')
+
+  const ui = await mount(React.createElement(P.WorkerTroubleSparkline, { series, count: 2, tone: 'bad' }))
+  try {
+    assert.equal(document.querySelector('.hermes-workers-chip-label')?.textContent, 'workers')
+    assert.equal(document.querySelector('[data-workers-trouble-count]')?.textContent, '2')
+    const bars = [...document.querySelectorAll('[data-spark="workers-trouble"] rect[data-spark-bar]')]
+    assert.equal(bars.length, 12)
+    const h0 = Number(bars[0].getAttribute('height'))
+    const h1 = Number(bars[2].getAttribute('height'))
+    const h2 = Number(bars[11].getAttribute('height'))
+    const h3 = Number(bars[5].getAttribute('height'))
+    assert.ok(h0 < h1 && h1 < h2 && h2 < h3, `expected height 0 < 1 < 2 < 3, got ${h0}, ${h1}, ${h2}, ${h3}`)
+    assert.ok(bars[0].classList.contains('is-zero'))
+    assert.ok(bars[11].classList.contains('is-bad'))
+  } finally {
+    await ui.close()
+  }
+})

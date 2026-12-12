@@ -52,6 +52,16 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-ci-note{color:#7b7b84;font-size:11px;padding:3px 0;overflow-wrap:anywhere}
 .hermes-ci-panel>.hermes-ci-note{margin-top:10px}
 [data-slot="runners-chip"]{white-space:nowrap}
+.hermes-workers-chip{display:inline-flex;align-items:center;gap:5px;line-height:1}
+.hermes-workers-chip-label{font-size:10px;font-weight:600;color:var(--ui-text-secondary,#a9a9b2);letter-spacing:.02em}
+.hermes-workers-spark{display:block;flex:none;overflow:visible}
+.hermes-workers-spark-bar.is-zero{fill:rgba(63,185,80,.45)}
+.hermes-workers-spark-bar.is-warn{fill:#d08a1e}
+.hermes-workers-spark-bar.is-bad{fill:#f85149}
+.hermes-workers-chip-count{font-size:10px;font-variant-numeric:tabular-nums;font-weight:600}
+.hermes-workers-chip-count.is-zero{color:var(--ui-text-tertiary,#8b8b94)}
+.hermes-workers-chip-count.is-warn{color:#e3a008}
+.hermes-workers-chip-count.is-bad{color:#f85149}
 .hermes-fleet-chipgroups{display:inline-flex;align-items:center;gap:15px}
 .hermes-fleet-chippool{display:inline-flex;align-items:center;gap:4px}
 .hermes-fleet-chippool:empty{display:none}
