@@ -909,3 +909,23 @@ def test_unavailable_raw_listing_is_not_a_pass_wide_empty_result():
         assert len(calls) == 2
     finally:
         shared.close()
+
+
+def test_standalone_batch_uses_board_batch_budget_while_pass_scope_keeps_pass_budget(monkeypatch, tmp_path):
+    cp = CountingCP(2)
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(api, '_AURORA_PASS_BUDGET_S', 0.4)
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 5.0)
+
+    t0 = time.monotonic()
+    with r.batch(['S0', 'S1']):
+        client = r._batch_scope()['aurora_client']
+        remaining = client.deadline - t0
+        assert remaining > 2.0
+        assert not r.batch_deadline_expired()
+
+    t1 = time.monotonic()
+    with r.pass_scope(), r.batch(['S0', 'S1']):
+        client = r._batch_scope()['aurora_client']
+        remaining = client.deadline - t1
+        assert remaining < 1.5

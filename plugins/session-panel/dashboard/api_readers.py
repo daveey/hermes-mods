@@ -182,6 +182,8 @@ class CoreReaders(_CardDetailReaders):
                     scope['lineages'][s] = e
             # Only supported core translators participate. Older cores and the
             # direct HTTP fallback retain their existing serial/error semantics.
+            if held is None:
+                scope['deadline'] = time.monotonic() + _AURORA_BOARD_BATCH_BUDGET_S
             client = self._aurora_pass_client(held if held is not None else scope)
             if client is not None:
                 scope['aurora_client'] = client
@@ -192,6 +194,11 @@ class CoreReaders(_CardDetailReaders):
             self._local.batch = previous
             if held is None and scope.get('aurora_client') is not None:
                 scope['aurora_client'].close()
+
+    def batch_deadline_expired(self) -> bool:
+        scope = getattr(self._local, 'batch', None)
+        client = scope.get('aurora_client') if isinstance(scope, dict) else None
+        return client is not None and time.monotonic() >= client.deadline
 
     def _aurora_pass_client(self, held) -> Optional[_AuroraPassReads]:
         if 'aurora_client' in held:

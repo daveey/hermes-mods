@@ -339,6 +339,7 @@ class BoardLane:
         todo = list(items)
         rd = None
         reads = 0
+        succeeded = 0
         try:
             try:
                 rd = self.reader_factory()
@@ -358,6 +359,9 @@ class BoardLane:
                     except Exception:
                         log.warning('session-panel board batch scope unavailable; reading unshared', exc_info=True)
                 while todo:
+                    if (succeeded and callable(getattr(rd, 'batch_deadline_expired', None))
+                            and rd.batch_deadline_expired()):
+                        break
                     session, _token, _base, admitted_at = todo[0]
                     with f.lock:
                         if self.service_stop.is_set() or f.stopped.is_set() or (reads and self._visible_waits(todo)):
@@ -385,7 +389,8 @@ class BoardLane:
                         base = held['bundle']
                     todo.pop(0)
                     reads += 1
-                    self._read(session, token, base, admitted_at, reader=rd, read_at=read_at, batch=len(items))
+                    if self._read(session, token, base, admitted_at, reader=rd, read_at=read_at, batch=len(items)):
+                        succeeded += 1
         finally:
             with f.lock:
                 stopping = self.service_stop.is_set() or f.stopped.is_set()
@@ -455,3 +460,4 @@ class BoardLane:
             self.completed.put((session, token, error, time.monotonic()))
             self.service_wake.set()
             f._board.set()
+        return not error

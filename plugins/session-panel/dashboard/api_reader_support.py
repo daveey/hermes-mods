@@ -30,6 +30,10 @@ class BoardChanges:
 # More concurrent sessions must not multiply the load on a single CP worker.
 _AURORA_READ_WORKERS = 8
 _AURORA_PASS_BUDGET_S = 0.85
+# Background BoardLane batches hydrate up to BATCH_MAX (16) sessions on a
+# dedicated worker thread outside Feed.tick(), where a 0.85s tick budget causes
+# healthy multi-session batches to expire mid-batch and thrash on retries.
+_AURORA_BOARD_BATCH_BUDGET_S = 6.0
 
 
 class _AuroraReadPool:
