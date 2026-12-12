@@ -92,6 +92,11 @@ def _load_helper_vars(path):
 
 
 def _aurora_cp():
+    return _aurora_cp_env_helper()
+
+
+def _aurora_cp_env_helper():
+    """Real ``plugins/aurora_cp.py`` namespace (env resolution); not replaced by CP-client test fakes."""
     key = str(_AURORA_CP_PATH)
     with _HELPER_LOCK:
         st = _AURORA_CP_PATH.stat()

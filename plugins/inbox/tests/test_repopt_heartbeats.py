@@ -548,8 +548,9 @@ def test_hermes_llm_lane_rates_override_cp_role_mix(tmp_path: Path) -> None:
     import importlib.util
     import urllib.request
 
-    mod_path = Path(__file__).resolve().parents[1] / "repopt_bridge_portfolio.py"
-    spec = importlib.util.spec_from_file_location("repopt_bridge_portfolio_test", mod_path)
+    # Components resolve cross-component names (e.g. ``_aurora_cp_env_helper``) in the facade.
+    mod_path = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
+    spec = importlib.util.spec_from_file_location("repopt_bridge_lane_rates_test", mod_path)
     assert spec and spec.loader
     port = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(port)
