@@ -223,3 +223,16 @@ def test_poll_once_records_upcoming_poll_interval_before_sleep(api, monkeypatch)
     svc.poll_once()
     assert svc.interval_s == 180
     assert svc.status('24h')['poll_interval_s'] == 180
+
+
+def test_ui_api_auth_avoids_importing_web_server(api, monkeypatch):
+    ui_pkg = types.ModuleType('hermes_cli.ui_api')
+    ui_pkg.__path__ = []
+    auth_mod = types.ModuleType('hermes_cli.ui_api.auth')
+    auth_mod.has_session_token = lambda req: req.headers.get('authorization') == f'Bearer {req.app.state.ui_session_token}'
+    monkeypatch.setitem(sys.modules, 'hermes_cli.ui_api', ui_pkg)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.ui_api.auth', auth_mod)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server', None)  # force ImportError if touched
+    api.client.app.state.ui_session_token = 'ui-api-tok'
+    assert api.client.get(f'{PREFIX}/status').status_code == 401
+    assert api.client.get(f'{PREFIX}/status', headers={'Authorization': 'Bearer ui-api-tok'}).status_code == 200

@@ -1371,3 +1371,17 @@ def test_fleet_view_memoizes_digest_per_cached_body(disk_api, monkeypatch):
     assert builds == 2 and digest_calls == 2
 
 
+def test_ui_api_auth_avoids_importing_web_server(disk_api, monkeypatch):
+    _, client, _, _, _, _ = disk_api
+    ui_pkg = types.ModuleType('hermes_cli.ui_api')
+    ui_pkg.__path__ = []
+    auth_mod = types.ModuleType('hermes_cli.ui_api.auth')
+    auth_mod.has_session_token = lambda req: req.headers.get('authorization') == f'Bearer {req.app.state.ui_session_token}'
+    monkeypatch.setitem(sys.modules, 'hermes_cli.ui_api', ui_pkg)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.ui_api.auth', auth_mod)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server', None)  # force ImportError if touched
+    client.app.state.ui_session_token = 'ui-api-tok'
+    assert client.get(PREFIX + '/inventory').status_code == 401
+    assert client.get(PREFIX + '/inventory', headers={'Authorization': 'Bearer ui-api-tok'}).status_code == 200
+
+

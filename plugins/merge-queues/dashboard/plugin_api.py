@@ -94,16 +94,20 @@ def _origin(value):
 
 
 def authorize(request: Request):
+    tok_ok = getattr(request.state, 'token_authenticated', False) is True
     try:
-        from hermes_cli.web_server import _require_token, _has_valid_session_token
+        if getattr(request.app.state, 'ui_session_token', None):
+            from hermes_cli.ui_api.auth import has_session_token
+            if not tok_ok and not has_session_token(request):
+                raise HTTPException(401, 'Unauthorized')
+            native = True
+        else:
+            from hermes_cli.web_server import _require_token, _has_valid_session_token
+            if not tok_ok:
+                _require_token(request)
+            native = tok_ok or (not getattr(request.app.state, 'auth_required', False) and _has_valid_session_token(request))
     except ImportError:
         raise HTTPException(503, 'auth_unavailable') from None
-    token_authenticated = getattr(request.state, 'token_authenticated', False) is True
-    if not token_authenticated:
-        _require_token(request)
-    native = token_authenticated or (
-        not getattr(request.app.state, 'auth_required', False)
-        and _has_valid_session_token(request))
     origins = request.headers.getlist('origin')
     if origins:
         try:
