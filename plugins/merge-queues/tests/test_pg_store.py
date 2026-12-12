@@ -77,15 +77,9 @@ def test_bridge_transaction_rollback_and_commit(tmp_path, monkeypatch):
         assert req.get_header('Authorization') == 'Bearer fixture'
         payload = json.loads(req.data)
         requests.append((req.full_url, payload))
-        if req.full_url.endswith('/tx/begin'):
-            data = {'tx_id': 'fixture'}
-        elif req.full_url.endswith('/exec'):
-            if payload.get('sql') and payload['params'] == ['bad']:
-                raise storage.OperationalError('fixture failure')
-            result = {'columns': ['value'], 'rows': [['1']], 'rowcount': 1}
-            data = result if 'sql' in payload else {'results': [result]}
-        else:
-            data = {}
+        assert req.full_url.endswith('/exec')
+        result = {'columns': ['value'], 'rows': [['1']], 'rowcount': 1}
+        data = {'results': [result for _ in payload['statements']]}
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): pass
@@ -95,11 +89,17 @@ def test_bridge_transaction_rollback_and_commit(tmp_path, monkeypatch):
         store = Service(tmp_path / 'home').store()
         assert store.get_meta('x') == 1
         store.set_meta('x', 2)
-        with pytest.raises(storage.OperationalError, match='fixture failure'):
+        n = len(requests)
+        with pytest.raises(RuntimeError, match='boom'):
             with store._conn() as c:
                 c.execute('INSERT INTO meta VALUES (?, NULL)', ['bad'])
-        assert any(url.endswith('/commit') for url, _ in requests)
-        assert requests[-1][0].endswith('/rollback')
+                raise RuntimeError('boom')
+        assert len(requests) == n  # rolled back locally: nothing sent, no server transaction
+        with store._conn() as c:
+            c.execute('INSERT INTO meta VALUES (?, ?)', ['a', 1])
+            c.execute('INSERT INTO meta VALUES (?, ?)', ['b', 2])
+        assert len(requests) == n + 1 and len(requests[-1][1]['statements']) == 2
+        assert all('/tx/' not in url for url, _ in requests)
     assert not (tmp_path / 'home/merge-queues/history.sqlite').exists()
 
 
@@ -138,12 +138,7 @@ def test_existing_store_switches_without_reopening_sqlite(tmp_path, monkeypatch,
         requests.append(req.full_url)
         if not cp_available:
             raise urllib.error.URLError('fixture unavailable')
-        if req.full_url.endswith('/tx/begin'):
-            data = {'tx_id': 'fixture'}
-        elif req.full_url.endswith('/exec'):
-            data = {'columns': ['value'], 'rows': [['2']], 'rowcount': 1}
-        else:
-            data = {}
+        data = {'results': [{'columns': ['value'], 'rows': [['2']], 'rowcount': 1}]}
 
         class Response:
             def __enter__(self): return self
@@ -159,7 +154,7 @@ def test_existing_store_switches_without_reopening_sqlite(tmp_path, monkeypatch,
         if cp_available:
             store.set_meta('after', 2)
             assert store.get_meta('after') == 2
-            assert any(url.endswith('/commit') for url in requests)
+            assert all(url.endswith('/exec') for url in requests)
         else:
             with pytest.raises(storage.OperationalError, match='URLError'):
                 store.set_meta('after', 2)

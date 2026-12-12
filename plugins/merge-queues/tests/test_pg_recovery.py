@@ -70,8 +70,6 @@ def test_collector_retries_when_poll_and_error_record_cp_are_down(tmp_path, monk
         calls.append(suffix)
         if outage[0]:
             raise storage.OperationalError('offline')
-        if suffix == 'tx/begin':
-            return {'tx_id': 'fixture'}
         if suffix == 'exec':
             return {'results': [{'rows': [], 'rowcount': 1} for _ in body.get('statements', [])]}
         return {'rows': [], 'rowcount': 1}
@@ -95,7 +93,7 @@ def test_collector_retries_when_poll_and_error_record_cp_are_down(tmp_path, monk
     monkeypatch.setattr(svc, '_sleep', sleep)
     svc._run()
     assert len(attempts) == 2 and len(sleeps) == 1
-    assert 'tx/fixture/commit' in calls
+    assert calls and set(calls) == {'exec'}
     assert not svc.collecting and svc._lockfile is None
     assert not (home / 'merge-queues/history.sqlite').exists()
 

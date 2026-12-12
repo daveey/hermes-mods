@@ -107,11 +107,16 @@ class Cursor:
 
 
 class CPConnection:
-    """The Store's DB-API subset; context bodies are actual atomic transactions."""
+    """The Store's DB-API subset over stateless CP requests.
+
+    A ``with`` body buffers its writes and sends them as ONE atomic ``exec`` batch on
+    exit (the CP holds no transaction between requests). Reads run immediately, so a
+    read after a buffered write inside one body is refused rather than served stale.
+    """
     def __init__(self, url, token, timeout=10, *, read_only=False):
         self.url, self.token, self.timeout = url, token, timeout
         self.read_only = read_only
-        self.tx_id = None
+        self._pending = None  # None: single-shot mode; list: buffering a ``with`` body
         self.closed = False
 
     def _post(self, suffix, body):
@@ -137,51 +142,44 @@ class CPConnection:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise storage.OperationalError(f'merge-queues CP request failed ({type(exc).__name__})') from None
 
+    def _send(self, statements, read_only):
+        return self._post('exec', {'read_only': read_only, 'statements': statements})['results']
+
+    def _run(self, statement):
+        is_read = statement['sql'].lstrip().split(None, 1)[0].upper() in ('SELECT', 'WITH')
+        if self._pending is not None and not self.read_only and not is_read:
+            self._pending.append(statement)
+            return Cursor({})
+        if self._pending:
+            raise storage.ProgrammingError('read after buffered write in one atomic batch')
+        return Cursor(self._send([statement], self.read_only)[0])
+
     def execute(self, sql, parameters=()):
-        statement = {'sql': sql, 'params': list(parameters)}
-        if self.tx_id is not None:
-            result = self._post(f'tx/{self.tx_id}/exec', statement)
-        else:
-            result = self._post('exec', {'read_only': self.read_only, 'statements': [statement]})['results'][0]
-        return Cursor(result)
+        return self._run({'sql': sql, 'params': list(parameters)})
 
     def executemany(self, sql, parameters):
-        statement = {'sql': sql, 'params_list': [list(row) for row in parameters]}
-        if self.tx_id is not None:
-            result = self._post(f'tx/{self.tx_id}/exec', statement)
-        else:
-            result = self._post('exec', {'read_only': self.read_only, 'statements': [statement]})['results'][0]
-        return Cursor(result)
+        return self._run({'sql': sql, 'params_list': [list(row) for row in parameters]})
 
     def executescript(self, script):
         # CP migrations own DDL. Check every table instead of masking a missing deployment.
-        self._post('exec', {'read_only': True, 'statements': [
-            {'sql': f'SELECT 1 FROM {table} LIMIT 0'} for table in TABLES
-        ]})
+        self._send([{'sql': f'SELECT 1 FROM {table} LIMIT 0'} for table in TABLES], True)
         return Cursor({})
 
     def commit(self):
-        if self.tx_id is not None:
-            tx_id = self.tx_id
-            try:
-                self._post(f'tx/{tx_id}/commit', {})
-            finally:
-                self.tx_id = None
+        pending, self._pending = self._pending, None
+        if pending:
+            self._send(pending, False)
 
     def rollback(self):
-        if self.tx_id is not None:
-            tx_id, self.tx_id = self.tx_id, None
-            self._post(f'tx/{tx_id}/rollback', {})
+        self._pending = None
 
     def close(self):
-        try:
-            self.rollback()
-        finally:
-            self.closed = True
+        self._pending = None
+        self.closed = True
 
     def __enter__(self):
-        if self.tx_id is None:
-            self.tx_id = self._post('tx/begin', {'read_only': self.read_only})['tx_id']
+        if self._pending is None:
+            self._pending = []
         return self
 
     def __exit__(self, kind, value, tb):
@@ -189,9 +187,7 @@ class CPConnection:
             if kind is None:
                 self.commit()
             else:
-                try:
-                    self.rollback()
-                except storage.Error:
-                    pass  # preserve the original failure; server TTL aborts lost transactions
+                self.rollback()
         finally:
             self.close()
+        return None
