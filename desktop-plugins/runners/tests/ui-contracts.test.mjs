@@ -67,6 +67,7 @@ test('primary-hub FastAPI/jsdom: canonical reasons, cache, degraded/frozen contr
     try {
       assert.ok(ui.container.querySelector('input[aria-label="Slots per worker"]'), fault)
       assert.ok(ui.container.querySelector('input[aria-label="Min workers"]'), fault)
+      assert.ok(ui.container.querySelector('input[aria-label="Max workers"]'), fault)
       assert.match(ui.container.textContent, fault === 'frozen' ? /Cached snapshot/ : /unavailable/i)
       assert.ok(performance.now() - started < 3000, fault)
     } finally { await ui.close() }

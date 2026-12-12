@@ -26,7 +26,7 @@ async function boot() {
   globalThis.window = {
     hermesDesktop: {
       api: async req => {
-        if (req.path.startsWith('/api/profiles/sessions')) {
+        if (req.path.startsWith('/api/plugins/session-mentions/sessions')) {
           sessionReads++
           return { sessions: [], total: 0 }
         }

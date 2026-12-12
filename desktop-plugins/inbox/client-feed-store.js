@@ -128,7 +128,9 @@ export function createFeedStore({
     inflight = Promise.all(
       gws.map(gateway => {
         const isPrimary = gateway === routed
-        const itemsPath = isPrimary ? (force ? '/items?refresh=1' : '/items') : '/items?include_asks=0'
+        const itemsPath = isPrimary
+          ? (force ? '/items?refresh=1' : '/items')
+          : (force ? '/items?include_asks=0&refresh=1' : '/items?include_asks=0')
         return restWithTimeout(
           ctx.rest(itemsPath, isPrimary ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }),
           timeoutMs
