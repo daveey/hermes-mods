@@ -608,7 +608,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
 
 @router.get("/items")
 async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dict[str, Any]:
-    payload = await asyncio.to_thread(_get_items_cached, include_asks=bool(include_asks), refresh=bool(refresh), snapshot=bool(cached))
+    payload = await asyncio.to_thread(_get_items_cached, include_asks=bool(include_asks), refresh=bool(refresh), **({"snapshot": True} if cached else {}))
     if (watcher := _watch()).thread is None:
         await asyncio.to_thread(watcher.start)
     return payload
