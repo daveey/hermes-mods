@@ -117,11 +117,16 @@ def test_refresh_fences_older_inflight_read_without_clearing_other_keys(api, can
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-def test_partial_reads_still_bypass_full_payload_cache(api, canonical, refresh):
+def test_partial_reads_cache_separately_from_full_payload(api, canonical, refresh):
     _, reads = canonical
-    api._get_items_cached(include_asks=False, refresh=refresh)
+    api._get_items_cached(include_asks=False, refresh=refresh, snapshot=True)
     assert reads == [False]
-    assert api._ITEMS_CACHE == {}
+    # The asks-free snapshot has its own identity and never satisfies a full read.
+    assert all(len(k) == 3 and k[2] is False for k in api._ITEMS_CACHE)
+    api._get_items_cached(include_asks=False, snapshot=True)
+    assert reads == [False]  # second partial read is served from cache
+    api._get_items_cached(snapshot=True)
+    assert reads == [False, True]
 
 
 @pytest.mark.parametrize("query, expected", [

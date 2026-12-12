@@ -39,9 +39,27 @@ import types
 from pathlib import Path
 from typing import Any, Dict
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 router = APIRouter()
+
+
+@router.get("/sessions")
+def gateway_sessions(
+    limit: int = Query(500, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    exclude_sources: str | None = None,
+):
+    """Use the canonical projection without Desktop's cross-gateway list interception."""
+    try:
+        from hermes_cli.web_routers.profiles import get_profiles_sessions
+    except ImportError as exc:
+        raise HTTPException(501, "This gateway does not support gateway-scoped session listing") from exc
+    return get_profiles_sessions(
+        limit=limit, offset=offset, order="recent", profile="all",
+        min_messages=1, archived="exclude", exclude_sources=exclude_sources,
+    )
+
 
 WATCH_TICK_S = 1.0
 HEARTBEAT_S = 20.0

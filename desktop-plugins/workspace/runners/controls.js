@@ -88,7 +88,7 @@ export function ScalerControls({ client }) {
         onChange: (e) => change(key, e.target.value), onPointerUp: commit, onKeyUp: commit, onBlur: commit }),
       h('output', null, String(limits[key])))) : null,
     source ? h('span', { role: 'status' }, `ACTIVE ${source.limits.active}${saving ? ' · Saving…' : ''}`) : null,
-    error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null)
+    error ? h('span', { role: 'alert', 'data-state': 'degraded', className: 'hermes-fleet-warning', title: 'Worker limits degraded: response did not match the expected schema' }, `Limits degraded: ${error}`) : null)
 }
 
 export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, capsClient, refreshing = false, onRefresh = null }) {

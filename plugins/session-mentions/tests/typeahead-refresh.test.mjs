@@ -53,7 +53,7 @@ const deferred = () => {
 test('cold cache: provide() shows Loading, then subscribe fires and the session appears', async () => {
   const gate = deferred()
   const { sessions, dispose } = await boot(path => {
-    if (path.startsWith('/api/profiles/sessions')) return gate.promise
+    if (path.startsWith('/api/plugins/session-mentions/sessions')) return gate.promise
     if (path.startsWith('/api/plugins/kanban/boards')) return { boards: [] }
     return Promise.reject(new Error('unrouted ' + path))
   })
@@ -79,7 +79,7 @@ test('cold cache: provide() shows Loading, then subscribe fires and the session 
 
 test('a failed session fetch is shown in the popover, not swallowed', async () => {
   const { sessions, dispose } = await boot(path => {
-    if (path.startsWith('/api/profiles/sessions')) return Promise.reject(new Error('HTTP 502 from gateway'))
+    if (path.startsWith('/api/plugins/session-mentions/sessions')) return Promise.reject(new Error('HTTP 502 from gateway'))
     if (path.startsWith('/api/plugins/kanban/boards')) return { boards: [] }
     return Promise.reject(new Error('unrouted ' + path))
   })
@@ -97,7 +97,7 @@ test('a failed session fetch is shown in the popover, not swallowed', async () =
 
 test('a failed task fetch is shown in the popover', async () => {
   const { tasks, dispose } = await boot(path => {
-    if (path.startsWith('/api/profiles/sessions')) return { sessions: [], total: 0 }
+    if (path.startsWith('/api/plugins/session-mentions/sessions')) return { sessions: [], total: 0 }
     if (path.startsWith('/api/plugins/kanban/boards')) return Promise.reject(new Error('kanban plugin not loaded'))
     return Promise.reject(new Error('unrouted ' + path))
   })
@@ -111,7 +111,7 @@ test('a failed task fetch is shown in the popover', async () => {
 test('warm start: rows saved by one run answer the first keystroke of the next, slimmed', async () => {
   const storage = memoryStorage()
   const first = await boot(path => {
-    if (path.startsWith('/api/profiles/sessions')) return { sessions: [runners], total: 1 }
+    if (path.startsWith('/api/plugins/session-mentions/sessions')) return { sessions: [runners], total: 1 }
     if (path.startsWith('/api/plugins/kanban/boards')) return { boards: [] }
     return Promise.reject(new Error('unrouted ' + path))
   }, storage)
@@ -125,6 +125,7 @@ test('warm start: rows saved by one run answer the first keystroke of the next, 
 
   // Next launch: the gateway never answers, yet the session is offered at once.
   const second = await boot(() => new Promise(() => {}), storage)
+  await new Promise(resolve => setImmediate(resolve)) // resolve the primary before displaying its warm rows
   const items = second.sessions.provide('the')
   assert.equal(items[0].display, runners.title)
   assert.ok(!labels(items).some(l => l.startsWith('Loading')), 'warm rows suppress the loading row')

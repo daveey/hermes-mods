@@ -214,3 +214,14 @@ test('caps client bounds GET reads separately from POST writes and tolerates a h
   await client.write(got, { all: 20 })
   assert.equal(calls.at(-1).timeoutMs, 20000)
 })
+
+test('schema mismatch renders a compact degraded indicator instead of vanishing', async () => {
+  const bad = { read: async () => { throw Error('Invalid scaler response') } }
+  const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), capsClient: bad, scalerClient: bad }))
+  try {
+    await React.act(async () => { await new Promise(r => setTimeout(r, 20)) })
+    const marks = [...ui.container.querySelectorAll('[data-state="degraded"]')]
+    assert.equal(marks.length, 2, 'both caps and scaler controls show degraded state')
+    assert.ok(marks.every(m => /degraded: Invalid scaler response/.test(m.textContent)))
+  } finally { await ui.close() }
+})

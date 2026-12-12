@@ -50,12 +50,13 @@ test('primary-hub FastAPI/jsdom: canonical reasons, cache, degraded/frozen contr
   await transport.poll({ force: true })
   const after = await (await fetch(`${boot.url}/fixture`)).json()
   assert.deepEqual(after.calls, before.calls, 'warm fleet returns cached items without CP I/O')
-  const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), scalerClient, capsClient }))
+  const ui = await mount(React.createElement(P.Panel, { view, now: Date.now(), scalerClient, capsClient, throttle: after.throttle }))
   try {
     assert.equal(ui.container.querySelector('[data-reason="capability"]').textContent, 'capability: 2')
     assert.equal(ui.container.querySelector('[data-reason="lane_policy"]').textContent, 'lane_policy: 1')
     assert.ok(ui.container.querySelector('input[aria-label="Slots per worker"]'))
     assert.ok(ui.container.querySelector('input[aria-label="Min workers"]'))
+    assert.ok(ui.container.querySelector('[data-slot="runners-throttle"]'))
     assert.ok(performance.now() - start < 3000)
   } finally { await ui.close() }
   for (const fault of ['degraded', 'frozen']) {
@@ -66,6 +67,7 @@ test('primary-hub FastAPI/jsdom: canonical reasons, cache, degraded/frozen contr
     try {
       assert.ok(ui.container.querySelector('input[aria-label="Slots per worker"]'), fault)
       assert.ok(ui.container.querySelector('input[aria-label="Min workers"]'), fault)
+      assert.ok(ui.container.querySelector('input[aria-label="Max workers"]'), fault)
       assert.match(ui.container.textContent, fault === 'frozen' ? /Cached snapshot/ : /unavailable/i)
       assert.ok(performance.now() - started < 3000, fault)
     } finally { await ui.close() }

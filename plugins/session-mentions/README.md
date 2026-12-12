@@ -219,15 +219,18 @@ through a running Desktop's socket is untested here.
 
 ## `@` typeahead (Desktop half)
 
-`desktop-plugins/session-mentions/plugin.js` offers sessions and kanban tasks from every connected gateway in
-the composer's `@` popover. Rows come from a per-gateway cache that refreshes in the background (60 s stale).
+The composer's `@` popover and unqualified `cross_session(action="list")` and `cross_task(action="list")`
+read from Desktop's primary hub. Typeahead refreshes its cached rows after 60 s. Supplying `gateway` to
+either list action resolves the name, ID or known alias and queries only that gateway. Session listings use
+the gateway-scoped `/api/plugins/session-mentions/sessions` endpoint, which requires an updated Session
+Mentions backend on the queried gateway.
 
 - **Redraw:** both completion sources pass `subscribe`; the plugin signals (coalesced over 30 ms) when a fetch
   starts, lands or fails, and core patch 0458 (`core/at-completion-refresh.md`) makes an open popover ask
   again. On a Desktop without 0458 the signal is ignored and the next keystroke picks the rows up, as before.
 - **Warm start:** fetched rows are saved to `localStorage` (`hermes.session-mentions.warm.v1`, typeahead fields
-  only, at most 3,000 rows per gateway and kind) and loaded on register as already stale, so the first `@` after
-  a reload answers from them while a refresh runs.
+  only, at most 3,000 rows per gateway and kind) and loaded on register as already stale. Once Desktop resolves
+  the primary, its saved rows are available while a refresh runs.
 - **Status rows:** a gateway with nothing cached and a fetch in flight shows `Loading sessions from <gateway>…`;
   a failed fetch shows `Couldn't load sessions|tasks from <gateway>` with the error. Picking one inserts the
   bare `@session:` / `@task:` prefix.
@@ -290,8 +293,11 @@ The renderer recipe is documented here but is not exercised by the helper's Node
 `registry-names.test.mjs` covers gateway registry names: a connection whose `/ping` reports `gateway: hub` resolves `@task:default@hub/<id>` and `@session:default@hub/<id>` (unit and through a courier tick against fake backends), the drain `reach` carries it, and `hub-ec2` / `macbook` / hostname refs still resolve. `test_targeting.py` covers the gateway side: `/ping` reports `self_gateway()` (empty when the hub client is missing or broken), and a request routed to a registry name is claimed by the courier whose reach has it, not by a Desktop that lacks it.
 `typeahead-refresh.test.mjs` drives `register()` and the completion sources' `provide`/`subscribe` with a fake
 bridge: cold cache shows Loading then signals and offers the session; a failed session fetch and a failed task
-fetch each show an error row; rows saved by one run answer the next run's first query, slimmed; corrupt or
-foreign warm data is ignored. Redraw inside a running Desktop with patch 0458 is untested.
+fetch each show an error row; saved rows are slimmed and available after primary resolution even if the
+gateway hangs; corrupt or foreign warm data is ignored. Redraw inside a running Desktop with patch 0458 is untested.
+`primary-discovery.test.mjs` verifies primary-only list and typeahead reads, secondary warm-cache exclusion,
+named list routing, and registry alias retention on the courier's next drain.
+`test_outbox_push.py` checks the gateway-scoped session REST route and its canonical list filters.
 
 `test_worker_send_guard.py` covers the Kanban-worker send guard on both entry paths. A worker
 (`HERMES_KANBAN_TASK` set, or `sender.kanban_task` on `POST /enqueue`) is refused before any outbox

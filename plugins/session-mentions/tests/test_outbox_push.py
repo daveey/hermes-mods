@@ -280,3 +280,34 @@ def test_unload_before_any_route_still_keeps_the_watcher_off(tmp_path, monkeypat
     finally:
         api.stop(join_s=2)
         monkeypatch.delitem(sys.modules, api.SHARED_KEY, raising=False)
+
+
+def test_gateway_sessions_route_uses_the_canonical_local_projection(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _api(tmp_path, monkeypatch)
+    calls = []
+
+    def get_profiles_sessions(**kwargs):
+        calls.append(kwargs)
+        return {"sessions": [{"id": "local-session", "profile": "work"}], "total": 1}
+
+    core_module = "hermes_cli.web_routers.profiles"
+    monkeypatch.setitem(sys.modules, core_module, types.SimpleNamespace(get_profiles_sessions=get_profiles_sessions))
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/session-mentions")
+    with TestClient(app) as client:
+        path = "/api/plugins/session-mentions/sessions"
+        response = client.get(path, params={"limit": 25, "offset": 50, "exclude_sources": "cron,kanban"})
+        assert response.status_code == 200
+        assert response.json() == {"sessions": [{"id": "local-session", "profile": "work"}], "total": 1}
+        assert calls == [{
+            "limit": 25, "offset": 50, "exclude_sources": "cron,kanban",
+            "profile": "all", "min_messages": 1, "archived": "exclude", "order": "recent",
+        }]
+        assert client.get(path, params={"limit": 501}).status_code == 422
+        monkeypatch.setitem(sys.modules, core_module, None)
+        response = client.get(path)
+        assert response.status_code == 501
+        assert "does not support gateway-scoped session listing" in response.json()["detail"]

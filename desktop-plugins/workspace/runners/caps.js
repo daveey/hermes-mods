@@ -107,7 +107,7 @@ export function CapsControls({ caps }) {
         onChange: e => caps.change(e.target.value), onPointerUp: caps.commit, onKeyUp: caps.commit, onBlur: caps.commit }),
       h('output', null, String(caps.draft ?? caps.source.limits.default))) : null,
     caps.saving || caps.saved ? h('span', { role: 'status' }, caps.saving ? 'Saving…' : 'Saved') : null,
-    caps.error ? h('span', { role: 'alert' }, caps.error) : null)
+    caps.error ? h('span', { role: 'alert', 'data-state': 'degraded', className: 'hermes-fleet-warning', title: 'Slot controls degraded: response did not match the expected schema' }, `Slots degraded: ${caps.error}`) : null)
 }
 export function CapEditor({ m, caps, row }) {
   const [open, setOpen] = useState(false), [value, setValue] = useState(String(row.cap))
