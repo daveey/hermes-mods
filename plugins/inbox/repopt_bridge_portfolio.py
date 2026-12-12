@@ -66,11 +66,16 @@ def _fetch_hermes_llm_lane_rates(home: Path) -> dict[str, float]:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
     pts = data.get("points")
     if not isinstance(pts, list) or not pts:
         return {}
     tail = pts[-6:-1] if len(pts) >= 6 else pts[-5:]
-    step_min = max(1.0, float(data.get("step_seconds") or 60.0) / 60.0)
+    try:
+        step_min = max(1.0, float(data.get("step_seconds") or 60.0) / 60.0)
+    except (TypeError, ValueError):
+        step_min = 1.0
     denom = max(1.0, len(tail) * step_min)
     totals: dict[str, float] = {}
     for pt in tail:
@@ -80,7 +85,11 @@ def _fetch_hermes_llm_lane_rates(home: Path) -> dict[str, float]:
         for lane_key, stats in by_key.items():
             if not isinstance(stats, dict):
                 continue
-            totals[str(lane_key)] = totals.get(str(lane_key), 0.0) + float(stats.get("io_tokens") or 0.0)
+            try:
+                io_tok = float(stats.get("io_tokens") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            totals[str(lane_key)] = totals.get(str(lane_key), 0.0) + io_tok
     return {k: round(v / denom, 1) for k, v in totals.items() if v > 0}
 
 def _ask_lane(ask: dict[str, Any]) -> str:
