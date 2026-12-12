@@ -70,3 +70,16 @@ test('a failing Loops read does not block the independent fleet read', async () 
   assert.ok(calls.some(p => p.startsWith('/api/plugins/runners/v1/fleet')))
   assert.equal(store.$loopsFleet.get().available, true)
 })
+
+test('a hub resolved after a spoke read is not suppressed by the rate limit', async () => {
+  const seen = []
+  const $fleet = atom(EMPTY_FLEET)
+  globalThis.window = { hermesDesktop: { connections: [] } }
+  try {
+    const read = createFleetReader({ api: async r => { seen.push(r.connectionId); return FLEET_BODY } }, $fleet, { now: () => 0 })
+    await read('spoke')
+    window.hermesDesktop.connections = [{ id: 'my-hub', label: 'Hermes hub' }]
+    await read('spoke')
+    assert.deepEqual(seen, ['spoke', 'my-hub'])
+  } finally { delete globalThis.window }
+})

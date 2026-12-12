@@ -44,28 +44,56 @@ export function projectFleet(body) {
 
 export const workerLabel = w => `${w.name} ${w.busy}/${w.schedulable}${w.troubleReason ? ` (${w.troubleReason})` : ''}`
 
-// Same hub selection as the runners plugin: the literal hub id, else a non-local connection named hub.
-function hubConnectionId() {
-  const items = (host.state.gateways?.get?.() ?? []).filter(g => g && typeof g.id === 'string' && g.id.trim())
+// Same hub selection as the runners plugin (resolveFleetConnectionId): SDK gateways, then the Desktop
+// connection inventory, then legacy profile routes. Plugins cannot import each other, so this mirrors it.
+function pickHub(list) {
+  const items = Array.isArray(list)
+    ? list.map(g => (typeof g === 'string' ? { id: g } : g)).filter(g => g && typeof g.id === 'string' && g.id.trim())
+    : []
   const exact = items.find(g => g.id === 'hermes-hub')
   if (exact) return exact.id
   return items.find(g => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`))?.id || null
+}
+const settle = (p, ms) => Promise.race([Promise.resolve(p), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))])
+
+async function hubConnectionId() {
+  try { const id = pickHub(host.state.gateways?.get?.()); if (id) return id } catch {}
+  try {
+    const conns = typeof window !== 'undefined' ? window.hermesDesktop?.connections : null
+    const listed = Array.isArray(conns) ? conns : Array.isArray(conns?.list) ? conns.list
+      : typeof conns?.list === 'function' ? await settle(conns.list(), 250) : null
+    const id = pickHub(Array.isArray(listed) ? listed : listed?.connections)
+    if (id) return id
+  } catch {}
+  try {
+    if (typeof host.profileRoutes === 'function') {
+      const routes = await settle(host.profileRoutes(), 250)
+      const id = pickHub(Array.isArray(routes) ? routes.map(r => ({ id: r?.connectionId, mode: r?.mode })) : [])
+      if (id) return id
+    }
+  } catch {}
+  return null
 }
 
 /** Reader that writes the projection into `$fleet`; coalesces in-flight reads and rapid repeats. */
 export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   let inflight = null
   let lastAt = -Infinity
+  let lastKey
   return function refreshFleet(connectionId) {
     if (inflight) return inflight
-    if (now() - lastAt < MIN_GAP_MS) return Promise.resolve($fleet.get())
-    lastAt = now()
     inflight = (async () => {
       try {
         const win = typeof window !== 'undefined' ? window : null
         const api = typeof win?.hermesDesktop?.api === 'function' ? win.hermesDesktop.api : ctx?.api
         if (typeof api !== 'function') throw new Error('bridge_unavailable')
-        const target = hubConnectionId() || connectionId
+        const hub = await hubConnectionId()
+        const target = hub || connectionId || undefined
+        const key = hub || 'fallback'
+        // Rate-limit per target so a newly resolved hub is never suppressed by an earlier spoke read.
+        if (key === lastKey && now() - lastAt < MIN_GAP_MS) return $fleet.get()
+        lastAt = now()
+        lastKey = key
         const body = await api({ path: FLEET_PATH, method: 'GET', timeoutMs: 8_000, ...(target ? { connectionId: target } : {}) })
         $fleet.set(projectFleet(body))
       } catch {
