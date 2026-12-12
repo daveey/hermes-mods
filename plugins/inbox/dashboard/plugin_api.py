@@ -481,8 +481,7 @@ _ITEMS_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest
 _ITEMS_CACHE_LOCK = threading.Lock()
 _ITEMS_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
-_ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}
-_ITEMS_REFRESHING: set[ItemsCacheKey] = set()
+_ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
 
 
 def _items_swr_enabled() -> bool:
@@ -580,11 +579,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
     global _ITEMS_GEN
     if not snapshot and not _items_swr_enabled():
         return _gather_items_payload(include_asks=include_asks)
-    # Separate cache identity: an asks-free snapshot must never hide asks from
-    # the full feed, nor may warming it trigger an expensive asks read.
-    key: ItemsCacheKey = _items_cache_key()
-    if not include_asks:
-        key = (*key, False)
+    key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
     if refresh:
         # An SSE invalidation requires a canonical read even inside the warm TTL.
         # Fence older in-flight refreshes without evicting unrelated cached keys.
