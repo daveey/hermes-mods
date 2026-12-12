@@ -1076,7 +1076,7 @@ class Feed:
                             f = self.failures.setdefault(s, {'count': 0})
                             f.update(count=f['count'] + 1, error=f'{type(e).__name__}: {e}'[:300], at=self.clock())
                             first = f['count'] == 1
-                        (log.warning if first else log.debug)('session-panel feed: %s failed', s, exc_info=True)
+                        (log.warning if first else log.debug)('session-panel feed: %s failed: %s', s, e, exc_info=not isinstance(e, TimeoutError))
                     finally:
                         with self.lock:
                             if flight.bundle is None and self._flights.get(s) is flight:
