@@ -84,6 +84,7 @@ export function createFleetReader(ctx, $fleet, { now = Date.now } = {}) {
   return async function refreshFleet(connectionId) {
     const target = (await hubConnectionId()) || connectionId || undefined
     const key = target ?? ''
+    if (key !== current) $fleet.set(cache.get(key) ?? EMPTY_FLEET) // never show another connection's capacity as live
     current = key
     if (inflight.has(key)) return inflight.get(key)
     if (now() - (lastAt.get(key) ?? -Infinity) < MIN_GAP_MS) {

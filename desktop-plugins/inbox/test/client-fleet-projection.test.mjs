@@ -138,3 +138,18 @@ test('returning to a connection whose read is still in flight publishes its resu
   await Promise.all([a1, a2])
   assert.equal($fleet.get().totals.busy, 1)
 })
+
+test('switching connection clears the previous connection while the new read is pending', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  let release
+  const slow = new Promise(r => { release = r })
+  const api = async r => { if (r.connectionId === 'b') await slow; return FLEET_BODY }
+  const read = createFleetReader({ api }, $fleet, { now: () => 0 })
+  await read('a')
+  assert.equal($fleet.get().available, true)
+  const b = read('b')
+  await new Promise(r => setTimeout(r, 5))
+  assert.equal($fleet.get().available, false)
+  release(); await b
+  assert.equal($fleet.get().available, true)
+})
