@@ -6,7 +6,6 @@ Transport/schema errors propagate: primary mode never falls back to SQLite.
 """
 from __future__ import annotations
 
-import json
 import os
 import importlib.util as _storage_importlib
 import sys as _storage_sys
@@ -22,7 +21,6 @@ if _storage_name not in _storage_sys.modules:
     storage = _storage_sys.modules.setdefault(_storage_name, storage)
 else:
     storage = _storage_sys.modules[_storage_name]
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -90,6 +88,21 @@ def aurora_config(path):
     return url.rstrip('/'), token
 
 
+def _load_transport():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "pg_schema_transport.py"
+    spec = importlib.util.spec_from_file_location("_pg_schema_transport", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load stateless PG transport")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_transport = _load_transport()
+
+
 class Cursor:
     def __init__(self, result):
         self.rows = iter(tuple(row) for row in result.get('rows', []))
@@ -123,24 +136,12 @@ class CPConnection:
         if self.closed:
             raise storage.ProgrammingError('connection is closed')
         cp = _aurora_cp()
-        try:
-            return cp['request_json'](
-                self.url,
-                self.token,
-                'POST',
-                '/v1/stores/pg-schema/merge_queues/' + suffix,
-                body=body,
-                timeout=self.timeout,
-                urlopen_fn=urllib.request.urlopen,
-            )
-        except RuntimeError as exc:
-            raise storage.OperationalError(str(exc)) from None
-        except urllib.error.HTTPError as exc:
-            # Do not include arbitrary server response bodies (or credentials) in errors.
-            cls = storage.IntegrityError if exc.code == 409 else storage.OperationalError
-            raise cls(f'merge-queues CP HTTP {exc.code}') from None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise storage.OperationalError(f'merge-queues CP request failed ({type(exc).__name__})') from None
+        return _transport.post(
+            self.url, self.token, '/v1/stores/pg-schema/merge_queues/' + suffix, body,
+            timeout=self.timeout, urlopen=urllib.request.urlopen, expose_detail=False,
+            operational_error=storage.OperationalError, integrity_error=storage.IntegrityError,
+            refusal=cp['live_cp_refusal_message'] if cp['is_real_urlopen'](urllib.request.urlopen) else None,
+        )
 
     def _send(self, statements, read_only):
         return self._post('exec', {'read_only': read_only, 'statements': statements})['results']

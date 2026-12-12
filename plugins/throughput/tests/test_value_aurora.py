@@ -116,15 +116,15 @@ def test_pg_bridge_wraps_timeout_and_disconnect(monkeypatch):
         raise TimeoutError('timed out')
 
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_timeout)
-    with pytest.raises(RuntimeError, match='timed out'):
-        conn._post('/exec', {'sql': 'SELECT 1'})
+    with pytest.raises(RuntimeError, match='TimeoutError'):
+        conn.execute('SELECT 1')
 
     def _raise_disconnect(req, timeout=None):
         raise http.client.RemoteDisconnected('Remote end closed connection without response')
 
     monkeypatch.setattr(urllib.request, 'urlopen', _raise_disconnect)
-    with pytest.raises(RuntimeError, match='Remote end closed connection'):
-        conn._post('/exec', {'sql': 'SELECT 1'})
+    with pytest.raises(RuntimeError, match='RemoteDisconnected'):
+        conn.execute('SELECT 1')
 
     # Idempotent single-shot writes (ValueStore.upsert_item/record_event/set_meta) retry transient timeouts once.
     attempts = 0

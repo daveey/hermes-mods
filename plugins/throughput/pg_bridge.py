@@ -3,11 +3,8 @@
 Routing and live-Aurora test isolation are enforced by sqlite_cp.py.
 """
 from __future__ import annotations
-import http.client
-import json
 import re
 import time
-import urllib.error
 import urllib.request
 from typing import Any, Iterable, Optional
 
@@ -19,22 +16,20 @@ class IntegrityError(OperationalError):
     """Aurora constraint violation."""
 
 
-_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
-_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (0.2, 0.5, 1.0)
-_TRANSIENT_TRANSPORT_TYPES = (
-    http.client.RemoteDisconnected,
-    ConnectionResetError,
-    BrokenPipeError,
-    TimeoutError,
-)
+def _load_transport():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "pg_schema_transport.py"
+    spec = importlib.util.spec_from_file_location("_pg_schema_transport", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load stateless PG transport")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _is_transient_transport_error(exc: BaseException) -> bool:
-    if isinstance(exc, _TRANSIENT_TRANSPORT_TYPES):
-        return True
-    if isinstance(exc, urllib.error.URLError):
-        return isinstance(exc.reason, _TRANSIENT_TRANSPORT_TYPES)
-    return False
+_transport = _load_transport()
+
 
 class PGRow:
     """PGRow-compatible sequence/mapping row."""
@@ -188,38 +183,14 @@ class CPPostgresConnection:
         return self._pending is not None
 
     def _post(self, path: str, payload: dict[str, Any], *, retry_transient: bool = False) -> dict[str, Any]:
-        data = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        delays = _TRANSIENT_RETRY_DELAYS if retry_transient else ()
-        attempt = 0
-        while True:
-            req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < len(delays):
-                    time.sleep(delays[attempt])
-                    attempt += 1
-                    continue
-                body_text = exc.read().decode("utf-8", errors="replace")
-                try:
-                    err = json.loads(body_text)
-                except Exception:
-                    err = {"detail": body_text}
-                ecls = err.get("error_class")
-                detail = err.get("detail") or body_text
-                if ecls == "IntegrityError" or exc.code == 409:
-                    raise IntegrityError(detail) from None
-                raise OperationalError(detail) from None
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-                if _is_transient_transport_error(exc) and attempt < len(delays):
-                    time.sleep(delays[attempt])
-                    attempt += 1
-                    continue
-                raise OperationalError(str(exc)) from None
+        if self._closed:
+            raise OperationalError('connection is closed')
+        return _transport.post(
+            self.base_url, self.token, path, payload, timeout=self.timeout,
+            urlopen=urllib.request.urlopen,
+            operational_error=OperationalError, integrity_error=IntegrityError,
+            retry_transient=retry_transient, sleep=time.sleep,
+        )
 
     def _use_row_factory(self) -> bool:
         return self.row_factory is PGRow

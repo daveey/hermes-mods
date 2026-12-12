@@ -4,7 +4,6 @@ Only canonical ledger paths are admitted. Missing Aurora authority, credentials
 and CP outages fail closed; local ledgers are never opened.
 """
 from __future__ import annotations
-import json
 import os
 import re
 import importlib.util as _storage_importlib
@@ -26,7 +25,6 @@ if _storage_name not in _storage_sys.modules:
         raise
 else:
     storage = _storage_sys.modules[_storage_name]
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -93,6 +91,21 @@ def ledger_config(path, schema):
     if cfg is None:
         raise storage.OperationalError('Aurora primary ledger requires a CP token; SQLite fallback refused')
     return cfg
+
+
+def _load_transport():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "pg_schema_transport.py"
+    spec = importlib.util.spec_from_file_location("_pg_schema_transport", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load stateless PG transport")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_transport = _load_transport()
 
 
 class PGRow:
@@ -210,31 +223,14 @@ class CPPostgresConnection:
         return self._pending is not None
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if _SHARED['is_real_urlopen'](urllib.request.urlopen):
-            refusal = _SHARED['live_cp_refusal_message'](self.base_url)
-            if refusal:
-                raise storage.OperationalError(refusal)
-        data = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body_text = exc.read().decode("utf-8", errors="replace")
-            try:
-                err = json.loads(body_text)
-            except Exception:
-                err = {"detail": body_text}
-            ecls = err.get("error_class")
-            detail = err.get("detail") or body_text
-            if ecls == "IntegrityError" or exc.code == 409:
-                raise storage.IntegrityError(detail) from None
-            raise storage.OperationalError(detail) from None
-        except urllib.error.URLError as exc:
-            raise storage.OperationalError(str(exc)) from None
+        if self._closed:
+            raise storage.ProgrammingError('connection is closed')
+        return _transport.post(
+            self.base_url, self.token, path, payload, timeout=self.timeout,
+            urlopen=urllib.request.urlopen,
+            operational_error=storage.OperationalError, integrity_error=storage.IntegrityError,
+            refusal=_SHARED['live_cp_refusal_message'] if _SHARED['is_real_urlopen'](urllib.request.urlopen) else None,
+        )
 
     def _use_row_factory(self) -> bool:
         return self.row_factory is storage.Row
