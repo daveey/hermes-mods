@@ -159,7 +159,7 @@ def test_pusher_skips_unconfigured_and_oversized(api, monkeypatch):
 def test_push_event_name_matches_desktop():
     text = (ROOT / 'dashboard/plugin_api.py').read_text()
     assert "PLUGIN_ID = 'merge_queues'" in text and "PUSH_EVENT = 'snapshot'" in text
-    js = (ROOT.parents[1] / 'desktop-plugins/merge-queues/plugin.js')
+    js = (ROOT.parents[1] / 'desktop-plugins/workspace/merge-queues/view.js')
     if js.is_file():
         assert "'plugin.merge_queues.snapshot'" in js.read_text()
 

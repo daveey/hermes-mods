@@ -155,7 +155,9 @@ def owner_of(path: str, suites: list[str]) -> str | None:
     owned = sorted((s for s in suites if s not in REPO_WIDE), key=len, reverse=True)
     owner = next((s for s in owned if path.startswith(s + "/")), None)
     if owner is None and path.startswith("desktop-plugins/"):
-        cand = "plugins/" + path.split("/")[1]
+        parts = path.split("/")
+        # desktop-plugins/workspace/<view>/...: the view's name is the agent plugin's name.
+        cand = "plugins/" + (parts[2] if parts[1] == "workspace" and len(parts) > 3 else parts[1])
         owner = cand if cand in suites else None
     return owner
 

@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+import { test } from 'node:test'
+
+register('data:text/javascript,' + encodeURIComponent(`
+export async function resolve(spec, ctx, next) {
+  if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
+    'export const host = { state: {} };' +
+    'export const atom = v => { let x = v; return { get: () => x, set: n => { x=n }, listen: () => () => {} } };' +
+    'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
+    'export const ROUTES_AREA = "routes"; export const PANES_AREA = "panes"; export const PALETTE_AREA = "palette";' +
+    'export const KEYBINDS_AREA = "keybinds"; export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
+    'export const useValue = a => a?.get ? a.get() : a;'), shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=jsx;', shortCircuit: true }
+  return next(spec, ctx)
+}`))
+const { createStore, AttentionCardDetail, LaneDeckRightPane } = await import('../view.js')
+const { host } = await import('@hermes/plugin-sdk')
+
+function fixture({ binding = 'standing', rows = [], error = false } = {}) {
+  const calls = [], opened = [], drafts = [], errors = []
+  host.openSession = async (...args) => opened.push(args)
+  host.composer = { setDraft: async (...args) => { drafts.push(args); return true }, focus() {} }
+  host.notifyError = (...args) => errors.push(args)
+  const store = createStore({
+    storage: { get: (_k, d) => d, set() {} }, onDispose() {},
+    api: async opts => { calls.push(opts); return { sessions: rows } },
+    rest: async (path, opts) => {
+      calls.push({ path, ...opts })
+      if (error) throw new Error('offline')
+      if (!binding) throw new Error('lane has no canonical session binding')
+      return { session_id: binding, created: false }
+    }
+  })
+  store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example', repo_path: '/code/example', session_id: binding }] })
+  return { store, calls, opened, drafts, errors }
+}
+
+const entry = { uid: 'ask:a1', kind: 'ask', card_id: 't_example', ask_id: 'a1',
+  title: 'Choose implementation', question: 'Small or large?', lane: 'example',
+  session_id: 'card_sess_t_example', workerSessionId: 'card_sess_t_example', raw: { lane: 'example' } }
+
+test('discussion ignores owner lookalikes and drafts only in CP-bound lane chat without dispatch', async () => {
+  const f = fixture()
+  assert.equal(await f.store.discussInLaneChat({ ...entry, owning_session_id: 'lookalike-owner' }), true)
+  assert.equal(f.opened[0][0], 'standing')
+  assert.equal(f.drafts[0][0], 'standing')
+  assert.match(f.drafts[0][1], /t_example.*lane example/)
+  assert.match(f.drafts[0][1], /Ask: a1/)
+  assert.match(f.drafts[0][1], /Small or large\?/)
+  assert.match(f.drafts[0][1], /Do not release or dispatch/)
+  assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
+  assert.deepEqual(f.calls[0].body, {})
+})
+
+test('canonical binding wins regardless of title, cwd, activity, source or list presence', async () => {
+  const lookalikes = [
+    { id: 'newer', title: 'repopt: Example', cwd: '/code/example', source: 'desktop', last_active: 9999999999 },
+    { id: 'continuation', title: 'repopt: Example (Cont.)', source: 'desktop' },
+    { id: 'project_inbox_example', title: 'Example background tasks', source: 'desktop' }
+  ]
+  for (const row of [null, { id: 'standing', title: 'Renamed elsewhere', cwd: '/other', source: 'local', archived: true }]) {
+    const f = fixture({ rows: row ? [row, ...lookalikes] : lookalikes })
+    const lanes = await f.store.fetchLaneSessions()
+    assert.equal(lanes.example.primarySessionId, 'standing')
+    assert.deepEqual(lanes.example.threads.map(t => t.id), ['standing'])
+    assert.equal(await f.store.discussInLaneChat(entry), true)
+    assert.equal(f.opened[0][0], 'standing')
+  }
+})
+
+test('missing/null lane bindings never adopt title/cwd matches', async () => {
+  for (const binding of [null, '']) {
+    const f = fixture({ binding, rows: [{ id: 'lookalike', title: 'repopt: Example', cwd: '/code/example', source: 'desktop' }] })
+    const lanes = await f.store.fetchLaneSessions()
+    assert.equal(lanes.example.primarySessionId, '')
+    assert.deepEqual(lanes.example.threads, [])
+    assert.equal(await f.store.discussInLaneChat(entry), false)
+    assert.equal(f.opened.length, 0)
+    assert.equal(f.drafts.length, 0)
+    assert.equal(f.errors.length, 1)
+  }
+})
+
+test('discussion resolves a fresh binding instead of a stale cached primary', async () => {
+  const f = fixture({ binding: 'rebound' })
+  f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  assert.equal(await f.store.discussInLaneChat(entry), true)
+  assert.equal(f.opened[0][0], 'rebound')
+})
+
+test('lane clicks ignore cached binding, read current CP binding and fail visibly after a clear', async () => {
+  const f = fixture({ binding: 'rebound' })
+  f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  f.store.selectSidebarLane('example')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.opened[0][0], 'rebound')
+  assert.deepEqual(f.calls.find(c => c.path === '/lanes/example/ensure-session').body, {})
+  const cleared = fixture({ binding: null })
+  cleared.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+  cleared.store.selectSidebarLane('example')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(cleared.opened.length, 0)
+  assert.equal(cleared.errors.length, 1)
+  assert.equal(cleared.store.$laneSessionsByLane.get().example.primarySessionId, '')
+})
+
+test('Back to Human Chat resolves current binding and refuses cleared/offline lanes', async () => {
+  for (const options of [{ binding: 'rebound' }, { binding: null }, { error: true }]) {
+    const f = fixture(options)
+    f.store.$roleLogInspector.set({ lane: 'example' })
+    f.store.$laneSessionsByLane.set({ example: { primarySessionId: 'stale', threads: [] } })
+    await f.store.returnFromRoleLogToChat()
+    if (options.binding) {
+      assert.equal(f.opened[0][0], 'rebound')
+    } else {
+      assert.deepEqual(f.opened, [])
+      assert.equal(f.errors.length, 1)
+      assert.equal(f.store.$laneSessionsByLane.get().example.primarySessionId, '')
+    }
+    assert.deepEqual(f.calls.map(c => c.path), ['/lanes/example/ensure-session'])
+  }
+})
+
+test('unacknowledged draft fails visibly and focus targets addressed canonical session', async () => {
+  const f = fixture()
+  const focused = []
+  host.composer.setDraft = async () => false
+  host.composer.focus = sid => focused.push(sid)
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.errors.length, 1)
+  assert.deepEqual(focused, [])
+  host.composer.setDraft = async () => true
+  assert.equal(await f.store.discussInLaneChat(entry), true)
+  assert.deepEqual(focused, ['standing'])
+})
+
+test('missing lane, offline CP and absent composer fail visibly without dispatch', async () => {
+  const f = fixture({ error: true })
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.drafts.length, 0)
+  assert.equal(f.errors.length, 1)
+  assert.equal(await f.store.discussInLaneChat({ card_id: 'unknown' }), false)
+  host.composer = null
+  assert.equal(await f.store.discussInLaneChat(entry), false)
+  assert.equal(f.opened.length, 0)
+})
+
+function render(node) {
+  if (!node || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(render)
+  if (typeof node.type === 'function') return render(node.type(node.props || {}))
+  return { ...node, props: { ...node.props, children: render(node.props?.children) } }
+}
+function all(node, action, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { node.forEach(n => all(n, action, out)); return out }
+  if (node.props?.['data-action'] === action) out.push(node)
+  all(node.props?.children, action, out)
+  return out
+}
+
+test('Attention inspector and Waiting on You expose the lane discussion action', () => {
+  const f = fixture()
+  const clicked = []
+  f.store.discussInLaneChat = e => clicked.push(e)
+  const detail = render(AttentionCardDetail({ store: f.store, entry: { ...entry, choices: [] } }))
+  const detailButton = all(detail, 'discuss-in-lane-chat')[0]
+  assert.ok(detailButton)
+  detailButton.props.onClick()
+  assert.equal(clicked[0].card_id, 't_example')
+  f.store.$selectedLoopLane.set('example')
+  f.store.$attention.set([entry])
+  f.store.$laneDeckAutoHidden.set(false)
+  f.store.$loopViewByLane.set({ example: { waiting_on_you: [], active: [] } })
+  const pane = render(LaneDeckRightPane({ store: f.store }))
+  const button = all(pane, 'lane-waiting-discuss')[0]
+  assert.ok(button)
+  button.props.onClick()
+  assert.equal(clicked[1].card_id, 't_example')
+})

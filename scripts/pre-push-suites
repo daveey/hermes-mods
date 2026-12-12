@@ -159,6 +159,7 @@ def select_desktop_tests(snapshot, base, head):
     if paths is None:
         found = set()
         for pat in ('desktop-plugins/*/test/*.mjs', 'desktop-plugins/*/tests/*.test.mjs',
+                    'desktop-plugins/workspace/*/test/*.mjs', 'desktop-plugins/workspace/*/tests/*.test.mjs',
                     'plugins/*/tests/*.test.mjs'):
             found.update(_glob_regular(snapshot, pat))
         return sorted(found)
@@ -166,6 +167,18 @@ def select_desktop_tests(snapshot, base, head):
     for path in paths:
         parts = path.split('/')
         if len(parts) >= 3 and parts[0] == 'desktop-plugins' and not parts[1].startswith('.'):
+            if parts[1] == 'workspace' and (len(parts) < 4 or parts[2] == 'shared'):
+                # The shell (plugin.js) and shared/ feed every view: run every workspace suite.
+                found.update(_glob_regular(snapshot, 'desktop-plugins/workspace/*/test/*.mjs'))
+                found.update(_glob_regular(snapshot, 'desktop-plugins/workspace/*/tests/*.test.mjs'))
+                continue
+            if parts[1] == 'workspace':
+                # One Desktop plugin, seven views: a view's change runs that view's suites and its agent plugin's.
+                view = parts[2]
+                found.update(_glob_regular(snapshot, f'desktop-plugins/workspace/{view}/test/*.mjs'))
+                found.update(_glob_regular(snapshot, f'desktop-plugins/workspace/{view}/tests/*.test.mjs'))
+                found.update(_glob_regular(snapshot, f'plugins/{view}/tests/*.test.mjs'))
+                continue
             mod = parts[1]
             found.update(_glob_regular(snapshot, f'desktop-plugins/{mod}/test/*.mjs'))
             found.update(_glob_regular(snapshot, f'desktop-plugins/{mod}/tests/*.test.mjs'))

@@ -52,5 +52,5 @@ jobs:
         # globs so new suites run too. node --test does not name files in its TAP output, so list them.
         # Plugin-root *.browser.test.mjs files (esbuild/Playwright/Chromium) are run by hand, not here.
         run: |
-          printf 'collected: %s\n' desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs plugins/*/tests/*.test.mjs
-          node --test --test-concurrency=1 desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs plugins/*/tests/*.test.mjs
+          printf 'collected: %s\n' desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs desktop-plugins/workspace/*/test/*.mjs desktop-plugins/workspace/*/tests/*.test.mjs plugins/*/tests/*.test.mjs
+          node --test --test-concurrency=1 desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs desktop-plugins/workspace/*/test/*.mjs desktop-plugins/workspace/*/tests/*.test.mjs plugins/*/tests/*.test.mjs

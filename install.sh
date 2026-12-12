@@ -200,7 +200,7 @@ PY
 fi
 
 echo "desktop plugins -> $H/desktop-plugins"
-for legacy in blocked-panel user-steps open-asks coach prompt-coach spin-out owner-recommendation-guard lanes orchestrator session-tasks llm-split __pycache__; do
+for legacy in blocked-panel user-steps open-asks coach prompt-coach spin-out owner-recommendation-guard lanes orchestrator session-tasks llm-split inbox session-panel runners merge-queues hub-status vetter throughput __pycache__; do
   if [ -L "$H/desktop-plugins/$legacy" ]; then
     rm "$H/desktop-plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
