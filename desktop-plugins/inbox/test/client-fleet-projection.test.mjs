@@ -122,3 +122,19 @@ test('A -> B -> A inside the rate limit shows A\'s own fleet', async () => {
   await read('a'); await read('b'); await read('a')
   assert.equal($fleet.get().totals.busy, 1)
 })
+
+test('returning to a connection whose read is still in flight publishes its result', async () => {
+  const $fleet = atom(EMPTY_FLEET)
+  let release
+  const slow = new Promise(r => { release = r })
+  const api = async r => { if (r.connectionId === 'a') await slow; return withGateway({ total_busy_slots: r.connectionId === 'a' ? 1 : 7 }) }
+  const read = createFleetReader({ api }, $fleet, { now: () => 0 })
+  const a1 = read('a')
+  await new Promise(r => setTimeout(r, 5))
+  await read('b')
+  const a2 = read('a')
+  await new Promise(r => setTimeout(r, 5))
+  release()
+  await Promise.all([a1, a2])
+  assert.equal($fleet.get().totals.busy, 1)
+})
