@@ -414,6 +414,8 @@ def test_offline_thirty_session_tick_budget(monkeypatch, tmp_path, session_delay
     cp = CountingCP(30)
     cp.delay = 0.04
     api = _load_api()
+    # Keep a short injected ceiling for the stalled-transport control; normal\n    # 30-session passes scale beyond the old 0.85s deadline in production.
+    monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 0.85)
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     io = api._AuroraReadPool()
 
@@ -941,6 +943,13 @@ def test_tick_with_many_watched_sessions_fits_pass_budget_at_realistic_cp_latenc
     feed = api._load_feed()
     f = feed.Feed(r, emit=lambda _: None)
     f.watch([f'S{i}' for i in range(sessions)])
+    # Admission uses transport before prepare_pass too: it cannot spend the old
+    # fixed deadline before the multi-session hydration budget is established.
+    original_stamps = r.panel_stamps
+    def slow_stamps(ids):
+        time.sleep(0.9)
+        return original_stamps(ids)
+    monkeypatch.setattr(r, 'panel_stamps', slow_stamps)
     began = time.monotonic()
     f.tick()
     elapsed = time.monotonic() - began
@@ -962,14 +971,18 @@ def test_pass_budget_scales_with_dirty_sessions_but_is_capped(monkeypatch, tmp_p
     monkeypatch.setattr(api, '_AURORA_BOARD_BATCH_BUDGET_S', 2.0)
     with r.pass_scope():
         held = r._local.pass_reads
-        t0 = time.monotonic()
-        assert held['deadline'] - t0 < 0.6
+        t0 = held['started']
+        assert held['deadline'] - t0 == pytest.approx(0.5)
         r.extend_pass_budget(5)  # the base budget already covers 5 chats
         assert held['deadline'] - time.monotonic() <= 0.5
         r.extend_pass_budget(10)  # 2x the chats -> 2x the budget
-        assert 0.9 < held['deadline'] - time.monotonic() <= 1.0
+        assert held['deadline'] - t0 == pytest.approx(1.0)
         before = held['deadline']
         r.extend_pass_budget(2)  # never shrinks
         assert held['deadline'] >= before
         r.extend_pass_budget(1000)  # capped at the board-batch budget
-        assert 1.8 < held['deadline'] - time.monotonic() <= 2.0
+        assert held['deadline'] - t0 == pytest.approx(2.0)
+        # Repeated hydration extensions never renew the absolute pass budget.
+        time.sleep(0.02)
+        r.extend_pass_budget(1000)
+        assert held['deadline'] - t0 == pytest.approx(2.0)

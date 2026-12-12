@@ -242,7 +242,8 @@ class CoreReaders(_CardDetailReaders):
         if getattr(self._local, 'pass_reads', None) is not None:
             yield
             return
-        self._local.pass_reads = {'cards': {}, 'deadline': time.monotonic() + _AURORA_PASS_BUDGET_S}
+        started = time.monotonic()
+        self._local.pass_reads = {'cards': {}, 'started': started, 'deadline': started + _AURORA_PASS_BUDGET_S}
         try:
             yield
         finally:
@@ -256,7 +257,7 @@ class CoreReaders(_CardDetailReaders):
     def extend_pass_budget(self, session_count: int) -> None:
         """Grow the current pass's deadline to fit `session_count` chats about to be hydrated.
 
-        The budget is measured from now (admission reads already spent theirs), scales with the
+        The budget is measured from pass entry (including admission reads), scales with the
         chat count and is capped at the board-batch budget; it never shrinks an existing deadline.
         """
         held = getattr(self._local, 'pass_reads', None)
@@ -264,7 +265,7 @@ class CoreReaders(_CardDetailReaders):
             return
         scale = max(1.0, int(session_count) / _AURORA_PASS_BASE_SESSIONS)
         budget = min(max(_AURORA_BOARD_BATCH_BUDGET_S, _AURORA_PASS_BUDGET_S), _AURORA_PASS_BUDGET_S * scale)
-        deadline = max(held['deadline'], time.monotonic() + budget)
+        deadline = max(held['deadline'], held['started'] + budget)
         held['deadline'] = deadline
         client = held.get('aurora_client')
         if client is not None:

@@ -1855,10 +1855,11 @@ class Feed:
         return result
 
     def _tick(self) -> int:
-        # Admission/stamp reads can hydrate session lineage too. Their I/O must
-        # not happen before (or reset) the hydration deadline below.
         pass_scope = getattr(self.readers, 'pass_scope', None)
         with pass_scope() if callable(pass_scope) else nullcontext():
+            extend = getattr(self.readers, 'extend_pass_budget', None)
+            if callable(extend):
+                extend(len(self.interest))  # admission hydrates watched lineage too
             return self._tick_inner()
 
     def _tick_inner(self) -> int:
@@ -2003,11 +2004,10 @@ class Feed:
             return len(self._publish({}, heartbeat=True))
         started = time.monotonic()
         pushed, pending, tried = 0, set(dirty), set()
-        pass_scope = getattr(self.readers, 'pass_scope', None)
         with self.lock:
             self._active_refresh = set(refresh_due)
         try:
-            with _model_pass(), pass_scope() if callable(pass_scope) else nullcontext():
+            with _model_pass():
                 extend = getattr(self.readers, 'extend_pass_budget', None)
                 if callable(extend):
                     extend(len(pending))  # the shared deadline must fit every chat this sweep reads
