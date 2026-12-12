@@ -59,9 +59,10 @@ def fetch(cp, store):
         pass
     lanes = read(cp)
     result['lanes'] = lanes
-    result['lane_coverage'] = {name: 'unknown' for name in lanes}
-    # Monetary coverage never establishes token coverage. Missing lane reporting
-    # is unknown even when CP explicitly reports a known-zero subscription cost.
+    # Only CP's measured token projection establishes lane coverage. Monetary
+    # coverage never does, and a missing lane rate is unknown, not zero.
+    result['lane_coverage'] = {name: 'unknown' if rate is None else 'complete'
+                               for name, rate in lanes.items()}
     if int(time.time() // 60) != int(now // 60):
         result = rates(None, now)
     return dict(result, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)))

@@ -7,13 +7,25 @@ def number(value):
             and 0 <= value <= 1e100 and math.isfinite(value))
 
 
-def read(cp):
-    """Use the existing monetary projection only for lane names, never tokens.
+def lane_rate(row):
+    """Measured lane tok/min, or None unless CP proved complete token coverage.
 
-    Normal workers do not publish lane_usage_samples in /v1/sessions.
-    No available bounded lane response establishes measured token coverage;
-    retain unknown instead of inferring rates from cost, lifetime counters,
-    titles or rolling/interpolated estimates. No detail fanout or collector.
+    CP publishes tokens_per_min only when every run in its 5-minute window has
+    adjacent measured samples; anything else is null/incomplete. Cost, coverage
+    of dollars and known_tokens_per_min (a lower bound) never produce a rate.
+    """
+    value = row.get('tokens_per_min')
+    if row.get('token_coverage') == 'complete' and number(value):
+        return value
+    return None
+
+
+def read(cp):
+    """Read bounded per-lane token rates from CP /v1/usage/spend lane rows.
+
+    Absent fields (older CP), incomplete coverage, malformed values, or a
+    duplicate lane row stay None (unknown); never inferred from cost, titles,
+    lifetime counters or interpolation. No detail fanout or collector.
     """
     if not callable(cp):
         return {}
@@ -25,7 +37,16 @@ def read(cp):
         if (body.get('source') != 'cp_run_usage' or not isinstance(rows, list)
                 or len(rows) > 4096):
             return {}
-        return {row['lane']: None for row in rows
-                if isinstance(row, dict) and isinstance(row.get('lane'), str) and row['lane']}
+        result, dup = {}, set()
+        for row in rows:
+            if not (isinstance(row, dict) and isinstance(row.get('lane'), str) and row['lane']):
+                continue
+            lane = row['lane']
+            if lane in result:
+                dup.add(lane)
+            result[lane] = lane_rate(row)
+        for lane in dup:
+            result[lane] = None
+        return result
     except Exception:
         return {}
