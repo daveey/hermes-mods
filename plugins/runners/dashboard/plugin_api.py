@@ -13,6 +13,7 @@ came from. A fleet over FLEET_PUSH_MAX_BYTES goes out as ``{changed: true}`` onl
 Cookie sessions require a same-origin Origin for refresh; native loopback session
 and registered service tokens can omit Origin, but never send a foreign Origin.
 """
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import importlib.util
 from pathlib import Path
@@ -118,38 +119,30 @@ def service(*, detached=True):
 
 
 def _origin(value):
-    # Reject URL syntax not legal in an Origin, including urlsplit's stripped controls.
     if not value or any(c.isspace() or ord(c) < 32 for c in value):
         raise ValueError('invalid origin')
-    parsed = urlsplit(value)
-    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.path or parsed.query or parsed.fragment or '?' in value or '#' in value):
+    p = urlsplit(value)
+    if (p.scheme not in ('http', 'https') or not p.hostname or p.username is not None
+            or p.password is not None or p.path or p.query or p.fragment or '?' in value or '#' in value):
         raise ValueError('invalid origin')
-    return parsed.scheme, parsed.hostname.lower(), parsed.port or (443 if parsed.scheme == 'https' else 80)
+    return p.scheme, p.hostname.lower(), p.port or (443 if p.scheme == 'https' else 80)
 
 
 def authorize(request: Request):
-    token_authenticated = getattr(request.state, 'token_authenticated', False) is True
-    if getattr(request.app.state, 'ui_session_token', None):
-        try:
+    tok_ok = getattr(request.state, 'token_authenticated', False) is True
+    try:
+        if getattr(request.app.state, 'ui_session_token', None):
             from hermes_cli.ui_api.auth import has_session_token
-        except ImportError:
-            raise HTTPException(503, 'auth_unavailable') from None
-        if not token_authenticated and not has_session_token(request):
-            raise HTTPException(401, 'Unauthorized')
-        native = True
-    else:
-        try:
+            if not tok_ok and not has_session_token(request):
+                raise HTTPException(401, 'Unauthorized')
+            native = True
+        else:
             from hermes_cli.web_server import _require_token, _has_valid_session_token
-        except ImportError:
-            raise HTTPException(503, 'auth_unavailable') from None
-        if not token_authenticated:
-            _require_token(request)
-        # In OAuth-gated mode the loopback token must never override cookie policy.
-        native = token_authenticated or (
-            not getattr(request.app.state, 'auth_required', False)
-            and _has_valid_session_token(request))
+            if not tok_ok:
+                _require_token(request)
+            native = tok_ok or (not getattr(request.app.state, 'auth_required', False) and _has_valid_session_token(request))
+    except ImportError:
+        raise HTTPException(503, 'auth_unavailable') from None
     origins = request.headers.getlist('origin')
     if origins:
         try:
@@ -161,9 +154,6 @@ def authorize(request: Request):
         raise HTTPException(403, 'cross_origin')
     if request.method not in ('GET', 'HEAD', 'OPTIONS') and not origins and not native:
         raise HTTPException(403, 'origin_required')
-
-
-from contextlib import asynccontextmanager
 
 
 @asynccontextmanager

@@ -9,7 +9,7 @@
   "plugins/inbox/dashboard/plugin_api.py": 1612,
   "plugins/live-checkout-guard/skill_publish.py": 1139,
   "plugins/live-checkout-guard/stash_retirement.py": 1386,
-  "plugins/runners/dashboard/plugin_api.py": 1233,
+  "plugins/runners/dashboard/plugin_api.py": 1232,
   "plugins/runners/jobs.py": 1125,
   "plugins/session-panel/aurora_asks.py": 2094,
   "plugins/session-panel/dashboard/feed.py": 2120,
