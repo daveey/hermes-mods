@@ -76,6 +76,8 @@ def install_core_backend(monkeypatch):
         import persistence_assembly
     except ImportError:
         return
+    if hasattr(persistence_assembly, '_test_default_provider'):
+        monkeypatch.setattr(persistence_assembly, '_test_default_provider', 'sqlite')
     if hasattr(persistence_assembly, '_test_backend_loader'):
         from tests._fixtures.persistence_backend import load_sqlite_test_module
         monkeypatch.setattr(persistence_assembly, '_test_backend_loader', load_sqlite_test_module)
