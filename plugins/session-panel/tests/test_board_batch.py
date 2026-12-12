@@ -537,7 +537,12 @@ def test_expired_batch_deadline_after_progress_hands_back_remaining_chats(monkey
         lane.close()
 
 
-def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_backoff(monkeypatch):
+@pytest.mark.parametrize('error', [
+    TimeoutError(),
+    TimeoutError('Aurora panel pass deadline exceeded'),
+    RuntimeError('unexpected translator defect'),
+])
+def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_backoff(monkeypatch, caplog, error):
     f, lane = setup(monkeypatch, chats=('S1', 'S2'))
     lane.cooldown = 0.0
     class ExpiringBatchReaders(BatchReaders):
@@ -555,12 +560,17 @@ def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_bac
         rd = kw.get('readers')
         if rd is not None:
             rd.expired = True
-        raise TimeoutError()
+        raise error
     f.compute = compute
+    before = {s: f.bundles[s]['bundle'] for s in ('S1', 'S2')}
     try:
         lane.pending.update(S1=1.0, S2=2.0)
         lane.service()
         settle(lane)
+        failures = [r for r in caplog.records if 'session-panel board hydration' in r.getMessage()]
+        assert len(failures) == 2
+        assert all(bool(r.exc_info) == (not isinstance(error, TimeoutError)) for r in failures)
+        assert all(f.bundles[s]['bundle'] is before[s] for s in before)
         assert calls == ['S1', 'S2']
         assert len(BatchReaders.made) == 1  # did not hand S2 back into a spin-retry batch
         assert 'S1' in lane.retries and 'S2' in lane.retries
