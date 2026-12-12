@@ -1,6 +1,6 @@
 // Split from runners/view.js: controls
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
-import { Popover, PopoverContent, PopoverTrigger, StatusDot, host, useQuery, useQueryClient } from '@hermes/plugin-sdk'
+import { Popover, PopoverContent, PopoverTrigger, host, useQuery, useQueryClient } from '@hermes/plugin-sdk'
 import { BAR, FLEET_EVENT, GatewayHead, POLL_CLOSED_MS, POLL_OPEN_MS, PUSH_TRUST_MS, SAFETY_MS, SNAPSHOT_EVENT, SNAPSHOT_STALE_MS, THROTTLE_PATH, ThrottleBar, ago, bridge, busySlots, canonicalMachine, createRepairClient, gatewaySnapshotNow, isHub, isLaunching, limitRow, problematicWorkerCount, slotLimit, summarize, text, transportFor, workerTroubleSeries, workerTroubleSummary } from './core.js'
 import { RUNNERS_VERSION, SCALER_COMMIT_MS, SCALER_MAX_WORKERS, createScalerClient } from './scaler-client.js'
 import { CapsControls, createCapsClient, useCaps } from './caps.js'
@@ -199,11 +199,18 @@ export function pipGroups(view, throttle = null, now = Date.now()) {
 }
 
 export function WorkerTroubleSparkline({ series, count, tone }) {
-  const items = Array.isArray(series) && series.length ? series : Array.from({ length: 12 }, () => ({ at: 0, count: 0 }))
+  const raw = Array.isArray(series) && series.length ? series.slice(-12) : []
+  const items = raw.map((p) => ({
+    at: p?.at || 0,
+    count: typeof p?.count === 'number' && Number.isFinite(p.count) ? Math.max(0, p.count) : 0
+  }))
+  while (items.length < 12) items.unshift({ at: 0, count: 0 })
+  const safeCount = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0
   const width = 46, height = 14, barW = 2.5, gap = 1.3, zeroH = 1.5, minProblemH = 4, maxH = 13
   const maxVal = Math.max(2, ...items.map((p) => p.count))
   const barTone = tone === 'warn' ? 'warn' : 'bad'
-  return h('span', { className: 'hermes-workers-chip', 'data-workers-tone': count > 0 ? barTone : 'ok' },
+  const chipTone = safeCount > 0 ? barTone : (tone === 'warn' ? 'warn' : 'ok')
+  return h('span', { className: 'hermes-workers-chip', 'data-workers-tone': chipTone },
     h('span', { className: 'hermes-workers-chip-label' }, 'workers'),
     h('svg', {
       className: 'hermes-workers-spark',
@@ -211,7 +218,7 @@ export function WorkerTroubleSparkline({ series, count, tone }) {
       width, height, viewBox: `0 0 ${width} ${height}`,
       'aria-hidden': true
     }, ...items.map((p, i) => {
-      const c = Math.max(0, p.count || 0)
+      const c = p.count
       const hPx = c === 0 ? zeroH : Math.min(maxH, minProblemH + ((c - 1) / Math.max(1, maxVal - 1)) * (maxH - minProblemH))
       const x = +(i * (barW + gap)).toFixed(2)
       const y = +(height - hPx).toFixed(2)
@@ -224,9 +231,9 @@ export function WorkerTroubleSparkline({ series, count, tone }) {
       })
     })),
     h('span', {
-      className: `hermes-workers-chip-count${count > 0 ? ` is-${barTone}` : ' is-zero'}`,
-      'data-workers-trouble-count': count
-    }, String(count))
+      className: `hermes-workers-chip-count${chipTone === 'ok' ? ' is-zero' : ` is-${chipTone}`}`,
+      'data-workers-trouble-count': safeCount
+    }, String(safeCount))
   )
 }
 

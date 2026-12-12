@@ -309,10 +309,11 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     base_url, token = cfg
     # CP owns placement/admission. Fetch independent views concurrently; never scan ready cards.
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         registry_job = pool.submit(cp['get'], base_url, token, '/v1/workers', timeout=2.0)
         capacity_job = pool.submit(cp['get'], base_url, token, '/v1/views/fleet', timeout=2.0)
         runs_job = pool.submit(cp['list_cards'], base_url, token, status='running', limit=500, timeout=2.0)
+        vm_job = pool.submit(_query_vm_trouble_buckets, now_ms)
         capacity = capacity_job.result()
         try:
             resp = registry_job.result()
@@ -324,6 +325,10 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             import logging
             logging.getLogger(__name__).warning('runners fleet: aurora_cp running cards fetch failed: %s', exc)
             running = []
+        try:
+            vm_buckets = vm_job.result()
+        except Exception:
+            vm_buckets = {}
     workers = resp.get('workers') if isinstance(resp, dict) else []
     validate_capacity = _load_helper_vars(Path(__file__).resolve().parents[1] / 'canonical.py')['fleet_capacity']
     capacity = validate_capacity(capacity)
@@ -405,7 +410,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     section.update(source='aurora_cp', capacity_schema='fleet-capacity/v1', unmatched_ready_cards=capacity.get('unmatched_ready_cards'),
                    unmatched_ready_by_reason=capacity.get('unmatched_ready_by_reason', {}),
                    snapshot_at=capacity.get('snapshot_at'),
-                   trouble_history=_record_and_build_trouble_history(section['machines'], now_ms))
+                   trouble_history=_record_and_build_trouble_history(section['machines'], now_ms, vm_buckets=vm_buckets))
     age = capacity.get('snapshot_age_seconds')
     snapshot_s = parse_ts(capacity.get('snapshot_at'))
     if (type(age) not in (int, float) or not 0 <= age <= 30
@@ -416,9 +421,12 @@ def _aurora_cp_gateway_section(fleet, now_ms):
 
 _TROUBLE_HOURS = 12
 _HOUR_MS = 3_600_000
+_HEALTHY_SENTINELS = frozenset({'ok', 'healthy', 'pass', 'passed', 'clear', 'none', 'false'})
+_BAD_HG_STATUSES = frozenset({'blocked', 'tripped', 'failed', 'unhealthy', 'error'})
 _trouble_history_lock = threading.Lock()
 _trouble_history_buckets: dict[int, int] = {}
 _trouble_history_loaded = False
+_trouble_vm_lock = threading.Lock()
 _trouble_vm_cache: dict[str, Any] = {'at': 0.0, 'buckets': {}}
 
 
@@ -426,41 +434,102 @@ def _trouble_history_path() -> Path:
     return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes') / 'cache' / 'runners-trouble-history.json'
 
 
+def _is_non_healthy_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip()) and val.strip().lower() not in _HEALTHY_SENTINELS
+
+
 def _is_machine_problematic(m: dict[str, Any], now_ms: int) -> bool:
-    if m.get('state') in ('stopped', 'launching'):
+    if not isinstance(m, dict):
         return False
-    if m.get('state') == 'lost':
+    state = m.get('state')
+    if state in ('stopped', 'asleep', 'unknown', 'launching'):
+        return False
+    hold_reason = m.get('hold_reason')
+    if isinstance(hold_reason, str) and hold_reason.startswith('worker-scaler: enrolling '):
+        return False
+    if state == 'lost':
         return True
-    hg = m.get('health_guard') if isinstance(m.get('health_guard'), dict) else {}
-    for key in ('claim_blocked_reason', 'claim_hold_reason', 'ambiguous_claim_hold'):
-        val = m.get(key) if m.get(key) is not None else hg.get(key)
-        if val not in (None, False, '', 0):
+    meta = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
+    # 1. Claim blocked / health_guard
+    if _is_non_healthy_str(m.get('claim_blocked_reason') or meta.get('claim_blocked_reason')):
+        return True
+    hg = m.get('health_guard') if 'health_guard' in m else meta.get('health_guard')
+    if hg is False or _is_non_healthy_str(hg):
+        return True
+    if isinstance(hg, dict):
+        status_str = hg.get('status')
+        bad_status = isinstance(status_str, str) and status_str.strip().lower() in _BAD_HG_STATUSES
+        if (hg.get('blocked') is True or hg.get('claim_blocked') is True or hg.get('ok') is False
+                or bad_status or _is_non_healthy_str(hg.get('claim_blocked_reason'))):
             return True
-    errs = m.get('claim_errors') if m.get('claim_errors') is not None else hg.get('claim_errors')
-    if isinstance(errs, dict) and (errs.get('count') or 0) > 0:
+    # 2. Claim hold / ambiguous claim hold
+    hold_val = m.get('claim_hold_reason') if m.get('claim_hold_reason') is not None else meta.get('claim_hold_reason')
+    if hold_val is None and isinstance(hg, dict):
+        hold_val = hg.get('claim_hold_reason')
+    if _is_non_healthy_str(hold_val):
         return True
-    if isinstance(errs, (int, float)) and errs > 0:
+    amb = m.get('ambiguous_claim_hold') if 'ambiguous_claim_hold' in m else meta.get('ambiguous_claim_hold')
+    if amb is None and isinstance(hg, dict):
+        amb = hg.get('ambiguous_claim_hold')
+    if amb is True or _is_non_healthy_str(amb):
         return True
-    metrics = m.get('metrics') if isinstance(m.get('metrics'), dict) else None
-    if metrics:
-        disk_gb = metrics.get('disk_free_gb')
-        if isinstance(disk_gb, (int, float)) and disk_gb < 30:
+    if isinstance(amb, dict) and amb.get('active') is not False and amb.get('held') is not False:
+        if amb.get('active') is True or amb.get('held') is True or _is_non_healthy_str(amb.get('reason') or amb.get('message')):
             return True
-        at = metrics.get('at')
-        if isinstance(at, (int, float)) and (now_ms - at) > 600_000:
+    # 3. Repeated claim errors (>= 2)
+    ce = m.get('claim_errors') if 'claim_errors' in m else meta.get('claim_errors')
+    if ce is None and isinstance(hg, dict):
+        ce = hg.get('claim_errors')
+    if isinstance(ce, (int, float)) and not isinstance(ce, bool) and ce >= 2:
+        return True
+    if isinstance(ce, list) and len(ce) >= 2:
+        return True
+    if isinstance(ce, dict):
+        raw_cnt = ce.get('count') if isinstance(ce.get('count'), (int, float)) else ce.get('consecutive', 0)
+        if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) and raw_cnt >= 2:
+            return True
+    # 4. Stuck draining (idle >= 15m or busy >= 2h)
+    if state == 'draining':
+        hold_at = m.get('hold_at')
+        if isinstance(hold_at, (int, float)):
+            hold_ms = hold_at * 1000.0 if 0 < hold_at < 1e11 else float(hold_at)
+            drain_s = max(0.0, (now_ms - hold_ms) / 1000.0)
+            busy = m.get('busy_slots') if isinstance(m.get('busy_slots'), int) else len(m.get('running') or [])
+            if (busy == 0 and drain_s >= 900.0) or (busy > 0 and drain_s >= 7200.0):
+                return True
+    # 5. Stale metrics (> 30m when active) and low disk (< 30 GB when fresh)
+    load = m.get('load') if isinstance(m.get('load'), dict) else (m.get('metrics') if isinstance(m.get('metrics'), dict) else None)
+    age_s = None
+    if isinstance(m.get('metrics_age_s'), (int, float)):
+        age_s = max(0.0, float(m['metrics_age_s']))
+    elif load and isinstance(load.get('age_s'), (int, float)):
+        age_s = max(0.0, float(load['age_s']))
+    elif load and isinstance(load.get('at'), (int, float)):
+        raw_at = float(load['at'])
+        at_ms = raw_at * 1000.0 if 0 < raw_at < 1e11 else raw_at
+        age_s = max(0.0, (now_ms - at_ms) / 1000.0)
+    stale = state == 'active' and age_s is not None and age_s >= 1800.0
+    if stale:
+        return True
+    if load and not stale:
+        disk_gb = load.get('disk_free_gb')
+        if isinstance(disk_gb, (int, float)) and disk_gb < 30.0:
             return True
     return False
 
 
 def _query_vm_trouble_buckets(now_ms: int) -> dict[int, int]:
     now_s = time.monotonic()
-    if now_s - _trouble_vm_cache['at'] < 60.0:
-        return dict(_trouble_vm_cache['buckets'])
+    with _trouble_vm_lock:
+        if now_s - _trouble_vm_cache['at'] < 60.0:
+            return dict(_trouble_vm_cache['buckets'])
+        prev_buckets = dict(_trouble_vm_cache['buckets'])
     vm_url = (os.environ.get('HERMES_VM_URL') or 'http://127.0.0.1:8428').rstrip('/')
     end_s = int(now_ms // 1000)
     start_s = end_s - _TROUBLE_HOURS * 3600
-    expr = 'count((hermes_worker_disk_free_ratio < 0.2) or (hermes_worker_unit_failed > 0) or (hermes_worker_metrics_age_seconds > 600))'
+    expr = 'count((hermes_worker_disk_free_ratio < 0.2) or (hermes_worker_unit_failed > 0) or (hermes_worker_metrics_age_seconds > 1800))'
     buckets: dict[int, int] = {}
+    ok = False
     try:
         import urllib.parse
         import urllib.request
@@ -475,19 +544,29 @@ def _query_vm_trouble_buckets(now_ms: int) -> dict[int, int]:
                     buckets[hour_ms] = max(buckets.get(hour_ms, 0), val)
                 except (TypeError, ValueError):
                     continue
+        ok = True
     except Exception:
         pass
-    _trouble_vm_cache['at'] = now_s
-    _trouble_vm_cache['buckets'] = buckets
-    return dict(buckets)
+    with _trouble_vm_lock:
+        _trouble_vm_cache['at'] = time.monotonic()
+        if ok:
+            _trouble_vm_cache['buckets'] = buckets
+            return dict(buckets)
+        return dict(_trouble_vm_cache['buckets'] or prev_buckets)
 
 
-def _record_and_build_trouble_history(machines: list[dict[str, Any]], now_ms: int) -> list[dict[str, int]]:
+def _record_and_build_trouble_history(
+    machines: list[dict[str, Any]],
+    now_ms: int,
+    *,
+    vm_buckets: dict[int, int] | None = None,
+) -> list[dict[str, int]]:
     global _trouble_history_loaded
     current = sum(1 for m in machines if _is_machine_problematic(m, now_ms))
     now_hour = (now_ms // _HOUR_MS) * _HOUR_MS
     cutoff = now_hour - (_TROUBLE_HOURS - 1) * _HOUR_MS
-    vm_buckets = _query_vm_trouble_buckets(now_ms)
+    if vm_buckets is None:
+        vm_buckets = _query_vm_trouble_buckets(now_ms)
     with _trouble_history_lock:
         if not _trouble_history_loaded:
             _trouble_history_loaded = True
