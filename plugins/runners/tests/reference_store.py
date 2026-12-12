@@ -12,6 +12,7 @@ import fcntl
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import time
@@ -246,6 +247,28 @@ class Store:
                 raise StoreError('invalid_retention')
         with self.transaction():
             removed = 0
+            # Protocol reference for CP's one-hour unbound elastic TTL. A health
+            # processing timestamp is not a positive provider sighting.
+            for row in self.active('Runner'):
+                name = row.get('display_name', '').lower()
+                if row.get('host_id') or row.get('lifecycle') == 'persistent' or not (name.startswith(('blacksmith', 'nsc-')) or re.fullmatch(r'.+[-_]i-[0-9a-f]{8,}(-.*)?', name)):
+                    continue
+                if self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_records'").fetchone() and self.connection.execute(
+                    "SELECT 1 FROM repair_domain_records WHERE active=1 AND scope=?",
+                    ('runner:' + row['id'],),
+                ).fetchone():
+                    continue
+                listed = self.put_times('Runner')[row['id']]
+                state = self.load_health(row['id'])
+                if listed >= stamp - 3600 or (state.at is not None and state.at >= stamp - 3600):
+                    continue
+                try:
+                    self.retire_runner(row['id'], at=stamp)
+                except StoreError as exc:
+                    if str(exc) != 'active_work':
+                        raise
+                else:
+                    removed += 1
             referenced = "SELECT json_extract(payload,'$.incident_id') AS k FROM runner_records WHERE kind='Repair'"
             if self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_records'").fetchone():
                 referenced += " UNION SELECT json_extract(payload,'$.incident_id') FROM repair_domain_records"

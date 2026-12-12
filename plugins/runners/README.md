@@ -564,7 +564,13 @@ are refused forever (no lease expiry or takeover). Rate limits per source and gl
   `retention` block. Defaults retain raw observations 2 days (each expires minutes after collection;
   capped by `observations_days`), transitions and resolved incidents 30 days (`observations_days`),
   resolved empty `investigation` contexts no Repair names 1 day; terminal job/repair audit 90 days;
-  tombstones 30 days. Active records never expire. Ephemeral/JIT retirement compacts
+  tombstones 30 days. CP's prune pass also retires unbound elastic registrations
+  (`blacksmith*`, `nsc-*`, `*-i-*`) whose last put and last positive health sighting
+  are both more than one hour old, including starved scopes with no confirmed
+  absence. Fixed-name machines, host-bound runners and active Job/Repair or repair
+  reservations are preserved. Retirement uses the existing namespace writer lock
+  in batches of at most 1,000 (up to 100 batches/pass); tombstones prevent relisting.
+  Other active records never expire. Ephemeral/JIT retirement compacts
   observations; audit is independent. Retention uses last write time: collectors
   must not rewrite unchanged observations just to refresh timestamps.
 - Absence retirement is the collector's only automatic `retire_runner` call. A runner
@@ -575,7 +581,8 @@ are refused forever (no lease expiry or takeover). Rate limits per source and gl
   investigation context is resolved with it. Ephemeral CI VMs register a new runner
   per job, and without this policy the store kept every one of them. A retired id is
   never re-put; GitHub never reuses runner ids, so a listing for one is skipped
-  instead of failing the tick. Nothing else deletes Runner rows. The collector reads
+  instead of failing the tick. CP elastic TTL pruning also deletes Runner rows.
+  The collector reads
   runners with the unbounded `active('Runner')`, never the capped `list()`.
 - `save_health/load_health` persist pure reducer State across collector restarts.
   Commit the reducer state and related observations in one outer transaction.
