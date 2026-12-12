@@ -608,6 +608,7 @@ def ci_workers(inventory, loads=None, now=None):
 
     Deregistered (``missing``) runners are history, not slots: only their count is kept. Elastic runners
     not confirmed for ELASTIC_AGE_OUT_S are likewise dropped (counted in ``aged_out``).
+    Finished elastic registrations are compacted into ``hidden_finished``.
     """
     now = _time.time() if now is None else now
     meta, data = inventory['meta'], inventory['data']
@@ -615,7 +616,7 @@ def ci_workers(inventory, loads=None, now=None):
     # Service.inventory keeps per-runner source times in provenance. The top-level
     # observation time is a collector tick, not when every GitHub scope was read.
     observations = {p['source_id']: p.get('observed_at') for p in meta.get('provenance', [])}
-    groups, hidden, aged_out = {}, 0, 0
+    groups, hidden, hidden_finished, aged_out = {}, 0, 0, 0
     for row in data.get('runners') or []:
         if row.get('registration') == 'missing':
             hidden += 1
@@ -624,6 +625,13 @@ def ci_workers(inventory, loads=None, now=None):
             aged_out += 1
             continue
         key, ephemeral = machine_of(row.get('display_name'))
+        elastic = ephemeral or ci_identity(key, ephemeral, list(row.get('labels') or []))['provider'] in (
+            'blacksmith', 'namespace', 'hub-ci')
+        # Finished one-shot registrations are history, not capacity. Use the source
+        # facts even when stale; unknown/unobserved and busy registrations stay visible.
+        if elastic and (row.get('registration') == 'offline' or row.get('activity') == 'idle'):
+            hidden_finished += 1
+            continue
         g = groups.setdefault(key, dict(name=key, ephemeral=ephemeral, slots=[], warnings=[], load=None))
         if g['load'] is None and row.get('host_id') in (loads or {}):
             g['load'] = loads[row['host_id']]
@@ -644,4 +652,4 @@ def ci_workers(inventory, loads=None, now=None):
         g['labels'] = sorted(l for l in common if l.lower() not in _PLATFORM and not _SLOT_LABEL.match(l))
     return dict(state='ready' if fresh else 'stale', observed_at=meta.get('observed_at'),
                 machines=sorted(groups.values(), key=lambda g: (g['ephemeral'], g['name'])),
-                hidden_deregistered=hidden, aged_out=aged_out)
+                hidden_deregistered=hidden, hidden_finished=hidden_finished, aged_out=aged_out)

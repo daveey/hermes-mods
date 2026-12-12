@@ -922,7 +922,7 @@ function ciDimensions(m) {
 
 export function ciModel(ci, now = Date.now()) {
   const sections = ['mac', 'linux'].map((os) => ({ os, name: os === 'mac' ? 'Mac' : 'Linux', fixed: [], elastic: [], unobserved: 0, readinessWarnings: [] }))
-  let hidden = 0, historical = false, dropped = 0
+  let hidden = ci.hidden_finished || 0, historical = false, dropped = 0
   const historicalTimes = []
   const displaySlot = (slot) => {
     // Source age applies to live slots too. A transport heartbeat or collector
