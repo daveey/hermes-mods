@@ -71,11 +71,11 @@ test('primary-hub FastAPI/jsdom: canonical reasons, cache, degraded/frozen contr
     } finally { await ui.close() }
   }
   // Enforce the renderer deadline even if IPC ignores timeoutMs. Healthy controls are independent.
-  const blocked = P.createTransport({ rest: () => new Promise(() => {}) }, host)
+  const blocked = P.createTransport({ rest: () => new Promise(() => {}) }, host, undefined, { timeoutMs: 250 })
   const began = performance.now()
   const missing = await blocked.poll()
   assert.equal(missing.gateways.state, 'unknown')
-  assert.ok(performance.now() - began < 3000)
+  assert.ok(performance.now() - began < 1500)
   assert.ok(calls.every(c => c.connectionId === 'hermes-hub'))
-  console.log(`contract healthy render ${Math.round(performance.now() - start)}ms total (includes faults and 2.5s deadline)`)
+  console.log(`contract healthy render ${Math.round(performance.now() - start)}ms total (includes faults and renderer deadline)`)
 })

@@ -70,7 +70,7 @@ export const SNAPSHOT_EVENT = 'plugin.throughput.snapshot'
 export const PUSH_TRUST_MS = 120000
 export const SAFETY_MS = 240000
 export const BACKOFF_MAX_MS = 300000
-export const REQUEST_TIMEOUT_MS = 2500
+export const REQUEST_TIMEOUT_MS = 10000
 export const SNAPSHOT_STALE_MS = PUSH_TRUST_MS
 const text = (v) => String(v ?? '').slice(0, 300)
 const RANK = { ready: 0, stale: 1, unknown: 2, unavailable: 3, not_configured: 4 }
@@ -85,7 +85,7 @@ function deadline(promise, ms) {
   })]).finally(() => clearTimeout(timer))
 }
 
-export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
+export function createTransport(ctx, hostRef = host, clock = () => Date.now(), { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const routes = new Map()
   const connections = new Map()
   async function fetchRoute(route, force = false) {
@@ -96,8 +96,8 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     try {
       const body = await deadline(ctx.rest(
         `/v1/fleet?profile=${encodeURIComponent(route.targetProfile)}`,
-        { connectionId: route.connectionId, timeoutMs: REQUEST_TIMEOUT_MS }
-      ), REQUEST_TIMEOUT_MS)
+        { connectionId: route.connectionId, timeoutMs }
+      ), timeoutMs)
       if (body?.contract_version !== 1 || !body.gateways || !body.ci) throw Error('Invalid fleet response')
       const cur = routes.get(key) || {}
       routes.set(key, { route, body, at: clock(), fetchedAt: clock(), failures: 0, nextAt: 0, liveAt: cur.liveAt, pushHash: typeof body.hash === 'string' ? body.hash : undefined, dirty: false })
