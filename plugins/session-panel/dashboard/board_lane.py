@@ -10,10 +10,19 @@ import contextlib
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 
 log = logging.getLogger('session-panel')
+
+
+def is_shutdown_futures_error(exc: BaseException, stopped: bool = False) -> bool:
+    """True when ThreadPoolExecutor.submit failed because the feed or interpreter is shutting down."""
+    if not isinstance(exc, RuntimeError) or 'cannot schedule new futures after' not in str(exc):
+        return False
+    thread_mod = sys.modules.get('concurrent.futures.thread')
+    return stopped or sys.is_finalizing() or bool(getattr(thread_mod, '_shutdown', False))
 
 # One worker hydrates every chat that is due together, under one reader and one shared hydration scope
 # (`CoreReaders.batch`). Read one at a time, with a new reader each, the 26 chats a Desktop watches took about 30 s
@@ -450,10 +459,12 @@ class BoardLane:
             with f.lock:
                 f.timing['board_recent'] = (f.timing.get('board_recent', []) + [entry])[-256:]
         except Exception as exc:
+            shutting_down = f.stopped.is_set() or sys.is_finalizing() or is_shutdown_futures_error(exc)
             error = str(exc) or type(exc).__name__
-            with f.lock:
-                f._board_failures.add(session)
-            log.warning('session-panel board hydration failed: %s', session, exc_info=True)
+            if not shutting_down:
+                with f.lock:
+                    f._board_failures.add(session)
+                log.warning('session-panel board hydration failed: %s', session, exc_info=True)
         finally:
             if rd is not None and reader is None:
                 rd.release()  # a batch releases its shared reader once, after its last chat
