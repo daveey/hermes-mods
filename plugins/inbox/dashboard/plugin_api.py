@@ -501,17 +501,38 @@ def _items_cache_key() -> tuple[str, str]:
     return (str(_store()._home().resolve()), _profile())
 
 
+def _all_profile_payload(prof: str) -> dict:
+    st = _store()
+
+    def read(name, inbox):
+        try:
+            data = inbox.display_snapshot()
+        except Exception:
+            log.debug("inbox: profile display read failed", exc_info=True)
+            return {"items": [], "social_sessions": [], "discussions": {}}
+        return {"items": [dict(_public(r), profile=name) for r in data["items"]],
+                "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
+                "discussions": data["discussions"]}
+
+    own = read(prof, st.Inbox())
+    chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
+    result = {"items": list(own["items"]), "social_sessions": list(own["social_sessions"]), "discussions": {}}
+    for chunk in chunks:
+        result["items"].extend(chunk.get("items", []))
+        result["social_sessions"].extend(chunk.get("social_sessions", []))
+        result["discussions"].update(chunk.get("discussions", {}))
+    result["discussions"].update(own["discussions"])  # own profile wins duplicate keys
+    return result
+
+
 def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
     prof = _profile()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        f_items = pool.submit(contextvars.copy_context().run, _all_items)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_profiles = pool.submit(contextvars.copy_context().run, _all_profile_payload, prof)
         f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
-        f_social = pool.submit(contextvars.copy_context().run, _all_social_sessions, prof)
-        f_disc = pool.submit(contextvars.copy_context().run, _all_discussions, prof)
-        rows = f_items.result()
+        data = f_profiles.result()
         asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
-        social_rows = f_social.result()
-        discussions = f_disc.result()
+        rows, social_rows, discussions = data["items"], data["social_sessions"], data["discussions"]
     out: Dict[str, Any] = {
         "items": rows,
         "asks": asks_rows,

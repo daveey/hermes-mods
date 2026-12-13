@@ -209,3 +209,30 @@ def test_aurora_primary_session_tasks_card_fail_closed_and_done_skips_run_stats(
 
     monkeypatch.setattr(r, '_session_tasks', lambda ids, st: [{'id': 't_1', 'status': 'done', 'board': 'default'}])
     assert r.done(['s1']) == [{'id': 't_1', 'status': 'done', 'board': 'default'}]
+
+def test_batch_lineages_consumes_one_snapshot_even_for_missing_rows(tmp_path, monkeypatch):
+    api, reader, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    reader._local = threading.local()
+    monkeypatch.setattr(reader, '_aurora_pass_client', lambda scope: None)
+    rows['s1']['_lineage_ids'] = ['s1', 'parent-a']
+    with reader.batch(['s1', 'missing']):
+        assert reader.lineage('s1') == ['s1', 'parent-a']
+        assert reader.lineage('missing') == ['missing']
+    assert calls == ['s1', 'missing']
+
+
+def test_batch_lineage_failure_is_not_retried_per_session(tmp_path, monkeypatch):
+    api, reader, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    reader._local = threading.local()
+    monkeypatch.setattr(reader, '_aurora_pass_client', lambda scope: None)
+    attempts = []
+    def fail(ids, **kw):
+        attempts.append(list(ids))
+        raise TimeoutError('batch unavailable')
+    monkeypatch.setattr(reader, '_aurora_session_rows', fail)
+    with reader.batch(['s1', 's2', 'missing']):
+        for sid in ['s1', 's2', 'missing']:
+            with pytest.raises(TimeoutError, match='batch unavailable'):
+                reader.lineage(sid)
+    assert attempts == [['s1', 's2', 'missing']]
+    assert reader._local.batch is None

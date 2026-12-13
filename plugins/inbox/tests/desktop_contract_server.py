@@ -21,7 +21,7 @@ def all_items():
 api._profile = lambda: 'default'
 api._items_cache_key = lambda: ('fixture-owned-home', 'default')
 api._ITEMS_SWR_ENABLED = True
-api._all_items = all_items
+api._all_profile_payload = lambda _: dict(items=all_items(), social_sessions=[], discussions={})
 api._all_social_sessions = lambda _: []
 api._all_discussions = lambda _: []
 api._all_asks = lambda _: (_ for _ in ()).throw(AssertionError('asks-free read fetched asks'))

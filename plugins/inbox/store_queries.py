@@ -165,16 +165,18 @@ class _Queries:
             out.append(item)
         return out
 
-    def social_sessions(self) -> list[dict[str, Any]]:
+    def social_sessions(self, *, _tracked_ids=None, _db=None, _pr_dir=None) -> list[dict[str, Any]]:
         """Discover active non-inbox social drafting sessions inside this home's ``pr`` workspace."""
         rt = routing_module()
-        pr_dir = rt.project_path(self.home, "pr")
+        pr_dir = _pr_dir if _pr_dir is not None else rt.project_path(self.home, "pr")
         if not pr_dir:
             return []
         if not self._can_read_sessions():
             return []
         tracked_ids: set[str] = set()
-        if self.exists():
+        if _tracked_ids is not None:
+            tracked_ids = _tracked_ids
+        elif self.exists():
             con = None
             try:
                 con = self._pg_bridge().read_connection(self.home, timeout=2)
@@ -192,7 +194,7 @@ class _Queries:
                     except Exception:
                         pass
         try:
-            db = self._reader()
+            db = _db if _db is not None else self._reader()
         except Exception:
             return []
         try:
@@ -297,7 +299,59 @@ class _Queries:
         except Exception:
             return []
         finally:
-            self._close(db)
+            if _db is None:
+                self._close(db)
+
+    def display_snapshot(self) -> dict[str, Any]:
+        """One request-local display read per profile, never a mutation snapshot.
+
+        Share metadata and a lazy read-only session handle across items/social;
+        empty Inbox profiles need no session handle unless a pr project exists.
+        Failures stay component-local so discussions survive session outages.
+        """
+        result = {"items": [], "social_sessions": [], "discussions": {}}
+        side = db = None
+        try:
+            side = self._pg_bridge().read_connection(self.home, timeout=2) if self.exists() else None
+            try:
+                rows = [] if side is None else (side.list_items() if callable(getattr(side, "list_items", None)) else
+                        side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall())
+            except Exception:
+                rows = []
+            try:
+                metadata = side.execute(
+                    "SELECT target_key, session_id, updated_at FROM discussions "
+                    "UNION ALL SELECT NULL AS target_key, session_id, updated_at FROM items "
+                    "ORDER BY updated_at DESC").fetchall() if side is not None else []
+                discussion_rows = [r for r in metadata if r[0]]
+                result["discussions"] = {str(r[0]): str(r[1]) for r in discussion_rows[:200] if r[1]}
+                tracked = {str(r[1]) for r in metadata if r[1]}
+            except Exception:
+                # Do not present tracked sessions as social when metadata is unavailable.
+                tracked = set() if side is None else None
+            try:
+                pr_dir = routing_module().project_path(self.home, "pr") if tracked is not None else None
+            except Exception:
+                pr_dir = None
+            has_social = bool(pr_dir)
+            if rows or has_social:
+                try:
+                    db = self._reader()
+                except Exception:
+                    return result
+            if rows:
+                try:
+                    result["items"] = self._open_items(side, db, rows)
+                except Exception:
+                    pass
+            if has_social:
+                result["social_sessions"] = self.social_sessions(_tracked_ids=tracked, _db=db, _pr_dir=pr_dir)
+            return result
+        finally:
+            if side is not None:
+                side.close()
+            if db is not None:
+                self._close(db)
 
     def list(self) -> list[dict[str, Any]]:
         if not self.exists():

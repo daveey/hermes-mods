@@ -95,6 +95,7 @@ def ro_connect(path, timeout=2):
     conn = None
     try:
         conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout)
+        conn.row_factory = sqlite3.Row
         conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
         return conn
     except sqlite3.OperationalError:

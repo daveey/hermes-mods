@@ -62,3 +62,53 @@ class Sessions:
         return []
     def close(self):
         pass
+
+def test_display_snapshot_shares_profile_reads(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    home.mkdir()
+    calls = {'metadata': 0, 'sessions': 0, 'rich': 0, 'closed': 0, 'project': 0}
+    class DisplaySessions(Sessions):
+        def get_session(self, sid):
+            return dict(id=sid, hidden=True, archived=False)
+        def list_sessions_rich(self, **kwargs):
+            calls['rich'] += 1
+            return super().list_sessions_rich(**kwargs) + [
+                dict(id='draft', source='desktop', title='Draft tweet', cwd='/social', message_count=1)]
+        def close(self):
+            calls['closed'] += 1
+    def reader():
+        calls['sessions'] += 1
+        return DisplaySessions()
+    inbox = store.Inbox(home=home, read_factory=reader)
+    remote = tmp_path / 'remote.sqlite'
+    with sqlite3.connect(remote) as db:
+        db.executescript(_SCHEMA)
+        db.execute("INSERT INTO items(session_id, key, title, accept_prompt, created_at, updated_at) VALUES ('tracked-item', 'item', 'current', 'accept', 1, 1)")
+        db.execute("INSERT INTO discussions VALUES ('card', 'tracked-discussion', 'thread', 1, 1, NULL)")
+    def metadata(*a, **kw):
+        calls['metadata'] += 1
+        db = sqlite3.connect(remote)
+        db.row_factory = sqlite3.Row
+        return db
+    def project(*a):
+        calls['project'] += 1
+        return '/social'
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', metadata)
+    monkeypatch.setattr(store.routing_module(), 'project_path', project)
+    data = inbox.display_snapshot()
+    assert [r['session_id'] for r in data['items']] == ['tracked-item']
+    assert [r['session_id'] for r in data['social_sessions']] == ['draft']
+    assert data['discussions'] == {'card': 'tracked-discussion'}
+    assert calls == dict(metadata=1, sessions=1, rich=1, closed=1, project=1)
+
+
+def test_empty_display_snapshot_does_not_open_sessions(tmp_path, monkeypatch):
+    inbox = store.Inbox(home=tmp_path, read_factory=lambda: pytest.fail('empty profile opened sessions'))
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript(_SCHEMA)
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *a, **kw: db)
+    monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: None)
+    assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})

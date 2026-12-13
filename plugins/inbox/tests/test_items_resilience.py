@@ -22,7 +22,7 @@ def test_items_returns_asks_even_when_default_inbox_list_fails(monkeypatch):
     api = _load_inbox_api()
 
     class FailingInbox:
-        def list(self):
+        def display_snapshot(self):
             raise TimeoutError("pg_bridge timed out")
 
         @staticmethod
@@ -61,8 +61,8 @@ def test_items_include_asks_zero_skips_aurora_query(monkeypatch):
     called = []
 
     class EmptyInbox:
-        def list(self):
-            return []
+        def display_snapshot(self):
+            return dict(items=[], social_sessions=[], discussions={})
 
         @staticmethod
         def for_home(_home):
@@ -89,3 +89,33 @@ def test_items_include_asks_zero_skips_aurora_query(monkeypatch):
     assert res["asks"] == []
     assert res["asks_configured"] is False
     assert res["asks_skipped"] is True
+
+def test_profile_payload_reads_each_home_once_and_keeps_scope(monkeypatch):
+    api = _load_inbox_api()
+    calls = []
+    class Inbox:
+        def __init__(self, name='default'):
+            self.name = name
+        @staticmethod
+        def for_home(home):
+            return Inbox(home.name)
+        def display_snapshot(self):
+            calls.append(self.name)
+            if self.name == 'broken':
+                raise TimeoutError('profile offline')
+            return dict(items=[{'key': self.name}],
+                        social_sessions=[{'session_id': self.name}],
+                        discussions={'shared': self.name})
+    fake_store = SimpleNamespace(Inbox=Inbox, _home=lambda: Path('/example'),
+        profile_homes=lambda home: [('default', home), ('one', home / 'profiles/one'),
+                                   ('broken', home / 'profiles/broken')])
+    monkeypatch.setattr(api, '_store', lambda: fake_store)
+    monkeypatch.setattr(api, '_public', lambda row: row)
+    data = api._all_profile_payload('default')
+    assert sorted(calls) == ['broken', 'default', 'one']
+    assert [(r['key'], r['profile']) for r in data['items']] == [('default', 'default'), ('one', 'one')]
+    assert [r['profile'] for r in data['social_sessions']] == ['default', 'one']
+    assert data['discussions'] == {'shared': 'default'}
+    calls.clear()
+    api._all_profile_payload('one')
+    assert calls == ['default']  # scoped Inbox(), no enumeration of sibling homes
