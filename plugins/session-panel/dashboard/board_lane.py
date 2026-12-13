@@ -340,7 +340,7 @@ class BoardLane:
                 f._board_capture_failures.update(f.interest)
             log.warning('session-panel board capture failed', exc_info=True)
         finally:
-            rd.release()
+            getattr(rd, 'retire', rd.release)()
             if 'capture_seq' in capture_timing or capture_timing.get('failed'):
                 capture_timing['finished_at'] = time.time()
                 with f.lock:
@@ -433,7 +433,7 @@ class BoardLane:
             if todo:
                 self.service_wake.set()  # before the release: a failing close must not strand the hand-back
             if rd is not None:
-                rd.release()
+                getattr(rd, 'retire', rd.release)()
 
     def _visible_waits(self, todo):
         """(lock held) The next turn is a hidden chat while a visible one is due: cut, so `service()` leads the
@@ -496,7 +496,7 @@ class BoardLane:
                     log.warning('session-panel board hydration failed: %s', session, exc_info=True)
         finally:
             if rd is not None and reader is None:
-                rd.release()  # a batch releases its shared reader once, after its last chat
+                getattr(rd, 'retire', rd.release)()  # this call owns its reader
             self.completed.put((session, token, error, time.monotonic()))
             self.service_wake.set()
             f._board.set()

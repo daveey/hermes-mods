@@ -17,7 +17,7 @@ def graph(tmp_path, monkeypatch):
     try:
         yield reader, 'shared-first', 'shared-second', cp
     finally:
-        reader.release()
+        reader.retire()
 
 
 def stable(value):
@@ -201,11 +201,28 @@ def test_card_workers_are_reused_and_retired(api, tmp_path, monkeypatch):
     assert pool._shutdown and reader._card_pool is None
 
 
+def test_board_batch_retires_its_owned_reader(api, tmp_path):
+    reader = api.CoreReaders(state_db=tmp_path / 'state.db')
+    pool = reader._aurora_io = api._AuroraReadPool()
+    core = api._load_feed()
+    f = core.Feed(reader, emit=lambda _: None)
+    lane = core.BoardLane(f, lambda: reader)
+    lane._read_batch([])
+    assert reader._aurora_io is None
+    assert all(p._shutdown for p in (pool.pool, pool.translators, pool.coordinators))
+
+
 def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypatch):
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     f = api._load_feed().Feed(r, emit=lambda _: None)
-    released, ticks = [], []
+    released, retired, ticks = [], [], []
+    pool = r._aurora_io = api._AuroraReadPool()
     monkeypatch.setattr(r, 'release', lambda: released.append(threading.get_ident()))
+    original_retire = r.retire
+    def retire():
+        retired.append(threading.get_ident())
+        original_retire()
+    monkeypatch.setattr(r, 'retire', retire)
     def tick():
         ticks.append(threading.get_ident())
         f.stopped.set()
@@ -216,6 +233,8 @@ def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypat
         th.join(5)
         assert not th.is_alive() and len(ticks) == 1
         assert released and set(released) == set(ticks)
+        assert retired == ticks
+        assert pool.coordinators._shutdown and pool.pool._shutdown and pool.translators._shutdown
         assert ticks[0] != threading.get_ident()
     finally:
         f.stopped.set()

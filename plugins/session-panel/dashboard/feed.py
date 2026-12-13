@@ -535,7 +535,7 @@ class Feed:
                 reader, owner_thread = pending_readers[0]
                 if owner_thread is not threading.current_thread():
                     raise RuntimeError('failed resume reader still belongs to another thread')
-                reader.release()
+                getattr(reader, 'retire', reader.release)()
                 _close_replaced_memo(reader)
                 pending_readers.pop(0)
             # First: whatever follows, the old object pushes nothing more under the revision space handed over here.

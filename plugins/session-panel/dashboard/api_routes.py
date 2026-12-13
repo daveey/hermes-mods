@@ -128,7 +128,7 @@ async def decision_refresh(body: DecisionRefreshBody):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         finally:
-            readers.release()
+            getattr(readers, 'retire', readers.release)()
     return await _on_decision(read)
 
 

@@ -104,7 +104,7 @@ def _run_decisions(f) -> None:
                 log.warning('session-panel decision refresh failed', exc_info=True)
             readers.release()  # no connection outlives one pass
     finally:
-        readers.release()
+        getattr(readers, 'retire', readers.release)()
 
 
 def _run_cold(f) -> None:
@@ -125,7 +125,7 @@ def _run_cold(f) -> None:
                 log.warning('session-panel cold focus pass failed', exc_info=True)
             readers.release()
     finally:
-        readers.release()
+        getattr(readers, 'retire', readers.release)()
 
 
 def _run_board(f, lane_type) -> None:
@@ -231,7 +231,7 @@ def _run(f) -> None:
         # A plugin reload's successor owns the revision space now (and saves it); a plain stop saves the last state.
         if getattr(f, '_successor', None) is None:
             save_snapshot(f)
-        f.readers.release()  # retained connections belong to this thread, including plugin unload
+        getattr(f.readers, 'retire', f.readers.release)()  # the feed owns these workers
 
 
 def _save_at_exit() -> None:
