@@ -44,6 +44,19 @@ _CACHE_GEN = 0
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
 _VIEW_LAST_ERROR: dict[tuple[str, str, Optional[str]], str] = {}
+_FORCED_LIST_READS = None
+
+
+def _forced_list_reads():
+    # Each facade owns its coalescer, just like its caches and per-key locks.
+    global _FORCED_LIST_READS
+    with _HELPER_LOCK:
+        if _FORCED_LIST_READS is None:
+            _FORCED_LIST_READS = SimpleNamespace(**_load_helper_vars(
+                Path(__file__).with_name("forced_coalesce.py")))
+        return _FORCED_LIST_READS
+
+
 _LIST_REFRESHING: set[str] = set()
 _VIEW_REFRESHING: set[tuple[str, str, Optional[str]]] = set()
 _ROLE_MIX_STALE_TTL_S = 300.0

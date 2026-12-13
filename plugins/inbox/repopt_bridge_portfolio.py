@@ -139,14 +139,18 @@ def list_loops_and_repos(
     cache_key = f"{home}|{win}"
     now = time.monotonic()
     if force_refresh:
-        home_key = str(home)
-        with _CACHE_LOCK:
-            _CACHE_GEN += 1
-            _LIST_CACHE.pop(cache_key, None)
-            for vk in [k for k in _VIEW_CACHE if k[0] == home_key]:
-                # Preserve an immediately readable SWR snapshot while forced
-                # portfolio enrichment recomputes under the per-lane locks.
-                _VIEW_CACHE[vk] = (now - _TTL_S - 1, _VIEW_CACHE[vk][1])
+        def refresh(_key):
+            global _CACHE_GEN
+            with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
+                with _CACHE_LOCK:
+                    _CACHE_GEN += 1
+                    _LIST_CACHE.pop(cache_key, None)
+                    for vk in [k for k in _VIEW_CACHE if k[0] == str(home)]:
+                        # Keep SWR snapshots but expire their enrichment.
+                        _VIEW_CACHE[vk] = (time.monotonic() - _TTL_S - 1, _VIEW_CACHE[vk][1])
+                return _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
+
+        return _forced_list_reads().forced(cache_key, lambda: None, refresh)
     else:
         stale_hit: Optional[dict[str, Any]] = None
         with _CACHE_LOCK:
