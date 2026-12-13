@@ -81,7 +81,8 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
         card_fields = {"id", "card_id", "title", "st", "status", "ms", "milestone", "group",
                        "wait", "unmet", "cbTripped", "cb_tripped", "circuit_breaker", "pr",
                        "wk", "worker", "rs", "sa", "rc", "mr", "deps", "blockKind", "block_kind",
-                       "blockReason", "up", "updated_at", "working_session_id", "worker_session_id"}
+                       "blockReason", "block_reason", "cc", "mc", "comment_count", "max_comments",
+                       "run_count", "max_runs", "up", "updated_at", "working_session_id", "worker_session_id"}
         result["telemetry"]["cards"] = [
             {key: value for key, value in card.items() if key in card_fields}
             for card in live_cards

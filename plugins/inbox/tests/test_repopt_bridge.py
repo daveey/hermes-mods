@@ -493,6 +493,16 @@ def test_compact_loop_view_strips_heavy_fields_without_mutating_cache():
     assert len(json.dumps(summary)) < 150_000
 
 
+def test_compact_preserves_lane_health_circuit_breaker_fields():
+    bridge = _load_module("compact_health_test", BRIDGE_PATH)
+    fields = {"rc": 3, "mr": 3, "cc": 4, "mc": 4, "run_count": 3,
+              "max_runs": 3, "comment_count": 4, "max_comments": 4,
+              "block_reason": "comment budget exceeded"}
+    card = {"id": "blocked-card", "st": "blocked", "cbTripped": True, **fields}
+    projected = bridge.compact_loop_view({"telemetry": {"cards": [card]}})
+    assert projected["telemetry"]["cards"][0] == card
+
+
 def test_force_refresh_preserves_view_swr_while_portfolio_is_recomputing(tmp_path):
     bridge = _load_module("refresh_bridge_test", BRIDGE_PATH)
     key = (str(tmp_path), "alpha", None)
