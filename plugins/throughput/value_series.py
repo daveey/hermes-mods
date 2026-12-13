@@ -178,7 +178,8 @@ def efficiency_summary(value_store: ValueStore, since: float, until: float) -> d
         row.setdefault("status", None)
     return dict(waste_token_share_pct=totals.get("waste_token_share_pct"),
                 merged_prs_per_mtok=totals.get("merged_prs_per_mtok"),
-                by_lane=lanes, top_token_sinks=sinks)
+                by_lane=lanes, top_token_sinks=sinks,
+                efficiency_basis={"source": "cp_efficiency_ledger", "population": "whole counters of runs intersecting the window", "requested_duration_seconds": int(until - since), "source_since": ledger.get("since"), "source_until": ledger.get("until"), "freshness": "source timestamps unavailable" if ledger.get("until") is None else "source timestamp supplied", "value_event_since": since, "value_event_until": until, "tokens": totals.get("total_tokens"), "classification": "failed/cancelled, pre-winner, archived-unmerged, nonblocking, scout/critic/promoter/retro/judge/shepherd/accelerate/vetter; not avoidable waste"})
 
 
 def build(
@@ -296,6 +297,13 @@ def build(
             "window_min": roll_min,
             "tokens_io": None if tokens_io is None else round(tokens_io),
             "val_per_mtok": val_per_mtok,
+            "value_per_token_basis": {
+                "numerator": "signed product value events in window",
+                "denominator": "hermes-llm sampled input + output in window",
+                "source": "hermes_llm_sampled_io", "since": since, "until": until,
+                "tokens": None if tokens_io is None else round(tokens_io),
+                "comparable_to_run_ledger": False,
+            },
             **card_counts,
             **stats,
             **efficiency,

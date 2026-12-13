@@ -20,7 +20,7 @@ test('modern chip prefers ceremony including zero and exposes three-way counts p
       assert.match(chip.querySelector('[data-chip-overhead]').textContent, new RegExp(`ceremony ${ceremony}%`))
       assert.doesNotMatch(chip.textContent, /meta/)
       assert.match(chip.title, /product \/ platform \/ ceremony: 20 \/ 10 \/ 10 cards/)
-      assert.match(chip.title, /waste 13% \(1h tokens\)/)
+      assert.match(chip.title, /classified run share 13% \(CP whole runs intersecting 1h; includes support roles, not avoidable waste\)/)
     } finally { await ui.close(); localStorage.clear() }
   }
 })

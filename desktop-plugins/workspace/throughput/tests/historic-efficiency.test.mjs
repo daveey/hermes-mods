@@ -17,7 +17,7 @@ test('objective scorecard metrics preserve zero and unknown values without sampl
   assert.equal(sc.mergedPrsPerMtok, 0)
   const ui = await mount(React.createElement(P.Scorecard, { scorecard: sc }))
   try {
-    assert.match(ui.container.querySelector('[data-kpi="waste"]').textContent, /Waste Token Share %↓0%/)
+    assert.match(ui.container.querySelector('[data-kpi="waste"]').textContent, /Classified run token share %↓0%CP whole runs intersecting 6h/)
     assert.match(ui.container.querySelector('[data-kpi="merged-prs"]').textContent, /Merged PRs \/ Mtok↑0/)
     assert.equal(ui.container.querySelector('[data-kpi="waste"] .is-pos').textContent, '↓')
     assert.equal(ui.container.querySelector('[data-kpi="merged-prs"] .is-pos').textContent, '↑')

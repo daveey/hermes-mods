@@ -362,7 +362,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     : 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise'
   const chipTitle = (n?.ceremonyRatioPct != null
     ? `Net value/Mtok · product / platform / ceremony: ${n.productCardsTotal ?? '\u2013'} / ${n.platformCardsTotal ?? '\u2013'} / ${n.ceremonyCardsTotal ?? '\u2013'} cards · ceremony ${Math.round(n.ceremonyRatioPct)}% · right-click: limit and raise`
-    : legacyChipTitle) + ` · waste ${n?.wasteTokenSharePct == null ? '\u2013' : `${Math.round(n.wasteTokenSharePct)}%`} (1h tokens)`
+    : legacyChipTitle) + ` · classified run share ${n?.wasteTokenSharePct == null ? '\u2013' : `${Math.round(n.wasteTokenSharePct)}%`} (CP whole runs intersecting 1h; includes support roles, not avoidable waste)`
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
   const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
