@@ -12,7 +12,8 @@ def graph(tmp_path, monkeypatch):
                              'owning_session_id': 'S0', 'lane': 'default'}}
                 for cid, title in [('shared-first', 'Shared CP card'), ('shared-second', 'Second CP card')]}
     _, reader = _current_core_reader(monkeypatch, tmp_path, cp)
-    monkeypatch.setattr(reader, 'lineage', lambda s: list(dict.fromkeys([s, 'S0'])))
+    monkeypatch.setattr(reader, '_aurora_session_rows', lambda ids, **kw: {
+        s: {'_lineage_ids': list(dict.fromkeys([s, 'S0']))} for s in ids})
     try:
         yield reader, 'shared-first', 'shared-second', cp
     finally:

@@ -39,7 +39,7 @@ def test_each_feed_keeps_its_own_watcher_in_both_request_orders(tmp_path, monkey
     sidecar = named / 'inbox' / 'inbox.db'
     sidecar.parent.mkdir(parents=True)
     sidecar.touch()  # discovery only; no SQL or real store write
-    monkeypatch.setattr(mod, '_all_items', lambda: [])
+    monkeypatch.setattr(mod, '_all_profile_payload', lambda _: dict(items=[], social_sessions=[], discussions={}))
     monkeypatch.setattr(mod, 'WATCH_TICK_S', 3600)
     try:
         for name in order:

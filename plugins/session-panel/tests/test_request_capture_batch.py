@@ -18,7 +18,8 @@ def reader(tmp_path):
     r = api.CoreReaders.__new__(api.CoreReaders)
     r._local = threading.local()
     r.state_db = lambda: tmp_path / 'state.db'
-    r.lineage = lambda sid: [sid, 'parent']
+    r._aurora_session_rows = lambda ids, **kw: {sid: {'_lineage_ids': [sid, 'parent']} for sid in ids}
+    r._aurora_pass_client = lambda scope: None
     return r
 
 

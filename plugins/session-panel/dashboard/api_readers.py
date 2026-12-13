@@ -167,19 +167,21 @@ class CoreReaders(_CardDetailReaders):
         if previous is not None:
             yield
             return
+        sessions = list(dict.fromkeys(sessions))
         scope: dict[str, Any] = {'lineages': {}, 'cards': {}}
         held = getattr(self._local, 'pass_reads', None)
         self._local.batch = scope
         try:
             try:
-                self._aurora_session_rows(sessions, include_lineage=True)
-            except Exception:
-                pass
-            for s in sessions:
-                try:
-                    scope['lineages'][s] = self.lineage(s)
-                except Exception as e:
-                    scope['lineages'][s] = e
+                rows = self._aurora_session_rows(sessions, include_lineage=True)
+            except Exception as exc:
+                # One failed batch is one failure, not N immediate singleton
+                # retries that consume the same absolute hydration deadline.
+                scope['lineages'].update((s, exc) for s in sessions)
+            else:
+                for s in sessions:
+                    scope['lineages'][s] = list(dict.fromkeys(
+                        [s, *((rows.get(s) or {}).get('_lineage_ids') or [])]))[:50]
             # Only supported core translators participate. Older cores and the
             # direct HTTP fallback retain their existing serial/error semantics.
             if held is None:
