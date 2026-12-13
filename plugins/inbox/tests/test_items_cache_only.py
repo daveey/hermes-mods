@@ -46,3 +46,41 @@ def test_cache_only_cold_and_expired_reads_are_nonblocking(tmp_path, monkeypatch
         deadline = time.monotonic() + 2
         while api._ITEMS_REFRESHING and time.monotonic() < deadline:
             time.sleep(.01)
+
+
+def test_forced_refresh_burst_coalesces_to_trailing_gather(tmp_path, monkeypatch):
+    """SSE-driven ?refresh=1 from N clients must not run N serialized full gathers."""
+    api = _load_api('_inbox_forced_coalesce')
+    monkeypatch.setattr(api, '_profile', lambda: 'default')
+    monkeypatch.setattr(api, '_store', lambda: SimpleNamespace(_home=lambda: tmp_path))
+    monkeypatch.setattr(api, '_emit', lambda payload: None)
+    calls, first_in, release = [], threading.Event(), threading.Event()
+
+    def gather(include_asks=True):
+        calls.append(time.monotonic())
+        n = len(calls)
+        if n == 1:
+            first_in.set()
+            assert release.wait(5)
+        return {'items': [], 'asks': [], 'asks_ok': True, 'seq': n}
+
+    monkeypatch.setattr(api, '_gather_items_payload', gather)
+    key = api._items_cache_key()
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(_forced(api, key))) for _ in range(6)]
+    threads[0].start()
+    assert first_in.wait(2)
+    for t in threads[1:]:
+        t.start()
+    time.sleep(.2)  # all five arrive while gather #1 is running
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert len(out) == 6
+    assert len(calls) == 2, calls  # leader + one shared trailing gather
+    assert sorted(o['seq'] for o in out) == [1, 2, 2, 2, 2, 2]  # latecomers never see the pre-arrival gather
+    assert _forced(api, key)['seq'] == 3  # a later solo caller still gets a fresh read
+
+
+def _forced(api, key):
+    return api._coalescer().forced(key, lambda: api._invalidate_items_cache(clear=False), api._refresh_items_cache)

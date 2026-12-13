@@ -49,6 +49,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
 _REPOPT = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
+_COALESCE = Path(__file__).resolve().parents[1] / "forced_coalesce.py"
 _AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_asks.py"
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
@@ -130,6 +131,9 @@ def _load_mtime_module(path: Path, prefix: str, dependencies=()):
 
 def _store():
     return _load_mtime_module(_STORE, "_hermes_inbox_store")
+
+
+def _coalescer(): return _load_mtime_module(_COALESCE, "_hermes_inbox_coalesce")
 
 
 def _repopt():
@@ -450,11 +454,11 @@ def _items_swr_enabled() -> bool:
     return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-def _invalidate_items_cache() -> None:
+def _invalidate_items_cache(clear: bool = True) -> None:
     global _ITEMS_GEN
     with _ITEMS_CACHE_LOCK:
         _ITEMS_GEN += 1
-        _ITEMS_CACHE.clear()
+        _ITEMS_CACHE.clear() if clear else None
 
 
 def _items_cache_key() -> tuple[str, str]:
@@ -562,11 +566,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
         return _gather_items_payload(include_asks=include_asks)
     key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
     if refresh:
-        # An SSE invalidation requires a canonical read even inside the warm TTL.
-        # Fence older in-flight refreshes without evicting unrelated cached keys.
-        with _ITEMS_CACHE_LOCK:
-            _ITEMS_GEN += 1
-        return _refresh_items_cache(key)
+        return _coalescer().forced(key, lambda: _invalidate_items_cache(clear=False), _refresh_items_cache)
     now = time.monotonic()
     stale_hit: Optional[Dict[str, Any]] = None
     with _ITEMS_CACHE_LOCK:
