@@ -154,8 +154,11 @@ class CoreReaders(_CardDetailReaders):
         scope = getattr(self._local, 'batch', None)
         if scope is not None and session in scope['lineages']:
             result = scope['lineages'][session]
-            if isinstance(result, Exception):
-                raise result
+            if isinstance(result, tuple):
+                # Replaying one batch failure must not accumulate every earlier
+                # chat's compute frames on the same exception object.
+                exc, traceback = result
+                raise exc.with_traceback(traceback)
             return list(result)
         rows = self._aurora_session_rows([session], include_lineage=True)
         return list(dict.fromkeys([session, *((rows.get(session) or {}).get('_lineage_ids') or [])]))[:50]
@@ -177,7 +180,8 @@ class CoreReaders(_CardDetailReaders):
             except Exception as exc:
                 # One failed batch is one failure, not N immediate singleton
                 # retries that consume the same absolute hydration deadline.
-                scope['lineages'].update((s, exc) for s in sessions)
+                failure = (exc, exc.__traceback__)
+                scope['lineages'].update((s, failure) for s in sessions)
             else:
                 for s in sessions:
                     scope['lineages'][s] = list(dict.fromkeys(
