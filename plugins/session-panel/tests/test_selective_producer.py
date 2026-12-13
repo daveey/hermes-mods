@@ -364,7 +364,7 @@ def test_current_reader_cp_hint_publishes_changed_chat_only(tmp_path, monkeypatc
     cp = CountingCP(6)
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
     chats = [f'S{i}' for i in range(6)]
-    monkeypatch.setattr(r, 'lineage', lambda s: [s])
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {s: {} for s in ids})
     assert r.reconcile_sources(chats) == set()
     pushed = []
     # Core translation computes card ages independently of Feed.clock. Hold

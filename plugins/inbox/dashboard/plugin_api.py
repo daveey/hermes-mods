@@ -195,20 +195,6 @@ def _map_named_profiles(st, fn, empty):
         return list(pool.map(_safe, profiles))
 
 
-def _all_items() -> list:
-    st = _store()
-    own = _profile()
-    out = []
-    try:
-        out = [dict(_public(r), profile=own) for r in st.Inbox().list()]
-    except Exception:
-        log.warning("inbox: default profile items list failed", exc_info=True)
-    if own == "default":  # the root dashboard also lists what its named profiles posted
-        for chunk in _map_named_profiles(st, lambda name, home: [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()], list):
-            out += chunk
-    return out
-
-
 def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
     """Delegate canonical Attention Inbox ask normalization to session-panel/aurora_asks.py."""
     fn = getattr(_aurora_asks(), "normalize_attention_ask", None)
@@ -237,32 +223,6 @@ def _all_asks(prof: str) -> tuple[list, bool]:
     except Exception:
         log.debug("inbox: list_open_asks failed", exc_info=True)
         return [], False
-
-
-def _all_social_sessions(prof: str) -> list:
-    st = _store()
-    out = []
-    try:
-        out += [dict(r, profile=prof) for r in st.Inbox().social_sessions()]
-    except Exception:
-        log.debug("inbox: social_sessions failed", exc_info=True)
-    if prof == "default":
-        for chunk in _map_named_profiles(st, lambda name, home: [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()], list):
-            out += chunk
-    return out
-
-
-def _all_discussions(prof: str) -> dict[str, str]:
-    st = _store()
-    out: dict[str, str] = {}
-    if prof == "default":
-        for chunk in _map_named_profiles(st, lambda _name, home: st.Inbox.for_home(home).list_discussions(), dict):
-            out.update(chunk)
-    try:
-        out.update(st.Inbox().list_discussions())
-    except Exception:
-        log.debug("inbox: list_discussions failed", exc_info=True)
-    return out
 
 
 # ── change push ──────────────────────────────────────────────────────────────

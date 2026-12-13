@@ -41,8 +41,6 @@ def test_items_returns_asks_even_when_default_inbox_list_fails(monkeypatch):
         "_all_asks",
         lambda _prof: ([{"ask_id": "ask_1", "card_id": "t_1", "title": "Waive restriction"}], True),
     )
-    monkeypatch.setattr(api, "_all_social_sessions", lambda _prof: [])
-    monkeypatch.setattr(api, "_all_discussions", lambda _prof: {})
 
     class DummyWatch:
         thread = object()
@@ -76,8 +74,6 @@ def test_items_include_asks_zero_skips_aurora_query(monkeypatch):
     monkeypatch.setattr(api, "_store", lambda: fake_store)
     monkeypatch.setattr(api, "_profile", lambda: "default")
     monkeypatch.setattr(api, "_all_asks", lambda _prof: (called.append(_prof) or [], True))
-    monkeypatch.setattr(api, "_all_social_sessions", lambda _prof: [])
-    monkeypatch.setattr(api, "_all_discussions", lambda _prof: {})
 
     class DummyWatch:
         thread = object()

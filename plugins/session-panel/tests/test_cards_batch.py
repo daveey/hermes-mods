@@ -182,8 +182,9 @@ def _current_core_reader(monkeypatch, tmp_path, cp):
     monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: cp)
     monkeypatch.setattr(ak, '_OPEN_CARDS_CACHE', None)
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
-    monkeypatch.setattr(r, '_aurora_session_rows', lambda *a, **kw: None)
-    monkeypatch.setattr(r, 'lineage', lambda s: [s, 'shared'])
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {
+        s: {'_lineage_ids': [s, 'shared']} for s in ids})
+
     monkeypatch.setattr(r, 'panel_inputs', lambda *a: {'requests': [], 'processes': [], 'outcome_json': None})
     monkeypatch.setattr(r, 'panel_stamps', lambda ids: {s: (None, (), '') for s in ids})
     monkeypatch.setattr(r, 'stamps', lambda: 1)
@@ -818,7 +819,7 @@ def test_singleton_lineage_keeps_core_open_listing_completeness(monkeypatch, tmp
         for i in range(open_count)
     }
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
-    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {s: {} for s in ids})
     # Disable the core's cross-pass open-list cache for this injected transport.
     import hermes_cli.aurora_kanban as ak
     monkeypatch.setattr(ak, '_cached_open_cards', lambda cli: cli.list_cards(include_terminal=False, limit=500))
@@ -839,7 +840,7 @@ def test_full_terminal_page_never_hides_newer_open_membership(monkeypatch, tmp_p
     cp.cards['new'] = {'card': {'id': 'new', 'title': 'New work', 'status': 'ready',
                               'owning_session_id': 'root', 'lane': 'example'}}
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
-    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {s: {} for s in ids})
     with r.pass_scope(), r.batch(['root']):
         assert [c['id'] for c in r.linked(['root'])] == ['new']
         assert len(r.done(['root'])) == 200
@@ -855,7 +856,7 @@ def test_explicitly_bound_core_client_keeps_its_singleton_limit(monkeypatch, tmp
     }
     api, r = _current_core_reader(monkeypatch, tmp_path, cp)
     import hermes_cli.aurora_kanban as ak
-    monkeypatch.setattr(r, 'lineage', lambda sid: [sid])
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {s: {} for s in ids})
     for name in ('session_tasks_for_panel', 'session_card_detail_for_panel'):
         monkeypatch.setattr(ak, name, functools.partial(getattr(ak, name), client=cp))
     monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: pytest.fail('must retain bound client'))
