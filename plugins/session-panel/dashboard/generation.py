@@ -184,7 +184,7 @@ def replace(path, timeout=25.0):
                     if not any(owned is readers for owned, _ in pending):
                         custody = (readers, threading.current_thread())
                         pending.append(custody)
-                        readers.release()
+                        getattr(readers, 'retire', readers.release)()
                         _close_replaced_memo(readers)
                         pending.remove(custody)
                 for suffix in ('_feed', '_api'):
@@ -207,7 +207,7 @@ def _cleanup_retained_readers(previous, core, end):
                 reader, owner = pending[0]
                 if owner is not threading.current_thread():
                     raise RuntimeError('failed resume reader still belongs to another thread')
-                reader.release()
+                getattr(reader, 'retire', reader.release)()
                 _close_replaced_memo(reader)
                 pending.pop(0)
         finally:
