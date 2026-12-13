@@ -13,7 +13,7 @@ def _load_plugin_api():
     return mod
 
 
-def test_core_readers_linked_and_done_include_running_todo_triage(monkeypatch):
+def test_core_readers_open_membership_and_terminal_history_are_disjoint(monkeypatch):
     mod = _load_plugin_api()
     reader = object.__new__(mod.CoreReaders)
     seen = []
@@ -25,4 +25,4 @@ def test_core_readers_linked_and_done_include_running_todo_triage(monkeypatch):
     assert seen[0] == ("todo", "ready", "running", "scheduled", "review", "blocked", "triage")
     assert "running" in seen[0]
     assert "in_progress" not in seen[0]
-    assert seen[1] == ("todo", "ready", "running", "scheduled", "review", "blocked", "triage", "done", "archived")
+    assert seen[1] == ("done", "archived")

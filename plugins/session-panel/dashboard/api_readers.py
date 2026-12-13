@@ -323,8 +323,12 @@ class CoreReaders(_CardDetailReaders):
             card_iter = (
                 cards_by_sid[sid]
                 if cards_by_sid is not None
-                else cp['list_cards'](base_url, token, owning_session_id=sid,
-                                      include_terminal=include_terminal, limit=200, timeout=5.0)
+                else ([card for status in ('done', 'archived') if status in status_set
+                       for card in cp['list_cards'](base_url, token, owning_session_id=sid,
+                           status=status, include_terminal=True,
+                           limit=_AURORA_TERMINAL_PER_STATUS, timeout=5.0)]
+                      if include_terminal else cp['list_cards'](base_url, token, owning_session_id=sid,
+                                      include_terminal=False, limit=200, timeout=5.0))
             )
             for card in card_iter:
                 cid = str(card.get('id') or '')
@@ -353,9 +357,14 @@ class CoreReaders(_CardDetailReaders):
         if not callable(panel_fn):
             return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
         scope = self._batch_scope()
-        client = scope.get('aurora_client') if scope is not None else None
+        if scope is None:
+            with self.batch(ids):
+                return self._session_tasks(ids, statuses)
+        client = scope.get('aurora_client')
         if client is not None:
-            return client.translate(panel_fn, list(ids), tuple(statuses), client=client.session_tasks_client(ids))
+            terminal = bool(set(statuses) & {'done', 'archived'})
+            selected = client.terminal_tasks_client() if terminal else client.session_tasks_client(ids)
+            return client.translate(panel_fn, list(ids), tuple(statuses), client=selected)
         return panel_fn(list(ids), tuple(statuses))
 
     def _aurora_profile_gateway(self):
@@ -686,12 +695,8 @@ class CoreReaders(_CardDetailReaders):
         return _calm(self._session_tasks(list(ids)[:50], statuses))
 
     def done(self, ids):
-        try:
-            from hermes_cli import kanban_session_activity as ksa
-            statuses = tuple(ksa.LISTED_STATUSES) + ('done', 'archived')
-        except ImportError:
-            statuses = self._DEFAULT_LISTED_STATUSES + ('done', 'archived')
-        return _calm(self._session_tasks(list(ids)[:50], statuses))
+        # Open membership is read by linked(); do not enrich it a second time.
+        return _calm(self._session_tasks(list(ids)[:50], ('done', 'archived')))
 
     def card(self, card_id: str, board: str):
         scope = self._batch_scope()

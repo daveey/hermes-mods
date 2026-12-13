@@ -577,3 +577,47 @@ def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_bac
         assert {'S1', 'S2'} <= f._board_failures
     finally:
         lane.close()
+
+
+def test_deadline_failures_exhaust_despite_visible_ttl_renewals(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1',))
+    lane.cooldown = 0
+    now = [f.clock()]
+    f.clock = lambda: now[0]
+    calls = []
+    def timeout(*args, **kwargs):
+        calls.append(now[0])
+        raise TimeoutError('Aurora panel pass deadline exceeded')
+    f.compute = timeout
+    lane.pending['S1'] = time.time()
+    try:
+        for attempt in range(1, 7):
+            lane.service()
+            settle(lane)
+            assert len(calls) == attempt
+            count, at = lane.retries['S1']
+            assert count == attempt
+            # An unchanged stale/visible panel keeps asking every poll. It must
+            # not reset the retry budget or bypass the future timestamp.
+            for _ in range(25):
+                f._board_dirty.add('S1')
+                lane.service()
+            assert len(calls) == attempt
+            if at is not None:
+                assert at - now[0] == min(60, 3 * 2 ** (attempt - 1))
+                now[0] = at
+        assert lane.retries['S1'] == (6, None)
+        now[0] += 3600
+        assert lane.retry_at() is None
+        for _ in range(100):
+            f._board_dirty.add('S1')
+            lane.service()
+        assert len(calls) == 6
+        # A real source delta, unlike TTL demand, re-arms the owner.
+        lane._admit({'S1'}, time.time())
+        lane.service()
+        settle(lane)
+        assert len(calls) == 7
+        assert lane.retries['S1'][0] == 1
+    finally:
+        lane.close()

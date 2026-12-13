@@ -40,6 +40,9 @@ _AURORA_PASS_BASE_SESSIONS = 1
 # dedicated worker thread outside Feed.tick(), where a 0.85s tick budget causes
 # healthy multi-session batches to expire mid-batch and thrash on retries.
 _AURORA_BOARD_BATCH_BUDGET_S = 6.0
+# The panel shows recent receipts, not an owner's lifetime terminal archive.
+# Filter at CP before decoding/enriching; never cap or replace open membership.
+_AURORA_TERMINAL_PER_STATUS = 20
 
 
 class _AuroraReadPool:
@@ -176,6 +179,29 @@ class _AuroraPassReads:
             return {}
         return self._read(('summary', ids), lambda: self.client.get_cards_summary(list(ids)))
 
+    def terminal_tasks_client(self):
+        """Restrict core's terminal-inclusive listing before translation.
+
+        Open tasks have their own independent read. A mixed first page can be
+        filled by open tasks and hide all receipts (or translate open tasks twice).
+        Server-side status queries bound both payload and enrichment work.
+        """
+        shared = self
+
+        class TerminalClient:
+            def __getattr__(self, name):
+                return getattr(shared, name)
+
+            def list_cards(self, **kwargs):
+                if kwargs.get('include_terminal') and kwargs.get('owning_session_id'):
+                    return [row for status in ('done', 'archived')
+                            for row in shared.list_cards(**{
+                                **kwargs, 'status': status,
+                                'limit': _AURORA_TERMINAL_PER_STATUS})]
+                return shared.list_cards(**kwargs)
+
+        return TerminalClient()
+
     def session_tasks_client(self, ids):
         # Core's implicit-client singleton path uses the complete open board
         # (<500), whereas its explicit-client singleton path queries only 200.
@@ -239,10 +265,12 @@ class _AuroraPassReads:
             for sid in ids:
                 if self._stopped.is_set():
                     return
-                # Same terminal-inclusive query as done(); keep its independent limit.
-                kwargs = dict(owning_session_id=sid, include_terminal=True, limit=200)
-                self._warm_once(('list', tuple(sorted(kwargs.items()))),
-                                lambda: self.list_cards(**kwargs))
+                # Match done()'s server-filtered recent receipt reads exactly.
+                for status in ('done', 'archived'):
+                    kwargs = dict(owning_session_id=sid, include_terminal=True,
+                                  status=status, limit=_AURORA_TERMINAL_PER_STATUS)
+                    self._warm_once(('list', tuple(sorted(kwargs.items()))),
+                                    lambda kwargs=kwargs: self.list_cards(**kwargs))
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
                         if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
