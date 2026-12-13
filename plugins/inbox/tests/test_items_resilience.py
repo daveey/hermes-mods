@@ -86,6 +86,34 @@ def test_items_include_asks_zero_skips_aurora_query(monkeypatch):
     assert res["asks_configured"] is False
     assert res["asks_skipped"] is True
 
+def test_profile_payload_root_and_named_reads_overlap(tmp_path, monkeypatch):
+    """Remote root latency must not delay starting a named-profile read."""
+    import contextvars
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    api = _load_inbox_api()
+    root_entered, named_entered = threading.Event(), threading.Event()
+    scope = contextvars.ContextVar('request_scope', default='missing')
+    scope.set('root-request')
+    class Inbox:
+        def __init__(self, named=False):
+            self.named = named
+        @staticmethod
+        def for_home(home):
+            return Inbox(True)
+        def display_snapshot(self):
+            assert scope.get() == 'root-request'
+            (named_entered if self.named else root_entered).set()
+            assert (root_entered if self.named else named_entered).wait(1)
+            return dict(items=[], social_sessions=[], discussions={'same': 'named' if self.named else 'root'})
+    st = SimpleNamespace(Inbox=Inbox, _home=lambda: tmp_path,
+        profile_homes=lambda home: [('default', home), ('named', home / 'profiles/named')])
+    monkeypatch.setattr(api, '_store', lambda: st)
+    data = api._all_profile_payload('default')
+    assert root_entered.is_set() and named_entered.is_set()
+    assert data['discussions'] == {'same': 'root'}
+
+
 def test_profile_payload_reads_each_home_once_and_keeps_scope(monkeypatch):
     api = _load_inbox_api()
     calls = []

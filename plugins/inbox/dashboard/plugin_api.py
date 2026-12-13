@@ -196,7 +196,8 @@ def _map_named_profiles(st, fn, empty):
     if len(profiles) == 1:
         return [_safe(profiles[0])]
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-        return list(pool.map(_safe, profiles))
+        futures = [pool.submit(contextvars.copy_context().run, _safe, profile) for profile in profiles]
+        return [future.result() for future in futures]
 
 
 def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
@@ -478,8 +479,15 @@ def _all_profile_payload(prof: str) -> dict:
                 "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
                 "discussions": data["discussions"]}
 
-    own = read(prof, st.Inbox())
-    chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
+    # Start the root and sibling reads together; the root session lookup must
+    # not serialize every named profile behind its remote round trips.
+    if prof == "default":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            own_future = pool.submit(contextvars.copy_context().run, lambda: read(prof, st.Inbox()))
+            chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict)
+            own = own_future.result()
+    else:
+        own, chunks = read(prof, st.Inbox()), []
     result = {"items": list(own["items"]), "social_sessions": list(own["social_sessions"]), "discussions": {}}
     for chunk in chunks:
         result["items"].extend(chunk.get("items", []))
