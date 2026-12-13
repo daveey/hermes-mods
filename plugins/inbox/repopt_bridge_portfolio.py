@@ -104,12 +104,6 @@ def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, ca
     def _worker() -> None:
         while True:
             try:
-                # Expire enrichment on every pass, including a trailing event.
-                # Keep snapshots and generation intact for concurrent readers.
-                with _CACHE_LOCK:
-                    now = time.monotonic()
-                    for key in [key for key in _VIEW_CACHE if key[0] == str(home)]:
-                        _VIEW_CACHE[key] = (now - _TTL_S - 1, _VIEW_CACHE[key][1])
                 with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
                     _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
             except Exception:
@@ -202,15 +196,15 @@ def _compute_loops_and_repos(
                 log.debug("repopt_bridge: shared GET %s failed", path, exc_info=True)
                 return None
 
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="repopt-shared") as pool:
-            pending = {path: pool.submit(fetch_shared, path, timeout) for path, timeout in (
-                ("/v1/lanes", 6.0), ("/v1/asks", 4.0),
-                *([("/v1/workers", 6.0)] if repopt is not None and discovered else []),
-            )}
-            for path, future in pending.items():
-                response = future.result()
-                if isinstance(response, dict):
-                    shared_cp_responses[path] = response
+        pool = _bridge_pool("_SHARED_CP_POOL", 3, "repopt-shared")
+        pending = {path: pool.submit(fetch_shared, path, timeout) for path, timeout in (
+            ("/v1/lanes", 6.0), ("/v1/asks", 4.0),
+            *([("/v1/workers", 6.0)] if repopt is not None and discovered else []),
+        )}
+        for path, future in pending.items():
+            response = future.result()
+            if isinstance(response, dict):
+                shared_cp_responses[path] = response
         try:
             resp = shared_cp_responses.get("/v1/lanes")
             if isinstance(resp, dict):
@@ -346,12 +340,15 @@ def _compute_loops_and_repos(
             assert cp_cfg is not None
             return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
 
-        total_tasks = (len(loops) if enrich_loops else 0) + (len(extra_rm_lanes) if fetch_extra_rmixes else 0)
-        with ThreadPoolExecutor(max_workers=min(_PORTFOLIO_ENRICH_MAX_WORKERS, max(1, total_tasks))) as pool:
+        if enrich_loops or fetch_extra_rmixes:
+            pool = _bridge_pool("_PORTFOLIO_ENRICH_POOL", _PORTFOLIO_ENRICH_MAX_WORKERS, "repopt-enrich")
             enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
             rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
             enriched_results = [f.result() for f in enrich_futs]
             rmix_results = [f.result() for f in rmix_futs]
+        else:
+            enriched_results = []
+            rmix_results = []
 
         if enriched_results:
             by_lane_patch = {lname: patch for lname, patch, _, _ in enriched_results if patch}

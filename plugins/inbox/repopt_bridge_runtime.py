@@ -45,6 +45,22 @@ _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
 _VIEW_LAST_ERROR: dict[tuple[str, str, Optional[str]], str] = {}
 _FORCED_LIST_READS = None
+_SHARED_CP_POOL: Optional[ThreadPoolExecutor] = None
+_PORTFOLIO_ENRICH_POOL: Optional[ThreadPoolExecutor] = None
+_CP_PREFETCH_POOL: Optional[ThreadPoolExecutor] = None
+
+
+def _bridge_pool(attr: str, max_workers: int, prefix: str) -> ThreadPoolExecutor:
+    g = globals()
+    pool = g.get(attr)
+    if pool is not None:
+        return pool
+    with _CACHE_LOCK:
+        pool = g.get(attr)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+            g[attr] = pool
+        return pool
 
 
 def _forced_list_reads():

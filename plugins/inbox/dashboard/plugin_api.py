@@ -183,6 +183,24 @@ def _aurora_allowed_in_items() -> bool:
     return True
 
 
+_POOL_LOCK = threading.Lock()
+_PROFILE_FANOUT_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_PROFILE_ROOT_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_ITEMS_GATHER_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+
+def _get_pool(attr: str, max_workers: int, prefix: str) -> concurrent.futures.ThreadPoolExecutor:
+    pool = globals().get(attr)
+    if pool is not None:
+        return pool
+    with _POOL_LOCK:
+        pool = globals().get(attr)
+        if pool is None:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+            globals()[attr] = pool
+        return pool
+
+
 def _map_named_profiles(st, fn, empty):
     """Run ``fn(name, home)`` across named profiles concurrently, swallowing per-profile errors."""
     profiles = list(st.profile_homes(st._home())[1:])
@@ -193,8 +211,9 @@ def _map_named_profiles(st, fn, empty):
             return empty()
     if len(profiles) <= 1:
         return [_safe(p) for p in profiles]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-        return [f.result() for f in [pool.submit(contextvars.copy_context().run, _safe, p) for p in profiles]]
+    pool = _get_pool("_PROFILE_FANOUT_POOL", 6, "inbox-prof-fanout")
+    futures = [pool.submit(contextvars.copy_context().run, _safe, p) for p in profiles]
+    return [f.result() for f in futures]
 
 
 def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
@@ -476,10 +495,9 @@ def _all_profile_payload(prof: str) -> dict:
                 "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
                 "discussions": data["discussions"]}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:  # root read overlaps named fan-out
-        own_f = pool.submit(contextvars.copy_context().run, read, prof, st.Inbox())
-        chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
-        own = own_f.result()
+    own_f = _get_pool("_PROFILE_ROOT_POOL", 2, "inbox-prof-root").submit(contextvars.copy_context().run, read, prof, st.Inbox())
+    chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
+    own = own_f.result()
     result = {"items": list(own["items"]), "social_sessions": list(own["social_sessions"]), "discussions": {}}
     for chunk in chunks:
         result["items"].extend(chunk.get("items", []))
@@ -491,12 +509,12 @@ def _all_profile_payload(prof: str) -> dict:
 
 def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
     prof = _profile()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_profiles = pool.submit(contextvars.copy_context().run, _all_profile_payload, prof)
-        f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
-        data = f_profiles.result()
-        asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
-        rows, social_rows, discussions = data["items"], data["social_sessions"], data["discussions"]
+    pool = _get_pool("_ITEMS_GATHER_POOL", 4, "inbox-items")
+    f_profiles = pool.submit(contextvars.copy_context().run, _all_profile_payload, prof)
+    f_asks = pool.submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
+    data = f_profiles.result()
+    asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
+    rows, social_rows, discussions = data["items"], data["social_sessions"], data["discussions"]
     out: Dict[str, Any] = {
         "items": rows,
         "asks": asks_rows,
