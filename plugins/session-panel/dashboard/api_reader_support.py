@@ -57,6 +57,18 @@ class _AuroraReadPool:
         self.translators = ThreadPoolExecutor(max_workers=1,
                                              thread_name_prefix='panel-aurora-translate')
         self.translation_slot = threading.BoundedSemaphore(1)
+        # Coordinators also allocate/decode large snapshots. Reuse their threads
+        # across passes instead of leaving a new set of allocator arenas behind
+        # on every hydration sweep.
+        self.coordinators = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
+                                              thread_name_prefix='panel-aurora-read')
+        self._resolve_poller_reads()
+
+    def shutdown(self):
+        for pool in (self.coordinators, self.translators, self.pool):
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _resolve_poller_reads(self):
         # Resolve optional core integration once, not once per HTTP request.
         # Failed imports are not cached by Python and can repeatedly scan slow
         # import paths in standalone/no-core panel hosts.
@@ -117,7 +129,6 @@ class _AuroraPassReads:
     executor thread (comments, parents and run heartbeats still revalidate).
     """
     def __init__(self, client, *, implicit_client=True, io_pool=None, deadline=None):
-        from concurrent.futures import ThreadPoolExecutor
         self.client = client
         self.deadline = deadline if deadline is not None else time.monotonic() + _AURORA_PASS_BUDGET_S
         self._owns_io = io_pool is None
@@ -128,8 +139,8 @@ class _AuroraPassReads:
         self._warming = set()
         self._warming_reads = set()
         self._stopped = threading.Event()
-        self._pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
-                                        thread_name_prefix='panel-aurora-read')
+        self._pool = self._io.coordinators
+        self._prefetch_futures = []
 
     def __getattr__(self, name):
         return getattr(self.client, name)
@@ -239,7 +250,8 @@ class _AuroraPassReads:
             if ids not in self._warming:
                 self._warming.add(ids)
                 try:
-                    self._pool.submit(self._warm, ids, frozenset(statuses), card_limit)
+                    self._prefetch_futures.append(
+                        self._pool.submit(self._warm, ids, frozenset(statuses), card_limit))
                 except RuntimeError:
                     return
 
@@ -298,10 +310,15 @@ class _AuroraPassReads:
 
     def close(self):
         self._stopped.set()
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        # Only this pass's coordinators must drain; the reader's executor stays
+        # alive for the next pass. Cancellation does not stop running transports.
+        from concurrent.futures import wait
+        for future in self._prefetch_futures:
+            future.cancel()
+        wait(self._prefetch_futures)
+        self._prefetch_futures.clear()
         if self._owns_io:
-            self._io.pool.shutdown(wait=False, cancel_futures=True)
-            self._io.translators.shutdown(wait=False, cancel_futures=True)
+            self._io.shutdown()
         # A timed-out translator may retain this pass in an exception traceback.
         # Do not retain every successful raw snapshot until cyclic GC runs.
         with self._lock:

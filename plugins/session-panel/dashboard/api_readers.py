@@ -7,6 +7,7 @@ class CoreReaders(_CardDetailReaders):
         self._local = threading.local()
         self._aurora_io_lock = threading.Lock()
         self._aurora_io = None
+        self._card_pool = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
         self._unavailable_lock = threading.Lock()
@@ -63,6 +64,15 @@ class CoreReaders(_CardDetailReaders):
 
     def retire(self) -> None:
         self.release()
+        with self._aurora_io_lock:
+            pool, self._aurora_io = self._aurora_io, None
+            cards, self._card_pool = self._card_pool, None
+        if pool is not None:
+            pool.shutdown()
+        if cards is not None:
+            cards.shutdown(wait=False, cancel_futures=True)
+        with self._aurora_sessions_lock:
+            self._aurora_sessions_cache.clear()
 
     def stamps(self):
         return self.external_stamps()
@@ -752,13 +762,20 @@ class CoreReaders(_CardDetailReaders):
                     return key, self._card(key[0], key[1])
                 finally:
                     self._local.batch = previous
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_AURORA_READ_WORKERS, len(misses))) as pool:
-                for key, value in pool.map(_fetch, misses):
-                    if value is None:
-                        continue
-                    if cards_cache is not None:
-                        cards_cache[key] = value
-                    for idx in miss_positions[key]:
-                        results[idx] = copy.deepcopy(value)
+            # Keep allocation-heavy translators on stable threads. A fresh pool
+            # per BFS frontier leaves glibc arenas fragmented after every sweep.
+            # Separate from prefetch and raw I/O: these workers may wait on both.
+            with self._aurora_io_lock:
+                if self._card_pool is None:
+                    self._card_pool = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=_AURORA_READ_WORKERS, thread_name_prefix='panel-card-read')
+                pool = self._card_pool
+            for key, value in pool.map(_fetch, misses):
+                if value is None:
+                    continue
+                if cards_cache is not None:
+                    cards_cache[key] = value
+                for idx in miss_positions[key]:
+                    results[idx] = copy.deepcopy(value)
         return results
 

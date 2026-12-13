@@ -139,6 +139,68 @@ def test_prefetch_does_not_clone_discarded_consumer_result(api):
         reads.close()
 
 
+def test_prefetch_workers_are_reused_across_passes(api):
+    import time
+    io = api._AuroraReadPool()
+    workers = set()
+    try:
+        for _ in range(12):
+            reads = api._AuroraPassReads(CountingCP(0), io_pool=io,
+                                         deadline=time.monotonic() + 5)
+            assert reads._pool is io.coordinators
+            finished = threading.Event()
+            def warm(*args):
+                workers.add(threading.current_thread())
+                finished.set()
+            reads._warm = warm
+            reads.prefetch([['S']], {'running'}, 10)
+            assert finished.wait(5)
+            reads.close()
+            assert not reads._prefetch_futures and not reads._reads
+        assert len(workers) <= api._AURORA_READ_WORKERS
+        assert not io.coordinators._shutdown
+    finally:
+        io.shutdown()
+    assert io.coordinators._shutdown and io.pool._shutdown and io.translators._shutdown
+
+
+def test_retire_releases_reader_lifetime_workers(api, tmp_path):
+    reader = api.CoreReaders(state_db=tmp_path / 'state.db')
+    pool = reader._aurora_io = api._AuroraReadPool()
+    reader._aurora_sessions_cache['S'] = (0, {'id': 'S'})
+    reader.retire()
+    reader.retire()
+    assert reader._aurora_io is None and not reader._aurora_sessions_cache
+    assert all(p._shutdown for p in (pool.pool, pool.translators, pool.coordinators))
+
+
+def test_card_workers_are_reused_and_retired(api, tmp_path, monkeypatch):
+    import time
+    reader = api.CoreReaders(state_db=tmp_path / 'state.db')
+    monkeypatch.setattr(reader, '_aurora_kanban_active', lambda: True)
+    workers, scopes = set(), []
+    def card(cid, board):
+        workers.add(threading.current_thread())
+        scopes.append(getattr(reader._local, 'batch', None))
+        time.sleep(0.002)
+        return {'id': cid}
+    monkeypatch.setattr(reader, '_card', card)
+    try:
+        for i in range(12):
+            client = object()
+            reader._local.batch = {'aurora_client': client}
+            assert reader.cards_batch([('one', 'b'), ('two', 'b')]) == [
+                {'id': 'one'}, {'id': 'two'}]
+            assert all(s['aurora_client'] is client for s in scopes[-2:])
+        pool = reader._card_pool
+        assert len(workers) <= api._AURORA_READ_WORKERS
+        # The injected pass must not leak into the next task on a reused thread.
+        assert pool.submit(lambda: getattr(reader._local, 'batch', None)).result() is None
+    finally:
+        reader.retire()
+    assert pool._shutdown and reader._card_pool is None
+
+
 def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypatch):
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     f = api._load_feed().Feed(r, emit=lambda _: None)
