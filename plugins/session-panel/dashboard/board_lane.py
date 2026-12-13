@@ -81,10 +81,17 @@ class BoardLane:
         while not self.service_stop.is_set():
             with self.feed.lock:
                 now = time.monotonic()
-                due = [end + self.cooldown for session, (token, end) in self.read_ends.items()
-                       if session in self.pending and session not in self.active
-                       and self.feed._watch_tokens.get(session) is token
-                       and len(self.active) < self.capacity]
+                due = []
+                for session, (token, end) in self.read_ends.items():
+                    if (session not in self.pending or session in self.active
+                            or self.feed._watch_tokens.get(session) is not token
+                            or len(self.active) >= self.capacity):
+                        continue
+                    retry = self.retries.get(session)
+                    if retry is not None and retry[1] is None:
+                        continue  # exhausted: only a source event re-arms this chat
+                    retry_due = now + max(0.0, retry[1] - self.feed.clock()) if retry else now
+                    due.append(max(end + self.cooldown, retry_due))
             self.service_wake.wait(max(0.0, min(due) - now) if due else None)
             self.service_wake.clear()
             if self.service_stop.is_set() or self.feed.stopped.is_set():
@@ -106,7 +113,14 @@ class BoardLane:
 
     def retry_at(self):
         with self.feed.lock:
-            ats = [at for _, at in self.retries.values() if at is not None]
+            now = self.feed.clock()
+            demanded = {s for s, expires in self.feed._board_requested.items() if expires > now}
+            demanded.update(s for s, expires in self.feed._panel_subscribers.values() if expires > now)
+            # Hidden failures retain their budget but must not keep waking the
+            # producer on an overdue deadline. Renewed demand wakes service.
+            ats = [at for session, (_, at) in self.retries.items()
+                   if at is not None and session not in self.active and session not in self.pending
+                   and (not self.visible_only or session in demanded)]
             if self.capture_retry_at is not None:
                 ats.append(self.capture_retry_at)
             return min(ats) if ats else None
@@ -158,7 +172,8 @@ class BoardLane:
             for session in f._board_dirty & demanded:
                 if session in f.interest and session in f.bundles:
                     self.pending.setdefault(session, time.time())
-                    self.read_ends.pop(session, None)  # attach is immediately actionable
+                    if session not in self.retries:
+                        self.read_ends.pop(session, None)  # first attach is immediately actionable
             f._board_dirty.difference_update(self.pending)
             while True:
                 try:
@@ -172,13 +187,19 @@ class BoardLane:
                 self.read_ends[session] = (token, ended)
                 if error:
                     count = self.retries.get(session, (0, None))[0] + 1
-                    self.retries[session] = (count, f._backoff(count))
+                    # Board failures cost seconds of work, unlike cheap feed
+                    # retries. Bound automatic attempts, retaining the failure
+                    # across visibility renewals and stale-bundle TTL refreshes.
+                    self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
+                                             if count <= 5 else None)
                 else:
                     self.retries.pop(session, None)
             for session, (_, at) in list(self.retries.items()):
-                if at is not None and now >= at:
+                if session not in f.interest:
+                    self.retries.pop(session, None)
+                    continue
+                if at is not None and now >= at and session not in self.active:
                     self.pending.setdefault(session, time.time())
-                    self.retries[session] = (self.retries[session][0], None)
             self.read_ends = {s: value for s, value in self.read_ends.items()
                               if f._watch_tokens.get(s) is value[0]}
             batching = self.capacity == 1 and self.batch_max > 1
@@ -196,7 +217,9 @@ class BoardLane:
                 if self.visible_only and session not in demanded:
                     self.pending.pop(session, None)
                     f._board_dirty.add(session)
-                    self.retries.pop(session, None)
+                    continue
+                retry = self.retries.get(session)
+                if retry is not None and (retry[1] is None or now < retry[1]):
                     continue
                 last = self.read_ends.get(session)
                 if last is not None and time.monotonic() < last[1] + self.cooldown:
@@ -362,7 +385,7 @@ class BoardLane:
                 # each chat executes the reducer/dependency loaders twice.
                 stack.enter_context(f.model_pass())
                 scope = getattr(rd, 'batch', None)
-                if len(todo) > 1 and callable(scope):
+                if callable(scope):
                     try:
                         stack.enter_context(scope([item[0] for item in todo]))
                     except Exception:

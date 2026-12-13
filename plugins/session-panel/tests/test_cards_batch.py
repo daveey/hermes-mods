@@ -157,6 +157,8 @@ class CountingCP:
             rows = [v['card'] for v in self.cards.values()]
             if 'owning_session_id' in kwargs:
                 rows = [c for c in rows if c.get('owning_session_id') == kwargs['owning_session_id']]
+            if kwargs.get('status'):
+                rows = [c for c in rows if c['status'] == kwargs['status']]
             if not kwargs.get('include_terminal'):
                 rows = [c for c in rows if c['status'] not in ('done', 'archived', 'cancelled')]
             return rows[:kwargs.get('limit', 500)]
@@ -211,9 +213,9 @@ def test_aurora_tick_shares_raw_reads_across_chunks_and_matches_real_reducer(mon
     batched.tick()
     assert not batched.failures
     assert {s: batched.bundles[s]['bundle']['model'] for s in sessions} == oracle
-    # One open listing + one terminal listing per owner, not per lineage/chat.
+    # One open listing + two status-filtered receipt lists per owner, not per chat.
     lists = {k: v for k, v in cp.calls.items() if k[0] == 'list'}
-    assert len(lists) == 8 and set(lists.values()) == {1}, lists
+    assert len(lists) == 15 and set(lists.values()) == {1}, lists
     details = {k: v for k, v in cp.calls.items() if k[0] == 'card'}
     assert len(details) == 15 and set(details.values()) == {1}, details
     assert sum(cp.calls.values()) < serial_calls
@@ -312,8 +314,8 @@ def test_shared_prefetch_followers_do_not_starve_other_lineages(stalled):
         shared.close()
     if stalled == 'card':
         assert cp.calls[('card', 'shared-a')] == 1
-    assert cp.calls[('list', (('include_terminal', True), ('limit', 200),
-                              ('owning_session_id', 'shared')))] == 1
+    assert cp.calls[('list', (('include_terminal', True), ('limit', 20),
+                              ('owning_session_id', 'shared'), ('status', 'done')))] == 1
 
 
 def test_prefetch_does_not_clone_the_open_board_per_lineage(monkeypatch):
@@ -843,7 +845,7 @@ def test_full_terminal_page_never_hides_newer_open_membership(monkeypatch, tmp_p
     monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {s: {} for s in ids})
     with r.pass_scope(), r.batch(['root']):
         assert [c['id'] for c in r.linked(['root'])] == ['new']
-        assert len(r.done(['root'])) == 200
+        assert len(r.done(['root'])) == api._AURORA_TERMINAL_PER_STATUS
 
 
 def test_explicitly_bound_core_client_keeps_its_singleton_limit(monkeypatch, tmp_path):
@@ -1019,3 +1021,37 @@ def test_pass_budget_scales_with_dirty_sessions_but_is_capped(monkeypatch, tmp_p
         time.sleep(0.02)
         r.extend_pass_budget(1000)
         assert held['deadline'] - t0 == pytest.approx(2.0)
+
+def test_800_card_owner_bounds_terminal_translation_before_enrichment(monkeypatch, tmp_path):
+    ak = pytest.importorskip('hermes_cli.aurora_kanban')
+    cp = CountingCP(1)
+    cp.cards = {}
+    for i in range(800):
+        status = 'ready' if i < 4 else ('done' if i % 2 else 'archived')
+        cid = f'large-{i}'
+        cp.cards[cid] = {'card': {'id': cid, 'title': cid, 'status': status,
+            'lane': 'example', 'owning_session_id': 'S0', 'version': 1},
+            'runs': [], 'comments': [], 'dependencies': []}
+    api, r = _current_core_reader(monkeypatch, tmp_path, cp)
+    monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {
+        s: {'_lineage_ids': [s]} for s in ids})
+    translated = []
+    real = ak.translate_card
+    def translate(card, *args, **kwargs):
+        translated.append(card['id'])
+        return real(card, *args, **kwargs)
+    monkeypatch.setattr(ak, 'translate_card', translate)
+    start, cpu = time.monotonic(), time.process_time()
+    with r.batch(['S0']):
+        bundle = api._load_feed().Feed(r, emit=lambda _: None).compute('S0')
+        opened, done = bundle['tasks'], bundle['done']
+    elapsed, consumed = time.monotonic() - start, time.process_time() - cpu
+    assert len(opened) == 4
+    assert len(done) == 40
+    assert len(bundle['cards']) == 4
+    assert len(translated) == 2 * len(opened) + len(done)
+    assert set(t['status'] for t in done) == {'done', 'archived'}
+    assert elapsed < 1.0 and consumed < 0.5, (elapsed, consumed)
+    assert not any(dict(k[1]).get('include_terminal') and 'status' not in dict(k[1])
+                   for k in cp.calls if k[0] == 'list')
+    print(f'800-card owner: wall={elapsed:.4f}s cpu={consumed:.4f}s translated={len(translated)}')
