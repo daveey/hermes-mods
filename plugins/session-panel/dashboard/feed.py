@@ -144,13 +144,11 @@ PROCESS_LOCK = threading.Lock()
 RESTART = None               # plugin_api.feed: a plugin reload restarts (resumes) the feed at once
 log = logging.getLogger('session-panel')
 _MODEL_PATH = Path(__file__).resolve().parents[1] / 'model.py'
-# Cache immutable compilation only, keyed by exact bytes and filename. Each
-# call still reads current content and executes into new globals, including all
-# dependency loaders; reloads and caller mutations cannot reuse a stale module.
+# Cache bytecode by exact content; execute each generation into fresh globals.
 from functools import lru_cache
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=9)
 def _model_code(source, filename):
     return compile(source, filename, 'exec')
 
@@ -177,6 +175,8 @@ def _model():
         spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
+        # Share immutable bytecode only; every model part gets fresh globals.
+        mod._model_part_code = _model_code
         mod._hermes_loading = True
         prev = sys.modules.get(spec.name)
         sys.modules[spec.name] = mod

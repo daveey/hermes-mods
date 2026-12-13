@@ -60,6 +60,23 @@ def test_imported_dependency_is_reexecuted_and_paths_are_distinct(tmp_path, monk
     assert feedmod._model().value == 2
 
 
+def test_real_split_model_compiles_parts_once_but_keeps_fresh_globals(monkeypatch):
+    feedmod._model_code.cache_clear()
+    original, calls = builtins.compile, []
+    def counted(source, filename, *args, **kwargs):
+        if os.path.basename(filename).startswith('model'):
+            calls.append(filename)
+        return original(source, filename, *args, **kwargs)
+    monkeypatch.setattr(builtins, 'compile', counted)
+    first = feedmod._model()
+    first._private_probe = {'private'}
+    second = feedmod._model()
+    assert first is not second
+    assert not hasattr(second, '_private_probe')
+    assert len(calls) == 9 and len(set(calls)) == 9
+    assert feedmod._model_code.cache_info().currsize == 9
+
+
 def test_concurrent_models_have_isolated_globals(tmp_path, monkeypatch):
     path = tmp_path / 'model.py'
     path.write_text('items = []\n')
