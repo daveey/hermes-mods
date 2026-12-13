@@ -439,7 +439,7 @@ test('inline parity disclosures expand together and preserve real mitigation ide
       headline: { label: 'Claims', value: 0 }, checks: [{ name: 'Domain check' }] } },
     incidents: [
       { id: 'repair', domain: 'example', severity: 'critical', title: 'Repair incident',
-        detail: 'See ([https://example.test/run;id=42(step(2))]), http://example.test/docs. "https://example.test/(guide)" https://[::1]/read. javascript:alert(1) file:///tmp/x data:text/html,x javascript:https://example.test/trap javascript:"https://example.test/trap" https://u:p@example.test/private https://@example.test/private https:///bad <img src=x>',
+        detail: `See ([https://example.test/run;id=42(step(2))]), http://example.test/docs. "https://example.test/(guide)" https://[::1]/read. https://example.test/o'clock https://example.test/run) https://example.test/run] https://example.test/run} {https://example.test/wrapped} https://example.test/?q=o'clock 'https://example.test/o'clock' https://u'at@example.test/private javascript:alert(1) file:///tmp/x data:text/html,x javascript:https://example.test/trap javascript:"https://example.test/trap" https://u:p@example.test/private https://@example.test/private https:///bad <img src=x>`,
         mitigation: { owner: 'Hermes', state: 'queued', title: 'Repair queue', card_id: 'card-123' } },
       { id: 'unknown', severity: 'degraded', title: 'Unknown incident', repair_card_id: 'legacy-456' }
     ],
@@ -459,7 +459,10 @@ test('inline parity disclosures expand together and preserve real mitigation ide
   assert.match(treeText(expanded), /Domain check/)
   const found = treeNodes(expanded)
   assert.deepEqual(found.filter(n => n.type === 'a').map(n => n.props.href),
-    ['https://example.test/run;id=42(step(2))', 'http://example.test/docs', 'https://example.test/(guide)', 'https://[::1]/read'])
+    ['https://example.test/run;id=42(step(2))', 'http://example.test/docs', 'https://example.test/(guide)', 'https://[::1]/read',
+      "https://example.test/o'clock", 'https://example.test/run)', 'https://example.test/run]',
+      'https://example.test/run}', 'https://example.test/wrapped', "https://example.test/?q=o'clock",
+      "https://example.test/o'clock"])
   assert.ok(found.filter(n => n.type === 'a').every(n => n.props.rel === 'noopener noreferrer' && n.props.target === '_blank'))
   assert.ok(found.every(n => !n.props?.dangerouslySetInnerHTML))
   assert.match(treeText(expanded), /Owner: HermesState: queuedMitigation: Repair queue/)

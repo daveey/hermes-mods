@@ -543,13 +543,15 @@ const disclosure = (label, open, toggle) => jsx('button', {
   children: `${open ? '▾' : '▸'} ${label}`
 })
 
-function trimUrlPunctuation(value) {
-  const pairs = { ')': '(', ']': '[', '}': '{' }
+function trimUrlPunctuation(value, precedingText) {
+  const pairs = { ')': '(', ']': '[', '}': '{', "'": "'" }
+  const proseOpeners = precedingText.match(/[([{]*'?$/)[0]
   const depth = { '(': 0, '[': 0, '{': 0 }
   const unmatched = new Set()
   for (let i = 0; i < value.length; i++) {
     const char = value[i]
     if (Object.hasOwn(depth, char)) depth[char]++
+    else if (char === "'") unmatched.add(i)
     else if (Object.hasOwn(pairs, char)) {
       const opener = pairs[char]
       if (depth[opener]) depth[opener]--
@@ -557,23 +559,33 @@ function trimUrlPunctuation(value) {
     }
   }
   let end = value.length
-  while (end && (/[.,!?]/.test(value[end - 1]) || unmatched.has(end - 1))) end--
+  let nextOpener = 0
+  while (end) {
+    const char = value[end - 1]
+    if (!/[.,!?]/.test(char)) {
+      if (!unmatched.has(end - 1)) break
+      const opener = proseOpeners.indexOf(pairs[char], nextOpener)
+      if (opener === -1) break
+      nextOpener = opener + 1
+    }
+    end--
+  }
   return value.slice(0, end)
 }
 
 function detailText(value) {
-  const parts = str(value).split(/(https?:\/\/[^\s<>"'`]+)(?=$|[\s<>"'`])/gi)
+  const parts = str(value).split(/(https?:\/\/[^\s<>"`]+)(?=$|[\s<>"`])/gi)
   return jsx('span', {
     className: 'hh-detail-text',
     children: parts.map((part, index) => {
       if (index % 2 === 0 || !/^https?:\/\/[^/]/i.test(part) || /[\\\u0000-\u001f\u007f]/.test(part)) return part
-      const urlText = trimUrlPunctuation(part)
+      const urlText = trimUrlPunctuation(part, parts[index - 1])
       try {
         const url = new URL(urlText)
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !url.hostname || /^https?:\/\/[^/?#]*@/i.test(urlText)) return part
         // Only link a standalone URL, not a substring of another URL or scheme.
         if (parts[index - 1] && !/(?:^|[\s([{])["\x27`]?$/.test(parts[index - 1])) return part
-        return [jsx('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer', children: urlText }, index), part.slice(urlText.length)]
+        return [jsx('a', { href: urlText, target: '_blank', rel: 'noopener noreferrer', children: urlText }, index), part.slice(urlText.length)]
       } catch { return part }
     })
   })
