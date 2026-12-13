@@ -58,8 +58,12 @@ not a reliable lane mapping: notifications refresh the aggregate rather than
 patching rows. `client-aurora-invalidation.js` coalesces bursts on a 400ms
 leading-edge timer and serializes push passes, retaining one trailing pass for
 notifications received during a read. Hidden windows defer until shown.
-Portfolio refresh uses `refresh=1` to invalidate backend portfolio/detail TTL
-caches before reading selected detail; older in-flight reads are awaited first.
+Portfolio invalidation uses `revalidate=1`: return the cached snapshot while a
+single background pass refreshes enrichment, without discarding in-flight view
+writes. Explicit `refresh=1` remains synchronous. Selected detail uses its own
+SWR refresh; older in-flight reads are awaited first. Cold lane reads overlap
+fixed CP getters in a bounded four-thread pool; query-dependent card paging and
+optional-read degradation remain owned by the upstream collector.
 Disposal removes the subscription, cancels the timer, and fences queued reads.
 
 The 5-minute Inbox poll remains for non-CP inputs. A healthy SSE lease (renewed

@@ -89,21 +89,37 @@ def _ask_lane(ask: dict[str, Any]) -> str:
     return str(ask.get("lane") or ctx_obj.get("lane") or card_obj.get("lane") or inbox_ln).strip()
 
 
-def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str) -> None:
+_LIST_DIRTY: set[str] = set()
+
+
+def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str,
+                           *, revalidate: bool = False) -> None:
     with _CACHE_LOCK:
         if cache_key in _LIST_REFRESHING:
+            if revalidate:
+                _LIST_DIRTY.add(cache_key)
             return
         _LIST_REFRESHING.add(cache_key)
 
     def _worker() -> None:
-        try:
-            with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
-                _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
-        except Exception:
-            log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
-        finally:
+        while True:
+            try:
+                # Expire enrichment on every pass, including a trailing event.
+                # Keep snapshots and generation intact for concurrent readers.
+                with _CACHE_LOCK:
+                    now = time.monotonic()
+                    for key in [key for key in _VIEW_CACHE if key[0] == str(home)]:
+                        _VIEW_CACHE[key] = (now - _TTL_S - 1, _VIEW_CACHE[key][1])
+                with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
+                    _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
+            except Exception:
+                log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
             with _CACHE_LOCK:
+                if cache_key in _LIST_DIRTY:
+                    _LIST_DIRTY.discard(cache_key)
+                    continue
                 _LIST_REFRESHING.discard(cache_key)
+                return
 
     threading.Thread(target=_worker, name=f"repopt-list-{win}", daemon=True).start()
 
@@ -113,6 +129,7 @@ def list_loops_and_repos(
     *,
     window: str = "7d",
     force_refresh: bool = False,
+    revalidate: bool = False,
 ) -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     global _CACHE_GEN
@@ -136,12 +153,12 @@ def list_loops_and_repos(
             hit = _LIST_CACHE.get(cache_key)
             if hit is not None:
                 age = now - hit[0]
-                if age < _TTL_S:
+                if not revalidate and age < _TTL_S:
                     return hit[1]
                 if age < _STALE_TTL_S:
                     stale_hit = hit[1]
         if stale_hit is not None:
-            _schedule_list_refresh(home, repopt, win, win_hours, cache_key)
+            _schedule_list_refresh(home, repopt, win, win_hours, cache_key, revalidate=revalidate)
             return stale_hit
 
     with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
@@ -173,8 +190,25 @@ def _compute_loops_and_repos(
     needs_you_by_lane: dict[str, int] = {}
     if cp_cfg is not None:
         base_url, token = cp_cfg
+
+        def fetch_shared(path, timeout):
+            try:
+                return _aurora_cp().get(base_url, token, path, timeout=timeout)
+            except Exception:
+                log.debug("repopt_bridge: shared GET %s failed", path, exc_info=True)
+                return None
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="repopt-shared") as pool:
+            pending = {path: pool.submit(fetch_shared, path, timeout) for path, timeout in (
+                ("/v1/lanes", 6.0), ("/v1/asks", 4.0),
+                *([("/v1/workers", 6.0)] if repopt is not None and discovered else []),
+            )}
+            for path, future in pending.items():
+                response = future.result()
+                if isinstance(response, dict):
+                    shared_cp_responses[path] = response
         try:
-            resp = _aurora_cp().get(base_url, token, "/v1/lanes", timeout=6.0)
+            resp = shared_cp_responses.get("/v1/lanes")
             if isinstance(resp, dict):
                 shared_cp_responses["/v1/lanes"] = resp
             lanes_list = resp.get("lanes") if isinstance(resp, dict) else None
@@ -193,7 +227,7 @@ def _compute_loops_and_repos(
         except Exception:
             log.debug("repopt_bridge: GET /v1/lanes failed", exc_info=True)
         try:
-            asks_resp = _aurora_cp().get(base_url, token, "/v1/asks", timeout=4.0)
+            asks_resp = shared_cp_responses.get("/v1/asks")
             if isinstance(asks_resp, dict):
                 shared_cp_responses["/v1/asks"] = asks_resp
                 asks_list = asks_resp.get("asks")
@@ -268,14 +302,6 @@ def _compute_loops_and_repos(
     role_mix_by_lane: dict[str, dict[str, Any]] = {}
 
     if enrich_loops or fetch_extra_rmixes:
-        if enrich_loops and cp_cfg is not None:
-            try:
-                workers_resp = _aurora_cp().get(cp_cfg[0], cp_cfg[1], "/v1/workers", timeout=6.0)
-                if isinstance(workers_resp, dict):
-                    shared_cp_responses["/v1/workers"] = workers_resp
-            except Exception:
-                log.debug("repopt_bridge: shared GET /v1/workers failed", exc_info=True)
-
         def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], Optional[dict[str, Any]]]:
             lname = str(entry.get("lane") or "").strip()
             patch: dict[str, Any] = {}

@@ -189,6 +189,42 @@ def get_loop_view(
         )
 
 
+def _prefetch_view_getter(getter, lane_name, pool):
+    """Overlap fixed CP reads once the lane is known; leave dynamic paging alone.
+
+    Request-local only: no cross-home/token cache, stale writes or cached failures.
+    Match the complete query, so different windows/limits always reach CP.
+    """
+    futures = {}
+    started = False
+
+    def key(path, params):
+        return path, json.dumps(params or {}, sort_keys=True)
+
+    def get(path, params=None):
+        nonlocal started
+        future = futures.get(key(path, params))
+        result = future.result() if future is not None else getter(path, params)
+        if not started and path == "/v1/lanes" and not params:
+            started = True
+            lanes = result.get("lanes", []) if isinstance(result, dict) else []
+            if any(isinstance(row, dict) and row.get("name") == lane_name for row in lanes):
+                for target, query in (
+                    (f"/v1/lanes/{lane_name}/situational-slug", None),
+                    (f"/v1/lanes/{lane_name}/dependencies", {"limit": 5000}),
+                    ("/v1/asks", {"lane": lane_name, "limit": 500}),
+                    ("/v1/workers", None),
+                    (f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/role-telemetry", None),
+                    ("/v1/cards", {"lane": lane_name, "include_terminal": "true",
+                                   "order": "updated_desc", "limit": 500, "offset": 0,
+                                   "view": "summary"}),
+                ):
+                    futures[key(target, query)] = pool.submit(getter, target, query)
+        return result
+
+    return get
+
+
 def _compute_loop_view(
     home: Path,
     repopt: Any,
@@ -255,18 +291,23 @@ def _compute_loop_view(
         getter = _capturing_getter
 
     loop_view = _repopt_submod(repopt, "loop_view")
-    try:
-        view = loop_view.build_unified_view(
-            getter,
-            lane_name,
-            loop=matched_loop,
-            repo_dir=matched_path,
-            cp_url=base_url,
-            cp_token=token,
-            campaign_id=camp,
-        )
-    except loop_view.LaneNotFound as exc:
-        raise KeyError(f"unknown lane: {lane_name}") from exc
+    # The upstream collector consumes these independent reads sequentially.
+    # Keep paging, fallback and optional-read error handling in that collector:
+    # futures raise only when the original call site consumes their result.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="repopt-cp") as pool:
+        parallel_getter = _prefetch_view_getter(getter, lane_name, pool) if getter else None
+        try:
+            view = loop_view.build_unified_view(
+                parallel_getter,
+                lane_name,
+                loop=matched_loop,
+                repo_dir=matched_path,
+                cp_url=base_url,
+                cp_token=token,
+                campaign_id=camp,
+            )
+        except loop_view.LaneNotFound as exc:
+            raise KeyError(f"unknown lane: {lane_name}") from exc
 
     if base_url and token is not None and isinstance(view, dict) and view.get("lane_status") != "missing_lane":
         if "lane" not in captured_lane:
