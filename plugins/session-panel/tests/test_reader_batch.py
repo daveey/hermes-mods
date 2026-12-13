@@ -188,7 +188,7 @@ def test_card_workers_are_reused_and_retired(api, tmp_path, monkeypatch):
     try:
         for i in range(12):
             client = object()
-            reader._local.batch = {'aurora_client': client}
+            reader._local.batch = {'aurora_client': client, 'cards': {}}
             assert reader.cards_batch([('one', 'b'), ('two', 'b')]) == [
                 {'id': 'one'}, {'id': 'two'}]
             assert all(s['aurora_client'] is client for s in scopes[-2:])
