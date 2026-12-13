@@ -28,7 +28,7 @@ test('breakdowns lazily loads fixed 24h sinks, renders fleet lane efficiency, an
     await ui.click(document.querySelector('[data-tab="breakdowns"]'))
     assert.equal(calls.filter(p => p === '/v1/value?range=24h').length, 1)
     const lanes = document.querySelector('[data-table="lanes"]')
-    assert.deepEqual([...lanes.querySelectorAll('th')].map(el => el.textContent), ['Lane', 'Tokens', 'Waste %', 'Merged PRs', 'Net Val', 'Val/Mtok'])
+    assert.deepEqual([...lanes.querySelectorAll('th')].map(el => el.textContent), ['Lane', 'Run tokens', 'Classified %', 'Merged PRs', 'Net Val', 'Val/Mtok'])
     assert.match(lanes.textContent, /Fleet · 6h/)
     assert.match(lanes.querySelector('[data-lane-row="example"]').textContent, /80%0-2.0-0.50/)
     const sinks = document.querySelector('[data-table="token-sinks"]')
