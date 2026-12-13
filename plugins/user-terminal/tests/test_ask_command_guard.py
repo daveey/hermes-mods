@@ -136,6 +136,11 @@ def test_review_controls():
     assert guard.check("kanban_ask_human", {"question": "Choose \x000\x00 or `retention`."}) is None
 
 
+def test_fenced_agent_history_passes():
+    assert guard.check("kanban_ask_human", {"situation": "I already ran:\n```sh\nbrew update\n```",
+                                            "question": "Approve the next step?"}) is None
+
+
 def test_other_tools_and_bad_args_pass():
     assert guard.check("terminal", {"command": "sudo ls"}) is None
     assert guard.check("kanban_ask_human", None) is None

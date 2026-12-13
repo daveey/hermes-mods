@@ -92,7 +92,12 @@ def violation(text: Any, *, strong_only: bool = False, label: bool = False) -> s
         return None
     if label and _has_command(text):
         return text.strip()[:160]
-    for fence in (() if strong_only else _FENCE.findall(text)):
+    for match in (() if strong_only else _FENCE.finditer(text)):
+        fence = match.group(1)
+        prefix = text[:match.start()].strip()
+        if re.search(r"\bI\s+(?:already\s+)?(?:ran|executed|will\s+run|will\s+execute)\b[^.!?]*$", prefix, re.I):
+            text = text.replace(match.group(0), " " * len(match.group(0)), 1)
+            continue
         if _PROMPT_LINE.search(fence) or any(_span_is_command(line) for line in fence.splitlines() if line.strip()):
             return "fenced command block"
     for sentence in _sentences(text):
