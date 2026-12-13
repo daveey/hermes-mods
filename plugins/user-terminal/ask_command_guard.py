@@ -20,7 +20,9 @@ REFUSAL = (
     "command: call run_in_user_terminal with the exact command (reason + command; it opens a terminal window "
     "on the owner's Mac where they only type their password; a deferred tool: tool_call name "
     "run_in_user_terminal). Then block the card only on that job_id (resume it with run_in_user_terminal"
-    "(job_id=...)) and continue once it ran. Re-file the ask only for a true decision or a GUI/physical step "
+    "(job_id=...)) and continue once it ran. If owner-surface admission refuses a remote worker, retain that "
+    "boundary: request the owner-terminal flow from the owner chat on this card, without commands to paste; "
+    "do not fabricate a job_id. Re-file the ask only for a true decision or a GUI/physical step "
     "that has no command in it (e.g. click Allow on a prompt). Matched: {why}"
 )
 
@@ -75,15 +77,12 @@ def _has_command(text: str) -> bool:
 
 def _sentences(text: str) -> Iterable[str]:
     # Keep code spans intact (a path's dots must not split a sentence): split on a masked copy's offsets.
-    spans: list[str] = []
-
-    def keep(m: re.Match) -> str:
-        spans.append(m.group(0))
-        return f"\x00{len(spans) - 1}\x00"
-
-    protected = _SPAN.sub(keep, text)
-    for part in _SENTENCE.split(protected):
-        yield re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], part)
+    protected = _SPAN.sub(lambda m: " " * len(m.group(0)), text)
+    offset = 0
+    for split in _SENTENCE.finditer(protected):
+        yield text[offset:split.start()]
+        offset = split.end()
+    yield text[offset:]
 
 
 def violation(text: Any, *, strong_only: bool = False, label: bool = False) -> str | None:
@@ -93,18 +92,18 @@ def violation(text: Any, *, strong_only: bool = False, label: bool = False) -> s
         return None
     if label and _has_command(text):
         return text.strip()[:160]
-    for fence in _FENCE.findall(text):
+    for fence in (() if strong_only else _FENCE.findall(text)):
         if _PROMPT_LINE.search(fence) or any(_span_is_command(line) for line in fence.splitlines() if line.strip()):
             return "fenced command block"
     for sentence in _sentences(text):
         s = sentence.strip()
         if not s:
             continue
-        if _OWN_TERMINAL.search(s):
+        if _OWN_TERMINAL.search(s) and not re.search(r"\bI\s+(?:will\s+)?open\s+Terminal", s, re.I):
             return s[:160]
         if _ADDRESSED.search(s) and _has_command(s):
             return s[:160]
-        if strong_only and not re.search(r"\b(?:run|paste|execute)\s*:", s, re.I):
+        if strong_only and re.match(r"(?:\d+[.)]|[-*])\s+", s):
             continue
         if _IMPERATIVE.search(s) and _has_command(s):
             return s[:160]

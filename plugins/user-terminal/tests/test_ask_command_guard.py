@@ -66,8 +66,9 @@ def test_inbox_post_ask_action_refused():
     assert guard.check("inbox_post", args)
 
 
-def test_scope_owner_command_refused():
-    assert guard.check("action_request", {"scope": {"markdown": "On the Mac, run: sudo /usr/sbin/DevToolsSecurity -enable"}})
+@pytest.mark.parametrize("text", ["Please run `brew update`.", "On the Mac, run: sudo /usr/sbin/DevToolsSecurity -enable"])
+def test_scope_owner_command_refused(text):
+    assert guard.check("action_request", {"scope": {"markdown": text}})
 
 
 def test_action_request_and_session_outcome_refused():
@@ -127,6 +128,12 @@ def test_frozen_plan_markdown_listing_agent_commands_passes():
     args = {"kind": "approval", "title": "Go?", "scope": {"complete": True, "markdown": (
         "Plan:\n1. Run `hermes-sync run` on the hub.\n2. Run `git push origin HEAD:main`.\n")}}
     assert guard.check("action_request", args) is None
+
+
+def test_review_controls():
+    assert guard.check("kanban_ask_human", {"question": "Click Allow when I open Terminal."}) is None
+    assert guard.check("action_request", {"scope": {"markdown": "I will execute this plan:\n```sh\nbrew update\n```"}}) is None
+    assert guard.check("kanban_ask_human", {"question": "Choose \x000\x00 or `retention`."}) is None
 
 
 def test_other_tools_and_bad_args_pass():

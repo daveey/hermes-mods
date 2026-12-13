@@ -11,5 +11,9 @@ description: >
   next_step telling it to run the step here (transform_tool_result, owner_step.py).
   Its pre_tool_call ask-command guard refuses command handoffs in Kanban/Inbox/action_request asks.
 author: daveey
+provides_hooks:
+  - pre_tool_call
+  - transform_terminal_output
+  - transform_tool_result
 provides_tools:
   - run_in_user_terminal
