@@ -144,9 +144,7 @@ PROCESS_LOCK = threading.Lock()
 RESTART = None               # plugin_api.feed: a plugin reload restarts (resumes) the feed at once
 log = logging.getLogger('session-panel')
 _MODEL_PATH = Path(__file__).resolve().parents[1] / 'model.py'
-# Cache immutable compilation only, keyed by exact bytes and filename. Each
-# call still reads current content and executes into new globals, including all
-# dependency loaders; reloads and caller mutations cannot reuse a stale module.
+# Cache bytecode by exact content; execute each generation into fresh globals.
 from functools import lru_cache
 
 
