@@ -556,6 +556,52 @@ def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[s
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
 
 
+class _ForcedRefresh:
+    """Per-key trailing coalescer for forced reads: N concurrent callers share the next gather."""
+    __slots__ = ("arrived", "covered", "running", "result")
+
+    def __init__(self) -> None:
+        self.arrived = self.covered = 0
+        self.running = False
+        self.result: Optional[Dict[str, Any]] = None
+
+
+_ITEMS_FORCED_COND = threading.Condition()
+_ITEMS_FORCED: dict[ItemsCacheKey, _ForcedRefresh] = {}
+
+
+def _forced_items_refresh(key: ItemsCacheKey) -> Dict[str, Any]:
+    """Canonical read that starts after this call. A burst of SSE-driven ?refresh=1 callers
+    (one per open client) used to run one full gather each, serialised on the GIL (8 parallel
+    ~1.8s vs 0.2s alone); callers arriving while a gather runs now share one trailing gather."""
+    global _ITEMS_GEN
+    with _ITEMS_FORCED_COND:
+        st = _ITEMS_FORCED.setdefault(key, _ForcedRefresh())
+        st.arrived += 1
+        mine = st.arrived
+        while True:
+            if st.covered >= mine and st.result is not None:
+                return st.result  # that gather started after we arrived
+            if not st.running:
+                break
+            _ITEMS_FORCED_COND.wait()
+        st.running = True
+        cover = st.arrived
+    try:
+        with _ITEMS_CACHE_LOCK:
+            _ITEMS_GEN += 1  # fence older in-flight refreshes without evicting unrelated keys
+        payload = _refresh_items_cache(key)
+    except BaseException:
+        with _ITEMS_FORCED_COND:
+            st.running = False
+            _ITEMS_FORCED_COND.notify_all()
+        raise
+    with _ITEMS_FORCED_COND:
+        st.covered, st.result, st.running = cover, payload, False
+        _ITEMS_FORCED_COND.notify_all()
+    return payload
+
+
 def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
     global _ITEMS_GEN
     if not snapshot and not _items_swr_enabled():
@@ -564,9 +610,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
     if refresh:
         # An SSE invalidation requires a canonical read even inside the warm TTL.
         # Fence older in-flight refreshes without evicting unrelated cached keys.
-        with _ITEMS_CACHE_LOCK:
-            _ITEMS_GEN += 1
-        return _refresh_items_cache(key)
+        return _forced_items_refresh(key)
     now = time.monotonic()
     stale_hit: Optional[Dict[str, Any]] = None
     with _ITEMS_CACHE_LOCK:
