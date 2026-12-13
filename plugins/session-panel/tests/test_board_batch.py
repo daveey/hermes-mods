@@ -102,7 +102,9 @@ def test_each_board_batch_executes_one_fresh_reducer_snapshot(monkeypatch, fail_
     loads = []
     code = feedmod._model_code
     def counted(source, filename):
-        loads.append(threading.current_thread().name)
+        # Parts now share immutable compilation caching; count facade executions.
+        if filename == str(feedmod._MODEL_PATH):
+            loads.append(threading.current_thread().name)
         return code(source, filename)
     monkeypatch.setattr(feedmod, '_model_code', counted)
     scope = f.model_pass
