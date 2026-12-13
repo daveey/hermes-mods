@@ -89,27 +89,37 @@ def _ask_lane(ask: dict[str, Any]) -> str:
     return str(ask.get("lane") or ctx_obj.get("lane") or card_obj.get("lane") or inbox_ln).strip()
 
 
-def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str) -> None:
+_LIST_DIRTY: set[str] = set()
+
+
+def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str,
+                           *, revalidate: bool = False) -> None:
     with _CACHE_LOCK:
         if cache_key in _LIST_REFRESHING:
+            if revalidate:
+                _LIST_DIRTY.add(cache_key)
             return
         _LIST_REFRESHING.add(cache_key)
-        # Reuse snapshots for readers, but enrich the next list from new views.
-        # Unlike force_refresh, this does not change the generation or discard
-        # an in-flight selected-lane read.
-        now = time.monotonic()
-        for key in [key for key in _VIEW_CACHE if key[0] == str(home)]:
-            _VIEW_CACHE[key] = (now - _TTL_S - 1, _VIEW_CACHE[key][1])
 
     def _worker() -> None:
-        try:
-            with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
-                _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
-        except Exception:
-            log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
-        finally:
+        while True:
+            try:
+                # Expire enrichment on every pass, including a trailing event.
+                # Keep snapshots and generation intact for concurrent readers.
+                with _CACHE_LOCK:
+                    now = time.monotonic()
+                    for key in [key for key in _VIEW_CACHE if key[0] == str(home)]:
+                        _VIEW_CACHE[key] = (now - _TTL_S - 1, _VIEW_CACHE[key][1])
+                with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):
+                    _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
+            except Exception:
+                log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
             with _CACHE_LOCK:
+                if cache_key in _LIST_DIRTY:
+                    _LIST_DIRTY.discard(cache_key)
+                    continue
                 _LIST_REFRESHING.discard(cache_key)
+                return
 
     threading.Thread(target=_worker, name=f"repopt-list-{win}", daemon=True).start()
 
@@ -148,7 +158,7 @@ def list_loops_and_repos(
                 if age < _STALE_TTL_S:
                     stale_hit = hit[1]
         if stale_hit is not None:
-            _schedule_list_refresh(home, repopt, win, win_hours, cache_key)
+            _schedule_list_refresh(home, repopt, win, win_hours, cache_key, revalidate=revalidate)
             return stale_hit
 
     with _key_lock(_LIST_INFLIGHT_LOCKS, cache_key):

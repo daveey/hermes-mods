@@ -77,6 +77,27 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         self.assertIn(view_key, self.bridge._VIEW_CACHE)
         self.assertEqual(self.bridge._CACHE_GEN, generation)
 
+    def test_portfolio_invalidation_during_refresh_runs_trailing_refresh(self):
+        key = f"{self.hermes_home}|7d"
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def compute(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                started.set()
+                self.assertTrue(release.wait(3))
+            else:
+                finished.set()
+
+        with mock.patch.object(self.bridge, "_compute_loops_and_repos", side_effect=compute):
+            self.bridge._schedule_list_refresh(self.hermes_home, None, "7d", 168, key)
+            self.assertTrue(started.wait(3))
+            self.bridge._schedule_list_refresh(self.hermes_home, None, "7d", 168, key, revalidate=True)
+            release.set()
+            self.assertTrue(finished.wait(3))
+        self.assertEqual(len(calls), 2)
+
     def test_get_loop_view_singleflight_rechecks_cache_after_waiting(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
         import threading
