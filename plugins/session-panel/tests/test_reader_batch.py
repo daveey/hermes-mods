@@ -76,6 +76,42 @@ def test_summary_reads_are_singleflight_detached_and_bounded(api):
         reads.close()
 
 
+def test_closed_pass_releases_snapshots_even_when_failure_retains_pass(api):
+    import weakref
+    reads = api._AuroraPassReads(CountingCP(0))
+    reads.get_cards_summary(['parent'])
+    snapshot = weakref.ref(next(iter(reads._reads.values())))
+    retained_failure = None
+    try:
+        reads._read(('failed',), lambda: (_ for _ in ()).throw(TimeoutError('offline')))
+    except TimeoutError as exc:
+        retained_failure = exc
+    assert retained_failure is not None and retained_failure.__traceback__ is not None
+    reads.close()
+    assert snapshot() is None
+    assert not reads._reads
+    with pytest.raises(RuntimeError, match='pass is closed'):
+        reads.get_cards_summary(['parent'])
+    assert not reads._reads
+
+
+def test_close_during_inflight_read_does_not_retain_late_snapshot(api):
+    from concurrent.futures import ThreadPoolExecutor
+    entered, finish = threading.Event(), threading.Event()
+    reads = api._AuroraPassReads(CountingCP(0))
+    def fetch():
+        entered.set()
+        assert finish.wait(5)
+        return {'payload': ['large snapshot'] * 100}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(reads._read, ('late',), fetch)
+        assert entered.wait(5)
+        reads.close()
+        finish.set()
+        assert pending.result(5)['payload']
+    assert not reads._reads
+
+
 def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypatch):
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     f = api._load_feed().Feed(r, emit=lambda _: None)
