@@ -138,6 +138,8 @@ export function TitlebarNavTabs({ store }) {
 
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
+import { ResizableLanesList } from './lanes-resize.js'
+
 export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 36px'
 
 export function LanesSidebarSection({ store }) {
@@ -321,9 +323,8 @@ export function LanesSidebarSection({ store }) {
         ]
       }),
       lanesOpen
-        ? jsxs('div', {
-            'data-slot': 'lanes-section-list',
-            className: 'scrollbar-fade flex max-h-72 flex-col gap-px overflow-x-hidden overflow-y-auto overscroll-contain pb-1.75 compact:max-h-none compact:overflow-visible',
+        ? jsxs(ResizableLanesList, {
+            store,
             children: [
               jsxs('div', {
                 'data-slot': 'lanes-column-headers',
