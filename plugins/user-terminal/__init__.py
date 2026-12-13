@@ -463,9 +463,20 @@ def guard_command_asks(tool_name: str = "", args: Any = None, **_: Any) -> dict 
     spec = importlib.util.spec_from_file_location(
         __name__ + "._ask_commands", Path(__file__).with_name("ask_command_guard.py"))
     assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    message = module.check(tool_name, args)
+    import sys
+    import threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+            message = module.check(tool_name, args)
+        finally:
+            if previous is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = previous
     return {"action": "block", "message": message} if message else None
 
 
