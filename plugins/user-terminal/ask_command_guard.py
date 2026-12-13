@@ -36,7 +36,7 @@ _COMMANDS = frozenset(
 _SPAN = re.compile(r"`([^`\n]+)`")
 _FENCE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 _PROMPT_LINE = re.compile(r"(?m)^\s*(?:[$#>]\s+\S|sudo\s+\S)")
-_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`\"(])|\n+")
+_SENTENCE = re.compile(r"(?<!\d[.!?])(?<=[.!?])\s+(?=[A-Z`\"(])|\n+")
 # The owner is addressed: imperative at clause start, or "you/David ... run".
 _IMPERATIVE = re.compile(
     r"(?:^|[,:;(\u2014-])\s*(?:\*\*)?(?:please\s+|then\s+|first\s+|next\s+|now\s+)*"
