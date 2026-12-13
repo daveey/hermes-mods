@@ -59,7 +59,7 @@ test('lane organizer real drag, keyboard sections, persistence and refresh stabi
     const errors = []; page.on('pageerror', error => errors.push(error.message))
     await page.goto(`http://127.0.0.1:${server.address().port}`)
     const handle = page.locator('[data-slot=lanes-section-resize]')
-    const list = page.locator('[data-slot=lanes-section-list]')
+
     await handle.waitFor()
     const order = () => page.locator('[data-slot=lane-table-row]').evaluateAll(els => els.map(el => el.dataset.lane))
     const laneHandle = id => page.getByRole('button', {name:`Move lane ${id}`,exact:true})
