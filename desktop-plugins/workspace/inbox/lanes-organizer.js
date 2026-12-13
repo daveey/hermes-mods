@@ -9,8 +9,8 @@ const accent = 'var(--theme-primary, var(--accent, #888))'
 function restoreFocus(lane, section = '') {
   requestAnimationFrame(() => {
     const root = document.querySelector('[data-slot=organized-lanes]')
-    const grip = [...(root?.querySelectorAll('[data-slot=lane-drag-handle]') || [])].find(el => el.getAttribute('aria-label') === `Move lane ${lane}`)
-    const header = [...(root?.querySelectorAll('[data-section-id]') || [])].find(el => el.dataset.sectionId === section)?.querySelector('[aria-expanded]:not(:disabled)')
+    const grip = lane === null ? null : [...(root?.querySelectorAll('[data-slot=lane-drag-handle]') || [])].find(el => el.getAttribute('aria-label') === `Move lane ${lane}`)
+    const header = [...(root?.querySelectorAll('[data-section-id]') || [])].find(el => el.dataset.sectionId === section)?.querySelector('[data-slot=lane-group-header] [aria-expanded]:not(:disabled)')
     ;(grip || header || document.querySelector('[aria-label="Create lane section"]'))?.focus()
   })
 }

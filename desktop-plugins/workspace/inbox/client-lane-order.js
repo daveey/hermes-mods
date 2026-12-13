@@ -1,7 +1,7 @@
 import { atom } from '@hermes/plugin-sdk'
 
 const KEY = 'sidebarLaneOrganization.v1'
-const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f]/.test(value)
+const validId = value => typeof value === 'string' && value.length > 0
 const title = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 80) : ''
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0
 
