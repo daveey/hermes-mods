@@ -117,7 +117,7 @@ export function ResizableLanesList({ store, children }) {
         style: { height: HANDLE_HEIGHT, cursor: 'row-resize', touchAction: 'none', userSelect: 'none', WebkitAppRegion: 'no-drag' },
         children: jsx('span', {
           'aria-hidden': true,
-          style: { width: 28, height: 2, borderRadius: 2, background: 'var(--muted-foreground)', opacity: 0.35, pointerEvents: 'none' }
+          style: { width: 28, height: 2, borderRadius: 2, background: 'var(--ui-text-tertiary, var(--muted-foreground, currentColor))', opacity: 0.35, pointerEvents: 'none' }
         })
       })
     ]

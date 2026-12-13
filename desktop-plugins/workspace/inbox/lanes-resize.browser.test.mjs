@@ -56,6 +56,11 @@ test('real pointer drag, reload, viewport clamp, keyboard, cancel and unmount', 
     const handle = page.locator('[data-slot=lanes-section-resize]')
     const list = page.locator('[data-slot=lanes-section-list]')
     await handle.waitFor()
+    // Packaged themes can omit the legacy --muted-foreground variable.
+    await page.evaluate(() => document.body.style.setProperty('--muted-foreground', 'initial'))
+    const grip = await handle.locator('span').evaluate(el => ({ color: getComputedStyle(el).backgroundColor, width: el.getBoundingClientRect().width }))
+    assert.notEqual(grip.color, 'rgba(0, 0, 0, 0)', 'divider grip remains painted without legacy theme token')
+    assert.ok(grip.width > 0)
     const before = await list.boundingBox()
     const box = await handle.boundingBox()
     await page.mouse.move(box.x + 140, box.y + 5); await page.mouse.down()
