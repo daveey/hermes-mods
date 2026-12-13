@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
+import { readModuleGraph } from '../../workspace/throughput/tests/module-graph.mjs'
 
 register('data:text/javascript,' + encodeURIComponent(`
 export async function resolve(spec, ctx, next) {
@@ -16,7 +17,11 @@ export async function resolve(spec, ctx, next) {
   return next(spec, ctx)
 }`))
 
-const m = await import('../plugin.js')
+const entry = new URL('../plugin.js', import.meta.url)
+// Validate the Desktop loader's import rules, then let Node load the real files.
+// The hook only substitutes the SDK and React imports.
+await readModuleGraph(entry)
+const m = await import(entry.href)
 const plugin = m.default
 const host = globalThis.__host
 const tick = () => new Promise(r => setTimeout(r, 10))
