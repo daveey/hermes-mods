@@ -1,14 +1,35 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {},
+ "entries": {
+  "fix/fleet-health-toggle": {
+   "enqueued_at": "2026-12-13T03:16:25Z",
+   "files": [
+    "desktop-plugins/health/plugin.js",
+    "desktop-plugins/health/snapshot-model.js",
+    "desktop-plugins/health/styles.js",
+    "desktop-plugins/health/test/plugin.test.mjs"
+   ],
+   "head": "bd4cd71e48dd0acd692c8aefec558b5c1c94ac73",
+   "host": "hermes-worker-a2",
+   "owner_board": null,
+   "pr": 1118,
+   "renewed_at": "2026-12-13T03:16:25Z",
+   "task": "t_72b3ad54b27c4e10",
+   "ticket": 5,
+   "turn_at": "2026-12-13T03:16:25Z",
+   "turn_head": null,
+   "yielded_at": null,
+   "yielded_why": null
+  }
+ },
  "last": {
-  "action": "leave",
-  "at": "2026-12-12T06:06:51Z",
-  "branch": "split-hub",
+  "action": "turn",
+  "at": "2026-12-13T03:16:25Z",
+  "branch": "fix/fleet-health-toggle",
   "host": "hermes-worker-a2"
  },
- "next_ticket": 5,
+ "next_ticket": 6,
  "version": 1,
  "writer_version": 2
 }
