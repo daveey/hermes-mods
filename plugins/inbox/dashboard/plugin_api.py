@@ -1389,10 +1389,7 @@ async def list_loops(
     kwargs: Dict[str, Any] = {}
     if window is not None:
         kwargs["window"] = window
-    if refresh:
-        kwargs["force_refresh"] = True
-    elif revalidate:
-        kwargs["revalidate"] = True
+    kwargs.update({"force_refresh": True} if refresh else {"revalidate": True} if revalidate else {})
     return await asyncio.to_thread(
         _run_loop_op,
         lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs),
