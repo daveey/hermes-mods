@@ -97,3 +97,35 @@ def test_aurora_pass_reads_prefetch_handles_closed_pool():
     pr.close()
     # Should return cleanly without raising RuntimeError
     pr.prefetch([['s1']], ('ready',), 10)
+
+
+@pytest.mark.parametrize('shutdown', [True, False])
+def test_producer_tick_shutdown_exits_but_unrelated_errors_remain_visible(monkeypatch, caplog, shutdown):
+    import threading
+    import plugin_api as api
+
+    calls, releases = [], []
+    f = SimpleNamespace(stopped=threading.Event(), _cold=threading.Event(),
+                        _wake=threading.Event(), lock=threading.RLock(),
+                        readers=SimpleNamespace(release=lambda: releases.append(True)),
+                        beat=lambda: None, _retry=set(), rev=0, interest={}, timing={})
+    def tick():
+        calls.append(True)
+        if len(calls) == 1:
+            raise RuntimeError('cannot schedule new futures after interpreter shutdown'
+                               if shutdown else 'unexpected reader bug')
+        f.stopped.set()  # bound the old loop and the unrelated-error control
+    f.tick = tick
+    monkeypatch.setattr(api, '_event_driven', lambda f: None)
+    monkeypatch.setattr(api, '_settle', lambda *args: None)
+    monkeypatch.setattr(api, 'write_timing', lambda f: None)
+    monkeypatch.setattr(api, 'save_snapshot', lambda f: True)
+    monkeypatch.setattr(cf_thread, '_shutdown', shutdown)
+    with caplog.at_level(logging.WARNING, logger='session-panel'):
+        api._run(f)
+    failures = [r for r in caplog.records if 'feed tick failed' in r.message]
+    assert len(calls) == (1 if shutdown else 2)
+    assert bool(failures) is not shutdown
+    if failures:
+        assert failures[0].exc_info is not None
+    assert releases  # exiting must still release the producer's reader

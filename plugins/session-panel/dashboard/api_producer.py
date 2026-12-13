@@ -212,7 +212,9 @@ def _run(f) -> None:
                         f.__dict__['_full_pass'] = (ended, ended - tick_started)
             except TimeoutError as exc:
                 log.warning('session-panel feed tick timed out: %s', exc)
-            except Exception:
+            except Exception as exc:
+                if _load_feed()._is_shutdown_futures_error(exc, f.stopped.is_set()):
+                    break  # no next pass can submit work; finally releases the reader
                 log.warning('session-panel feed tick failed', exc_info=True)
             with f.lock:
                 if f.__dict__.get('_keyed_pending'):

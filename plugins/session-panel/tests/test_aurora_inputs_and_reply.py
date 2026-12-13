@@ -230,9 +230,18 @@ def test_batch_lineage_failure_is_not_retried_per_session(tmp_path, monkeypatch)
         attempts.append(list(ids))
         raise TimeoutError('batch unavailable')
     monkeypatch.setattr(reader, '_aurora_session_rows', fail)
+    depths = []
     with reader.batch(['s1', 's2', 'missing']):
-        for sid in ['s1', 's2', 'missing']:
-            with pytest.raises(TimeoutError, match='batch unavailable'):
+        for sid in ['s1', 's2', 'missing'] * 10:
+            with pytest.raises(TimeoutError, match='batch unavailable') as caught:
                 reader.lineage(sid)
+            frames = []
+            tb = caught.value.__traceback__
+            while tb is not None:
+                frames.append(tb.tb_frame.f_code.co_name)
+                tb = tb.tb_next
+            assert 'fail' in frames  # retain the original failed read for diagnosis
+            depths.append(len(frames))
+    assert len(set(depths)) == 1  # replay must not append every prior session's frames
     assert attempts == [['s1', 's2', 'missing']]
     assert reader._local.batch is None
