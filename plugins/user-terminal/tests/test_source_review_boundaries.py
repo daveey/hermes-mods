@@ -59,15 +59,18 @@ def test_job_directory_and_initial_files_have_explicit_private_modes(ut, tmp_pat
     assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in files} == {p.name: 0o600 for p in files}
 
 
-@pytest.mark.parametrize("key", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK"])
+@pytest.mark.parametrize("source", ["kanban", "oneshot"])
+@pytest.mark.parametrize("key", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_CONTROL_PLANE_CARD_ID"])
 @pytest.mark.parametrize("action", ["start", "resume", "focus"])
-def test_local_card_worker_real_environment_reaches_handler(ut, monkeypatch, key, action):
+def test_local_card_worker_real_environment_reaches_handler(ut, monkeypatch, source, key, action):
     # Exercise caller_surfaces, not a stub; mimic a dispatcher-spawned worker.
     for name in ("HERMES_PLATFORM", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SOURCE",
-                 "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK"):
+                 "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_CONTROL_PLANE_CARD_ID"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", source)
     monkeypatch.setenv(key, "t_fixture")
+    if key == "HERMES_CONTROL_PLANE_CARD_ID":
+        monkeypatch.setenv("HERMES_KANBAN_WORKER_TASK", "1")
     monkeypatch.setattr(ut, "_session_env", lambda name: os.environ.get(name, ""))
     monkeypatch.setattr(ut, "sweep_jobs", lambda **kw: None)
     args = {} if action == "start" else {"action": action, "job_id": "missing"}
@@ -77,8 +80,8 @@ def test_local_card_worker_real_environment_reaches_handler(ut, monkeypatch, key
 
 
 @pytest.mark.parametrize("source,platform,task", [
-    ("kanban", "", ""), ("kanban", "slack", "t_fixture"),
-    ("slack", "cli", "t_fixture"), ("", "", "t_fixture"),
+    ("kanban", "", ""), ("oneshot", "", ""), ("kanban", "slack", "t_fixture"),
+    ("oneshot", "slack", "t_fixture"), ("slack", "cli", "t_fixture"), ("", "", "t_fixture"),
     ("cron", "", "t_fixture"),
 ])
 def test_local_worker_identity_never_overrides_other_or_unknown_surfaces(ut, monkeypatch, source, platform, task):
@@ -91,9 +94,10 @@ def test_local_worker_identity_never_overrides_other_or_unknown_surfaces(ut, mon
     assert "refused" in json.loads(ut.handle({}))["error"]
 
 
-def test_card_worker_does_not_gain_remote_mac_access(ut, monkeypatch):
+@pytest.mark.parametrize("surface", ["kanban", "oneshot"])
+def test_card_worker_does_not_gain_remote_mac_access(ut, monkeypatch, surface):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fixture")
-    monkeypatch.setattr(ut, "caller_surfaces", lambda sid: ["kanban"])
+    monkeypatch.setattr(ut, "caller_surfaces", lambda sid: [surface])
     assert "refused" in json.loads(ut.handle_remote({}))["error"]
 
 

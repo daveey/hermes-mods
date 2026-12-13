@@ -102,8 +102,15 @@ def job_owner(session_id: str | None = None) -> dict:
     CP-only workers are cards too. Conflicting aliases are not precedence hints:
     refuse rather than selecting a different authority or downgrading to session.
     """
-    tasks = {os.environ.get(key, "").strip() for key in (
-        "HERMES_CONTROL_PLANE_CARD_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK")}
+    cp_card = os.environ.get("HERMES_CONTROL_PLANE_CARD_ID", "").strip()
+    kanban_task = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    worker_task = os.environ.get("HERMES_KANBAN_WORKER_TASK", "").strip()
+    # hermes-worker-daemon sets HERMES_KANBAN_WORKER_TASK="1" as a boolean flag
+    # alongside HERMES_CONTROL_PLANE_CARD_ID=<card_id>; ignore that flag when an
+    # explicit card ID is present, while still refusing conflicting card IDs.
+    tasks = {cp_card, kanban_task}
+    if worker_task and not (worker_task == "1" and (cp_card or kanban_task)):
+        tasks.add(worker_task)
     tasks.discard("")
     if len(tasks) > 1:
         raise PermissionError("conflicting card identity aliases")

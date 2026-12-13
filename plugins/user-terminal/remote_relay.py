@@ -15,6 +15,9 @@ _ut: Any = globals().get('_ut')
 # Surfaces where the session's user is the owner. Anything else (slack, telegram, discord, cron, ...)
 # may be another person or nobody, so the tool refuses rather than open a window on the owner's Mac.
 OWNER_SURFACES = frozenset({"desktop", "api_server", "tui", "cli", "local"})
+# Local Kanban card workers spawned by hermes-worker-daemon run `hermes chat --oneshot`,
+# so their canonical session source is "oneshot" (legacy dispatchers used "kanban").
+CARD_WORKER_SURFACES = frozenset({"kanban", "oneshot"})
 PICKUP_S = 15.0       # couriers drain on the outbox push (re-sent every 5 s), else every ~3 s
 START_RESULT_S = 60.0  # the Mac opens the window and answers
 POLL_S = 20            # each status request waits this long on the Mac
@@ -81,8 +84,8 @@ def owner_refusal(session_id: str | None, *, local_card_worker: bool = False) ->
     surfaces = _ut.caller_surfaces(session_id)
     # Only the local handler admits a dispatcher worker. A card identity alone
     # never overrides messaging/unknown surfaces or grants remote Mac access.
-    if (local_card_worker and "kanban" in surfaces
-            and all(x in _ut.OWNER_SURFACES or x == "kanban" for x in surfaces)
+    if (local_card_worker and any(x in _ut.CARD_WORKER_SURFACES for x in surfaces)
+            and all(x in _ut.OWNER_SURFACES or x in _ut.CARD_WORKER_SURFACES for x in surfaces)
             and _ut.job_owner(session_id).get("kind") == "card"):
         return None
     others = [x for x in surfaces if x not in _ut.OWNER_SURFACES]
@@ -656,6 +659,7 @@ def handle_remote(args: dict, session_id: str | None = None, **_kw: Any) -> str:
 
 _EXPORTS = (
     "OWNER_SURFACES",
+    "CARD_WORKER_SURFACES",
     "PICKUP_S",
     "START_RESULT_S",
     "POLL_S",
