@@ -67,9 +67,8 @@ def rates(body, now):
 
 def fetch(cp, store=None):
     """One CP read aligns total and lanes; no unrelated one-minute fallback."""
-    now = time.time()
     try:
         body = cp('/v1/usage/spend') if callable(cp) else None
     except Exception:
         body = None
-    return rates(body, now)
+    return rates(body, time.time())

@@ -5,7 +5,7 @@ import pytest
 from throughput_under_test import pool_rates as p
 
 
-def snapshot(*, complete=True, known=12, at=190, truncated=False):
+def snapshot(*, complete=True, known=12, at: float = 190, truncated=False):
     row = dict(tokens_per_min=known if complete else None,
                known_tokens_per_min=known,
                token_coverage='complete' if complete else 'incomplete')
@@ -86,6 +86,17 @@ def test_one_read_no_independent_minute_fallback(monkeypatch):
     def broken(path):
         raise RuntimeError('unavailable')
     assert p.fetch(broken, Store())['total'] is None
+
+
+def test_fetch_validates_after_request_finishes(monkeypatch):
+    clock = [190.0]
+    monkeypatch.setattr(p.time, 'time', lambda: clock[0])
+    def cp(path):
+        clock[0] = 190.1
+        return snapshot(at=190.05)
+    result = p.fetch(cp)
+    assert result['freshness'] == 'fresh'
+    assert result['total'] == 12
 
 
 def test_burn_tokens_rest_route_only_reads_cp(monkeypatch):
