@@ -186,17 +186,15 @@ def _aurora_allowed_in_items() -> bool:
 def _map_named_profiles(st, fn, empty):
     """Run ``fn(name, home)`` across named profiles concurrently, swallowing per-profile errors."""
     profiles = list(st.profile_homes(st._home())[1:])
-    if not profiles:
-        return []
     def _safe(name_home):
         try:
             return fn(*name_home)
         except Exception:
             return empty()
-    if len(profiles) == 1:
-        return [_safe(profiles[0])]
+    if len(profiles) <= 1:
+        return [_safe(p) for p in profiles]
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(profiles))) as pool:
-        return list(pool.map(_safe, profiles))
+        return [f.result() for f in [pool.submit(contextvars.copy_context().run, _safe, p) for p in profiles]]
 
 
 def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
@@ -478,8 +476,10 @@ def _all_profile_payload(prof: str) -> dict:
                 "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
                 "discussions": data["discussions"]}
 
-    own = read(prof, st.Inbox())
-    chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:  # root read overlaps named fan-out
+        own_f = pool.submit(contextvars.copy_context().run, read, prof, st.Inbox())
+        chunks = _map_named_profiles(st, lambda name, home: read(name, st.Inbox.for_home(home)), dict) if prof == "default" else []
+        own = own_f.result()
     result = {"items": list(own["items"]), "social_sessions": list(own["social_sessions"]), "discussions": {}}
     for chunk in chunks:
         result["items"].extend(chunk.get("items", []))
