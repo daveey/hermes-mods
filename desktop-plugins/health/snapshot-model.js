@@ -151,6 +151,17 @@ export function latencySlaChecks(domain) {
     /p95|latency|sla|panel.*load|deck.*load/i.test([c.id, c.name].join(' ')))
 }
 
+// Coverage describes producer rows, not health: never synthesize measurements or budgets.
+export function missingLatencySlaCoverage(snapshot) {
+  const checks = orderedDomains(snapshot).flatMap(latencySlaChecks)
+  const identities = checks.map(c => [c.id, c.name].join(' '))
+  return [
+    ['Per-endpoint', /endpoint|(?:GET|POST|PUT|PATCH|DELETE)\s+\//i],
+    ['Lane Deck', /lane[_ -]?deck(?:[_ -]?load)?/i],
+    ['Session panel', /session[_ -]?panel(?:[_ -]?load)?/i]
+  ].filter(([, pattern]) => !identities.some(id => pattern.test(id))).map(([label]) => label)
+}
+
 export function orderedDomains(snapshot, { unhealthyOnly = false } = {}) {
   const map = snapshot?.domains && typeof snapshot.domains === 'object' ? snapshot.domains : {}
   const keys = [...CANONICAL_DOMAIN_ORDER.filter(k => map[k]), ...Object.keys(map).filter(k => !CANONICAL_DOMAIN_ORDER.includes(k))]

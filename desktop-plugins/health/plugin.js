@@ -14,7 +14,7 @@ import {
   POLL_MS, WINDOWS, STATUS_RANK, STATUS_COLOR, str, validScore, scoreColor, textField, list,
   normalizeStatus, normalizeLens, sortIncidents, chipSummary, buildFallbackSnapshot, orderedDomains,
   LANE_RANK, mqTone, laneRank, validLaneCount, laneCount, orderedLanes, formatQueueAge,
-  formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks
+  formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks, missingLatencySlaCoverage
 } from './snapshot-model.js'
 import { TITLEBAR_SPAN, syncHealthStyle } from './styles.js'
 
@@ -409,9 +409,16 @@ function Sparkline({ sparkline, status }) {
   })
 }
 
+export function LatencySlaCoverage({ snapshot }) {
+  const missing = missingLatencySlaCoverage(snapshot)
+  if (!missing.length) return null
+  return jsx('p', { className: 'hh-muted', 'data-slot': 'latency-sla-unavailable',
+    children: `${missing.join(', ')} SLA data unavailable. No p95 or SLA budget supplied by the telemetry producer for these categories; aggregate latency is not a substitute.` })
+}
+
 export function LatencySlaTable({ domain }) {
   const checks = latencySlaChecks(domain)
-  if (!checks.length) return null
+  if (!checks.length) return jsx('p', { className: 'hh-muted', children: 'Latency SLA data unavailable for this domain.' })
   return jsxs('table', { className: 'hh-sla-table', 'aria-label': 'Endpoint & side-panel latency SLAs', children: [
     jsx('caption', { children: 'Endpoint & side-panel latency SLAs' }),
     jsx('thead', { children: jsx('tr', { children: ['Endpoint / action', 'Current p95', 'SLA budget', 'Status'].map(label => jsx('th', { scope: 'col', children: label }, label)) }) }),
@@ -767,8 +774,8 @@ export function HealthDashboardPane({ store, onClose }) {
             })
           }),
 
-          lensFilter === 'slow' ? jsx('section', { className: 'hh-panel', 'aria-label': 'Latency SLAs',
-            children: orderedDomains(snap).map(dom => jsx(LatencySlaTable, { domain: dom }, dom.id)) }) : null,
+          lensFilter === 'slow' ? jsxs('section', { className: 'hh-panel', 'aria-label': 'Latency SLAs',
+            children: [jsx(LatencySlaCoverage, { snapshot: snap }), ...orderedDomains(snap).map(dom => jsx(LatencySlaTable, { domain: dom }, dom.id))] }) : null,
           jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly, expanded, toggleExpanded: store.toggleExpanded }),
 
           jsxs('section', {

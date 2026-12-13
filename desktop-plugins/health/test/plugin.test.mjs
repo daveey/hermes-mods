@@ -23,7 +23,8 @@ const entry = new URL('../plugin.js', import.meta.url)
 await readModuleGraph(entry)
 const m = await import(entry.href)
 const plugin = m.default
-const { latencySlaChecks } = await import('../snapshot-model.js')
+const model = await import('../snapshot-model.js')
+const { latencySlaChecks } = model
 test('latency tables show endpoint and panel current p95, producer budget and unknowns', () => {
   const domain = { checks: [
     { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow', value: '850ms', threshold: '< 500ms', status: 'degraded' },
@@ -35,7 +36,26 @@ test('latency tables show endpoint and panel current p95, producer budget and un
   const table = m.LatencySlaTable({ domain })
   const text = treeText(table)
   for (const expected of ['Current p95', 'SLA budget', '850ms', '< 500ms', '—', '< 2s', '0ms', '< 1s', 'unknown']) assert.ok(text.includes(expected), expected)
-  assert.equal(m.LatencySlaTable({ domain: {} }), null)
+  assert.match(treeText(m.LatencySlaTable({ domain: {} })), /Latency SLA data unavailable/)
+})
+
+test('aggregate-only snapshots explicitly expose missing endpoint and side-panel SLA data', () => {
+  const snapshot = { domains: { 'aurora-cp': { checks: [
+    { name: 'CP GET p95 latency', lens: 'slow', value: '25ms', threshold: '< 500ms', status: 'healthy' }
+  ] } } }
+  const { missingLatencySlaCoverage } = model
+  assert.deepEqual(missingLatencySlaCoverage(snapshot), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+  const text = treeText(m.LatencySlaCoverage({ snapshot }))
+  assert.match(text, /Per-endpoint, Lane Deck, Session panel SLA data unavailable/)
+  assert.match(text, /No p95 or SLA budget supplied/)
+  assert.doesNotMatch(text, /healthy|500ms/)
+  const complete = { domains: { desktop: { checks: [
+    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow' },
+    { id: 'lane_deck_load', lens: 'slow' }, { id: 'session_panel_load', lens: 'slow' }
+  ] } } }
+  assert.deepEqual(missingLatencySlaCoverage(complete), [])
+  assert.equal(m.LatencySlaCoverage({ snapshot: complete }), null)
+  assert.deepEqual(missingLatencySlaCoverage(null), ['Per-endpoint', 'Lane Deck', 'Session panel'])
 })
 
 const host = globalThis.__host
