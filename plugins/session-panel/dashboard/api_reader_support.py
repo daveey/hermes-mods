@@ -137,6 +137,8 @@ class _AuroraPassReads:
     def _read(self, key, fetch, *, cacheable=lambda value: True, copy_result=True):
         from concurrent.futures import Future
         with self._lock:
+            if self._stopped.is_set():
+                raise RuntimeError('Aurora panel pass is closed')
             future = self._reads.get(key)
             owner = future is None
             if owner:
@@ -296,5 +298,11 @@ class _AuroraPassReads:
         if self._owns_io:
             self._io.pool.shutdown(wait=False, cancel_futures=True)
             self._io.translators.shutdown(wait=False, cancel_futures=True)
+        # A timed-out translator may retain this pass in an exception traceback.
+        # Do not retain every successful raw snapshot until cyclic GC runs.
+        with self._lock:
+            self._reads.clear()
+            self._warming.clear()
+            self._warming_reads.clear()
 
 
