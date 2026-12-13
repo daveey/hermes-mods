@@ -7,7 +7,17 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { PendingModel, checkModelDecision, chooseModelOption, decisionPresentation, modelDecisionStatus, openSessionAction, openUrl, openWorkingSessionAction, reconcileInboxAfterWrite, replyToAuroraAsk, retryAuroraDecision } from './decisions.js'
 import { ACCENT_TEXT, ProcessView, attentionKeys, bodyFrame, buildBatchResolvePrompt, buildResolvePrompt, connectionForHubGateway, feedReconcile, ghostBtn, isCollapsed, modelApi, openTaskChip, panelErrorMessage, processRoute, readCollapsed, sendResolveToSession, str, submitSessionIdea, writeCollapsed } from './base.js'
 import { renderModel } from './render.js'
-import { startPanelTiming } from '../inbox/client-panel-rum.js'
+// Keep this helper local: Desktop's module loader only accepts ./ imports.
+function startPanelTiming(action) {
+  const now = () => globalThis.performance?.now?.() ?? Date.now()
+  const start = now()
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    try { host.rum?.action?.(action, Math.max(0, now() - start) / 1000) } catch {}
+  }
+}
 
 // Each mounted panel owns a short lease; sidebar registrations are not visibility.
 // Scopes whose mounted Panel hosts the decision queue in its body.
@@ -108,13 +118,13 @@ export function Panel() {
   }, [scope, retry])
   const [loadTiming] = useState({ scope: null, finish: null })
   const model = decisionPresentation(cachedModel(route), route)
+  const covered = Boolean(typeof window !== 'undefined' && window.__hermesLaneDeckCoversSession?.(route.session, route.connectionId))
   useEffect(() => {
     loadTiming.scope = scope
-    loadTiming.finish = route.session && route.connectionId ? startPanelTiming('session_panel_load') : null
+    loadTiming.finish = !covered && route.session && route.connectionId ? startPanelTiming('session_panel_load') : null
     return () => { loadTiming.finish = null }
-  }, [scope])
+  }, [scope, covered])
   useEffect(() => {
-    const covered = typeof window !== 'undefined' && window.__hermesLaneDeckCoversSession?.(route.session, route.connectionId)
     if (model && !covered && loadTiming.scope === scope) {
       loadTiming.finish?.()
       loadTiming.finish = null

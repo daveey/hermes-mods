@@ -34,6 +34,28 @@ test('mounted session-panel records RUM for a qualified hydrated model', async (
  delete globalThis.__panelEffects; delete host.rum
 })
 
+test('covered session panel starts timing only when revealed and cancels on cover/unmount', async () => {
+ const { host } = await import('@hermes/plugin-sdk')
+ const samples = []
+ host.rum = { action: (...a) => samples.push(a) }
+ projection.ingestBundle('C1', 'default', { session: 'S1', model: model('S1') })
+ const effectsFor = covered => {
+   window.__hermesLaneDeckCoversSession = () => covered
+   const effects = []; globalThis.__panelEffects = effects; m.Panel(); return effects
+ }
+ const hidden = effectsFor(true)
+ hidden.at(-2)(); hidden.at(-1)()
+ assert.equal(samples.length, 0)
+ const visible = effectsFor(false)
+ const cleanup = visible.at(-2)(); visible.at(-1)(); visible.at(-1)()
+ assert.equal(samples.length, 1)
+ assert.equal(samples[0][0], 'session_panel_load')
+ cleanup()
+ visible.at(-1)()
+ assert.equal(samples.length, 1)
+ delete window.__hermesLaneDeckCoversSession; delete globalThis.__panelEffects; delete host.rum
+})
+
 test('panel facade and projection module share exact transport and cache identity', () => {
  for (const name of ['cachedModel', 'ingestBundle', 'feedCatchUp', 'feedPeek', 'feedPass', 'onFeedEvent', 'requestRefresh']) {
   assert.equal(m[name], projection[name], name)
