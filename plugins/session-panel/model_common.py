@@ -131,9 +131,18 @@ _EMOJI_RANGES = (
 )
 
 
+# Run the closed glyph-range scan in the regex engine rather than a Python
+# generator for every character/range. Long completion receipts are common in
+# panel bundles; the nested scan otherwise monopolizes their reducer threads.
+_EMOJI_PATTERN = re.compile('[' + ''.join(
+    re.escape(chr(lo)) + ('-' + re.escape(chr(hi)) if lo != hi else '')
+    for lo, hi in _EMOJI_RANGES
+) + ']')
+
+
 def clean(value):
     """Display text without emoji glyphs the fonts cannot draw, whitespace collapsed."""
-    return flat(''.join(c for c in text(value) if not any(lo <= ord(c) <= hi for lo, hi in _EMOJI_RANGES)))
+    return flat(_EMOJI_PATTERN.sub('', text(value)))
 
 
 def short_dur(value):

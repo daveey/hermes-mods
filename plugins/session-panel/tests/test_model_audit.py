@@ -525,6 +525,19 @@ def test_emoji_glyphs_are_stripped_from_titles_but_text_symbols_stay():
     assert model.clean('\u26d4\ufe0f') == ''
 
 
+def test_clean_preserves_legacy_unicode_range_membership_and_long_receipts():
+    # Check every code point, including lone surrogates and range boundaries.
+    import model_common
+    all_chars = ''.join(chr(i) for i in range(0x110000))
+    expected = model_common.flat(''.join(
+        c for c in all_chars
+        if not any(lo <= ord(c) <= hi for lo, hi in model_common._EMOJI_RANGES)
+    ))
+    assert model.clean(all_chars) == expected
+    receipt = 'plain completion receipt \t ⚠ ✓ → 😀 ⛔\ufe0f\n' * 10000
+    assert model.clean(receipt) == ' '.join(['plain completion receipt ⚠ ✓ →'] * 10000)
+
+
 # ---- 1. answered asks ------------------------------------------------------------------------------------------
 
 def answered(**kw):
