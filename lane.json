@@ -1,14 +1,33 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {},
- "last": {
-  "action": "leave",
-  "at": "2026-12-13T03:16:30Z",
-  "branch": "fix/fleet-health-toggle",
-  "host": "hermes-worker-a2"
+ "entries": {
+  "fix/panel-pass-retention": {
+   "enqueued_at": "2026-12-13T12:34:02Z",
+   "files": [
+    "plugins/session-panel/dashboard/api_reader_support.py",
+    "plugins/session-panel/tests/test_reader_batch.py"
+   ],
+   "head": "6112c947413d81dc481a8e7133fbb135f9f8a3c2",
+   "host": "hermes-worker-a4",
+   "owner_board": null,
+   "pr": 1130,
+   "renewed_at": "2026-12-13T12:34:02Z",
+   "task": "t_0774951b37d24f72",
+   "ticket": 6,
+   "turn_at": "2026-12-13T12:34:02Z",
+   "turn_head": null,
+   "yielded_at": null,
+   "yielded_why": null
+  }
  },
- "next_ticket": 6,
+ "last": {
+  "action": "turn",
+  "at": "2026-12-13T12:34:02Z",
+  "branch": "fix/panel-pass-retention",
+  "host": "hermes-worker-a4"
+ },
+ "next_ticket": 7,
  "version": 1,
  "writer_version": 2
 }
