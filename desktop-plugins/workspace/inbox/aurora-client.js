@@ -194,6 +194,13 @@ export function createStore(ctx) {
 
   // Sidebar Lanes section state (persisted open/collapsed)
   const $lanesOpen = atom(ctx.storage?.get?.('lanesOpen', true) ?? true)
+  const savedLanesHeight = ctx.storage?.get?.('lanesHeight', 288)
+  const $lanesHeight = atom(typeof savedLanesHeight === 'number' && Number.isFinite(savedLanesHeight) && savedLanesHeight >= 0 ? savedLanesHeight : 288)
+  const setLanesHeight = height => {
+    if (typeof height !== 'number' || !Number.isFinite(height) || height < 0) return
+    $lanesHeight.set(height)
+    ctx.storage?.set?.('lanesHeight', height)
+  }
 
   // Three-Column Right-Pane Lane Deck state
   const $laneDeckOpen = atom(ctx.storage?.get?.('laneDeckOpen', true) ?? true)
@@ -673,6 +680,8 @@ export function createStore(ctx) {
     $currentRoutePath,
     $lastSessionRoute,
     $drawerCollapsed,
+    $lanesHeight,
+    setLanesHeight,
     $lanesOpen,
     $laneDeckOpen,
     $laneDeckAutoHidden,
