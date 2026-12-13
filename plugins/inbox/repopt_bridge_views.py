@@ -27,6 +27,13 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
+def read_loop_view(home, lane, campaign=None, *, compact=False, refresh=False):
+    """Apply HTTP read options outside the size-ratcheted route module."""
+    kwargs = {"force_refresh": True} if refresh else {}
+    view = get_loop_view(home, lane, campaign_id=campaign, **kwargs)
+    return compact_loop_view(view) if compact else view
+
+
 def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     """Copy the Lane Deck projection without explorer-only event/run documents.
 

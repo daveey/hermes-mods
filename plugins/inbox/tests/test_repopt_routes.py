@@ -82,6 +82,11 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     mirror_discuss_comment=_fake_mirror,
                 )
 
+                bridge = _load_module("_test_route_read_bridge", BRIDGE_PATH)
+                bridge.get_loop_view = fake_repopt.get_loop_view
+                bridge.compact_loop_view = compact_view
+                fake_repopt.read_loop_view = bridge.read_loop_view
+
                 fake_inbox = SimpleNamespace(
                     home=home,
                     ensure_discussion=lambda key, **kw: {"ok": True, "session_id": "sess-1", "created": False},
