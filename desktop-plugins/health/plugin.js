@@ -704,6 +704,14 @@ export function HealthDashboardPane({ store, onClose }) {
   const visibleIncidents = lensFilter ? allIncidents.filter(i => normalizeLens(i.lens) === lensFilter) : allIncidents
   const critCount = allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').length
   const warnCount = allIncidents.filter(i => normalizeStatus(i.severity) === 'degraded').length
+  const criticalDomains = orderedDomains(snap).filter(d => normalizeStatus(d.status) === 'critical')
+  const criticalReasons = allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').map(i => i.component || i.title || 'Unnamed incident')
+  if (!criticalReasons.length) {
+    for (const dom of criticalDomains) {
+      const checks = (Array.isArray(dom.checks) ? dom.checks : []).filter(c => normalizeStatus(c.status) === 'critical')
+      criticalReasons.push(`${dom.name || dom.id}${checks.length ? `: ${checks.map(c => c.name || 'Unnamed check').join(', ')}` : ''}`)
+    }
+  }
   const domains = orderedDomains(snap, { unhealthyOnly })
   const allDomainCount = orderedDomains(snap, { unhealthyOnly: false }).length
   const strip = Array.isArray(snap.uptime_strip) && snap.uptime_strip.length ? snap.uptime_strip.slice(-24).map(normalizeStatus) : Array(24).fill('unknown')
@@ -767,13 +775,14 @@ export function HealthDashboardPane({ store, onClose }) {
                   jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }, children: [
                     jsx('span', { className: 'hh-pill hh-mono', 'data-tone': status, children: status.toUpperCase() }),
                     jsx('span', { className: 'hh-mono', style: { fontWeight: 600 }, children: `Score ${snap.score ?? '—'} / 100` }),
-                    jsx('span', { className: 'hh-mono', style: { fontSize: 11.5, color: 'var(--muted-foreground)' }, children: `${critCount} critical · ${warnCount} warnings · ${allDomainCount} domains` })
+                    jsx('span', { className: 'hh-mono', style: { fontSize: 11.5, color: 'var(--muted-foreground)' }, children: `${critCount} critical incidents · ${warnCount} warnings · ${allDomainCount} domains` })
                   ] }),
                   jsx('div', { 'data-slot': 'health-score-explanation', style: { marginTop: 5, fontSize: 11.5, color: 'var(--muted-foreground)' }, children: 'Score averages domain health; severity follows the worst domain. A high average does not clear critical alerts.' }),
-                  critCount > 0 ? jsx('div', { 'data-slot': 'health-critical-reasons', style: { marginTop: 5, fontSize: 12, color: 'var(--hh-crit)' }, children: `${critCount} critical: ${allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').map(i => i.component || i.title || 'Unnamed incident').join(' · ')}` }) : null,
+                  criticalReasons.length > 0 ? jsx('div', { 'data-slot': 'health-critical-reasons', style: { marginTop: 5, fontSize: 12, color: 'var(--hh-crit)' }, children: `${critCount} critical incidents · ${criticalDomains.length} critical domains: ${criticalReasons.join(' · ')}` }) : null,
                   jsx('div', { style: { marginTop: 5, fontSize: 12.5, color: 'var(--foreground)' }, children: allIncidents.length
                     ? `${allIncidents[0].component || allIncidents[0].title}: ${allIncidents[0].detail || 'Active incident detected'}`
-                    : 'All monitored domains and telemetry sources are operating within healthy thresholds.' })
+                    : status === 'healthy' ? 'All monitored domains and telemetry sources are operating within healthy thresholds.'
+                    : `Fleet severity is ${status}; inspect domain checks for details.` })
                 ] })
               ] }),
               jsxs('div', { className: 'hh-uptime-box', children: [

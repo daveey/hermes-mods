@@ -114,10 +114,14 @@ test('score is separate from worst-domain severity and all critical reasons stay
   assert.equal(badge.props.children, 79)
   assert.equal(badge.props.style.color, 'var(--foreground)')
   assert.match(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-score-explanation')), /Score averages domain health; severity follows the worst domain/)
-  assert.equal(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-critical-reasons')), '2 critical: VetterInferenceFailures · WorkerClaimBounceStorm')
+  assert.equal(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-critical-reasons')), '2 critical incidents · 1 critical domains: VetterInferenceFailures · WorkerClaimBounceStorm')
   assert.equal(m.chipSummary(snap).status, 'critical')
   assert.match(m.chipSummary(snap).title, /Score 79\/100/)
   assert.match(m.chipSummary(snap).title, /severity follows the worst domain/)
+  store.$snapshot.set({ ...snap, incidents: [], domains: { a: { name: 'Domain A', status: 'critical', checks: [{ name: 'BrokenCheck', status: 'critical' }] } } })
+  const noIncidents = m.HealthDashboardPane({ store })
+  assert.match(treeText(noIncidents), /0 critical incidents · 1 critical domains: Domain A: BrokenCheck/)
+  assert.doesNotMatch(treeText(noIncidents), /All monitored domains and telemetry sources are operating within healthy thresholds/)
 })
 
 test('lane health sorts worst lane or MQ status first without mutating the snapshot', () => {
@@ -266,12 +270,14 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   paletteReg.data.handler()
   assert.equal(regs.filter(r => r.area === 'panes').length, 2, 're-opening mounts pane again')
   paletteReg.data.onSelect()
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), false, 'palette second invocation hides')
   await tick()
   assert.deepEqual(revealed.slice(0, 2), [['undismiss', m.HEALTH_PANE_ID], ['reveal', m.HEALTH_PANE_ID]])
 
   // Manual host dismissal leaves the contribution registered; next click must
   // undismiss/reveal it rather than dispose it or add another contribution.
   chipReg.data.onSelect()
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), true, 'chip reopens after palette hide')
   const countBeforeDismiss = regs.filter(r => r.area === 'panes').length
   panes.get(m.HEALTH_PANE_ID).visible = false
   panes.get(m.HEALTH_PANE_ID).dismissed = true
