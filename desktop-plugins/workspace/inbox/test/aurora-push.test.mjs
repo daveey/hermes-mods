@@ -124,7 +124,7 @@ test('all CP topics and null resync invalidate items, portfolio and selected cam
       for (let i = 0; i < 10; i++) notify(store, topic)
       await sleep(460)
       assert.deepEqual(counts(calls), [1, 1, 1], `topic ${topic}`)
-      assert.ok(calls.includes('/loops?refresh=1'), 'push invalidates backend TTL caches')
+      assert.ok(calls.includes('/loops?revalidate=1'), 'push requests SWR without evicting every lane view')
       assert.ok(calls.includes('/loops/view?lane=alpha&campaign=campaign-a&compact=1&refresh=1'))
     }
     calls.length = 0

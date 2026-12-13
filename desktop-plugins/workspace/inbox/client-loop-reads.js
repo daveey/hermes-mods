@@ -150,13 +150,13 @@ export function createLoopReads({
 
   let lastAskDriftRefreshAt = 0
 
-  const fetchLoops = async ({ silent = false, window = null, force = false, afterInflight = false, signal = null } = {}) => {
+  const fetchLoops = async ({ silent = false, window = null, force = false, revalidate = false, afterInflight = false, signal = null } = {}) => {
     if (signal?.aborted) return null
     // An invalidation needs a snapshot newer than any read already in flight.
     // Ordinary polls still coalesce; explicit force refreshes bypass caches.
     if (afterInflight && loopsInflight) {
       await loopsInflight
-      return fetchLoops({ silent, window, force, signal })
+      return fetchLoops({ silent, window, force, revalidate, signal })
     }
     const win = str(window || $loopsWindow.get() || '7d').trim() || '7d'
     if (window) $loopsWindow.set(win)
@@ -185,6 +185,7 @@ export function createLoopReads({
       const qs = []
       if (win !== '7d') qs.push(`window=${encodeURIComponent(win)}`)
       if (force) qs.push('refresh=1')
+      else if (revalidate) qs.push('revalidate=1')
       const loopsPath = qs.length > 0 ? `/loops?${qs.join('&')}` : '/loops'
       let chosen = null
       let chosenGw = routed

@@ -30,7 +30,7 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
     const campaign = selectedCampaign()
     await Promise.allSettled([
       Promise.resolve().then(() => !disposed && refresh({ force: true, afterInflight: true, signal: controller.signal })),
-      Promise.resolve().then(() => !disposed && fetchLoops({ silent: true, force: true, afterInflight: true, signal: controller.signal })),
+      Promise.resolve().then(() => !disposed && fetchLoops({ silent: true, revalidate: true, afterInflight: true, signal: controller.signal })),
       Promise.resolve().then(() => lane && !disposed && fetchLoopView(lane, {
         campaign, silent: true, force: true, afterInflight: true, signal: controller.signal
       }))

@@ -22,6 +22,61 @@ else:
 
 
 class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
+    def test_prefetch_overlaps_fixed_reads_and_preserves_queries_and_errors(self):
+        from concurrent.futures import ThreadPoolExecutor
+        overlap = threading.Barrier(4)
+        calls = []
+
+        def getter(path, params=None):
+            calls.append((path, params))
+            if path == "/v1/lanes":
+                return {"lanes": [{"name": "alpha"}]}
+            if path in {"/v1/lanes/alpha/situational-slug", "/v1/lanes/alpha/dependencies",
+                        "/v1/asks", "/v1/workers"} and not (params or {}).get("offset"):
+                if path == "/v1/asks" and params.get("limit") != 500:
+                    return {"asks": ["different query"]}
+                overlap.wait(timeout=3)
+                if path.endswith("dependencies"):
+                    raise ValueError("optional dependency read")
+            return {"path": path, "params": params}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            get = self.bridge._prefetch_view_getter(getter, "alpha", pool)
+            get("/v1/lanes")
+            self.assertEqual(get("/v1/lanes/alpha/situational-slug")["path"],
+                             "/v1/lanes/alpha/situational-slug")
+            with self.assertRaisesRegex(ValueError, "optional dependency"):
+                get("/v1/lanes/alpha/dependencies", {"limit": 5000})
+            get("/v1/workers")
+            get("/v1/asks", {"limit": 500, "lane": "alpha"})
+            self.assertEqual(get("/v1/asks", {"lane": "alpha", "limit": 1}),
+                             {"asks": ["different query"]})
+            get("/v1/cards", {"lane": "alpha", "offset": 500})
+        self.assertEqual(sum(p == "/v1/workers" for p, _ in calls), 1)
+        self.assertIn(("/v1/cards", {"lane": "alpha", "offset": 500}), calls)
+
+    def test_prefetch_missing_lane_does_not_fan_out(self):
+        from concurrent.futures import ThreadPoolExecutor
+        getter = mock.Mock(return_value={"lanes": []})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            get = self.bridge._prefetch_view_getter(getter, "missing", pool)
+            self.assertEqual(get("/v1/lanes"), {"lanes": []})
+        getter.assert_called_once_with("/v1/lanes", None)
+
+    def test_portfolio_revalidation_returns_snapshot_without_forcing_or_evicting(self):
+        key = f"{self.hermes_home}|7d"
+        view_key = (str(self.hermes_home), "alpha", None)
+        snapshot = {"loops": [{"lane": "alpha"}]}
+        self.bridge._LIST_CACHE[key] = (time.monotonic(), snapshot)
+        self.bridge._VIEW_CACHE[view_key] = (time.monotonic(), {"lane": "alpha"})
+        generation = self.bridge._CACHE_GEN
+        with mock.patch.object(self.bridge, "_schedule_list_refresh") as schedule:
+            result = self.bridge.list_loops_and_repos(self.hermes_home, revalidate=True)
+        self.assertIs(result, snapshot)
+        schedule.assert_called_once()
+        self.assertIn(view_key, self.bridge._VIEW_CACHE)
+        self.assertEqual(self.bridge._CACHE_GEN, generation)
+
     def test_get_loop_view_singleflight_rechecks_cache_after_waiting(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
         import threading
