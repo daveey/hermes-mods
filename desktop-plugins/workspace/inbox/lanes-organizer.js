@@ -10,7 +10,7 @@ function restoreFocus(lane, section = '') {
   requestAnimationFrame(() => {
     const root = document.querySelector('[data-slot=organized-lanes]')
     const grip = [...(root?.querySelectorAll('[data-slot=lane-drag-handle]') || [])].find(el => el.getAttribute('aria-label') === `Move lane ${lane}`)
-    const header = [...(root?.querySelectorAll('[data-section-id]') || [])].find(el => el.dataset.sectionId === section)?.querySelector('[aria-expanded]')
+    const header = [...(root?.querySelectorAll('[data-section-id]') || [])].find(el => el.dataset.sectionId === section)?.querySelector('[aria-expanded]:not(:disabled)')
     ;(grip || header || document.querySelector('[aria-label="Create lane section"]'))?.focus()
   })
 }
@@ -37,6 +37,8 @@ export function OrganizedLanes({ store, children }) {
   const namesKey = JSON.stringify([...nodes.keys()].sort())
   useEffect(() => { store.reconcileSidebarLanes(JSON.parse(namesKey)) }, [store, namesKey])
   const organization = reconcileLaneOrganization(saved, [...nodes.keys()])
+  const placed = new Set([...organization.lanes, ...organization.sections.flatMap(s => s.lanes)])
+  organization.lanes.push(...[...nodes.keys()].filter(id => !placed.has(id)).sort())
   const [drag] = useState({ current: null })
   const [over, setOver] = useState('')
   const [dragKind, setDragKind] = useState('')
@@ -62,16 +64,16 @@ export function OrganizedLanes({ store, children }) {
     if (!node) return null
     const visible = group.lanes.filter(n => nodes.has(n))
     const i = visible.indexOf(id)
-    const move = before => { store.moveSidebarLane(id, group.id, before); setMessage(`${id} moved`); }
+    const move = before => { store.moveSidebarLane(id, group.id, before); setMessage(`${id} moved`); restoreFocus(id, group.id); }
     return jsxs('div', { 'data-slot': 'organized-lane', 'data-lane-id': id, ...target(`lane:${id}`, 'lane', moved => store.moveSidebarLane(moved, group.id, id)), children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'center' }, children: [
         jsx('button', { type: 'button', draggable: true, 'data-slot': 'lane-drag-handle', 'aria-label': `Move lane ${id}`,
-          'aria-expanded': menu === id, title: 'Drag to reorder · Click for move controls', style: { ...control, cursor: 'grab', padding: '2px 0', width: 14, flexShrink: 0 },
+          'aria-expanded': menu === `lane:${id}`, title: 'Drag to reorder · Click for move controls', style: { ...control, cursor: 'grab', padding: '2px 0', width: 14, flexShrink: 0 },
           onDragStart: e => start(e, 'lane', id), onDragEnd: clearDrag,
-          onClick: e => { e.stopPropagation(); setMenu(menu === id ? '' : id) }, children: '⠿' }), node
+          onClick: e => { e.stopPropagation(); setMenu(menu === `lane:${id}` ? '' : `lane:${id}`) }, children: '⠿' }), node
       ] }),
-      menu === id ? jsxs('div', { 'data-slot': 'lane-move-controls', style: { display: 'flex', gap: 4, padding: '3px 6px', flexWrap: 'wrap' },
-        onKeyDown: e => { e.stopPropagation(); if (e.key === 'Escape') { setMenu(''); restoreFocus(menu.startsWith('section:') ? null : menu, group.id) } }, children: [
+      menu === `lane:${id}` ? jsxs('div', { 'data-slot': 'lane-move-controls', style: { display: 'flex', gap: 4, padding: '3px 6px', flexWrap: 'wrap' },
+        onKeyDown: e => { e.stopPropagation(); if (e.key === 'Escape') { setMenu(''); restoreFocus(menu.startsWith('lane:') ? menu.slice(5) : null, group.id) } }, children: [
           jsx('button', { type: 'button', style: control, disabled: i === 0, onClick: () => move(visible[i - 1]), children: 'Move up' }),
           jsx('button', { type: 'button', style: control, disabled: i === visible.length - 1, onClick: () => move(visible[i + 2] ?? null), children: 'Move down' }),
           jsx('select', { 'aria-label': `Section for ${id}`, value: group.id, style: { maxWidth: '100%', color: 'inherit', background: 'var(--ui-background, #222)' },
@@ -97,9 +99,9 @@ export function OrganizedLanes({ store, children }) {
           group.id ? jsx('button', { type: 'button', style: control, 'aria-label': `Edit section ${group.name}`, onClick: () => setMenu(menu === `section:${group.id}` ? '' : `section:${group.id}`), children: '···' }) : null
         ]
       }) : null,
-      menu === `section:${group.id}` ? jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 3 }, onKeyDown: e => { e.stopPropagation(); if (e.key === 'Escape') { setMenu(''); restoreFocus(menu.startsWith('section:') ? null : menu, group.id) } }, children: [
-        jsx('button', { type: 'button', style: control, disabled: index === 0, onClick: () => store.moveSidebarSection(group.id, organization.sections[index - 1].id), children: 'Move up' }),
-        jsx('button', { type: 'button', style: control, disabled: index === organization.sections.length - 1, onClick: () => store.moveSidebarSection(group.id, organization.sections[index + 2]?.id ?? null), children: 'Move down' }),
+      menu === `section:${group.id}` ? jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 3 }, onKeyDown: e => { e.stopPropagation(); if (e.key === 'Escape') { setMenu(''); restoreFocus(menu.startsWith('lane:') ? menu.slice(5) : null, group.id) } }, children: [
+        jsx('button', { type: 'button', style: control, disabled: index === 0, onClick: () => { store.moveSidebarSection(group.id, organization.sections[index - 1].id); restoreFocus(null, group.id) }, children: 'Move up' }),
+        jsx('button', { type: 'button', style: control, disabled: index === organization.sections.length - 1, onClick: () => { store.moveSidebarSection(group.id, organization.sections[index + 2]?.id ?? null); restoreFocus(null, group.id) }, children: 'Move down' }),
         jsx('button', { type: 'button', style: control, onClick: () => { setEditing(group.id); setName(group.name); setMenu('') }, children: 'Rename' }),
         jsx('button', { type: 'button', style: control, title: 'Lanes return to Ungrouped', onClick: () => { store.removeSidebarSection(group.id); setMenu(''); setMessage('Section removed; lanes moved to Ungrouped'); restoreFocus(null) }, children: 'Remove section' })
       ] }) : null,
