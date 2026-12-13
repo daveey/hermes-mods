@@ -233,6 +233,9 @@ export function createStore(ctx) {
   const $decidedSpecFiles = atom({})
   const $expandedIdeaDetails = atom({})
   const $expandedLaneMilestones = atom({})
+  const $unstackedDagLanes = atom({})
+  const $unstackedCompletedMilestones = atom({})
+  const $unstackedMilestoneDoneCards = atom({})
   const $setupPreview = atom(null)
   const $setupPreviewLoading = atom(false)
   const $setupPreviewError = atom('')
@@ -381,8 +384,11 @@ export function createStore(ctx) {
     runLoopDoctor,
     submitLoopIdea,
     submitSpecDecision,
+    toggleCompletedMilestonesStack,
+    toggleDagDoneStack,
     toggleIdeaDetails,
-    toggleLaneMilestone
+    toggleLaneMilestone,
+    toggleMilestoneDoneCards
   } = createLoopWork({
     ctx,
     $setupPreview,
@@ -396,7 +402,10 @@ export function createStore(ctx) {
     $decidedSpecFiles,
     $selectedLoopLane,
     $expandedIdeaDetails,
-    $expandedLaneMilestones
+    $expandedLaneMilestones,
+    $unstackedDagLanes,
+    $unstackedCompletedMilestones,
+    $unstackedMilestoneDoneCards
   }, {
     get openLoopsPortfolio() { return openLoopsPortfolio },
     get openLoopDetail() { return openLoopDetail }
@@ -741,6 +750,12 @@ export function createStore(ctx) {
     toggleIdeaDetails,
     $expandedLaneMilestones,
     toggleLaneMilestone,
+    $unstackedDagLanes,
+    toggleDagDoneStack,
+    $unstackedCompletedMilestones,
+    toggleCompletedMilestonesStack,
+    $unstackedMilestoneDoneCards,
+    toggleMilestoneDoneCards,
     openLoopsPortfolio,
     openLoopDetail,
     openLoopSetup,

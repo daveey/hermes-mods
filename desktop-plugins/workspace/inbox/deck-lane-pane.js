@@ -57,6 +57,8 @@ export function LaneDeckRightPane({ store }) {
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
   const expandedIdeas = useValue(store.$expandedIdeaDetails || FALLBACK_BOOL_ATOM) || {}
   const expandedMilestones = useValue(store.$expandedLaneMilestones || FALLBACK_BOOL_ATOM) || {}
+  const unstackedCompletedMilestones = useValue(store.$unstackedCompletedMilestones || FALLBACK_BOOL_ATOM) || {}
+  const unstackedMilestoneDoneCards = useValue(store.$unstackedMilestoneDoneCards || FALLBACK_BOOL_ATOM) || {}
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
@@ -452,6 +454,8 @@ export function LaneDeckRightPane({ store }) {
             milestoneRows,
             laneKey,
             expandedMilestones,
+            unstackedCompletedMilestones,
+            unstackedMilestoneDoneCards,
             store
           }),
 

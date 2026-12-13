@@ -50,6 +50,7 @@ export function renderLoopsDetail({
   setChartMode,
   attention,
   decidedSpecs,
+  unstackedCompletedMilestones = {},
   setExplorerStatus,
   setExplorerQuery,
   roleMetric,
@@ -335,7 +336,9 @@ export function renderLoopsDetail({
           cardPr,
           cardWait,
           cardWk,
-          attention
+          attention,
+          selectedLane,
+          unstackedCompletedMilestones
         })
         : null,
 

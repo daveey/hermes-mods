@@ -112,6 +112,16 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
   return nonEmpty.length > 0 ? nonEmpty : rows
 }
 
+export function isMilestoneComplete(ms) {
+  if (!ms) return false
+  const total = Number(ms.total) || 0
+  const done = Number(ms.done) || 0
+  if (total <= 0 || done < total) return false
+  return (Number(ms.running) || 0) === 0
+    && (Number(ms.ciQueue) || 0) === 0
+    && (Number(ms.depGated) || 0) === 0
+}
+
 export function buildLaneInFlightRows(view, activeNowCards = [], nowMs = Date.now()) {
   const allCards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : (Array.isArray(view?.cards) ? view.cards : [])
   const telById = new Map()
@@ -188,7 +198,10 @@ export function classifyMilestoneCard(c) {
       label: cbTripped ? 'CB' : (unmet > 0 ? `dep:${unmet}` : (st === 'blocked' ? 'BLK' : 'WAIT'))
     }
   }
-  return { bucket: 'ready', rank: 3, color: '#94a3b8', label: st ? st.toUpperCase() : 'READY' }
+  if (st === 'scheduled') {
+    return { bucket: 'ready', rank: 3, color: '#a855f7', label: 'SCHEDULED' }
+  }
+  return { bucket: 'ready', rank: 3, color: '#06b6d4', label: st ? st.toUpperCase() : 'READY' }
 }
 
 export function isLoopCardActivelyRunning(c, telCard = null) {

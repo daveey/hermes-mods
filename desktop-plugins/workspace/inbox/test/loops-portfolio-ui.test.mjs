@@ -632,14 +632,132 @@ test('LoopsDagView resolves node status from telemetry.cards when dagNodes omit 
     assert.equal(dagNodes.length, 3)
     const statusByKey = Object.fromEntries(dagNodes.map(n => [n.props['data-node-key'], n.props['data-node-status']]))
     assert.deepEqual(statusByKey, { c1: 'running', c2: 'blocked', c3: 'ready' })
-    assert.doesNotMatch(text(dagTree), /\bqueued\b/)
-    const c1Node = dagNodes.find(n => n.props['data-node-key'] === 'c1')
-    assert.match(text(c1Node), /running · unblocks 1/)
+    assert.equal(slot(dagTree, 'loops-dag-legend').length, 1)
+    assert.match(text(slot(dagTree, 'loops-dag-legend')[0]), /Running.*Ready.*Scheduled \/ CI.*Blocked.*Dep-gated.*Done/)
+    // Boxes use color + legend only (only the title + optional compact →N fanout count render inside boxes)
+    assert.deepEqual(
+      Object.fromEntries(dagNodes.map(n => [n.props['data-node-key'], text(n)])),
+      { c1: 'Upgrade Paper→1', c2: 'Server Write', c3: 'Ready Leaf' }
+    )
 
     // Selecting a node without direct status also shows resolved status in the inspector
     store.$selectedDagKey.set('c1')
     const selectedTree = render(m.LoopsPage({ store }))
     assert.match(text(slot(selectedTree, 'loops-dag-inspector')[0]), /Status: running/)
+  } finally {
+    store.dispose()
+  }
+})
+
+test('LoopsDagView & Swimlanes collapse completed tasks and completed milestones into clickable stacks by default', async () => {
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/loops' || path.startsWith('/loops?')) {
+        return { loops: [{ lane: 'craftmax', running: 2, ready: 1, blocked: 1, max_concurrent_runs: null, status: 'active' }] }
+      }
+      if (path.startsWith('/loops/view')) {
+        return {
+          ...SAMPLE_VIEW,
+          lane: 'craftmax',
+          telemetry: {
+            ...SAMPLE_VIEW.telemetry,
+            groups: [
+              { id: 'M0', name: 'M0 Foundation', done: 4, total: 4 },
+              { id: 'M1', name: 'M1 Packaging', done: 6, total: 6 },
+              { id: 'M2', name: 'M2 Runtime', done: 1, running: 2, total: 5 }
+            ],
+            cards: [
+              { id: 'd1', title: 'Package Bundle', st: 'done', ms: 'M0' },
+              { id: 'd2', title: 'Prereq D1', st: 'done', ms: 'M0' },
+              { id: 'd3', title: 'Restore Green', st: 'settled', ms: 'M1' },
+              { id: 'r1', title: '#45 Closeout', st: 'running', ms: 'M2' },
+              { id: 's1', title: '#71 Leaf Act', st: 'scheduled', ms: 'M2' },
+              { id: 'b1', title: 'Filter Output', st: 'blocked', ms: 'M2' }
+            ],
+            dagNodes: [
+              { key: 'd1', title: 'Package Bundle', depth: 0, deps: [] },
+              { key: 'd2', title: 'Prereq D1', depth: 0, deps: [] },
+              { key: 'd3', title: 'Restore Green', depth: 1, deps: ['d1'] },
+              { key: 'r1', title: '#45 Closeout', depth: 2, deps: ['d1', 'd3'] },
+              { key: 's1', title: '#71 Leaf Act', depth: 1, deps: ['d2'] },
+              { key: 'b1', title: 'Filter Output', depth: 3, deps: ['r1', 's1'] }
+            ]
+          }
+        }
+      }
+      return { ok: true }
+    }
+  })
+
+  try {
+    await store.fetchLoops()
+    store.openLoopDetail('craftmax', 'progress')
+    await store.fetchLoopView('craftmax')
+
+    // 1. Flight Deck Swimlanes: M0 & M1 (100% done) collapse into a single stack by default; M2 stays visible
+    const progStacked = render(m.LoopsPage({ store }))
+    // Uncapped lane (max_concurrent_runs: null) formats Live Execution as "N active" (never "N/null active")
+    const liveExecText = text(slot(progStacked, 'kpi-live-exec')[0])
+    assert.doesNotMatch(liveExecText, /\/null/)
+    assert.match(liveExecText, /\d+ active/)
+    const swimStacks = slot(progStacked, 'loops-swimlane-done-stack')
+    assert.equal(swimStacks.length, 1, 'completed swimlanes collapse into one stack')
+    assert.equal(swimStacks[0].props['data-completed-count'], 2)
+    assert.match(text(swimStacks[0]), /✓ 2 done.*3\/3 \(100%\)/)
+    assert.equal(slot(progStacked, 'loops-swimlane-row').length, 1, 'only incomplete swimlane M2 renders individually while stacked')
+    assert.match(text(slot(progStacked, 'loops-swimlane-row')[0]), /M2 Runtime/)
+
+    // Clicking the swimlane stack unstacks M0, M1, M2; clicking header toggle re-stacks
+    swimStacks[0].props.onClick()
+    const progUnstacked = render(m.LoopsPage({ store }))
+    assert.equal(slot(progUnstacked, 'loops-swimlane-done-stack').length, 0)
+    assert.equal(slot(progUnstacked, 'loops-swimlane-row').length, 3)
+    byAction(progUnstacked, 'toggle-completed-milestones-stack')[0].props.onClick()
+    assert.equal(slot(render(m.LoopsPage({ store })), 'loops-swimlane-done-stack').length, 1)
+
+    // 2. DAG View: 3 done nodes (d1, d2, d3) collapse into one stack by default; 3 active nodes (r1, s1, b1) render individually
+    store.$selectedLoopTab.set('dag')
+    const dagStacked = render(m.LoopsPage({ store }))
+    const doneStacks = slot(dagStacked, 'dag-done-stack')
+    assert.equal(doneStacks.length, 1, 'completed DAG nodes aggregate into one stack by default')
+    assert.equal(doneStacks[0].props['data-done-count'], 3)
+    assert.match(text(doneStacks[0]), /✓ 3 done/)
+    const visibleActiveNodes = slot(dagStacked, 'dag-node')
+    assert.deepEqual(visibleActiveNodes.map(n => n.props['data-node-key']).sort(), ['b1', 'r1', 's1'])
+    for (const n of visibleActiveNodes) {
+      assert.doesNotMatch(text(n), /\b(running|scheduled|blocked|done|settled)\b/i)
+    }
+
+    // Selecting r1 highlights the Done Stack as upstream (since d1 & d3 feed r1) and b1 as downstream
+    store.$selectedDagKey.set('r1')
+    const dagWithActiveSel = render(m.LoopsPage({ store }))
+    assert.equal(slot(dagWithActiveSel, 'dag-done-stack')[0].props['data-blast'], 'upstream')
+    const b1Node = slot(dagWithActiveSel, 'dag-node').find(n => n.props['data-node-key'] === 'b1')
+    assert.equal(b1Node.props['data-blast'], 'downstream')
+    store.$selectedDagKey.set(null)
+
+    // Clicking the Done Stack unstacks all 6 individual nodes
+    doneStacks[0].props.onClick()
+    const dagUnstacked = render(m.LoopsPage({ store }))
+    assert.equal(slot(dagUnstacked, 'dag-done-stack').length, 0)
+    assert.equal(slot(dagUnstacked, 'dag-node').length, 6)
+
+    // Clicking "Stack 3 done" collapses them back into the single stack
+    const toggleBtn = byAction(dagUnstacked, 'dag-toggle-done-stack')[0]
+    assert.match(text(toggleBtn), /Stack 3 done/)
+    toggleBtn.props.onClick()
+    const dagRestacked = render(m.LoopsPage({ store }))
+    assert.equal(slot(dagRestacked, 'dag-done-stack').length, 1)
+    assert.equal(slot(dagRestacked, 'dag-node').length, 3)
+
+    // Externally jumping to an individual done node reveals it unstacked; clicking "Stack 3 done" clears selection & re-stacks
+    store.$selectedDagKey.set('d2')
+    const dagAutoRevealed = render(m.LoopsPage({ store }))
+    assert.equal(slot(dagAutoRevealed, 'dag-done-stack').length, 0)
+    assert.equal(slot(dagAutoRevealed, 'dag-node').find(n => n.props['data-node-key'] === 'd2').props['data-blast'], 'selected')
+    byAction(dagAutoRevealed, 'dag-toggle-done-stack')[0].props.onClick()
+    assert.equal(store.$selectedDagKey.get(), null)
+    assert.equal(slot(render(m.LoopsPage({ store })), 'dag-done-stack').length, 1)
   } finally {
     store.dispose()
   }
