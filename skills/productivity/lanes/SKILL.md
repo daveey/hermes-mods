@@ -29,5 +29,7 @@ Prefer the narrowest role-policy change. Check effective policy rather than
 assuming a preset won over an existing override. Let CP own TTL expiry and manager
 cadence; never rewrite local manager cron schedules to mirror a dial.
 
+For capability-only qualification, use the installed runtime and actual tool discovery. Verify lanes_set requires expected_revision and dry_run. Send only a same-value dry_run=true preview with genuine caller session attribution; compare the full policy and history before/after. Use a nonnegative stale revision (for example current revision minus one when current is positive) to test HTTP 409: negative revisions fail schema validation with HTTP 422 instead of exercising conflict handling. Never apply policy merely to prove the tools work.
+
 If lanes tools are absent, report the missing capability. Do not fall back to
 legacy lane PUT writes, fabricate tool arguments, or claim a successful update.
