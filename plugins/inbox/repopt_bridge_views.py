@@ -27,9 +27,13 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
-def read_loop_view(home, lane, campaign=None, *, compact=False, refresh=False):
-    """Apply HTTP read options outside the size-ratcheted route module."""
-    kwargs = {"force_refresh": True} if refresh else {}
+def read_loop_view(home, lane, campaign=None, *, compact=True, refresh=False):
+    """HTTP reads default to the Deck projection; refresh requests use SWR.
+
+    Internal force_refresh remains synchronous for post-mutation callers.
+    Explorer callers opt into the full document with compact=False.
+    """
+    kwargs = {"revalidate": True} if refresh else {}
     view = get_loop_view(home, lane, campaign_id=campaign, **kwargs)
     return compact_loop_view(view) if compact else view
 
@@ -124,6 +128,7 @@ def get_loop_view(
     campaign_id: Optional[str] = None,
     *,
     force_refresh: bool = False,
+    revalidate: bool = False,
     _discovered: Optional[list[dict[str, Any]]] = None,
     _raw_lane: Optional[dict[str, Any]] = None,
     _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
@@ -147,7 +152,7 @@ def get_loop_view(
         hit = _VIEW_CACHE.get(cache_key)
         if hit is not None:
             age = now - hit[0]
-            if not force_refresh and age < _TTL_S:
+            if not force_refresh and not revalidate and age < _TTL_S:
                 return hit[1]
             if allow_stale and age < _STALE_TTL_S:
                 stale_hit = hit[1]

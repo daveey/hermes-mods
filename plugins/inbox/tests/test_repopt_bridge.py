@@ -493,6 +493,15 @@ def test_compact_loop_view_strips_heavy_fields_without_mutating_cache():
     assert len(json.dumps(summary)) < 150_000
 
 
+def test_http_default_projects_but_explicit_full_preserves_explorer(tmp_path):
+    bridge = _load_module("http_default_test", BRIDGE_PATH)
+    view = {"lane": "alpha", "telemetry": {"cards": [], "commandDocuments": ["large"]}}
+    with mock.patch.object(bridge, "get_loop_view", return_value=view):
+        assert "commandDocuments" not in bridge.read_loop_view(tmp_path, "alpha")["telemetry"]
+        assert bridge.read_loop_view(tmp_path, "alpha", compact=False) is view
+        assert view["telemetry"]["commandDocuments"] == ["large"]
+
+
 def test_compact_preserves_lane_health_circuit_breaker_fields():
     bridge = _load_module("compact_health_test", BRIDGE_PATH)
     fields = {"rc": 3, "mr": 3, "cc": 4, "mc": 4, "run_count": 3,
@@ -527,6 +536,21 @@ def test_force_refresh_preserves_view_swr_while_portfolio_is_recomputing(tmp_pat
         finally:
             release.set()
             worker.join(5)
+
+def test_http_refresh_serves_cached_projection_and_schedules_rebuild(tmp_path):
+    bridge = _load_module("http_refresh_test", BRIDGE_PATH)
+    key = (str(tmp_path), "alpha", None)
+    cached = {"lane": "alpha", "telemetry": {"cards": []}}
+    bridge._VIEW_CACHE[key] = (time.monotonic(), cached)
+    with mock.patch.object(bridge, "_load_repoptimizer", return_value=object()), \
+         mock.patch.object(bridge, "_compute_loop_view", side_effect=AssertionError("blocking rebuild")), \
+         mock.patch.object(bridge, "_schedule_view_refresh") as schedule:
+        result = bridge.read_loop_view(tmp_path, "alpha", refresh=True)
+        assert result["compact"] is True
+        assert result["lane"] == "alpha"
+        schedule.assert_called_once()
+        assert bridge.read_loop_view(tmp_path, "alpha", compact=False) is cached
+
 
 def test_direct_forced_view_does_not_replay_pre_event_cache(tmp_path):
     bridge = _load_module("forced_view_test", BRIDGE_PATH)

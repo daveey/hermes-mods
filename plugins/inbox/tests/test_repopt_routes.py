@@ -115,6 +115,8 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     self.assertEqual(r.status_code, 200)
                     self.assertEqual(r.json()["version"], 2)
                     self.assertEqual(r.json()["campaign_id"], "c1")
+                    self.assertTrue(r.json()["compact"])
+                    r = client.get("/loops/view?lane=alpha&campaign=c1&compact=0")
                     self.assertNotIn("compact", r.json())
                     r = client.get("/loops/view?lane=alpha&campaign=c1&compact=1")
                     self.assertEqual(r.status_code, 200)

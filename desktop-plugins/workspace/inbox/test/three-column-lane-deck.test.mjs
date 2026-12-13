@@ -22,6 +22,19 @@ const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+test('view requests explicitly select compact Deck or full explorer payloads', async () => {
+  const seen = []
+  const store = m.createStore({ rest: async path => { seen.push(path); return { lane: 'sample' } } })
+  try {
+    await store.fetchLoopView('sample', { compact: true })
+    await store.fetchLoopView('sample', { compact: false, force: true })
+    assert.equal(new URLSearchParams(seen[0].split('?')[1]).get('compact'), '1')
+    const full = new URLSearchParams(seen[1].split('?')[1])
+    assert.equal(full.get('compact'), '0')
+    assert.equal(full.get('refresh'), '1')
+  } finally { store.dispose() }
+})
+
 for (const writer of ['throttle', 'governor']) test(`${writer}: PUT acknowledgement releases drawer before hanging refreshes and fences stale reads`, async () => {
   const reads = []
   let cap = 12
@@ -1934,7 +1947,7 @@ test('portfolio seeds render milestones, in flight and DAG without a second deta
     assert.deepEqual(store.$loopViewByLane.get().alpha.telemetry, seed.telemetry)
     globalThis.window = { location: { hash: '#/loops' } }
     await store.fetchLoopView('alpha')
-    assert.ok(reads.includes('/loops/view?lane=alpha'))
+    assert.ok(reads.includes('/loops/view?lane=alpha&compact=0'))
     assert.deepEqual(store.$loopViewByLane.get().alpha.telemetry.commandDocuments, ['full explorer'])
     await store.fetchLoops()
     assert.equal(store.$loopViewByLane.get().alpha.compact, undefined, 'seed must not downgrade a full explorer view')

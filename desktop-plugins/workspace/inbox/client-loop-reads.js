@@ -337,7 +337,7 @@ export function createLoopReads({
       try {
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
-        if (compact) qs.set('compact', '1')
+        qs.set('compact', compact ? '1' : '0')
         if (force) qs.set('refresh', '1')
         const res = await ctx.rest(`/loops/view?${qs.toString()}`, { connectionId: gateway, timeoutMs: 25_000 })
         if (!isCurrent()) return null

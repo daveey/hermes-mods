@@ -1401,7 +1401,7 @@ async def loop_view(
     lane: str,
     campaign: Optional[str] = None,
     profile: Optional[str] = None,
-    compact: bool = False,
+    compact: bool = True,
     refresh: bool = False,
 ) -> Dict[str, Any]:
     home = _inbox(profile).home

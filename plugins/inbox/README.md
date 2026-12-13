@@ -99,13 +99,15 @@ authentication and optional `profile` routing apply. Work runs off the event loo
   (including measured numerical summaries), `waiting_on_you`, `working_now`,
   `working_soon`, `live_tokens_per_min`, `throttle_attribution` and
   `approval_overrides`. Unmeasured token rate remains null, never fabricated.
-- Lane Deck reads `/loops/view?compact=1`: explorer-only command documents,
+- `/loops/view` defaults to the compact Lane Deck projection; `compact=0`
+  explicitly selects the full explorer document. Explorer-only command documents,
   chronology, per-card ROI runs and telemetry drilldowns are omitted without
-  modifying the shared full-view cache. `#/loops` retains full telemetry.
+  modifying the shared full-view cache. `#/loops` requests `compact=0` and retains full telemetry.
   `/loops` enrichment also supplies a compact `deck_view` per configured lane,
   seeded before session metadata hydration. Forced portfolio refresh preserves
-  stale view snapshots for concurrent SWR reads; `view?refresh=1` requests a
-  fresh selected-lane snapshot independently of the portfolio refresh.
+  stale view snapshots for concurrent SWR reads; `view?refresh=1` serves the
+  bounded cached snapshot and schedules one background revalidation. Cold/expired
+  caches still compute synchronously; internal post-mutation force-refresh stays synchronous.
   Regression coverage: `tests/test_repopt_bridge.py`, `tests/test_repopt_routes.py`
   and Desktop `aurora-push.test.mjs` / `three-column-lane-deck.test.mjs`.
 
