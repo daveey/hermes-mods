@@ -14,7 +14,7 @@ import {
   POLL_MS, WINDOWS, STATUS_RANK, STATUS_COLOR, str, validScore, scoreColor, textField, list,
   normalizeStatus, normalizeLens, sortIncidents, chipSummary, buildFallbackSnapshot, orderedDomains,
   LANE_RANK, mqTone, laneRank, validLaneCount, laneCount, orderedLanes, formatQueueAge,
-  formatAge, sparklineGeometry, snapshotFreshness
+  formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks
 } from './snapshot-model.js'
 import { TITLEBAR_SPAN, syncHealthStyle } from './styles.js'
 
@@ -409,6 +409,21 @@ function Sparkline({ sparkline, status }) {
   })
 }
 
+export function LatencySlaTable({ domain }) {
+  const checks = latencySlaChecks(domain)
+  if (!checks.length) return null
+  return jsxs('table', { className: 'hh-sla-table', 'aria-label': 'Endpoint & side-panel latency SLAs', children: [
+    jsx('caption', { children: 'Endpoint & side-panel latency SLAs' }),
+    jsx('thead', { children: jsx('tr', { children: ['Endpoint / action', 'Current p95', 'SLA budget', 'Status'].map(label => jsx('th', { scope: 'col', children: label }, label)) }) }),
+    jsx('tbody', { children: checks.map((c, i) => jsxs('tr', { children: [
+      jsx('th', { scope: 'row', children: c.name || c.id }),
+      jsx('td', { children: c.value == null || c.value === '' ? '—' : str(c.value) }),
+      jsx('td', { children: c.threshold == null || c.threshold === '' ? '—' : str(c.threshold) }),
+      jsx('td', { children: jsx('span', { className: 'hh-pill', 'data-tone': normalizeStatus(c.status), children: normalizeStatus(c.status) }) })
+    ] }, c.id || i)) })
+  ] })
+}
+
 function CopyButton({ text, label = 'Copy' }) {
   const [copied, setCopied] = useState(false)
   return jsx('button', {
@@ -752,6 +767,8 @@ export function HealthDashboardPane({ store, onClose }) {
             })
           }),
 
+          lensFilter === 'slow' ? jsx('section', { className: 'hh-panel', 'aria-label': 'Latency SLAs',
+            children: orderedDomains(snap).map(dom => jsx(LatencySlaTable, { domain: dom }, dom.id)) }) : null,
           jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly, expanded, toggleExpanded: store.toggleExpanded }),
 
           jsxs('section', {
@@ -814,6 +831,7 @@ export function HealthDashboardPane({ store, onClose }) {
                     jsx(Sparkline, { sparkline: dom.sparkline, status: tone }),
                     jsx('div', { className: 'hh-chips', children: list(dom.sub_chips).filter(Boolean).map((chip, index) =>
                       jsx('span', { className: 'hh-chip', 'data-tone': chip.tone, children: [chip.label, chip.value].filter(v => v != null).join(' · ') }, index)) }),
+                    jsx(LatencySlaTable, { domain: dom }),
                     ...checks.map((check, index) => jsxs('div', { className: 'hh-check', children: [
                       jsxs('div', { className: 'hh-chips', children: [
                         pill(normalizeStatus(check.status), normalizeStatus(check.status)),

@@ -5,7 +5,7 @@ import { register } from 'node:module'
 register('data:text/javascript,' + encodeURIComponent(`
 export async function resolve(spec, ctx, next) {
  if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,export const COMPOSER_AREAS={top:"composer.top"};const a=v=>({get:()=>v});export const host={state:{focusedStoredSessionId:a("S1"),focusedSessionOwner:a({connectionId:"C1",profile:"default"}),connectionId:a("C1"),profile:a("default")}};export const useValue=()=>null', shortCircuit: true }
- if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useEffect=()=>{};export const useState=v=>[v,()=>{}];export const jsx=(type,props)=>({type,props});export const jsxs=jsx', shortCircuit: true }
+ if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useEffect=fn=>globalThis.__panelEffects?.push(fn);export const useState=v=>[v,()=>{}];export const jsx=(type,props)=>({type,props});export const jsxs=jsx', shortCircuit: true }
  return next(spec, ctx)
 }
 export async function load(u,c,n) {
@@ -19,6 +19,21 @@ const memoryStorage = () => {
 globalThis.window = { localStorage: memoryStorage() }
 const m = await import('../view.js')
 const projection = await import('../aurora-projection.js')
+test('mounted session-panel records RUM for a qualified hydrated model', async () => {
+ const { host } = await import('@hermes/plugin-sdk')
+ const samples = [], effects = []
+ host.rum = { action: (...a) => samples.push(a) }
+ projection.ingestBundle('C1', 'default', { session: 'S1', model: model('S1') })
+ globalThis.__panelEffects = effects
+ m.Panel()
+ // Timing effects follow transport effects; avoid starting transport timers in this hook harness.
+ effects.at(-2)(); effects.at(-1)(); effects.at(-1)()
+ assert.equal(samples.length, 1)
+ assert.equal(samples[0][0], 'session_panel_load')
+ assert.ok(samples[0][1] >= 0)
+ delete globalThis.__panelEffects; delete host.rum
+})
+
 test('panel facade and projection module share exact transport and cache identity', () => {
  for (const name of ['cachedModel', 'ingestBundle', 'feedCatchUp', 'feedPeek', 'feedPass', 'onFeedEvent', 'requestRefresh']) {
   assert.equal(m[name], projection[name], name)

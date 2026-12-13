@@ -23,6 +23,21 @@ const entry = new URL('../plugin.js', import.meta.url)
 await readModuleGraph(entry)
 const m = await import(entry.href)
 const plugin = m.default
+const { latencySlaChecks } = await import('../snapshot-model.js')
+test('latency tables show endpoint and panel current p95, producer budget and unknowns', () => {
+  const domain = { checks: [
+    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow', value: '850ms', threshold: '< 500ms', status: 'degraded' },
+    { id: 'lane_deck_load', name: 'Lane Deck p95', lens: 'slow', value: null, threshold: '< 2s', status: 'unknown' },
+    { id: 'session_panel_load', name: 'Session panel p95', lens: 'slow', value: '0ms', threshold: '< 1s', status: 'healthy' },
+    { name: 'CPU', lens: 'slow', value: '90%' }, { name: 'Restart', lens: 'crashes' }
+  ] }
+  assert.equal(latencySlaChecks(domain).length, 3)
+  const table = m.LatencySlaTable({ domain })
+  const text = treeText(table)
+  for (const expected of ['Current p95', 'SLA budget', '850ms', '< 500ms', '—', '< 2s', '0ms', '< 1s', 'unknown']) assert.ok(text.includes(expected), expected)
+  assert.equal(m.LatencySlaTable({ domain: {} }), null)
+})
+
 const host = globalThis.__host
 const tick = () => new Promise(r => setTimeout(r, 10))
 

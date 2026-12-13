@@ -145,6 +145,12 @@ export function buildFallbackSnapshot(reason, window = '24h') {
   }
 }
 
+// Producer values and thresholds already include units; never invent budgets.
+export function latencySlaChecks(domain) {
+  return list(domain?.checks).filter(c => c && normalizeLens(c.lens) === 'slow' &&
+    /p95|latency|sla|panel.*load|deck.*load/i.test([c.id, c.name].join(' ')))
+}
+
 export function orderedDomains(snapshot, { unhealthyOnly = false } = {}) {
   const map = snapshot?.domains && typeof snapshot.domains === 'object' ? snapshot.domains : {}
   const keys = [...CANONICAL_DOMAIN_ORDER.filter(k => map[k]), ...Object.keys(map).filter(k => !CANONICAL_DOMAIN_ORDER.includes(k))]

@@ -7,6 +7,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { PendingModel, checkModelDecision, chooseModelOption, decisionPresentation, modelDecisionStatus, openSessionAction, openUrl, openWorkingSessionAction, reconcileInboxAfterWrite, replyToAuroraAsk, retryAuroraDecision } from './decisions.js'
 import { ACCENT_TEXT, ProcessView, attentionKeys, bodyFrame, buildBatchResolvePrompt, buildResolvePrompt, connectionForHubGateway, feedReconcile, ghostBtn, isCollapsed, modelApi, openTaskChip, panelErrorMessage, processRoute, readCollapsed, sendResolveToSession, str, submitSessionIdea, writeCollapsed } from './base.js'
 import { renderModel } from './render.js'
+import { startPanelTiming } from '../inbox/client-panel-rum.js'
 
 // Each mounted panel owns a short lease; sidebar registrations are not visibility.
 // Scopes whose mounted Panel hosts the decision queue in its body.
@@ -105,7 +106,20 @@ export function Panel() {
     })()
     return () => { active = false }
   }, [scope, retry])
+  const [loadTiming] = useState({ scope: null, finish: null })
   const model = decisionPresentation(cachedModel(route), route)
+  useEffect(() => {
+    loadTiming.scope = scope
+    loadTiming.finish = route.session && route.connectionId ? startPanelTiming('session_panel_load') : null
+    return () => { loadTiming.finish = null }
+  }, [scope])
+  useEffect(() => {
+    const covered = typeof window !== 'undefined' && window.__hermesLaneDeckCoversSession?.(route.session, route.connectionId)
+    if (model && !covered && loadTiming.scope === scope) {
+      loadTiming.finish?.()
+      loadTiming.finish = null
+    }
+  })
   if (!route.session) return null
   if (typeof window !== 'undefined' && typeof window.__hermesLaneDeckCoversSession === 'function' && window.__hermesLaneDeckCoversSession(route.session, route.connectionId)) {
     return null

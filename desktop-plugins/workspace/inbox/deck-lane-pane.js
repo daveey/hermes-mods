@@ -1,4 +1,5 @@
 import { useValue } from '@hermes/plugin-sdk'
+import { beginLaneTiming, cancelLaneTiming, finishLaneTiming } from './client-panel-rum.js'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
@@ -88,6 +89,18 @@ export function LaneDeckRightPane({ store }) {
       void store.fetchLoopView?.(laneKey, { silent: true, compact: true, coalesce: true })
     }
   }, [laneKey, selectedGateway])
+
+  useEffect(() => {
+    if (!laneKey || deckMode === 'portfolio' || !row) return
+    const key = store.$selectedLoopLane || store
+    const pending = beginLaneTiming(key, laneKey, selectedGateway)
+    return () => cancelLaneTiming(key, pending)
+  }, [store, laneKey, selectedGateway, deckMode, Boolean(row)])
+  useEffect(() => {
+    if (!laneKey || deckMode === 'portfolio' || !row) return
+    const key = store.$selectedLoopLane || store
+    finishLaneTiming(key, beginLaneTiming(key, laneKey, selectedGateway), view)
+  })
 
   // Portfolio ("All Lanes") mode inside the Right Column
   if (deckMode === 'portfolio' || !row) {
