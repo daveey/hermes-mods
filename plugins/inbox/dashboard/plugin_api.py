@@ -1401,12 +1401,18 @@ async def loop_view(
     lane: str,
     campaign: Optional[str] = None,
     profile: Optional[str] = None,
+    compact: bool = False,
+    refresh: bool = False,
 ) -> Dict[str, Any]:
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().get_loop_view(inbox.home, lane, campaign_id=campaign),
-    )
+
+    def read_view():
+        bridge = _repopt()
+        kwargs = {"force_refresh": True} if refresh else {}
+        view = bridge.get_loop_view(inbox.home, lane, campaign_id=campaign, **kwargs)
+        return bridge.compact_loop_view(view) if compact else view
+
+    return await asyncio.to_thread(_run_loop_op, read_view)
 
 
 @router.put("/lanes/{lane}/role-frequency")

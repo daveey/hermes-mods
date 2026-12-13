@@ -127,7 +127,9 @@ def list_loops_and_repos(
             _CACHE_GEN += 1
             _LIST_CACHE.pop(cache_key, None)
             for vk in [k for k in _VIEW_CACHE if k[0] == home_key]:
-                _VIEW_CACHE.pop(vk, None)
+                # Preserve an immediately readable SWR snapshot while forced
+                # portfolio enrichment recomputes under the per-lane locks.
+                _VIEW_CACHE[vk] = (now - _TTL_S - 1, _VIEW_CACHE[vk][1])
     else:
         stale_hit: Optional[dict[str, Any]] = None
         with _CACHE_LOCK:
@@ -289,6 +291,7 @@ def _compute_loops_and_repos(
                     _shared_responses=shared_cp_responses or None,
                 )
                 patch, workers = _extract_portfolio_telemetry(view, entry)
+                patch["deck_view"] = compact_loop_view(view)
                 tel = view.get("telemetry") if isinstance(view, dict) else None
                 if win == "7d" and isinstance(tel, dict):
                     view_attempted_7d_role_mix = True

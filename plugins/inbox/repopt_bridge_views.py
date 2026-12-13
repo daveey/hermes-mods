@@ -27,6 +27,62 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
+def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
+    """Copy the Lane Deck projection without explorer-only event/run documents.
+
+    Never mutate the full cached view: the Loops explorer shares that cache.
+    """
+    omitted = {"commandDocuments", "chronology", "chronologyEvents", "skillRoiRuns", "harnessRoiRuns"}
+
+    def project(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: project(item) for key, item in value.items() if key not in omitted}
+        if isinstance(value, list):
+            return [project(item) for item in value]
+        return value
+
+    result = project(view)
+    telemetry = result.get("telemetry")
+    if isinstance(telemetry, dict):
+        # Lane Deck uses these summaries only; kaizen, calibration and role ROI
+        # drilldowns belong to the full explorer response.
+        keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
+                "burnSeries", "role_timeline", "working_soon"}
+        result["telemetry"] = {key: value for key, value in telemetry.items() if key in keep}
+        cards = result["telemetry"].get("cards", [])
+        terminal = {"done", "settled", "completed"}
+        by_id = {str(card.get("id") or card.get("card_id")): card for card in cards if isinstance(card, dict)}
+        for node in result["telemetry"].get("dagNodes", []):
+            if not isinstance(node, dict) or node.get("status") or node.get("st"):
+                continue
+            for cid in [*(node.get("cardIds") or []), node.get("card_id"), node.get("id"), node.get("key")]:
+                card = by_id.get(str(cid))
+                if card:
+                    node["status"] = card.get("st") or card.get("status")
+                    break
+        done_by_group: dict[str, int] = {}
+        live_cards = []
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            card.pop("runs", None)
+            if card.get("st", card.get("status")) in terminal:
+                group = str(card.get("ms") or card.get("milestone") or card.get("group") or "")
+                done_by_group[group] = done_by_group.get(group, 0) + 1
+            else:
+                live_cards.append(card)
+        card_fields = {"id", "card_id", "title", "st", "status", "ms", "milestone", "group",
+                       "wait", "unmet", "cbTripped", "cb_tripped", "circuit_breaker", "pr",
+                       "wk", "worker", "rs", "sa", "rc", "mr", "deps", "blockKind", "block_kind",
+                       "blockReason", "up", "updated_at", "working_session_id", "worker_session_id"}
+        result["telemetry"]["cards"] = [
+            {key: value for key, value in card.items() if key in card_fields}
+            for card in live_cards
+        ]
+        result["telemetry"]["settledByGroup"] = done_by_group
+    return {**result, "compact": True}
+
+
 def _schedule_view_refresh(
     home: Path,
     repopt: Any,
@@ -59,6 +115,7 @@ def get_loop_view(
     lane: str,
     campaign_id: Optional[str] = None,
     *,
+    force_refresh: bool = False,
     _discovered: Optional[list[dict[str, Any]]] = None,
     _raw_lane: Optional[dict[str, Any]] = None,
     _shared_responses: Optional[dict[str, dict[str, Any]]] = None,
@@ -74,7 +131,7 @@ def get_loop_view(
     cache_key = (str(home), lane_name, camp)
     # Only serve stale-while-revalidate for direct view reads; portfolio enrichment
     # passes _discovered/_raw_lane/_shared_responses and computes fresh inside its bounded pool.
-    allow_stale = _discovered is None and _raw_lane is None and _shared_responses is None
+    allow_stale = not force_refresh and _discovered is None and _raw_lane is None and _shared_responses is None
     now = time.monotonic()
     stale_hit: Optional[dict[str, Any]] = None
     stale_err: Optional[str] = None
@@ -82,7 +139,7 @@ def get_loop_view(
         hit = _VIEW_CACHE.get(cache_key)
         if hit is not None:
             age = now - hit[0]
-            if age < _TTL_S:
+            if not force_refresh and age < _TTL_S:
                 return hit[1]
             if allow_stale and age < _STALE_TTL_S:
                 stale_hit = hit[1]
@@ -105,7 +162,7 @@ def get_loop_view(
         now = time.monotonic()
         with _CACHE_LOCK:
             hit = _VIEW_CACHE.get(cache_key)
-            if hit is not None and (now - hit[0]) < _TTL_S:
+            if not force_refresh and hit is not None and (now - hit[0]) < _TTL_S:
                 return hit[1]
         return _compute_loop_view(
             home,

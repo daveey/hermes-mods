@@ -1893,3 +1893,61 @@ test('LaneDeckRightPane: Milestone Architecture Progress collapses completed mil
     store.dispose?.()
   }
 })
+
+test('canonical /loops session binding starts compact lane hydration before session metadata resolves', async () => {
+  const reads = []
+  let release
+  host.activeConnectionId = () => 'local'
+  host.state.focusedStoredSessionId = { get: () => 'default:bound-alpha' }
+  const store = m.createStore({
+    api: () => new Promise(resolve => { release = resolve }),
+    rest: async path => {
+      reads.push(path)
+      if (path.startsWith('/loops/view')) return { lane: 'alpha', compact: true, telemetry: { cards: [] } }
+      if (path === '/loops') return { available: true, loops: [{ lane: 'alpha', session_id: 'bound-alpha' }] }
+      return {}
+    }
+  })
+  try {
+    await store.fetchLoops()
+    await sleep(0)
+    assert.equal(store.$selectedLoopLane.get(), 'alpha')
+    assert.ok(reads.includes('/loops/view?lane=alpha&compact=1'))
+    assert.equal(typeof release, 'function', 'session metadata request is still pending')
+  } finally { release?.({ sessions: [] }); store.dispose(); delete host.state.focusedStoredSessionId }
+})
+
+test('portfolio seeds render milestones, in flight and DAG without a second detail read; explorer still requests full view', async () => {
+  const reads = []
+  delete host.state.focusedStoredSessionId
+  const seed = { lane: 'alpha', compact: true, telemetry: {
+    cards: [{ id: 'c1', st: 'running', ms: 'm1' }], groups: [{ id: 'm1' }], dagNodes: [{ id: 'c1' }]
+  } }
+  const store = m.createStore({ rest: async path => {
+    reads.push(path)
+    if (path === '/loops') return { available: true, loops: [{ lane: 'alpha', deck_view: seed }] }
+    return { lane: 'alpha', telemetry: { commandDocuments: ['full explorer'] } }
+  } })
+  try {
+    await store.fetchLoops()
+    assert.equal(store.$loopViewByLane.get().alpha.compact, true)
+    assert.deepEqual(store.$loopViewByLane.get().alpha.telemetry, seed.telemetry)
+    globalThis.window = { location: { hash: '#/loops' } }
+    await store.fetchLoopView('alpha')
+    assert.ok(reads.includes('/loops/view?lane=alpha'))
+    assert.deepEqual(store.$loopViewByLane.get().alpha.telemetry.commandDocuments, ['full explorer'])
+    await store.fetchLoops()
+    assert.equal(store.$loopViewByLane.get().alpha.compact, undefined, 'seed must not downgrade a full explorer view')
+  } finally { store.dispose(); delete globalThis.window }
+})
+
+test('compact milestone history keeps settled counts alongside live cards', async () => {
+  const { buildLaneMilestoneRows } = await import('../deck-lane-progress-model.js')
+  const rows = buildLaneMilestoneRows({ compact: true, telemetry: {
+    settledByGroup: { m1: 100, m2: 20 },
+    cards: [{ id: 'active', ms: 'm1', st: 'running' }]
+  } })
+  assert.equal(rows.find(r => r.id === 'm1').total, 101)
+  assert.equal(rows.find(r => r.id === 'm1').done, 100)
+  assert.equal(rows.find(r => r.id === 'm2').total, 20)
+})

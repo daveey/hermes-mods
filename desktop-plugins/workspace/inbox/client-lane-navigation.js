@@ -81,7 +81,7 @@ export function createLaneNavigation({
     if (group != null) $explorerGroupFilter.set(group)
     $loopsMode.set('detail')
     host.navigate?.(LOOPS_PATH)
-    void fetchLoopView(laneKey, { campaign })
+    void fetchLoopView(laneKey, { campaign, compact: false })
   }
 
   const openLoopSetup = repoPath => {
@@ -110,7 +110,7 @@ export function createLaneNavigation({
       if ($laneDeckAutoHidden.get()) $laneDeckAutoHidden.set(false)
       if ($selectedLoopLane.get() !== matchedLane) {
         $selectedLoopLane.set(matchedLane)
-        void fetchLoopView(matchedLane, { silent: true })
+        void fetchLoopView(matchedLane, { silent: true, compact: true, coalesce: true })
       }
       emitLaneDeckChanged()
       return
@@ -128,10 +128,18 @@ export function createLaneNavigation({
   }
 
   const hydrateThreeColumnAfterLoops = async () => {
-    await fetchLaneSessions({ silent: true })
+    // Canonical bindings arrive with /loops; session metadata must not gate
+    // the right pane over high-latency gateway connections.
+    const sessions = fetchLaneSessions({ silent: true })
     const focusedSid = str(host.state.focusedStoredSessionId?.get?.() || '').trim()
-    let focusedLane = focusedSid ? matchLaneForSessionId(focusedSid) : ''
+    const plainSid = focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
+    let focusedLane = focusedSessionMatchesLoopsGateway()
+      ? knownLaneSpecs().find(sp => sp.sessionId && (sp.sessionId === focusedSid || sp.sessionId === plainSid))?.lane || matchLaneForSessionId(focusedSid)
+      : ''
     if (focusedSid && !focusedLane) {
+      await sessions
+      if (focusedSid !== str(host.state.focusedStoredSessionId?.get?.() || '').trim()) return
+      if (!focusedSessionMatchesLoopsGateway()) return
       const plain = focusedSid.includes(':') ? focusedSid.split(':').pop() : focusedSid
       const nonLane = $nonLaneSessionIds.get() || {}
       if (!nonLane[plain] && !nonLane[focusedSid]) {
@@ -142,7 +150,7 @@ export function createLaneNavigation({
     if (focusedLane) {
       $laneDeckAutoHidden.set(false)
       if (curSel !== focusedLane) $selectedLoopLane.set(focusedLane)
-      if (!$loopViewByLane.get()?.[focusedLane]) void fetchLoopView(focusedLane, { silent: true })
+      if (!$loopViewByLane.get()?.[focusedLane]) void fetchLoopView(focusedLane, { silent: true, compact: true, coalesce: true })
       return
     }
     if (!curSel) {
@@ -155,7 +163,7 @@ export function createLaneNavigation({
       })
       if (rows.length > 0) {
         $selectedLoopLane.set(rows[0].lane)
-        void fetchLoopView(rows[0].lane, { silent: true })
+        if (!$loopViewByLane.get()?.[rows[0].lane]) void fetchLoopView(rows[0].lane, { silent: true, compact: true, coalesce: true })
       }
     }
   }
@@ -184,7 +192,7 @@ export function createLaneNavigation({
     if (tab) setLaneDeckSection(tab, true)
     $laneDeckAutoHidden.set(false)
     setLaneDeckOpen(true)
-    void fetchLoopView(laneKey)
+    void fetchLoopView(laneKey, { compact: true, coalesce: true })
     if (openChat) {
       const curPath = currentHashPath()
       if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {

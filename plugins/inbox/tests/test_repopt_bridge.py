@@ -387,6 +387,10 @@ class RepoptBridgeTests(RepoptBridgeFixture, unittest.TestCase):
         self.assertTrue(seen_shared)
         self.assertIn("/v1/lanes", seen_shared[0])
         self.assertIn("/v1/workers", seen_shared[0])
+        cached = next(iter(self.bridge._LIST_CACHE.values()))[1]
+        seed = next(lp for lp in cached["loops"] if lp["lane"] == "alpha")["deck_view"]
+        self.assertTrue(seed["compact"])
+        self.assertEqual(seed["lane"], "alpha")
 
 
     def test_get_loop_view_active_missing_lane_and_unknown(self) -> None:
@@ -464,3 +468,61 @@ def test_get_loop_view_serves_stale_while_revalidating_in_background(tmp_path) -
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_compact_loop_view_strips_heavy_fields_without_mutating_cache():
+    import json
+    bridge = _load_module("compact_bridge_test", BRIDGE_PATH)
+    card = {"id": "c1", "st": "running", "ms": "m1", "chronologyEvents": ["x" * 500_000],
+            "skillRoiRuns": ["x" * 200_000], "harnessRoiRuns": ["x" * 100_000]}
+    view = {"lane": "alpha", "telemetry": {"cards": [card], "dagNodes": [{"id": "c1"}],
+            "groups": [{"id": "m1"}], "commandDocuments": ["x" * 836_000], "chronology": ["x" * 57_000]},
+            "active": [card]}
+    before = json.dumps(view)
+    compact = bridge.compact_loop_view(view)
+    assert len(json.dumps(compact)) < 150_000
+    assert compact["telemetry"]["cards"] == [{"id": "c1", "st": "running", "ms": "m1"}]
+    assert compact["telemetry"]["dagNodes"] == [{"id": "c1", "status": "running"}]
+    assert json.dumps(view) == before
+    history = {"telemetry": {"cards": [
+        {"id": f"done-{i}", "st": "done", "ms": "m1", "title": "historical card" * 50}
+        for i in range(1000)
+    ], "dagNodes": [{"cardIds": ["done-0"]}]}}
+    summary = bridge.compact_loop_view(history)
+    assert summary["telemetry"]["settledByGroup"] == {"m1": 1000}
+    assert summary["telemetry"]["dagNodes"][0]["status"] == "done"
+    assert len(json.dumps(summary)) < 150_000
+
+
+def test_force_refresh_preserves_view_swr_while_portfolio_is_recomputing(tmp_path):
+    bridge = _load_module("refresh_bridge_test", BRIDGE_PATH)
+    key = (str(tmp_path), "alpha", None)
+    stale = {"lane": "alpha"}
+    bridge._VIEW_CACHE[key] = (time.monotonic(), stale)
+    entered, release = threading.Event(), threading.Event()
+
+    def compute(*args):
+        entered.set()
+        assert release.wait(5)
+        return {}
+
+    with mock.patch.object(bridge, "_load_repoptimizer", return_value=object()), \
+         mock.patch.object(bridge, "_compute_loops_and_repos", side_effect=compute), \
+         mock.patch.object(bridge, "_schedule_view_refresh") as schedule:
+        worker = threading.Thread(target=lambda: bridge.list_loops_and_repos(tmp_path, force_refresh=True))
+        worker.start()
+        try:
+            assert entered.wait(5)
+            assert bridge.get_loop_view(tmp_path, "alpha") is stale
+            schedule.assert_called_once()
+        finally:
+            release.set()
+            worker.join(5)
+
+def test_direct_forced_view_does_not_replay_pre_event_cache(tmp_path):
+    bridge = _load_module("forced_view_test", BRIDGE_PATH)
+    key = (str(tmp_path), "alpha", None)
+    bridge._VIEW_CACHE[key] = (time.monotonic(), {"old": True})
+    with mock.patch.object(bridge, "_load_repoptimizer", return_value=object()), \
+         mock.patch.object(bridge, "_compute_loop_view", return_value={"fresh": True}) as compute:
+        assert bridge.get_loop_view(tmp_path, "alpha", force_refresh=True) == {"fresh": True}
+        compute.assert_called_once()

@@ -125,7 +125,7 @@ test('all CP topics and null resync invalidate items, portfolio and selected cam
       await sleep(460)
       assert.deepEqual(counts(calls), [1, 1, 1], `topic ${topic}`)
       assert.ok(calls.includes('/loops?refresh=1'), 'push invalidates backend TTL caches')
-      assert.ok(calls.includes('/loops/view?lane=alpha&campaign=campaign-a'))
+      assert.ok(calls.includes('/loops/view?lane=alpha&campaign=campaign-a&compact=1&refresh=1'))
     }
     calls.length = 0
     for (const topic of [undefined, 'health', 'unknown']) notify(store, topic)
@@ -146,7 +146,7 @@ test('hidden invalidations wait for visibility; selected lane is resolved at flu
     globalThis.document.hidden = false
     await store.onShow()
     await sleep(460)
-    assert.ok(calls.includes('/loops/view?lane=beta&campaign=campaign-a'))
+    assert.ok(calls.includes('/loops/view?lane=beta&campaign=campaign-a&compact=1&refresh=1'))
     assert.equal(counts(calls)[1], 1)
   } finally { store.dispose(); delete globalThis.document }
 })
@@ -157,10 +157,10 @@ test('event during push refresh gets one trailing pass; dispose cancels trailing
     hold(true)
     notify(store, 'cards')
     await sleep(460)
-    assert.deepEqual(counts(calls), [1, 1, 0])
+    assert.deepEqual(counts(calls), [1, 1, 1], 'selected view starts before portfolio resolves')
     for (let i = 0; i < 20; i++) notify(store, 'workers')
     await sleep(460)
-    assert.deepEqual(counts(calls), [1, 1, 0], 'no overlapping push passes')
+    assert.deepEqual(counts(calls), [1, 1, 1], 'no overlapping push passes')
     hold(false)
     pending.splice(0).forEach(resolve => resolve())
     await sleep(460)
