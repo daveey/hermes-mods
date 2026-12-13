@@ -50,12 +50,33 @@ test('aggregate-only snapshots explicitly expose missing endpoint and side-panel
   assert.match(text, /No p95 or SLA budget supplied/)
   assert.doesNotMatch(text, /healthy|500ms/)
   const complete = { domains: { desktop: { checks: [
-    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow' },
-    { id: 'lane_deck_load', lens: 'slow' }, { id: 'session_panel_load', lens: 'slow' }
+    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow', value: '1ms', threshold: '< 500ms' },
+    { id: 'lane_deck_load', lens: 'slow', value: 0, threshold: '< 2s' },
+    { id: 'session_panel_load', lens: 'slow', value: '1ms', threshold: '< 1s' }
   ] } } }
   assert.deepEqual(missingLatencySlaCoverage(complete), [])
   assert.equal(m.LatencySlaCoverage({ snapshot: complete }), null)
   assert.deepEqual(missingLatencySlaCoverage(null), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+})
+
+test('aggregate endpoint labels and incomplete healthy rows never imply SLA coverage', () => {
+  const snapshot = { domains: { desktop: { checks: [
+    { name: 'All endpoints p95 latency', lens: 'slow', status: 'healthy', value: '5ms', threshold: '< 1s' },
+    { id: 'lane_deck_load', lens: 'slow', status: 'healthy' },
+    { id: 'session_panel_load', lens: 'slow', status: 'healthy', value: '1ms' }
+  ] } } }
+  assert.deepEqual(model.missingLatencySlaCoverage(snapshot), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+  const render = node => node == null || typeof node !== 'object' ? node :
+    typeof node.type === 'function' ? render(node.type(node.props)) :
+      { ...node, props: { ...node.props, children: [node.props?.children].flat(Infinity).map(render) } }
+  const section = render(m.LatencySlaSection({ snapshot }))
+  assert.match(treeText(section), /Per-endpoint, Lane Deck, Session panel SLA data unavailable/)
+  const rows = treeNodes(section).filter(n => n.type === 'tr')
+  for (const id of ['lane_deck_load', 'session_panel_load']) {
+    const row = rows.find(n => treeText(n).includes(id))
+    assert.match(treeText(row), /unknown/)
+    assert.doesNotMatch(treeText(row), /healthy/)
+  }
 })
 
 const host = globalThis.__host

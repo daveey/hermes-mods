@@ -14,7 +14,7 @@ import {
   POLL_MS, WINDOWS, STATUS_RANK, STATUS_COLOR, str, validScore, scoreColor, textField, list,
   normalizeStatus, normalizeLens, sortIncidents, chipSummary, buildFallbackSnapshot, orderedDomains,
   LANE_RANK, mqTone, laneRank, validLaneCount, laneCount, orderedLanes, formatQueueAge,
-  formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks, missingLatencySlaCoverage
+  formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks, missingLatencySlaCoverage, completeLatencySla
 } from './snapshot-model.js'
 import { TITLEBAR_SPAN, syncHealthStyle } from './styles.js'
 
@@ -409,6 +409,13 @@ function Sparkline({ sparkline, status }) {
   })
 }
 
+export function LatencySlaSection({ snapshot }) {
+  return jsxs('section', { className: 'hh-panel', 'aria-label': 'Latency SLAs', children: [
+    jsx(LatencySlaCoverage, { snapshot }),
+    ...orderedDomains(snapshot).map(domain => jsx(LatencySlaTable, { domain }, domain.id))
+  ] })
+}
+
 export function LatencySlaCoverage({ snapshot }) {
   const missing = missingLatencySlaCoverage(snapshot)
   if (!missing.length) return null
@@ -426,7 +433,7 @@ export function LatencySlaTable({ domain }) {
       jsx('th', { scope: 'row', children: c.name || c.id }),
       jsx('td', { children: c.value == null || c.value === '' ? '—' : str(c.value) }),
       jsx('td', { children: c.threshold == null || c.threshold === '' ? '—' : str(c.threshold) }),
-      jsx('td', { children: jsx('span', { className: 'hh-pill', 'data-tone': normalizeStatus(c.status), children: normalizeStatus(c.status) }) })
+      jsx('td', { children: jsx('span', { className: 'hh-pill', 'data-tone': completeLatencySla(c) ? normalizeStatus(c.status) : 'unknown', children: completeLatencySla(c) ? normalizeStatus(c.status) : 'unknown' }) })
     ] }, c.id || i)) })
   ] })
 }
@@ -774,8 +781,7 @@ export function HealthDashboardPane({ store, onClose }) {
             })
           }),
 
-          lensFilter === 'slow' ? jsxs('section', { className: 'hh-panel', 'aria-label': 'Latency SLAs',
-            children: [jsx(LatencySlaCoverage, { snapshot: snap }), ...orderedDomains(snap).map(dom => jsx(LatencySlaTable, { domain: dom }, dom.id))] }) : null,
+          lensFilter === 'slow' ? jsx(LatencySlaSection, { snapshot: snap }) : null,
           jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly, expanded, toggleExpanded: store.toggleExpanded }),
 
           jsxs('section', {

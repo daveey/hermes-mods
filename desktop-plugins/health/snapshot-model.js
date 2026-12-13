@@ -148,15 +148,19 @@ export function buildFallbackSnapshot(reason, window = '24h') {
 // Producer values and thresholds already include units; never invent budgets.
 export function latencySlaChecks(domain) {
   return list(domain?.checks).filter(c => c && normalizeLens(c.lens) === 'slow' &&
-    /p95|latency|sla|panel.*load|deck.*load/i.test([c.id, c.name].join(' ')))
+    /(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/|lane[_ -]?deck|session[_ -]?panel/i.test([c.id, c.name].join(' ')))
 }
+
+export const hasLatencySlaValue = value =>
+  typeof value === 'number' ? Number.isFinite(value) && value >= 0 : typeof value === 'string' && value.trim() !== ''
+export const completeLatencySla = check => hasLatencySlaValue(check?.value) && hasLatencySlaValue(check?.threshold)
 
 // Coverage describes producer rows, not health: never synthesize measurements or budgets.
 export function missingLatencySlaCoverage(snapshot) {
-  const checks = orderedDomains(snapshot).flatMap(latencySlaChecks)
+  const checks = orderedDomains(snapshot).flatMap(latencySlaChecks).filter(completeLatencySla)
   const identities = checks.map(c => [c.id, c.name].join(' '))
   return [
-    ['Per-endpoint', /endpoint|(?:GET|POST|PUT|PATCH|DELETE)\s+\//i],
+    ['Per-endpoint', /(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\//i],
     ['Lane Deck', /lane[_ -]?deck(?:[_ -]?load)?/i],
     ['Session panel', /session[_ -]?panel(?:[_ -]?load)?/i]
   ].filter(([, pattern]) => !identities.some(id => pattern.test(id))).map(([label]) => label)
