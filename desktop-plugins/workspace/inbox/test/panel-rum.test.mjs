@@ -18,6 +18,20 @@ test('lane hydration excludes partial, stale, wrong-owner and abandoned views, a
   const cancelled = m.beginLaneTiming(store, 'a', 'g', true); m.cancelLaneTiming(store, cancelled); m.finishLaneTiming(store, cancelled, complete)
   assert.equal(events.length, 1)
 })
+test('initial lane clock includes delayed lane ownership resolution', () => {
+  const original = globalThis.performance
+  let clock = 100
+  globalThis.performance = { now: () => clock }
+  try {
+    const events = []; globalThis.rumHost.rum = { action: (...a) => events.push(a) }
+    const mount = m.startPanelTiming('lane_deck_load')
+    clock = 1600 // portfolio data and target lane arrive after mount
+    const store = {}, pending = m.beginLaneTiming(store, 'a', 'g', false, mount)
+    clock = 2100
+    m.finishLaneTiming(store, pending, { lane: 'a', gateway: 'g', active: [], telemetry: { groups: [], dagNodes: [] } })
+    assert.deepEqual(events, [['lane_deck_load', 2]])
+  } finally { globalThis.performance = original }
+})
 test('session timing is seconds, once-only and optional on older Desktop', () => {
   const events = []; globalThis.rumHost.rum = { action: (...a) => events.push(a) }
   const finish = m.startPanelTiming('session_panel_load'); finish(); finish()

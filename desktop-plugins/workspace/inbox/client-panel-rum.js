@@ -11,10 +11,10 @@ export function startPanelTiming(action) {
     try { host.rum?.action?.(action, Math.max(0, now() - start) / 1000) } catch {}
   }
 }
-export function beginLaneTiming(store, lane, gateway, replace = false) {
+export function beginLaneTiming(store, lane, gateway, replace = false, finish = null) {
   const previous = lanes.get(store)
   if (!replace && previous?.lane === lane && previous.gateway === gateway) return previous
-  const pending = { lane, gateway, finish: startPanelTiming('lane_deck_load') }
+  const pending = { lane, gateway, finish: finish || startPanelTiming('lane_deck_load') }
   lanes.set(store, pending)
   return pending
 }

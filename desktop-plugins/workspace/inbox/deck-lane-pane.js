@@ -1,5 +1,5 @@
 import { useValue } from '@hermes/plugin-sdk'
-import { beginLaneTiming, cancelLaneTiming, finishLaneTiming } from './client-panel-rum.js'
+import { beginLaneTiming, cancelLaneTiming, finishLaneTiming, startPanelTiming } from './client-panel-rum.js'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
@@ -63,6 +63,8 @@ export function LaneDeckRightPane({ store }) {
   const roleInspector = useValue(store.$roleLogInspector || FALLBACK_BOOL_ATOM)
   const localThrottleOv = useValue(store.$localThrottleOverrides || FALLBACK_BOOL_ATOM) || {}
 
+  // Start before portfolio data resolves; consume only for the initial detail hydration.
+  const [initialTiming] = useState(() => ({ finish: startPanelTiming('lane_deck_load') }))
   const [policyTtls, setPolicyTtls] = useState({})
   const [quickIdeaOpen, setQuickIdeaOpen] = useState(false)
   const [quickIdeaText, setQuickIdeaText] = useState('')
@@ -93,7 +95,8 @@ export function LaneDeckRightPane({ store }) {
   useEffect(() => {
     if (!laneKey || deckMode === 'portfolio' || !row) return
     const key = store.$selectedLoopLane || store
-    const pending = beginLaneTiming(key, laneKey, selectedGateway)
+    const pending = beginLaneTiming(key, laneKey, selectedGateway, false, initialTiming.finish)
+    initialTiming.finish = null
     return () => cancelLaneTiming(key, pending)
   }, [store, laneKey, selectedGateway, deckMode, Boolean(row)])
   useEffect(() => {
