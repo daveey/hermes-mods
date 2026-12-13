@@ -116,7 +116,7 @@ export function BreakdownsView({ payload, valuePayload, sinkPayload = null, sink
         h('span', { className: 'hermes-tp-lbl' }, `Fleet · ${view.range} · in+out only`)),
       laneRows.length ? h('div', { className: 'hermes-tp-table-wrap' },
         h('table', { className: 'hermes-tp-table' },
-          h('thead', null, h('tr', null, ['Lane', 'Tokens', 'Waste %', 'Merged PRs', 'Net Val', 'Val/Mtok'].map((label) => h('th', { key: label }, label)))),
+          h('thead', null, h('tr', null, ['Lane', 'Run tokens', 'Classified %', 'Merged PRs', 'Net Val', 'Val/Mtok'].map((label) => h('th', { key: label }, label)))),
           h('tbody', null, laneRows.map((row) => h('tr', { key: row.lane, 'data-lane-row': row.lane },
             h('td', null, row.lane || '\u2013'),
             h('td', { className: 'is-num' }, fmt(finiteMetric(row.tokens))),

@@ -297,6 +297,13 @@ def build(
             "window_min": roll_min,
             "tokens_io": None if tokens_io is None else round(tokens_io),
             "val_per_mtok": val_per_mtok,
+            "value_per_token_basis": {
+                "numerator": "signed product value events in window",
+                "denominator": "hermes-llm sampled input + output in window",
+                "source": "hermes_llm_sampled_io", "since": since, "until": until,
+                "tokens": None if tokens_io is None else round(tokens_io),
+                "comparable_to_run_ledger": False,
+            },
             **card_counts,
             **stats,
             **efficiency,

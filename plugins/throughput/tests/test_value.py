@@ -237,6 +237,11 @@ def test_value_series_rolling_rate_cum_and_efficiency(tmp_path):
     assert out["summary"]["rate_per_hour"] == pytest.approx(24.0, rel=1e-2)
     # 6.0 net / 2.0 Mtok = 3.0 val/Mtok
     assert out["summary"]["val_per_mtok"] == pytest.approx(3.0, rel=1e-2)
+    basis = out["summary"]["value_per_token_basis"]
+    assert basis["source"] == "hermes_llm_sampled_io"
+    assert basis["tokens"] == out["summary"]["tokens_io"]
+    assert (basis["since"], basis["until"]) == (out["since"], out["now"])
+    assert basis["comparable_to_run_ledger"] is False
     assert out["cum"][-1] == pytest.approx(6.0)
     assert len(out["ticks"]) == 2
 
