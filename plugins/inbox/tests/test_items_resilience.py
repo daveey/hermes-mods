@@ -152,7 +152,7 @@ def test_gather_items_payload_reuses_module_pools(monkeypatch):
     monkeypatch.setattr(api, '_all_asks', lambda prof: ([], True))
     monkeypatch.setattr(api, '_asks_configured', lambda: False)
     api._gather_items_payload(include_asks=True)
-    first_pool = api._ITEMS_GATHER_POOL
+    first_pool = api._pool('inbox-items', 4)
     assert first_pool is not None
     api._gather_items_payload(include_asks=True)
-    assert api._ITEMS_GATHER_POOL is first_pool
+    assert api._pool('inbox-items', 4) is first_pool
