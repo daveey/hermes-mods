@@ -2,6 +2,10 @@ export const TITLEBAR_SPAN = 5
 export const STYLE_ATTR = 'data-hermes-health-style'
 
 export const HEALTH_CSS = [
+  `.hh-sla-table{width:100%;border-collapse:collapse;font-size:12px;margin:8px 0;text-align:left}`,
+  `.hh-sla-table th,.hh-sla-table td{padding:6px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}`,
+  `.hh-sla-table caption{text-align:left;font-weight:600;padding:6px}`,
+
   `.hh-tool{width:max-content!important;min-width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:240px!important;padding:0 6px!important}`,
   `.hh-tool:empty{display:none!important}`,
   `.hh-root,.hh-tb{--hh-ok:var(--success,#3fb950);--hh-warn:var(--warning,#e3b341);--hh-crit:var(--error,#f85149);--hh-unk:color-mix(in srgb,var(--muted-foreground,#8b949e) 42%,transparent)}`,

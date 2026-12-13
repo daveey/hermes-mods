@@ -21,6 +21,26 @@ const sp = await import('../../session-panel/view.js')
 const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+test('Lane Deck selection-to-committed-hydration RUM is not a background poll timer', async () => {
+  const samples = [], effects = []
+  host.rum = { action: (...a) => samples.push(a) }
+  const store = m.createStore({ rest: () => new Promise(() => {}) })
+  store.$loopsGateway.set('local')
+  store.$loopsData.set({ gateway: 'local', loops: [{ lane: 'sample' }] })
+  store.selectSidebarLane('sample', { openChat: false })
+  globalThis.__onUseEffect = fn => effects.push(fn)
+  const paint = () => { m.LaneDeckRightPane({ store }); return effects.splice(0).map(fn => fn()) }
+  const cleanup = paint()
+  assert.equal(samples.length, 0)
+  store.$loopViewByLane.set({ sample: { lane: 'sample', gateway: 'local', active: [], telemetry: { groups: [], dagNodes: [] } } })
+  paint()
+  assert.equal(samples.length, 1)
+  assert.equal(samples[0][0], 'lane_deck_load')
+  paint(); assert.equal(samples.length, 1)
+  for (const fn of cleanup) if (typeof fn === 'function') fn()
+  delete globalThis.__onUseEffect; delete host.rum; store.dispose?.()
+})
+
 
 test('view requests explicitly select compact Deck or full explorer payloads', async () => {
   const seen = []

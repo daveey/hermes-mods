@@ -1,4 +1,5 @@
 import { host } from '@hermes/plugin-sdk'
+import { beginLaneTiming, cancelLaneTiming } from './client-panel-rum.js'
 import { currentHashPath } from './client-desktop-layout.js'
 import { LANE_DECK_SECTION_IDS, buildSidebarLaneRows } from './client-lane-model.js'
 import {
@@ -186,6 +187,7 @@ export function createLaneNavigation({
   const selectSidebarLane = (lane, { openChat = true, tab = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) { openLaneDeckPortfolio(); return }
+    beginLaneTiming($selectedLoopLane, laneKey, str($loopsGateway.get() || ''), true)
     $selectedLoopLane.set(laneKey)
     $loopsMode.set('detail')
     $laneDeckMode.set('detail')
@@ -209,6 +211,7 @@ export function createLaneNavigation({
 
   /** Opens All-Lanes Fleet Matrix in the Right Column without hijacking Middle Chat into #/loops. */
   const openLaneDeckPortfolio = () => {
+    cancelLaneTiming($selectedLoopLane)
     $loopsMode.set('portfolio')
     $laneDeckMode.set('portfolio')
     $laneDeckAutoHidden.set(false)

@@ -23,6 +23,62 @@ const entry = new URL('../plugin.js', import.meta.url)
 await readModuleGraph(entry)
 const m = await import(entry.href)
 const plugin = m.default
+const model = await import('../snapshot-model.js')
+const { latencySlaChecks } = model
+test('latency tables show endpoint and panel current p95, producer budget and unknowns', () => {
+  const domain = { checks: [
+    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow', value: '850ms', threshold: '< 500ms', status: 'degraded' },
+    { id: 'lane_deck_load', name: 'Lane Deck p95', lens: 'slow', value: null, threshold: '< 2s', status: 'unknown' },
+    { id: 'session_panel_load', name: 'Session panel p95', lens: 'slow', value: '0ms', threshold: '< 1s', status: 'healthy' },
+    { name: 'CPU', lens: 'slow', value: '90%' }, { name: 'Restart', lens: 'crashes' }
+  ] }
+  assert.equal(latencySlaChecks(domain).length, 3)
+  const table = m.LatencySlaTable({ domain })
+  const text = treeText(table)
+  for (const expected of ['Current p95', 'SLA budget', '850ms', '< 500ms', '—', '< 2s', '0ms', '< 1s', 'unknown']) assert.ok(text.includes(expected), expected)
+  assert.match(treeText(m.LatencySlaTable({ domain: {} })), /Latency SLA data unavailable/)
+})
+
+test('aggregate-only snapshots explicitly expose missing endpoint and side-panel SLA data', () => {
+  const snapshot = { domains: { 'aurora-cp': { checks: [
+    { name: 'CP GET p95 latency', lens: 'slow', value: '25ms', threshold: '< 500ms', status: 'healthy' }
+  ] } } }
+  const { missingLatencySlaCoverage } = model
+  assert.deepEqual(missingLatencySlaCoverage(snapshot), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+  const text = treeText(m.LatencySlaCoverage({ snapshot }))
+  assert.match(text, /Per-endpoint, Lane Deck, Session panel SLA data unavailable/)
+  assert.match(text, /No p95 or SLA budget supplied/)
+  assert.doesNotMatch(text, /healthy|500ms/)
+  const complete = { domains: { desktop: { checks: [
+    { id: 'endpoint_sla', name: 'GET /api/status p95', lens: 'slow', value: '1ms', threshold: '< 500ms' },
+    { id: 'lane_deck_load', lens: 'slow', value: 0, threshold: '< 2s' },
+    { id: 'session_panel_load', lens: 'slow', value: '1ms', threshold: '< 1s' }
+  ] } } }
+  assert.deepEqual(missingLatencySlaCoverage(complete), [])
+  assert.equal(m.LatencySlaCoverage({ snapshot: complete }), null)
+  assert.deepEqual(missingLatencySlaCoverage(null), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+})
+
+test('aggregate endpoint labels and incomplete healthy rows never imply SLA coverage', () => {
+  const snapshot = { domains: { desktop: { checks: [
+    { name: 'All endpoints p95 latency', lens: 'slow', status: 'healthy', value: '5ms', threshold: '< 1s' },
+    { id: 'lane_deck_load', lens: 'slow', status: 'healthy' },
+    { id: 'session_panel_load', lens: 'slow', status: 'healthy', value: '1ms' }
+  ] } } }
+  assert.deepEqual(model.missingLatencySlaCoverage(snapshot), ['Per-endpoint', 'Lane Deck', 'Session panel'])
+  const render = node => node == null || typeof node !== 'object' ? node :
+    typeof node.type === 'function' ? render(node.type(node.props)) :
+      { ...node, props: { ...node.props, children: [node.props?.children].flat(Infinity).map(render) } }
+  const section = render(m.LatencySlaSection({ snapshot }))
+  assert.match(treeText(section), /Per-endpoint, Lane Deck, Session panel SLA data unavailable/)
+  const rows = treeNodes(section).filter(n => n.type === 'tr')
+  for (const id of ['lane_deck_load', 'session_panel_load']) {
+    const row = rows.find(n => treeText(n).includes(id))
+    assert.match(treeText(row), /unknown/)
+    assert.doesNotMatch(treeText(row), /healthy/)
+  }
+})
+
 const host = globalThis.__host
 const tick = () => new Promise(r => setTimeout(r, 10))
 
