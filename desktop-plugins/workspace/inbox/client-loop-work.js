@@ -14,7 +14,10 @@ export function createLoopWork({
   $decidedSpecFiles,
   $selectedLoopLane,
   $expandedIdeaDetails,
-  $expandedLaneMilestones
+  $expandedLaneMilestones,
+  $unstackedDagLanes,
+  $unstackedCompletedMilestones,
+  $unstackedMilestoneDoneCards
 }, deferred) {
   const previewLoopBootstrap = async repoPath => {
     const rp = str(repoPath).trim()
@@ -239,6 +242,26 @@ export function createLoopWork({
     $expandedLaneMilestones.set({ ...cur, [key]: !cur[key] })
   }
 
+  const toggleKeyInMapAtom = ($atom, rawKey, explicitValue) => {
+    if (!$atom) return
+    const key = str(rawKey || 'default').trim() || 'default'
+    const cur = $atom.get() || {}
+    const nextVal = typeof explicitValue === 'boolean' ? explicitValue : !cur[key]
+    $atom.set({ ...cur, [key]: nextVal })
+  }
+
+  const toggleDagDoneStack = (laneKey, explicitValue) => {
+    toggleKeyInMapAtom($unstackedDagLanes, laneKey, explicitValue)
+  }
+
+  const toggleCompletedMilestonesStack = (laneKey, explicitValue) => {
+    toggleKeyInMapAtom($unstackedCompletedMilestones, laneKey, explicitValue)
+  }
+
+  const toggleMilestoneDoneCards = (milestoneKey, explicitValue) => {
+    toggleKeyInMapAtom($unstackedMilestoneDoneCards, milestoneKey, explicitValue)
+  }
+
   const disableSpecRefresh = () => {
     storeDisposed = true
   }
@@ -259,7 +282,10 @@ export function createLoopWork({
     runLoopDoctor,
     submitLoopIdea,
     submitSpecDecision,
+    toggleCompletedMilestonesStack,
+    toggleDagDoneStack,
     toggleIdeaDetails,
-    toggleLaneMilestone
+    toggleLaneMilestone,
+    toggleMilestoneDoneCards
   }
 }

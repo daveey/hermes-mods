@@ -1814,3 +1814,82 @@ test('fetchLoopView coalesces overlapping silent polls, uses 25s timeout, and su
     globalThis.document = prevDoc
   }
 })
+
+test('LaneDeckRightPane: Milestone Architecture Progress collapses completed milestones and completed tasks into clickable stacks', () => {
+  const store = m.createStore({
+    rest: async () => ({}),
+    storage: { get: () => null, set: () => {} },
+    onDispose: () => {}
+  }, { state: {}, connections: { items: [] } })
+
+  try {
+    store.$loopsData.set({
+      available: true,
+      loops: [{ lane: 'craftmax', title: 'craftmax', running: 1, ready: 1, total: 9, cb_tripped: 0 }]
+    })
+    store.$selectedLoopLane.set('craftmax')
+    store.$laneDeckSections.set({ milestones: true })
+    store.$loopViewByLane.set({
+      craftmax: {
+        lane: 'craftmax',
+        telemetry: {
+          groups: [
+            { id: 'M0', label: 'M0 Core' },
+            { id: 'M1', label: 'M1 Packaging' },
+            { id: 'M2', label: 'M2 Flightdeck' }
+          ],
+          cards: [
+            { id: 'c1', title: 'Core A', st: 'done', ms: 'M0' },
+            { id: 'c2', title: 'Core B', st: 'done', ms: 'M0' },
+            { id: 'c3', title: 'Pkg A', st: 'done', ms: 'M1' },
+            { id: 'c4', title: 'Pkg B', st: 'settled', ms: 'M1' },
+            { id: 'c5', title: 'Polish DAG', st: 'running', wk: 'worker-a1', ms: 'M2' },
+            { id: 'c6', title: 'Verify CI', st: 'ci', pr: 91, ms: 'M2' },
+            { id: 'c7', title: 'Done Slice 1', st: 'done', ms: 'M2' },
+            { id: 'c8', title: 'Done Slice 2', st: 'done', ms: 'M2' },
+            { id: 'c9', title: 'Done Slice 3', st: 'done', ms: 'M2' }
+          ]
+        }
+      }
+    })
+
+    // 1. Default collapsed: M0 & M1 (both 100% done) collapse into a single stack row; M2 renders directly
+    const deck = render(m.LaneDeckRightPane({ store }))
+    const msStack = slot(deck, 'lane-deck-milestone-done-stack')
+    assert.equal(msStack.length, 1, 'completed milestones collapse into one stack row by default')
+    assert.equal(msStack[0].props['data-completed-count'], 2)
+    assert.equal(msStack[0].props['aria-expanded'], 'false')
+    assert.match(text(msStack[0]), /✓ 2 completed milestones.*4\/4 · 100%/)
+    const visibleMsRows = slot(deck, 'lane-deck-milestone-row')
+    assert.deepEqual(visibleMsRows.map(r => r.props['data-milestone']), ['M2'])
+
+    // 2. Clicking the completed-milestones stack unstacks M0, M1, M2; clicking again re-stacks
+    msStack[0].props.onClick()
+    const unstackedDeck = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(unstackedDeck, 'lane-deck-milestone-done-stack')[0].props['aria-expanded'], 'true')
+    assert.deepEqual(slot(unstackedDeck, 'lane-deck-milestone-row').map(r => r.props['data-milestone']), ['M0', 'M1', 'M2'])
+    slot(unstackedDeck, 'lane-deck-milestone-done-stack')[0].props.onClick()
+    assert.deepEqual(slot(render(m.LaneDeckRightPane({ store })), 'lane-deck-milestone-row').map(r => r.props['data-milestone']), ['M2'])
+
+    // 3. Expanding M2 shows active cards (without redundant RUN/CI/DONE text) + collapsed stack of 3 completed tasks
+    visibleMsRows[0].props.onClick()
+    const m2Expanded = render(m.LaneDeckRightPane({ store }))
+    const cardRows = slot(m2Expanded, 'lane-deck-milestone-card-row')
+    assert.equal(cardRows.length, 2, 'only active cards render individually while milestone done tasks are stacked')
+    assert.equal(text(cardRows[0]), 'Polish DAGworker-a1')
+    assert.equal(text(cardRows[1]), 'Verify CI#91')
+    const doneCardsStack = slot(m2Expanded, 'lane-deck-milestone-cards-done-stack')
+    assert.equal(doneCardsStack.length, 1)
+    assert.equal(doneCardsStack[0].props['data-done-count'], 3)
+    assert.match(text(doneCardsStack[0]), /✓ 3 completed tasks/)
+
+    // Clicking the milestone done-cards stack unstacks the 3 done tasks (2 active + 3 done = 5 card rows); clicking again re-stacks
+    doneCardsStack[0].props.onClick()
+    const m2CardsUnstacked = render(m.LaneDeckRightPane({ store }))
+    assert.equal(slot(m2CardsUnstacked, 'lane-deck-milestone-card-row').length, 5)
+    slot(m2CardsUnstacked, 'lane-deck-milestone-cards-done-stack')[0].props.onClick()
+    assert.equal(slot(render(m.LaneDeckRightPane({ store })), 'lane-deck-milestone-card-row').length, 2)
+  } finally {
+    store.dispose?.()
+  }
+})

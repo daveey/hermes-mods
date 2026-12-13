@@ -7,8 +7,17 @@ import {
 } from './aurora-client.js'
 import { LoopsBurnChart } from './deck-burn-charts.js'
 import { WaitingGraphBadge } from './deck-dag.js'
-import { buildLaneMilestoneRows } from './deck-lane-progress-model.js'
+import { buildLaneMilestoneRows, isMilestoneComplete } from './deck-lane-progress-model.js'
 import { extractPrNum, loopToneColor } from './deck-status.js'
+
+const DONE_STACK_TEXT_COLOR = 'color-mix(in srgb, #16a34a 76%, var(--foreground))'
+
+const SWIMLANE_LEGEND = [
+  ['#3b82f6', 'Running'],
+  ['#f59e0b', 'CI/Q'],
+  ['#6b7280', 'Dep-Gated'],
+  ['#22c55e', 'Done']
+]
 
 export function renderProgressTab({
   settled,
@@ -45,8 +54,20 @@ export function renderProgressTab({
   cardPr,
   cardWait,
   cardWk,
-  attention
+  attention,
+  selectedLane = '',
+  unstackedCompletedMilestones = {}
 }) {
+  const swimlaneRows = groups.length > 0 ? buildLaneMilestoneRows(view, { includeEmpty: true }) : []
+  const completeSwimlanes = swimlaneRows.filter(isMilestoneComplete)
+  const activeSwimlanes = swimlaneRows.filter(ms => !isMilestoneComplete(ms))
+  const msStackKey = str(selectedLane || view?.lane || view?.header?.repo_name || 'default').trim() || 'default'
+  const canStackSwimlanes = completeSwimlanes.length >= 2
+  const isSwimlanesStacked = canStackSwimlanes && !unstackedCompletedMilestones?.[msStackKey]
+  const visibleSwimlanes = isSwimlanesStacked ? activeSwimlanes : swimlaneRows
+  const swimlaneDoneSum = completeSwimlanes.reduce((s, m) => s + (Number(m.done) || 0), 0)
+  const swimlaneTotalSum = completeSwimlanes.reduce((s, m) => s + (Number(m.total) || 0), 0)
+
   return jsxs('div', {
     'data-slot': 'loops-tab-progress',
     style: { display: 'flex', flexDirection: 'column', gap: 8 },
@@ -88,7 +109,12 @@ export function renderProgressTab({
                 style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6 },
                 children: [
                   jsx('span', { style: { fontSize: '0.64rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
-                  jsx('span', { style: { fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${running}/${maxConc} active` })
+                  jsx('span', {
+                    style: { fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' },
+                    children: maxConc != null && maxConc !== '' && Number.isFinite(Number(maxConc))
+                      ? `${running}/${maxConc} active`
+                      : `${running} active`
+                  })
                 ]
               }),
               jsxs('div', {
@@ -280,45 +306,118 @@ export function renderProgressTab({
         ]
       }),
 
-      // Clickable Milestone / Subsystem Swimlanes (compact multi-column grid)
+      // Clickable Milestone / Subsystem Swimlanes (compact multi-column grid with completed-milestone stacking)
       groups.length > 0
         ? jsxs('div', {
             'data-slot': 'loops-swimlanes',
             style: { display: 'flex', flexDirection: 'column', gap: 4 },
             children: [
               jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 8px' },
                 children: [
                   jsx('strong', { style: { fontSize: '0.74rem' }, children: 'Milestone & Subsystem Swimlanes' }),
-                  jsx('span', { style: { fontSize: '0.66rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${groups.length}` })
+                  jsx('div', {
+                    'data-slot': 'loops-swimlane-legend',
+                    style: { display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: '0.62rem', color: C.muted },
+                    children: SWIMLANE_LEGEND.map(([bg, lbl]) => jsxs('span', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+                      children: [
+                        jsx('span', { style: { width: 6, height: 6, borderRadius: 2, border: `1.2px solid ${bg}`, background: `color-mix(in srgb, ${bg} 28%, transparent)` } }),
+                        lbl
+                      ]
+                    }, lbl))
+                  }),
+                  jsxs('div', {
+                    style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 },
+                    children: [
+                      jsx('span', {
+                        style: { fontSize: '0.66rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                        children: `${groups.length} ${groups.length === 1 ? 'track' : 'tracks'}`
+                      }),
+                      canStackSwimlanes
+                        ? jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'toggle-completed-milestones-stack',
+                            'aria-expanded': isSwimlanesStacked ? 'false' : 'true',
+                            style: { height: 18, padding: '0 6px', fontSize: '0.64rem' },
+                            onClick: () => store.toggleCompletedMilestonesStack?.(msStackKey),
+                            children: isSwimlanesStacked
+                              ? `Unstack ${completeSwimlanes.length} done`
+                              : `Stack ${completeSwimlanes.length} done`
+                          })
+                        : null
+                    ]
+                  })
                 ]
               }),
               jsx('div', {
                 style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '4px 6px' },
-                children: buildLaneMilestoneRows(view, { includeEmpty: true }).map((ms, idx) =>
-                  jsxs('button', {
-                    type: 'button',
-                    'data-slot': 'loops-swimlane-row',
-                    title: `${ms.label}: ${ms.done}/${ms.total} (${ms.pct}%)`,
-                    onClick: () => {
-                      store.$explorerGroupFilter.set(ms.id)
-                      store.$selectedLoopTab.set('explorer')
-                    },
-                    style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 7px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.71rem', minWidth: 0 },
-                    children: [
-                      jsx('span', { style: { width: 76, flexShrink: 0, textAlign: 'left', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: ms.label }),
-                      jsx('div', {
-                        style: { flex: 1, minWidth: 36, height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                children: [
+                  isSwimlanesStacked
+                    ? jsxs('button', {
+                        type: 'button',
+                        'data-slot': 'loops-swimlane-done-stack',
+                        'data-action': 'toggle-completed-milestones-stack',
+                        'data-completed-count': completeSwimlanes.length,
+                        'aria-expanded': 'false',
+                        title: `Completed (${completeSwimlanes.length}): ${completeSwimlanes.map(m => m.label).join(', ')} — click to unstack`,
+                        onClick: () => store.toggleCompletedMilestonesStack?.(msStackKey),
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '3px 7px',
+                          borderRadius: 5,
+                          border: '1px solid color-mix(in srgb, #22c55e 42%, var(--border))',
+                          background: 'color-mix(in srgb, #22c55e 8%, transparent)',
+                          boxShadow: '2px 2px 0 0 color-mix(in srgb, #22c55e 26%, transparent)',
+                          color: 'inherit',
+                          cursor: 'pointer',
+                          fontSize: '0.7rem',
+                          minWidth: 0
+                        },
                         children: [
-                          jsx('div', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done'),
-                          ms.runningPct > 0 ? jsx('div', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
-                          ms.ciQueuePct > 0 ? jsx('div', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null
+                          jsx('span', {
+                            style: { flexShrink: 0, textAlign: 'left', fontWeight: 700, color: DONE_STACK_TEXT_COLOR, whiteSpace: 'nowrap' },
+                            children: `✓ ${completeSwimlanes.length} done`
+                          }),
+                          jsx('div', {
+                            style: { flex: 1, minWidth: 28, height: 5, borderRadius: 999, background: '#22c55e', opacity: 0.85 }
+                          }),
+                          jsx('span', {
+                            style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.65rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' },
+                            children: `${swimlaneDoneSum}/${swimlaneTotalSum} (100%) ▾`
+                          })
                         ]
-                      }),
-                      jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.66rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' }, children: `${ms.done}/${ms.total} (${ms.pct}%)` })
-                    ]
-                  }, ms.id || idx)
-                )
+                      }, '__completed_swimlanes_stack__')
+                    : null,
+                  ...visibleSwimlanes.map((ms, idx) =>
+                    jsxs('button', {
+                      type: 'button',
+                      'data-slot': 'loops-swimlane-row',
+                      title: `${ms.label}: ${ms.done}/${ms.total} (${ms.pct}%)`,
+                      onClick: () => {
+                        store.$explorerGroupFilter.set(ms.id)
+                        store.$selectedLoopTab.set('explorer')
+                      },
+                      style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 7px', borderRadius: 5, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.71rem', minWidth: 0 },
+                      children: [
+                        jsx('span', { style: { width: 76, flexShrink: 0, textAlign: 'left', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: ms.label }),
+                        jsx('div', {
+                          style: { flex: 1, minWidth: 36, height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                          children: [
+                            jsx('div', { style: { width: `${ms.donePct}%`, height: '100%', background: '#22c55e' } }, 'done'),
+                            ms.runningPct > 0 ? jsx('div', { style: { width: `${ms.runningPct}%`, height: '100%', background: '#3b82f6' } }, 'run') : null,
+                            ms.ciQueuePct > 0 ? jsx('div', { style: { width: `${ms.ciQueuePct}%`, height: '100%', background: '#f59e0b' } }, 'ciq') : null,
+                            ms.depGatedPct > 0 ? jsx('div', { style: { width: `${ms.depGatedPct}%`, height: '100%', background: '#6b7280' } }, 'dep') : null
+                          ]
+                        }),
+                        jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, fontSize: '0.66rem', flexShrink: 0, whiteSpace: 'nowrap', textAlign: 'right' }, children: `${ms.done}/${ms.total} (${ms.pct}%)` })
+                      ]
+                    }, ms.id || idx)
+                  )
+                ]
               })
             ]
           })

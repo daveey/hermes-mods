@@ -28,6 +28,7 @@ export function LoopsPage({ store }) {
   const loopViewError = useValue(store.$loopViewError)
   const actionBusy = useValue(store.$loopActionBusy)
   const decidedSpecs = useValue(store.$decidedSpecFiles || FALLBACK_BOOL_ATOM) || {}
+  const unstackedCompletedMilestones = useValue(store.$unstackedCompletedMilestones || FALLBACK_BOOL_ATOM) || {}
   const setupRepoPath = useValue(store.$setupRepoPath)
   const setupPreview = useValue(store.$setupPreview)
   const setupPreviewLoading = useValue(store.$setupPreviewLoading)
@@ -141,6 +142,7 @@ export function LoopsPage({ store }) {
       setChartMode,
       attention,
       decidedSpecs,
+      unstackedCompletedMilestones,
       setExplorerStatus,
       setExplorerQuery,
       rolePolicyPresets,
