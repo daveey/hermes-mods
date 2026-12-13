@@ -8,6 +8,24 @@ from unittest import mock
 from repopt_test_helpers import BRIDGE_PATH, _load_module
 
 
+def test_compact_projection_does_not_traverse_discarded_telemetry():
+    bridge = _load_module("_portfolio_projection", BRIDGE_PATH)
+
+    class Unreadable(dict):
+        def items(self):
+            raise AssertionError("discarded explorer data traversed")
+
+    view = {"lane": "alpha", "telemetry": {
+        "cards": [{"id": "a", "status": "ready"}],
+        "calibration": Unreadable(large="explorer-only"),
+        "roleRoi": Unreadable(large="explorer-only"),
+    }}
+    result = bridge.compact_loop_view(view)
+    assert set(result["telemetry"]) == {"cards", "settledByGroup"}
+    assert result["telemetry"]["cards"] == [{"id": "a", "status": "ready"}]
+    assert "calibration" in view["telemetry"]
+
+
 def test_forced_burst_shares_trailing_read(tmp_path):
     bridge = _load_module("_portfolio_burst", BRIDGE_PATH)
     started, release = threading.Event(), threading.Event()

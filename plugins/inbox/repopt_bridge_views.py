@@ -45,9 +45,14 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     """
     omitted = {"commandDocuments", "chronology", "chronologyEvents", "skillRoiRuns", "harnessRoiRuns"}
 
+    keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
+            "burnSeries", "role_timeline", "working_soon"}
+    source_telemetry = view.get("telemetry")
+
     def project(value: Any) -> Any:
         if isinstance(value, dict):
-            return {key: project(item) for key, item in value.items() if key not in omitted}
+            return {key: project(item) for key, item in value.items()
+                    if key not in omitted and (value is not source_telemetry or key in keep)}
         if isinstance(value, list):
             return [project(item) for item in value]
         return value
@@ -57,8 +62,6 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     if isinstance(telemetry, dict):
         # Lane Deck uses these summaries only; kaizen, calibration and role ROI
         # drilldowns belong to the full explorer response.
-        keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
-                "burnSeries", "role_timeline", "working_soon"}
         result["telemetry"] = {key: value for key, value in telemetry.items() if key in keep}
         cards = result["telemetry"].get("cards", [])
         terminal = {"done", "settled", "completed"}
