@@ -67,7 +67,7 @@ def test_forced_refresh_burst_coalesces_to_trailing_gather(tmp_path, monkeypatch
     monkeypatch.setattr(api, '_gather_items_payload', gather)
     key = api._items_cache_key()
     out = []
-    threads = [threading.Thread(target=lambda: out.append(api._forced_items_refresh(key))) for _ in range(6)]
+    threads = [threading.Thread(target=lambda: out.append(_forced(api, key))) for _ in range(6)]
     threads[0].start()
     assert first_in.wait(2)
     for t in threads[1:]:
@@ -79,4 +79,8 @@ def test_forced_refresh_burst_coalesces_to_trailing_gather(tmp_path, monkeypatch
     assert len(out) == 6
     assert len(calls) == 2, calls  # leader + one shared trailing gather
     assert sorted(o['seq'] for o in out) == [1, 2, 2, 2, 2, 2]  # latecomers never see the pre-arrival gather
-    assert api._forced_items_refresh(key)['seq'] == 3  # a later solo caller still gets a fresh read
+    assert _forced(api, key)['seq'] == 3  # a later solo caller still gets a fresh read
+
+
+def _forced(api, key):
+    return api._coalescer().forced(key, lambda: api._invalidate_items_cache(clear=False), api._refresh_items_cache)
