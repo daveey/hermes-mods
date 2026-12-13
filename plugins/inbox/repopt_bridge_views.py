@@ -297,20 +297,20 @@ def _compute_loop_view(
     # The upstream collector consumes these independent reads sequentially.
     # Keep paging, fallback and optional-read error handling in that collector:
     # futures raise only when the original call site consumes their result.
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="repopt-cp") as pool:
-        parallel_getter = _prefetch_view_getter(getter, lane_name, pool) if getter else None
-        try:
-            view = loop_view.build_unified_view(
-                parallel_getter,
-                lane_name,
-                loop=matched_loop,
-                repo_dir=matched_path,
-                cp_url=base_url,
-                cp_token=token,
-                campaign_id=camp,
-            )
-        except loop_view.LaneNotFound as exc:
-            raise KeyError(f"unknown lane: {lane_name}") from exc
+    pool = _bridge_pool("_CP_PREFETCH_POOL", 4, "repopt-cp") if getter else None
+    parallel_getter = _prefetch_view_getter(getter, lane_name, pool) if getter else None
+    try:
+        view = loop_view.build_unified_view(
+            parallel_getter,
+            lane_name,
+            loop=matched_loop,
+            repo_dir=matched_path,
+            cp_url=base_url,
+            cp_token=token,
+            campaign_id=camp,
+        )
+    except loop_view.LaneNotFound as exc:
+        raise KeyError(f"unknown lane: {lane_name}") from exc
 
     if base_url and token is not None and isinstance(view, dict) and view.get("lane_status") != "missing_lane":
         if "lane" not in captured_lane:

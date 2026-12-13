@@ -143,3 +143,16 @@ def test_profile_payload_reads_each_home_once_and_keeps_scope(monkeypatch):
     calls.clear()
     api._all_profile_payload('one')
     assert calls == ['default']  # scoped Inbox(), no enumeration of sibling homes
+
+
+def test_gather_items_payload_reuses_module_pools(monkeypatch):
+    api = _load_inbox_api()
+    monkeypatch.setattr(api, '_profile', lambda: 'default')
+    monkeypatch.setattr(api, '_all_profile_payload', lambda prof: {'items': [], 'social_sessions': [], 'discussions': {}})
+    monkeypatch.setattr(api, '_all_asks', lambda prof: ([], True))
+    monkeypatch.setattr(api, '_asks_configured', lambda: False)
+    api._gather_items_payload(include_asks=True)
+    first_pool = api._pool('inbox-items', 4)
+    assert first_pool is not None
+    api._gather_items_payload(include_asks=True)
+    assert api._pool('inbox-items', 4) is first_pool

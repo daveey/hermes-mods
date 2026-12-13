@@ -636,3 +636,22 @@ def test_direct_forced_view_does_not_replay_pre_event_cache(tmp_path):
          mock.patch.object(bridge, "_compute_loop_view", return_value={"fresh": True}) as compute:
         assert bridge.get_loop_view(tmp_path, "alpha", force_refresh=True) == {"fresh": True}
         compute.assert_called_once()
+
+
+def test_schedule_list_refresh_preserves_fresh_view_cache_and_reuses_pools(tmp_path):
+    bridge = _load_module("list_refresh_preserves_views_test", BRIDGE_PATH)
+    view_key = (str(tmp_path), "alpha", None)
+    fresh_ts = time.monotonic()
+    bridge._VIEW_CACHE[view_key] = (fresh_ts, {"lane": "alpha"})
+    done = threading.Event()
+
+    def compute(*args):
+        done.set()
+        return {"loops": []}
+
+    with mock.patch.object(bridge, "_compute_loops_and_repos", side_effect=compute):
+        bridge._schedule_list_refresh(tmp_path, None, "7d", 168, f"{tmp_path}|7d", revalidate=True)
+        assert done.wait(3)
+    assert bridge._VIEW_CACHE[view_key][0] == fresh_ts
+    assert bridge._bridge_pool("_SHARED_CP_POOL", 3, "repopt-shared") is bridge._bridge_pool("_SHARED_CP_POOL", 3, "repopt-shared")
+    assert bridge._bridge_pool("_CP_PREFETCH_POOL", 4, "repopt-cp") is bridge._bridge_pool("_CP_PREFETCH_POOL", 4, "repopt-cp")
