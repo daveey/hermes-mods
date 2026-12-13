@@ -23,6 +23,7 @@ const tick = () => new Promise(r => setTimeout(r, 10))
 
 test('module exports and titlebar constants match contract', () => {
   assert.equal(plugin.id, 'health')
+  assert.equal(plugin.version, '1.2.0')
   assert.equal(typeof plugin.register, 'function')
   assert.equal(m.TITLEBAR_AREA, 'titleBar.tools.right')
   assert.equal(m.TITLEBAR_ORDER, 58)
@@ -103,7 +104,7 @@ const treeText = node => node == null ? '' : typeof node !== 'object' ? String(n
 
 test('score is separate from worst-domain severity and all critical reasons stay visible', () => {
   const snap = { status: 'critical', score: 79, domains: { a: { status: 'critical' }, b: { status: 'healthy' } },
-    incidents: [{ severity: 'critical', component: 'VetterInferenceFailures', detail: 'inference failed' },
+    incidents: [{ severity: 'critical', domain: 'a', component: 'VetterInferenceFailures', detail: 'inference failed' },
       { severity: 'critical', component: 'WorkerClaimBounceStorm', detail: 'claims bounced' }] }
   const store = m.createStore({})
   store.$snapshot.set(snap)
@@ -112,7 +113,7 @@ test('score is separate from worst-domain severity and all critical reasons stay
   assert.equal(verdict.props['data-status'], 'critical')
   const badge = nodes.find(n => n.props?.className === 'hh-verdict-badge hh-mono')
   assert.equal(badge.props.children, 79)
-  assert.equal(badge.props.style.color, 'var(--foreground)')
+  assert.equal(badge.props.style.color, 'var(--hh-warn)')
   assert.match(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-score-explanation')), /Score averages domain health; severity follows the worst domain/)
   assert.equal(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-critical-reasons')), '2 critical incidents · 1 critical domains: VetterInferenceFailures · WorkerClaimBounceStorm')
   assert.equal(m.chipSummary(snap).status, 'critical')
@@ -153,7 +154,8 @@ test('lane table renders all snapshot fields, distinct MQ status, details and un
       merge_queue: { depth: 0, oldest_age_seconds: 0, status: 'idle' } },
     { lane: 'missing', status: 'healthy' }
   ] }
-  const nodes = treeNodes(m.LaneHealthTable({ snapshot }))
+  const expanded = ['panel:lanes']
+  const nodes = treeNodes(m.LaneHealthTable({ snapshot, expanded }))
   assert.deepEqual(nodes.filter(n => n.type === 'th' && n.props.scope === 'col').map(treeText),
     ['Lane', 'Status', 'Run/max', 'Ready', 'Blocked', 'Asks', 'MQ depth', 'Oldest MQ age', 'MQ status'])
   const rows = nodes.filter(n => n.type === 'tr' && n.props['data-lane'])
@@ -168,9 +170,9 @@ test('lane table renders all snapshot fields, distinct MQ status, details and un
     ['HEALTHY', '0/—', '0', '0', '0', '0', '0s', 'IDLE'])
   assert.equal(nodes.some(n => n.props?.dangerouslySetInnerHTML), false)
   for (const snapshot of [{}, { lanes: [] }, m.buildFallbackSnapshot('offline')]) {
-    assert.match(treeText(m.LaneHealthTable({ snapshot })), /Lane telemetry unavailable/)
+    assert.match(treeText(m.LaneHealthTable({ snapshot, expanded })), /Lane telemetry unavailable/)
   }
-  assert.match(treeText(m.LaneHealthTable({ snapshot: { lanes: [snapshot.lanes[1]] }, unhealthyOnly: true })), /No unhealthy lanes/)
+  assert.match(treeText(m.LaneHealthTable({ snapshot: { lanes: [snapshot.lanes[1]] }, unhealthyOnly: true, expanded })), /No unhealthy lanes/)
 })
 
 test('register/dispose lifecycle wires chip, main pane, palette command, and polling fallback', async () => {
@@ -259,7 +261,9 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   const laneElement = treeNodes(paneElement.type(paneElement.props)).find(n => n.type === m.LaneHealthTable)
   assert.ok(laneElement, 'registered dashboard includes the lane table')
   assert.equal(laneElement.props.unhealthyOnly, false)
-  assert.match(treeText(m.LaneHealthTable(laneElement.props)), /exampleCRITICAL1\/234561mDEGRADED/)
+  const lanes = m.LaneHealthTable(laneElement.props)
+  button(lanes, '▸ Lane & Merge Queue Health').props.onClick()
+  assert.match(treeText(renderLanes(paneElement.props.store)), /exampleCRITICAL1\/234561mDEGRADED/)
   paneElement.props.store.$unhealthyOnly.set(true)
   assert.equal(treeNodes(paneElement.type(paneElement.props)).find(n => n.type === m.LaneHealthTable).props.unhealthyOnly, true)
 
@@ -354,4 +358,251 @@ test('consecutive poll failures after healthy snapshot transition to offline/cri
   assert.equal(store.$error.get(), null)
   assert.equal(store.$snapshot.get().status, 'healthy')
   assert.equal(m.chipSummary(store.$snapshot.get(), store.$error.get()).label, 'Health · OK')
+})
+
+const pane = store => m.HealthDashboardPane({ store })
+const bySlot = (tree, slot) => treeNodes(tree).find(n => n.props?.['data-slot'] === slot)
+const button = (tree, label) => treeNodes(tree).find(n => n.type === 'button' && treeText(n) === label)
+const mockStorage = (t, descriptor) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, ...descriptor })
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else delete globalThis.localStorage
+  })
+}
+
+test('health preferences validate and round-trip settings through the actual controls', async t => {
+  const storage = new Map([
+    ['unrelated', 'keep'],
+    [m.PREFS_KEY, 'broken JSON']
+  ])
+  mockStorage(t, { value: {
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value)
+  } })
+  assert.equal(m.createStore({}).$window.get(), '24h')
+
+  storage.set(m.PREFS_KEY, JSON.stringify({
+    window: ['7d'], lens: 'bogus', unhealthyOnly: 'true',
+    expanded: ['domain:test', 'domain:test', {}, 'panel:scorejunk', 'lane:', 'incident:\ninvalid', '__proto__']
+  }))
+  let store = m.createStore({})
+  assert.equal(store.$window.get(), '24h')
+  assert.equal(store.$lensFilter.get(), null)
+  assert.equal(store.$unhealthyOnly.get(), false)
+  assert.deepEqual(store.$expanded.get(), ['domain:test'])
+
+  host.state.gateways = { get: () => ['hermes-hub'] }
+  const requests = []
+  const ctx = { rest: async path => {
+    requests.push(path)
+    return { schema_version: 'hermes-health/v1', window: '7d', domains: { test: { name: 'Test domain' } } }
+  } }
+  store = m.createStore(ctx)
+  await button(pane(store), '7D').props.onClick()
+  button(pane(store), 'Unhealthy Only').props.onClick()
+  treeNodes(pane(store)).find(n => n.props?.className === 'hh-lens-card').props.onClick()
+  button(pane(store), '▾ Test domain').props.onClick()
+  button(pane(store), '▸ Score details').props.onClick()
+  const reloaded = m.createStore(ctx)
+  assert.equal(reloaded.$window.get(), '7d')
+  assert.equal(reloaded.$lensFilter.get(), 'crashes')
+  assert.equal(reloaded.$unhealthyOnly.get(), true)
+  assert.deepEqual(reloaded.$expanded.get(), ['panel:score'])
+  await reloaded.refresh()
+  assert.deepEqual(requests, ['/snapshot?window=7d', '/snapshot?window=7d'])
+  assert.equal(storage.get('unrelated'), 'keep')
+})
+
+test('storage getter and write exceptions leave preferences usable in memory', t => {
+  const blocked = { get() { throw Error('disabled') } }
+  mockStorage(t, blocked)
+  assert.deepEqual(m.createStore({}).$expanded.get(), [])
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => JSON.stringify({ window: '1h' }),
+    setItem: () => { throw Error('quota') }
+  } })
+  const store = m.createStore({})
+  assert.equal(store.$window.get(), '1h')
+  button(pane(store), '▸ Score details').props.onClick()
+  button(pane(store), 'Unhealthy Only').props.onClick()
+  assert.deepEqual(store.$expanded.get(), ['panel:score'])
+  assert.equal(store.$unhealthyOnly.get(), true)
+})
+
+test('inline parity disclosures expand together and preserve real mitigation identity and safe links', () => {
+  const store = m.createStore({})
+  store.$snapshot.set({
+    status: 'critical', score: 95, window: '24h',
+    domains: { example: { name: 'Example', score: 48, status: 'critical',
+      headline: { label: 'Claims', value: 0 }, checks: [{ name: 'Domain check' }] } },
+    incidents: [
+      { id: 'repair', domain: 'example', severity: 'critical', title: 'Repair incident',
+        detail: 'See ([https://example.test/run;id=42(step(2))]), http://example.test/docs. "https://example.test/(guide)" https://[::1]/read. javascript:alert(1) file:///tmp/x data:text/html,x javascript:https://example.test/trap javascript:"https://example.test/trap" https://u:p@example.test/private https://@example.test/private https:///bad <img src=x>',
+        mitigation: { owner: 'Hermes', state: 'queued', title: 'Repair queue', card_id: 'card-123' } },
+      { id: 'unknown', severity: 'degraded', title: 'Unknown incident', repair_card_id: 'legacy-456' }
+    ],
+    lanes: [{ lane: 'merge', status: 'healthy', cb_tripped: true, paused: true, throttled: true,
+      detail: 'Control detail at https://example.test/lane',
+      merge_queue: { status: 'idle', blocked_or_failing: true, detail: 'Held detail' } }]
+  })
+  const collapsed = pane(store)
+  for (const label of ['Score details', 'Active Incidents', 'Example']) {
+    assert.equal(button(collapsed, `▸ ${label}`).props['aria-expanded'], false)
+  }
+  assert.match(treeText(bySlot(collapsed, 'health-critical-reasons')), /Repair incident/)
+  assert.doesNotMatch(treeText(collapsed), /Domain check/)
+  button(collapsed, 'Expand All').props.onClick()
+  const expanded = pane(store)
+  assert.equal(button(expanded, '▾ Example').props['aria-expanded'], true)
+  assert.match(treeText(expanded), /Domain check/)
+  const found = treeNodes(expanded)
+  assert.deepEqual(found.filter(n => n.type === 'a').map(n => n.props.href),
+    ['https://example.test/run;id=42(step(2))', 'http://example.test/docs', 'https://example.test/(guide)', 'https://[::1]/read'])
+  assert.ok(found.filter(n => n.type === 'a').every(n => n.props.rel === 'noopener noreferrer' && n.props.target === '_blank'))
+  assert.ok(found.every(n => !n.props?.dangerouslySetInnerHTML))
+  assert.match(treeText(expanded), /Owner: HermesState: queuedMitigation: Repair queue/)
+  assert.match(treeText(expanded), /Owner: UnknownState: UnknownMitigation: Unknown/)
+  assert.ok(found.some(n => n.props?.label === 'Copy card-123' && n.props.text === 'card-123'))
+  assert.ok(found.some(n => n.props?.label === 'Copy legacy-456' && n.props.text === 'legacy-456'))
+  assert.equal(found.some(n => n.type === 'button' && /reset/i.test(treeText(n))), false)
+
+  const laneElement = found.find(n => n.type === m.LaneHealthTable)
+  const lanes = laneElement.type(laneElement.props)
+  assert.match(treeText(lanes), /HEALTHYCBPAUSEDTHROT/)
+  assert.match(treeText(lanes), /IDLEHELD/)
+  assert.match(treeText(lanes), /Held detail/)
+  assert.equal(treeNodes(lanes).find(n => n.type === 'a').props.href, 'https://example.test/lane')
+  button(lanes, '▾ merge').props.onClick()
+  assert.equal(store.$expanded.get().includes('lane:merge'), false)
+  button(pane(store), 'Expand All').props.onClick()
+  button(pane(store), 'Collapse All').props.onClick()
+  assert.deepEqual(store.$expanded.get(), [])
+  assert.equal(button(renderLanes(store), '▸ Lane & Merge Queue Health').props['aria-expanded'], false)
+})
+
+const renderLanes = store => {
+  const lanePanel = treeNodes(pane(store)).find(n => n.type === m.LaneHealthTable)
+  return lanePanel.type(lanePanel.props)
+}
+
+test('lane panel keeps its fleet summary when collapsed and restores its saved disclosure', t => {
+  const storage = new Map()
+  mockStorage(t, { value: {
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value)
+  } })
+  const snapshot = { lanes: [
+    { lane: 'critical MQ', status: 'healthy', merge_queue: { status: 'critical' }, running: 2, blocked: 3 },
+    { lane: 'paused', status: 'healthy', paused: true, running: 0, blocked: 4 },
+    { lane: 'healthy', status: 'healthy', merge_queue: { status: 'idle' }, running: 5, blocked: 0 }
+  ] }
+  const store = m.createStore({})
+  store.$snapshot.set(snapshot)
+  const collapsed = renderLanes(store)
+  assert.match(treeText(collapsed), /3 lanes · 1 critical · 1 degraded · 7 running · 7 blocked/)
+  assert.equal(treeNodes(collapsed).some(n => n.type === 'table'), false)
+  button(collapsed, '▸ Lane & Merge Queue Health').props.onClick()
+  const reloaded = m.createStore({})
+  reloaded.$snapshot.set(snapshot)
+  assert.equal(button(renderLanes(reloaded), '▾ Lane & Merge Queue Health').props['aria-expanded'], true)
+  assert.equal(treeNodes(renderLanes(reloaded)).some(n => n.type === 'table'), true)
+})
+
+test('active incidents default to Top 15, remember All, and retain every fleet critical reason', t => {
+  const storage = new Map()
+  mockStorage(t, { value: {
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value)
+  } })
+  const snapshot = { incidents: Array.from({ length: 16 }, (_, i) => ({
+    id: `incident-${i}`, title: `Critical reason ${i}`, severity: 'critical',
+    since: new Date(Date.UTC(2026, 0, i + 1)).toISOString()
+  })) }
+  const incidentRows = tree => treeNodes(tree).filter(n => n.props?.['data-incident'])
+  const store = m.createStore({})
+  store.$snapshot.set(snapshot)
+  const collapsed = pane(store)
+  assert.equal(incidentRows(collapsed).length, 0)
+  for (const incident of snapshot.incidents) {
+    assert.ok(treeText(bySlot(collapsed, 'health-critical-reasons')).includes(incident.title))
+  }
+  button(collapsed, '▸ Active Incidents').props.onClick()
+  assert.deepEqual(incidentRows(pane(store)).map(n => n.props['data-incident']),
+    m.sortIncidents(snapshot.incidents).slice(0, 15).map(incident => incident.id))
+  button(pane(store), 'All').props.onClick()
+  const reloaded = m.createStore({})
+  reloaded.$snapshot.set(snapshot)
+  assert.equal(incidentRows(pane(reloaded)).length, 16)
+  button(pane(reloaded), 'Top 15').props.onClick()
+  assert.equal(incidentRows(pane(reloaded)).length, 15)
+})
+
+test('collapsed domains summarize actual failing checks and plot only recorded trend samples', () => {
+  const store = m.createStore({})
+  store.$snapshot.set({ domains: {
+    example: { name: 'Example', status: 'degraded', unhealthy_checks: 99,
+      headline: { label: 'Claims', value: 0 },
+      checks: [{ name: 'Lag', status: 'critical', detail: 'Lag detail' },
+        { name: 'Depth', status: 'warn' }, { name: 'Capacity', status: 'healthy' }],
+      sparkline: { label: 'Queue depth', points: [1, 4, 2] } },
+    empty: { status: 'healthy', sparkline: { points: [null, 'invalid'] } }
+  } })
+  const nodes = treeNodes(pane(store))
+  const article = nodes.find(n => n.props?.['data-domain'] === 'example')
+  const summary = treeNodes(article).find(n => typeof n.type === 'function')
+  const content = summary.type(summary.props)
+  assert.match(treeText(article), /Claims · 0/)
+  assert.match(treeText(content), /2 unhealthy checks: Lag, Depth/)
+  assert.doesNotMatch(treeText(content), /Lag detail|Capacity|99/)
+  const miniTrend = bySlot(content, 'health-domain-mini-trend')
+  assert.equal(miniTrend.props['aria-label'], 'Queue depth')
+  assert.equal(treeNodes(miniTrend).find(n => n.type === 'path').props.d, 'M2,20 L40,2 L78,14')
+  const empty = nodes.find(n => n.props?.['data-domain'] === 'empty')
+  assert.equal(summary.type(treeNodes(empty).find(n => n.type === summary.type).props), null)
+})
+
+test('score colors use reference thresholds and history uses only valid recorded samples', () => {
+  for (const [score, color] of [
+    [100, 'var(--hh-ok)'], [85, 'var(--hh-ok)'], [84, 'var(--hh-warn)'], [55, 'var(--hh-warn)'],
+    [54, '#fb923c'], [30, '#fb923c'], [29, 'var(--hh-crit)'], [0, 'var(--hh-crit)'],
+    [null, 'var(--muted-foreground)'], ['99', 'var(--muted-foreground)'], [101, 'var(--muted-foreground)']
+  ]) assert.equal(m.scoreColor(score), color)
+  const store = m.createStore({})
+  store.toggleExpanded('panel:score')
+  const snap = { status: 'healthy', score: '99', uptime_strip: ['healthy', 'critical'],
+    domains: { a: { status: 'critical', name: 'Actual critical domain', sparkline: { points: [10, 90] } } } }
+  store.$snapshot.set(snap)
+  assert.match(treeText(pane(store)), /Score — \/ 100/)
+  assert.match(treeText(bySlot(pane(store), 'health-critical-reasons')), /Actual critical domain/)
+  assert.match(treeText(pane(store)), /No recorded score history/)
+  assert.equal(bySlot(pane(store), 'health-score-history'), undefined)
+
+  store.$snapshot.set({ ...snap, score_history: [99, null, '70', 0, 120, 55] })
+  const history = bySlot(pane(store), 'health-score-history')
+  assert.deepEqual(treeNodes(history).filter(n => n.type === 'title').map(treeText), ['99/100', '0/100', '55/100'])
+})
+
+test('freshness distinguishes missing metadata, cached data, stale selections and offline fallback', () => {
+  const store = m.createStore({})
+  const freshness = () => treeText(bySlot(pane(store), 'health-freshness'))
+  assert.match(freshness(), /Waiting/)
+  store.$snapshot.set({ score: 80 })
+  assert.match(freshness(), /unknown/)
+  const now = new Date().toISOString()
+  store.$snapshot.set({ score: 80, generated_at: now, cache_age_ms: 0, window: '24h' })
+  assert.match(freshness(), /^Fresh/)
+  store.$snapshot.set({ score: 80, generated_at: now, cache_age_ms: 1500, window: '24h' })
+  assert.match(freshness(), /^Cached/)
+  store.$window.set('1h')
+  assert.match(freshness(), /Stale · cached snapshot \(24H\)/)
+  store.$window.set('24h')
+  store.$error.set('timeout')
+  assert.match(freshness(), /^Stale/)
+  store.$error.set(null)
+  store.$snapshot.set({ generated_at: new Date(Date.now() - 60_000).toISOString(), cache_age_ms: 0 })
+  assert.match(freshness(), /^Stale/)
+  store.$snapshot.set({ sources: { telemetry_bridge: { ok: false } }, cache_age_ms: 0 })
+  assert.match(freshness(), /offline/)
 })

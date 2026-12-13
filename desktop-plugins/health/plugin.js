@@ -15,7 +15,7 @@ const ID = 'health'
 // Preserve the registered contribution ID used by existing persisted layouts.
 // ctx.register namespaces the local id; data.id does not override that identity.
 export const HEALTH_PANE_ID = 'health:health-dashboard'
-export const VERSION = '1.1.1'
+export const VERSION = '1.2.0'
 export const PANES_AREA = sdk.PANES_AREA || 'panes'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const TITLEBAR_AREA = 'titleBar.tools.right'
@@ -23,6 +23,7 @@ export const TITLEBAR_ORDER = 58
 export const TITLEBAR_SPAN = 5
 export const POLL_MS = 15_000
 export const WINDOWS = ['1h', '24h', '7d']
+export const PREFS_KEY = 'hermes.desktop.health.preferences.v1'
 export const STYLE_ATTR = 'data-hermes-health-style'
 
 export const CANONICAL_DOMAIN_ORDER = [
@@ -69,7 +70,7 @@ export const HEALTH_CSS = [
   `.hh-tb-lbl{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:10.5px}`,
   `.hh-root{height:100%;overflow-y:auto;background:var(--background);color:var(--foreground);font-size:13px;position:relative;-webkit-user-select:text;user-select:text}`,
   `.hh-root button{-webkit-user-select:none;user-select:none}`,
-  `.hh-wrap{max-width:1440px;margin:0 auto;padding:16px 20px 28px;display:flex;flex-direction:column;gap:16px}`,
+  `.hh-wrap{max-width:1440px;margin:0 auto;padding:16px 20px 28px;display:flex;flex-direction:column;gap:12px}`,
   `.hh-mono{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-variant-numeric:tabular-nums}`,
   `.hh-topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:12px;border-bottom:1px solid var(--border)}`,
   `.hh-brand{display:flex;align-items:center;gap:10px;min-width:0}`,
@@ -83,7 +84,7 @@ export const HEALTH_CSS = [
   `.hh-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);background:var(--card);color:var(--foreground);border-radius:7px;padding:5px 10px;font-size:11.5px;font-weight:500;cursor:pointer}`,
   `.hh-btn:hover{background:var(--accent,color-mix(in srgb,var(--foreground) 7%,var(--card)))}`,
   `.hh-btn[aria-pressed="true"]{border-color:var(--primary,var(--hh-ok));background:color-mix(in srgb,var(--primary,var(--hh-ok)) 14%,var(--card))}`,
-  `.hh-verdict{border:1px solid var(--border);border-radius:12px;background-color:var(--card);background-image:linear-gradient(to right,color-mix(in srgb,var(--border) 35%,transparent) 1px,transparent 1px),linear-gradient(to bottom,color-mix(in srgb,var(--border) 35%,transparent) 1px,transparent 1px);background-size:28px 28px;padding:16px 18px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px}`,
+  `.hh-verdict{border:1px solid var(--border);border-radius:12px;background-color:var(--card);background-image:linear-gradient(to right,color-mix(in srgb,var(--border) 35%,transparent) 1px,transparent 1px),linear-gradient(to bottom,color-mix(in srgb,var(--border) 35%,transparent) 1px,transparent 1px);background-size:28px 28px;padding:10px 12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px}`,
   `.hh-verdict[data-status="critical"]{border-color:color-mix(in srgb,var(--hh-crit) 48%,var(--border));background-color:color-mix(in srgb,var(--hh-crit) 8%,var(--card))}`,
   `.hh-verdict[data-status="degraded"]{border-color:color-mix(in srgb,var(--hh-warn) 46%,var(--border));background-color:color-mix(in srgb,var(--hh-warn) 7%,var(--card))}`,
   `.hh-verdict[data-status="healthy"]{border-color:color-mix(in srgb,var(--hh-ok) 36%,var(--border));background-color:color-mix(in srgb,var(--hh-ok) 5%,var(--card))}`,
@@ -111,15 +112,12 @@ export const HEALTH_CSS = [
   `.hh-lane-table th,.hh-lane-table td{padding:7px 12px;border-bottom:1px solid var(--border)}.hh-lane-table th:first-child,.hh-lane-table td:nth-child(2),.hh-lane-table th:nth-child(2),.hh-lane-table th:last-child,.hh-lane-table td:last-child{text-align:left}`,
   `.hh-lane-table thead{color:var(--muted-foreground)}.hh-lane-table tbody tr:last-child>*{border-bottom:0}.hh-lane-table tbody tr:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}`,
   `.hh-panel-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--sidebar,var(--card)) 60%,var(--card))}`,
-  `.hh-inc-row{width:100%;text-align:left;border:0;border-bottom:1px solid var(--border);background:transparent;color:var(--foreground);padding:10px 14px;display:grid;grid-template-columns:auto 1fr auto;gap:4px 12px;align-items:start;cursor:pointer}`,
-  `.hh-inc-row:last-child{border-bottom:0}.hh-inc-row:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}`,
-  `.hh-inc-row[data-sev="critical"]{border-left:3px solid var(--hh-crit)}.hh-inc-row[data-sev="degraded"]{border-left:3px solid var(--hh-warn)}.hh-inc-row[data-sev="unknown"]{border-left:3px solid var(--muted-foreground)}`,
-  `.hh-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:12px}`,
-  `.hh-domain-card{text-align:left;border:1px solid var(--border);border-radius:11px;background:var(--card);padding:13px 14px;display:flex;flex-direction:column;gap:9px;cursor:pointer;transition:border-color 140ms ease,transform 140ms ease}`,
-  `.hh-domain-card:hover{border-color:color-mix(in srgb,var(--foreground) 32%,var(--border));transform:translateY(-1px)}`,
-  `.hh-domain-card[data-status="critical"]{border-left:3px solid var(--hh-crit)}.hh-domain-card[data-status="degraded"]{border-left:3px solid var(--hh-warn)}.hh-domain-card[data-status="healthy"]{border-left:3px solid var(--hh-ok)}`,
-  `.hh-kpi-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}`,
-  `.hh-kpi-val{font-size:20px;font-weight:700;letter-spacing:-0.02em}`,
+  `.hh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:8px;align-items:start}`,
+  `.hh-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 10px;overflow-wrap:anywhere}`,
+  `.hh-disclosure{background:none;border:0;color:inherit;cursor:pointer;text-align:left;padding:2px 0;font:inherit;font-weight:600}`,
+  `.hh-inline-detail{padding:8px 12px;border-top:1px solid var(--border);display:grid;gap:6px;overflow-wrap:anywhere}`,
+  `.hh-detail-text{white-space:pre-wrap;overflow-wrap:anywhere}.hh-detail-text a{color:var(--primary);text-decoration:underline}`,
+  `.hh-lane-table .hh-lane-detail{white-space:normal;text-align:left}`,
   `.hh-chips{display:flex;flex-wrap:wrap;gap:5px}`,
   `.hh-chip{font-size:10.5px;border-radius:5px;padding:2px 6px;border:1px solid var(--border);color:var(--muted-foreground);background:color-mix(in srgb,var(--muted-foreground) 8%,transparent)}`,
   `.hh-chip[data-tone="crit"]{color:var(--hh-crit);border-color:color-mix(in srgb,var(--hh-crit) 36%,transparent);background:color-mix(in srgb,var(--hh-crit) 12%,transparent)}`,
@@ -138,6 +136,35 @@ export const HEALTH_CSS = [
 ].join('')
 
 // ── pure helpers (exported for tests) ─────────────────────────────────────
+
+const validScore = value => Number.isFinite(value) && value >= 0 && value <= 100
+
+export function scoreColor(score) {
+  if (!validScore(score)) return 'var(--muted-foreground)'
+  if (score >= 85) return STATUS_COLOR.healthy
+  if (score >= 55) return STATUS_COLOR.degraded
+  if (score >= 30) return '#fb923c'
+  return STATUS_COLOR.critical
+}
+
+const textField = value => typeof value === 'string' ? value.trim() : ''
+const list = value => Array.isArray(value) ? value : []
+const expansionKeys = value => [...new Set(list(value).filter(key =>
+  typeof key === 'string' && /^(?:panel:(?:score|incidents|lanes)$|(?:domain|lane|incident):\s*\S)/.test(key) &&
+  key.length <= 512 && !/[\u0000-\u001f\u007f]/.test(key)
+))].slice(0, 512)
+
+function readPreferences() {
+  let saved
+  try { saved = JSON.parse(globalThis.localStorage?.getItem(PREFS_KEY)) } catch {}
+  return {
+    window: WINDOWS.includes(saved?.window) ? saved.window : '24h',
+    lens: LENS_META.some(meta => meta.id === saved?.lens) ? saved.lens : null,
+    unhealthyOnly: saved?.unhealthyOnly === true,
+    showAllIncidents: saved?.showAllIncidents === true,
+    expanded: expansionKeys(saved?.expanded)
+  }
+}
 
 export function pickHubConnectionId(list) {
   const items = Array.isArray(list)
@@ -187,7 +214,7 @@ export function downsampleUptimeStrip(strip, targetLen = 12) {
 
 export function sortIncidents(incidents) {
   if (!Array.isArray(incidents)) return []
-  return incidents.slice().sort((a, b) => {
+  return incidents.filter(i => i && typeof i === 'object').sort((a, b) => {
     const ra = STATUS_RANK[normalizeStatus(a?.severity)] ?? 0
     const rb = STATUS_RANK[normalizeStatus(b?.severity)] ?? 0
     return rb !== ra ? rb - ra : str(a?.component || a?.title).localeCompare(str(b?.component || b?.title))
@@ -268,8 +295,13 @@ export function orderedDomains(snapshot, { unhealthyOnly = false } = {}) {
 // Unknown telemetry sorts ahead of healthy, but below confirmed degradation.
 const LANE_RANK = { healthy: 0, unknown: 1, degraded: 2, critical: 3 }
 const mqTone = queue => str(queue?.status).toLowerCase() === 'idle' ? 'healthy' : normalizeStatus(queue?.status)
-const laneRank = lane => Math.max(LANE_RANK[normalizeStatus(lane.status)], LANE_RANK[mqTone(lane.merge_queue)])
-const laneCount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '—'
+const laneRank = lane => Math.max(
+  LANE_RANK[normalizeStatus(lane.status)], LANE_RANK[mqTone(lane.merge_queue)],
+  lane.cb_tripped === true || lane.merge_queue?.blocked_or_failing === true ? 3 : 0,
+  lane.paused === true || lane.throttled === true ? 2 : 0
+)
+const validLaneCount = value => Number.isFinite(value) && value >= 0
+const laneCount = value => validLaneCount(value) ? String(value) : '—'
 
 export function orderedLanes(snapshot, { unhealthyOnly = false } = {}) {
   const lanes = Array.isArray(snapshot?.lanes) ? snapshot.lanes : []
@@ -287,42 +319,66 @@ export function formatQueueAge(seconds) {
   return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`
 }
 
-export function LaneHealthTable({ snapshot, unhealthyOnly = false }) {
-  const lanes = orderedLanes(snapshot, { unhealthyOnly })
+export function LaneHealthTable({ snapshot, unhealthyOnly = false, expanded = [], toggleExpanded = () => {} }) {
+  const allLanes = orderedLanes(snapshot)
+  const lanes = unhealthyOnly ? allLanes.filter(lane => laneRank(lane) > 0) : allLanes
+  const open = expanded.includes('panel:lanes')
+  const critical = allLanes.filter(lane => laneRank(lane) === LANE_RANK.critical).length
+  const degraded = allLanes.filter(lane => laneRank(lane) === LANE_RANK.degraded).length
+  const total = field => allLanes.reduce((sum, lane) => validLaneCount(lane[field])
+    ? (sum ?? 0) + lane[field] : sum, null)
+  const summary = `${allLanes.length} lanes · ${critical} critical · ${degraded} degraded · ${laneCount(total('running'))} running · ${laneCount(total('blocked'))} blocked`
   const columns = ['Lane', 'Status', 'Run/max', 'Ready', 'Blocked', 'Asks', 'MQ depth', 'Oldest MQ age', 'MQ status']
   return jsxs('section', {
     className: 'hh-panel', 'aria-label': 'Lane & Merge Queue Health', 'data-slot': 'health-lanes',
     children: [
       jsxs('div', { className: 'hh-panel-hd', children: [
-        jsx('strong', { children: 'Lane & Merge Queue Health' }),
-        jsx('span', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: `${lanes.length} lanes · unhealthy first` })
+        disclosure('Lane & Merge Queue Health', open, () => toggleExpanded('panel:lanes')),
+        jsx('span', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: summary })
       ] }),
-      lanes.length ? jsx('div', { className: 'hh-lane-scroll', children: jsxs('table', {
+      !open ? null : lanes.length ? jsx('div', { className: 'hh-lane-scroll', children: jsxs('table', {
         className: 'hh-lane-table hh-mono', 'aria-label': 'Lane & Merge Queue Health',
         children: [
           jsx('thead', { children: jsx('tr', { children: columns.map(label => jsx('th', { scope: 'col', children: label }, label)) }) }),
-          jsx('tbody', { children: lanes.map(lane => {
+          jsx('tbody', { children: lanes.flatMap(lane => {
             const queue = lane.merge_queue
             const status = normalizeStatus(lane.status)
             const queueStatus = mqTone(queue)
-            return jsxs('tr', { 'data-lane': lane.lane, children: [
-              jsx('th', { scope: 'row', title: str(lane.detail), children: lane.lane }),
-              jsx('td', { title: str(lane.detail), children: jsx('span', { className: 'hh-pill', 'data-tone': status, children: status.toUpperCase() }) }),
+            const key = `lane:${lane.lane}`
+            const open = expanded.includes(key)
+            const flags = [
+              [lane.cb_tripped, 'CB', 'critical', 'Circuit breaker tripped'],
+              [lane.paused, 'PAUSED', 'degraded', 'Lane paused'],
+              [lane.throttled, 'THROT', 'degraded', 'Lane throttled']
+            ]
+            return [jsxs('tr', { 'data-lane': lane.lane, children: [
+              jsx('th', { scope: 'row', title: str(lane.detail), children: disclosure(lane.lane, open, () => toggleExpanded(key)) }),
+              jsxs('td', { title: str(lane.detail), children: [
+                pill(status.toUpperCase(), status),
+                ...flags.filter(([enabled]) => enabled === true).map(([, label, tone, title]) => pill(label, tone, title))
+              ] }),
               jsx('td', { children: `${laneCount(lane.running)}/${laneCount(lane.max_concurrency)}` }),
               jsx('td', { children: laneCount(lane.ready) }),
               jsx('td', { children: laneCount(lane.blocked) }),
               jsx('td', { children: laneCount(lane.open_asks) }),
               jsx('td', { children: laneCount(queue?.depth) }),
               jsx('td', { children: formatQueueAge(queue?.oldest_age_seconds) }),
-              jsx('td', { title: str(queue?.detail), children: jsx('span', {
-                className: 'hh-pill', 'data-tone': queueStatus,
-                children: (str(queue?.status).toLowerCase() === 'idle' ? 'idle' : queueStatus).toUpperCase()
-              }) })
-            ] }, lane.lane)
+              jsxs('td', { title: str(queue?.detail), children: [
+                pill((str(queue?.status).toLowerCase() === 'idle' ? 'idle' : queueStatus).toUpperCase(), queueStatus),
+                queue?.blocked_or_failing === true ? pill('HELD', 'critical', 'Merge queue blocked or failing') : null
+              ] })
+            ] }, key), open ? jsx('tr', { children: jsx('td', {
+              colSpan: columns.length, className: 'hh-lane-detail',
+              children: jsxs('div', { className: 'hh-inline-detail', children: [
+                detailText(lane.detail || 'Lane detail unknown'),
+                detailText(queue?.detail || 'Merge queue detail unknown'),
+                queue?.source ? detailText(queue.source) : null
+              ] })
+            }) }, `${key}:detail`) : null]
           }) })
         ]
       }) }) : jsx('div', { style: { padding: '12px 14px', color: 'var(--muted-foreground)' },
-        children: orderedLanes(snapshot).length ? 'No unhealthy lanes.' : 'Lane telemetry unavailable.' })
+        children: allLanes.length ? 'No unhealthy lanes.' : 'Lane telemetry unavailable.' })
     ]
   })
 }
@@ -402,14 +458,33 @@ export function toggleHealthPane(hostRef = host, paneCtrl = null) {
 // ── store ─────────────────────────────────────────────────────────────────
 
 export function createStore(ctx) {
-  const $window = atom('24h')
+  const prefs = readPreferences()
+  const $window = atom(prefs.window)
   const $snapshot = atom(null)
   const $error = atom(null)
   const $consecutiveFailures = atom(0)
   const $loading = atom(false)
   const $lastSyncAt = atom(0)
-  const $lensFilter = atom(null)
-  const $unhealthyOnly = atom(false)
+  const $lensFilter = atom(prefs.lens)
+  const $unhealthyOnly = atom(prefs.unhealthyOnly)
+  const $expanded = atom(prefs.expanded)
+  const $showAllIncidents = atom(prefs.showAllIncidents)
+  const savePreferences = () => {
+    try {
+      globalThis.localStorage?.setItem(PREFS_KEY, JSON.stringify({
+        window: $window.get(), lens: $lensFilter.get(), unhealthyOnly: $unhealthyOnly.get(),
+        showAllIncidents: $showAllIncidents.get(), expanded: $expanded.get()
+      }))
+    } catch {}
+  }
+  const setExpanded = keys => { $expanded.set(expansionKeys(keys)); savePreferences() }
+  const toggleExpanded = key => {
+    const keys = $expanded.get()
+    setExpanded(keys.includes(key) ? keys.filter(item => item !== key) : [...keys, key])
+  }
+  const setLens = lens => { $lensFilter.set(lens); savePreferences() }
+  const setUnhealthyOnly = value => { $unhealthyOnly.set(value); savePreferences() }
+  const setShowAllIncidents = value => { $showAllIncidents.set(value); savePreferences() }
   const $drawer = atom(null)
   let inflight = null
   let consecutiveFailures = 0
@@ -418,7 +493,10 @@ export function createStore(ctx) {
 
   const refresh = winOverride => {
     const win = WINDOWS.includes(winOverride) ? winOverride : $window.get()
-    if (winOverride && WINDOWS.includes(winOverride) && winOverride !== $window.get()) $window.set(winOverride)
+    if (win !== $window.get()) {
+      $window.set(win)
+      savePreferences()
+    }
     const connectionId = conn()
     if (!connectionId) { $error.set('No hermes-hub gateway configured'); return Promise.resolve(null) }
     if (inflight && !winOverride) return inflight
@@ -452,10 +530,105 @@ export function createStore(ctx) {
     return req
   }
 
-  return { $window, $snapshot, $error, $consecutiveFailures, $loading, $lastSyncAt, $lensFilter, $unhealthyOnly, $drawer, conn, refresh }
+  return { $window, $snapshot, $error, $consecutiveFailures, $loading, $lastSyncAt, $lensFilter, $unhealthyOnly, $expanded, $showAllIncidents, $drawer, setExpanded, toggleExpanded, setLens, setUnhealthyOnly, setShowAllIncidents, conn, refresh }
 }
 
 // ── UI components ─────────────────────────────────────────────────────────
+
+const pill = (label, tone = 'unknown', title) =>
+  jsx('span', { className: 'hh-pill hh-mono', 'data-tone': tone, title, children: label }, label)
+
+const disclosure = (label, open, toggle) => jsx('button', {
+  type: 'button', className: 'hh-disclosure', 'aria-expanded': open, onClick: toggle,
+  children: `${open ? '▾' : '▸'} ${label}`
+})
+
+function trimUrlPunctuation(value) {
+  const pairs = { ')': '(', ']': '[', '}': '{' }
+  const depth = { '(': 0, '[': 0, '{': 0 }
+  const unmatched = new Set()
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i]
+    if (Object.hasOwn(depth, char)) depth[char]++
+    else if (Object.hasOwn(pairs, char)) {
+      const opener = pairs[char]
+      if (depth[opener]) depth[opener]--
+      else unmatched.add(i)
+    }
+  }
+  let end = value.length
+  while (end && (/[.,!?]/.test(value[end - 1]) || unmatched.has(end - 1))) end--
+  return value.slice(0, end)
+}
+
+function detailText(value) {
+  const parts = str(value).split(/(https?:\/\/[^\s<>"'`]+)(?=$|[\s<>"'`])/gi)
+  return jsx('span', {
+    className: 'hh-detail-text',
+    children: parts.map((part, index) => {
+      if (index % 2 === 0 || !/^https?:\/\/[^/]/i.test(part) || /[\\\u0000-\u001f\u007f]/.test(part)) return part
+      const urlText = trimUrlPunctuation(part)
+      try {
+        const url = new URL(urlText)
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !url.hostname || /^https?:\/\/[^/?#]*@/i.test(urlText)) return part
+        // Only link a standalone URL, not a substring of another URL or scheme.
+        if (parts[index - 1] && !/(?:^|[\s([{])["\x27`]?$/.test(parts[index - 1])) return part
+        return [jsx('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer', children: urlText }, index), part.slice(urlText.length)]
+      } catch { return part }
+    })
+  })
+}
+
+function mitigationBadges(incident) {
+  const mit = incident?.mitigation
+  const owner = textField(mit?.owner) || 'Unknown'
+  const state = textField(mit?.state) || 'Unknown'
+  const title = textField(mit?.title) || textField(mit?.label) || 'Unknown'
+  const cardId = textField(mit?.card_id) || textField(incident?.repair_card_id)
+  const tone = state === 'done' ? 'healthy' : state === 'needs_you' ? 'critical'
+    : ['blocked', 'queued'].includes(state) ? 'degraded' : 'unknown'
+  return jsxs('div', { className: 'hh-chips', 'data-slot': 'health-mitigation', children: [
+    pill(`Owner: ${owner}`), pill(`State: ${state}`, tone),
+    jsx('span', { className: 'hh-chip', title, children: `Mitigation: ${title}` }),
+    cardId ? jsx(CopyButton, { text: cardId, label: `Copy ${cardId}` }) : null
+  ] })
+}
+
+function scoreTrend(snapshot) {
+  // The bridge supplies ordered numeric samples when recorded history is available.
+  const samples = list(snapshot.score_history)
+  if (!samples.some(validScore)) return jsx('div', { children: 'No recorded score history' })
+  return jsxs('div', { 'data-slot': 'health-score-history', children: [
+    jsx('div', { children: 'Recorded score history' }),
+    jsx('svg', {
+      role: 'img', 'aria-label': 'Recorded fleet scores on a 0 to 100 scale',
+      viewBox: '0 0 240 48', width: '100%', height: 48, preserveAspectRatio: 'none',
+      children: samples.map((score, index) => {
+        if (!validScore(score)) return null
+        const width = 240 / samples.length
+        const height = Math.max(1, score * 0.46)
+        return jsx('rect', { x: index * width, y: 48 - height, width: width * 0.85, height,
+          fill: scoreColor(score), children: jsx('title', { children: `${score}/100` }) }, index)
+      })
+    })
+  ] })
+}
+
+function snapshotFreshness(snapshot, error, win, lastSyncAt) {
+  if (!snapshot) return 'Waiting for telemetry'
+  if (snapshot.sources?.proxy?.ok === false || snapshot.sources?.telemetry_bridge?.ok === false) return 'Telemetry offline'
+  const cacheAge = snapshot.cache_age_ms
+  const generated = Date.parse(snapshot.generated_at)
+  const age = Math.max(0, Number.isFinite(generated) ? Date.now() - generated : 0,
+    Number.isFinite(cacheAge) && cacheAge >= 0 ? cacheAge + (lastSyncAt ? Date.now() - lastSyncAt : 0) : 0)
+  const otherWindow = WINDOWS.includes(snapshot.window) && snapshot.window !== win
+  const stale = error || otherWindow || age >= 2 * POLL_MS
+  const ageLabel = age ? ` · ${formatQueueAge(age / 1000)} old` : ''
+  if (stale) return `Stale · cached snapshot${otherWindow ? ` (${snapshot.window.toUpperCase()})` : ''}${ageLabel}`
+  if (cacheAge > 0 && Number.isFinite(cacheAge)) return `Cached snapshot${ageLabel}`
+  if (!Number.isFinite(generated) && cacheAge !== 0) return 'Snapshot freshness unknown'
+  return `Fresh snapshot${ageLabel}`
+}
 
 function TitlebarChip({ store }) {
   const snapshot = useValue(store.$snapshot)
@@ -470,6 +643,25 @@ function TitlebarChip({ store }) {
       jsx('span', { className: 'hh-tb-lbl', children: m.label })
     ]
   })
+}
+
+function DomainSummary({ checks, sparkline, tone }) {
+  const unhealthy = checks.filter(check => ['critical', 'degraded'].includes(normalizeStatus(check.status)))
+  const trend = sparklineGeometry(list(sparkline?.points).filter(Number.isFinite), { width: 80, height: 22, pad: 2 })
+  const point = trend.coords[0]
+  if (!unhealthy.length && !point) return null
+  return jsxs('div', { className: 'hh-row', children: [
+    unhealthy.length ? jsx('span', {
+      children: `${unhealthy.length} unhealthy ${unhealthy.length === 1 ? 'check' : 'checks'}: ${unhealthy.map(check => check.name || 'Unnamed check').join(', ')}`
+    }) : null,
+    point ? jsx('svg', {
+      'data-slot': 'health-domain-mini-trend', role: 'img', 'aria-label': sparkline?.label || 'Trend',
+      viewBox: '0 0 80 22', width: 80, height: 22,
+      children: trend.coords.length === 1
+        ? jsx('circle', { cx: point.x, cy: point.y, r: 2, fill: STATUS_COLOR[tone] })
+        : jsx('path', { d: trend.linePath, fill: 'none', stroke: STATUS_COLOR[tone], strokeWidth: 1.75 })
+    }) : null
+  ] })
 }
 
 function Sparkline({ sparkline, status }) {
@@ -517,9 +709,15 @@ function CopyButton({ text, label = 'Copy' }) {
   const [copied, setCopied] = useState(false)
   return jsx('button', {
     type: 'button', className: 'hh-btn hh-mono', style: { padding: '2px 8px', fontSize: 10.5 },
-    onClick: e => {
+    onClick: async e => {
       e.stopPropagation()
-      try { globalThis.navigator?.clipboard?.writeText?.(text); setCopied(true); setTimeout(() => setCopied(false), 1400) } catch {}
+      try {
+        const clipboard = globalThis.navigator?.clipboard
+        if (!clipboard?.writeText) return
+        await clipboard.writeText(text)
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1400)
+      } catch {}
     },
     children: copied ? 'Copied' : label
   })
@@ -650,7 +848,7 @@ function DetailDrawer({ store, snapshot, win }) {
                               jsx('span', { className: 'hh-pill hh-mono', 'data-tone': st, children: st })
                             ] })
                           ] }),
-                          chk.detail ? jsx('div', { style: { fontSize: 12, color: 'var(--muted-foreground)' }, children: chk.detail }) : null,
+                          chk.detail ? jsx('div', { style: { fontSize: 12, color: 'var(--muted-foreground)' }, children: detailText(chk.detail) }) : null,
                           chk.threshold ? jsx('div', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: `Threshold: ${chk.threshold}` }) : null,
                           chk.source ? jsxs('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 2 }, children: [
                             jsx('code', { className: 'hh-mono', style: { fontSize: 10.5, color: 'var(--muted-foreground)', overflowWrap: 'anywhere' }, children: chk.source }),
@@ -687,7 +885,8 @@ export function HealthDashboardPane({ store, onClose }) {
   const lastSyncAt = useValue(store.$lastSyncAt)
   const lensFilter = useValue(store.$lensFilter)
   const unhealthyOnly = useValue(store.$unhealthyOnly)
-  const [incCollapsed, setIncCollapsed] = useState(false)
+  const expanded = useValue(store.$expanded)
+  const showAllIncidents = useValue(store.$showAllIncidents)
   const [uptimeHover, setUptimeHover] = useState(null)
 
   useEffect(() => {
@@ -699,21 +898,38 @@ export function HealthDashboardPane({ store, onClose }) {
   }, [store])
 
   const snap = snapshot || buildFallbackSnapshot('Waiting for initial telemetry snapshot…', win)
-  const status = normalizeStatus(snap.status)
+  const status = orderedDomains(snap).reduce((worst, domain) => {
+    const current = normalizeStatus(domain.status)
+    return STATUS_RANK[current] > STATUS_RANK[worst] ? current : worst
+  }, normalizeStatus(snap.status))
   const allIncidents = sortIncidents(snap.incidents)
   const visibleIncidents = lensFilter ? allIncidents.filter(i => normalizeLens(i.lens) === lensFilter) : allIncidents
-  const critCount = allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').length
+  const displayedIncidents = showAllIncidents ? visibleIncidents : visibleIncidents.slice(0, 15)
   const warnCount = allIncidents.filter(i => normalizeStatus(i.severity) === 'degraded').length
   const criticalDomains = orderedDomains(snap).filter(d => normalizeStatus(d.status) === 'critical')
-  const criticalReasons = allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').map(i => i.component || i.title || 'Unnamed incident')
-  if (!criticalReasons.length) {
-    for (const dom of criticalDomains) {
-      const checks = (Array.isArray(dom.checks) ? dom.checks : []).filter(c => normalizeStatus(c.status) === 'critical')
+  const criticalIncidents = allIncidents.filter(i => normalizeStatus(i.severity) === 'critical')
+  const critCount = criticalIncidents.length
+  const criticalReasons = criticalIncidents.map(i => i.component || i.title || 'Unnamed incident')
+  for (const dom of criticalDomains) {
+    const incidentReasons = new Set(criticalIncidents.filter(i => i.domain === dom.id).flatMap(i => [i.component, i.title]))
+    const checks = list(dom.checks).filter(c => normalizeStatus(c?.status) === 'critical' && !incidentReasons.has(c.name))
+    if (checks.length || !incidentReasons.size) {
       criticalReasons.push(`${dom.name || dom.id}${checks.length ? `: ${checks.map(c => c.name || 'Unnamed check').join(', ')}` : ''}`)
     }
   }
   const domains = orderedDomains(snap, { unhealthyOnly })
   const allDomainCount = orderedDomains(snap, { unhealthyOnly: false }).length
+  const incidentKey = inc => `incident:${inc.id || JSON.stringify([inc.domain, inc.component, inc.title])}`
+  const scoreOpen = expanded.includes('panel:score')
+  const incidentsOpen = expanded.includes('panel:incidents')
+  const visibleKeys = [
+    'panel:score', 'panel:incidents', 'panel:lanes',
+    ...domains.map(dom => `domain:${dom.id}`),
+    ...displayedIncidents.map(incidentKey),
+    ...orderedLanes(snap, { unhealthyOnly }).map(lane => `lane:${lane.lane}`)
+  ]
+  const allExpanded = visibleKeys.every(key => expanded.includes(key))
+  const visibleKeySet = new Set(visibleKeys)
   const strip = Array.isArray(snap.uptime_strip) && snap.uptime_strip.length ? snap.uptime_strip.slice(-24).map(normalizeStatus) : Array(24).fill('unknown')
   const knownSlots = strip.filter(s => s !== 'unknown').length
   const uptimePct = knownSlots ? `${((100 * strip.filter(s => s === 'healthy').length) / knownSlots).toFixed(1)}%` : '—'
@@ -741,7 +957,7 @@ export function HealthDashboardPane({ store, onClose }) {
                   jsx('h1', { className: 'hh-brand-title', children: 'Hermes Fleet Health' }),
                   jsxs('div', { className: 'hh-subrow hh-mono', children: [
                     jsx('span', { children: store.conn() || 'hermes-hub' }), jsx('span', { children: '·' }),
-                    jsx('span', { children: `cache ${snap.cache_age_ms ?? 0}ms` }), jsx('span', { children: '·' }),
+                    jsx('span', { 'data-slot': 'health-freshness', children: snapshotFreshness(snapshot, error, win, lastSyncAt) }), jsx('span', { children: '·' }),
                     jsx('span', { children: lastSyncAt ? `synced ${formatAge(lastSyncAt)} ago` : 'syncing…' })
                   ] })
                 ] })
@@ -750,7 +966,10 @@ export function HealthDashboardPane({ store, onClose }) {
                 jsxs('div', { className: 'hh-seg hh-mono', role: 'group', 'aria-label': 'Time Window', children: WINDOWS.map(w =>
                   jsx('button', { type: 'button', 'aria-pressed': win === w, onClick: () => store.refresh(w), children: w.toUpperCase() }, w)
                 ) }),
-                jsx('button', { type: 'button', className: 'hh-btn', 'aria-pressed': unhealthyOnly, onClick: () => store.$unhealthyOnly.set(!unhealthyOnly), children: unhealthyOnly ? 'Unhealthy Only: ON' : 'Unhealthy Only' }),
+                jsx('button', { type: 'button', className: 'hh-btn', 'aria-pressed': unhealthyOnly, onClick: () => store.setUnhealthyOnly(!unhealthyOnly), children: unhealthyOnly ? 'Unhealthy Only: ON' : 'Unhealthy Only' }),
+                jsx('button', { type: 'button', className: 'hh-btn', onClick: () => store.setExpanded(allExpanded
+                  ? expanded.filter(key => !visibleKeySet.has(key)) : [...visibleKeys, ...expanded]),
+                  children: allExpanded ? 'Collapse All' : 'Expand All' }),
                 jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.refresh(win), disabled: loading, children: loading ? 'Refreshing…' : '↻ Refresh' }),
                 jsx('button', { type: 'button', className: 'hh-btn hh-mono', onClick: () => store.$drawer.set({ mode: 'api', compact: true }), children: '{ } Agent JSON' }),
                 onClose ? jsx('button', { type: 'button', className: 'hh-btn hh-mono', 'data-slot': 'health-close-btn', title: 'Collapse Fleet Health (or click the Health titlebar pill again)', onClick: onClose, children: '✕ Close' }) : null
@@ -770,24 +989,25 @@ export function HealthDashboardPane({ store, onClose }) {
             className: 'hh-verdict', 'data-status': status,
             children: [
               jsxs('div', { className: 'hh-verdict-left', children: [
-                jsx('div', { className: 'hh-verdict-badge hh-mono', title: 'Average domain health score (not severity)', style: { color: 'var(--foreground)' }, children: snap.score != null ? snap.score : '—' }),
+                jsx('div', { className: 'hh-verdict-badge hh-mono', title: 'Average domain health score (not severity)', style: { color: scoreColor(snapshot?.score) }, children: validScore(snapshot?.score) ? snapshot.score : '—' }),
                 jsxs('div', { style: { minWidth: 0 }, children: [
                   jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }, children: [
                     jsx('span', { className: 'hh-pill hh-mono', 'data-tone': status, children: status.toUpperCase() }),
-                    jsx('span', { className: 'hh-mono', style: { fontWeight: 600 }, children: `Score ${snap.score ?? '—'} / 100` }),
+                    jsx('span', { className: 'hh-mono', style: { fontWeight: 600 }, children: `Score ${validScore(snapshot?.score) ? snapshot.score : '—'} / 100` }),
                     jsx('span', { className: 'hh-mono', style: { fontSize: 11.5, color: 'var(--muted-foreground)' }, children: `${critCount} critical incidents · ${warnCount} warnings · ${allDomainCount} domains` })
                   ] }),
-                  jsx('div', { 'data-slot': 'health-score-explanation', style: { marginTop: 5, fontSize: 11.5, color: 'var(--muted-foreground)' }, children: 'Score averages domain health; severity follows the worst domain. A high average does not clear critical alerts.' }),
+                  disclosure('Score details', scoreOpen, () => store.toggleExpanded('panel:score')),
+                  jsx('div', { 'data-slot': 'health-score-explanation', style: { marginTop: 5, fontSize: 11.5, color: 'var(--muted-foreground)' }, children: 'Score averages domain health; severity follows the worst domain.' }),
                   criticalReasons.length > 0 ? jsx('div', { 'data-slot': 'health-critical-reasons', style: { marginTop: 5, fontSize: 12, color: 'var(--hh-crit)' }, children: `${critCount} critical incidents · ${criticalDomains.length} critical domains: ${criticalReasons.join(' · ')}` }) : null,
                   jsx('div', { style: { marginTop: 5, fontSize: 12.5, color: 'var(--foreground)' }, children: allIncidents.length
-                    ? `${allIncidents[0].component || allIncidents[0].title}: ${allIncidents[0].detail || 'Active incident detected'}`
+                    ? `Top incident: ${allIncidents[0].title || allIncidents[0].component || 'Unnamed incident'}`
                     : status === 'healthy' ? 'All monitored domains and telemetry sources are operating within healthy thresholds.'
                     : `Fleet severity is ${status}; inspect domain checks for details.` })
                 ] })
               ] }),
-              jsxs('div', { className: 'hh-uptime-box', children: [
+              scoreOpen ? jsxs('div', { className: 'hh-uptime-box', children: [
                 jsxs('div', { className: 'hh-mono', style: { display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted-foreground)' }, children: [
-                  jsx('span', { children: `${win.toUpperCase()} Fleet Heartbeat` }),
+                  jsx('span', { children: `${(WINDOWS.includes(snap.window) ? snap.window : win).toUpperCase()} Fleet Heartbeat` }),
                   jsx('span', { style: { color: 'var(--foreground)', fontWeight: 600 }, children: `${uptimePct} healthy` })
                 ] }),
                 jsx('div', {
@@ -797,8 +1017,9 @@ export function HealthDashboardPane({ store, onClose }) {
                     onMouseEnter: () => setUptimeHover({ idx, st }), title: `Bucket ${idx + 1}/24: ${st}`
                   }, idx))
                 }),
-                jsx('div', { className: 'hh-mono', style: { fontSize: 10.5, color: 'var(--muted-foreground)', height: 14 }, children: uptimeHover ? `Slot ${uptimeHover.idx + 1}/24 · ${uptimeHover.st.toUpperCase()}` : 'Hover segment to inspect heartbeat' })
-              ] })
+                jsx('div', { className: 'hh-mono', style: { fontSize: 10.5, color: 'var(--muted-foreground)', height: 14 }, children: uptimeHover ? `Slot ${uptimeHover.idx + 1}/24 · ${uptimeHover.st.toUpperCase()}` : 'Hover segment to inspect heartbeat' }),
+                scoreTrend(snap)
+              ] }) : null
             ]
           }),
 
@@ -811,8 +1032,8 @@ export function HealthDashboardPane({ store, onClose }) {
               const active = lensFilter === meta.id
               const items = Array.isArray(lensData.items) && lensData.items.length ? lensData.items : matching.slice(0, 3).map(i => i.component || i.title)
               return jsxs('button', {
-                type: 'button', className: 'hh-lens-card', 'data-status': lStatus, 'data-active': active ? 'true' : 'false',
-                onClick: () => store.$lensFilter.set(active ? null : meta.id),
+                type: 'button', className: 'hh-lens-card', 'data-status': lStatus, 'data-active': active ? 'true' : 'false', 'aria-pressed': active,
+                onClick: () => store.setLens(active ? null : meta.id),
                 children: [
                   jsxs('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, children: [
                     jsx('strong', { style: { fontSize: 13 }, children: meta.title }),
@@ -827,89 +1048,82 @@ export function HealthDashboardPane({ store, onClose }) {
             })
           }),
 
-          jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly }),
+          jsx(LaneHealthTable, { snapshot: snap, unhealthyOnly, expanded, toggleExpanded: store.toggleExpanded }),
 
           jsxs('section', {
             className: 'hh-panel', 'aria-label': 'Active Incidents',
             children: [
-              jsxs('div', { className: 'hh-panel-hd', children: [
-                jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }, children: [
-                  jsx('strong', { style: { fontSize: 13 }, children: 'Active Incidents' }),
-                  jsx('span', { className: 'hh-pill hh-mono', 'data-tone': critCount > 0 ? 'critical' : warnCount > 0 ? 'degraded' : 'healthy', children: `${visibleIncidents.length} active` }),
-                  lensFilter ? jsx('button', { type: 'button', className: 'hh-btn hh-mono', style: { padding: '2px 7px', fontSize: 10.5 }, onClick: () => store.$lensFilter.set(null), children: `Lens: ${lensFilter} ×` }) : null
-                ] }),
-                jsx('button', { type: 'button', className: 'hh-btn hh-mono', style: { padding: '3px 8px', fontSize: 11 }, onClick: () => setIncCollapsed(v => !v), children: incCollapsed ? 'Expand' : 'Collapse' })
+              jsxs('div', { className: 'hh-row', children: [
+                disclosure('Active Incidents', incidentsOpen, () => store.toggleExpanded('panel:incidents')),
+                pill(`${visibleIncidents.length} active`, critCount ? 'critical' : warnCount ? 'degraded' : 'healthy'),
+                incidentsOpen && visibleIncidents.length > 15 ? jsx('button', {
+                  type: 'button', className: 'hh-btn', onClick: () => store.setShowAllIncidents(!showAllIncidents),
+                  children: showAllIncidents ? 'Top 15' : 'All'
+                }) : null,
+                lensFilter ? jsx('button', { type: 'button', className: 'hh-btn', onClick: () => store.setLens(null), children: `Lens: ${lensFilter} ×` }) : null
               ] }),
-              !incCollapsed ? (visibleIncidents.length
-                ? jsx('div', {
-                    children: visibleIncidents.map((inc, idx) => {
-                      const sev = normalizeStatus(inc.severity)
-                      return jsxs('button', {
-                        type: 'button', className: 'hh-inc-row', 'data-sev': sev,
-                        onClick: () => store.$drawer.set({ mode: 'domain', domainId: inc.domain || 'telemetry-self', incidentId: inc.id, tab: 'checks' }),
-                        children: [
-                          jsx('span', { className: 'hh-pill hh-mono', 'data-tone': sev, children: sev === 'degraded' ? 'WARN' : sev.toUpperCase() }),
-                          jsxs('div', { style: { minWidth: 0 }, children: [
-                            jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }, children: [
-                              jsx('strong', { style: { fontSize: 12.5 }, children: inc.component || inc.title }),
-                              jsx('span', { className: 'hh-chip hh-mono', children: normalizeLens(inc.lens) }),
-                              inc.host ? jsx('span', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: inc.host }) : null
-                            ] }),
-                            jsx('div', { style: { fontSize: 12, color: 'var(--muted-foreground)', marginTop: 2 }, children: inc.detail || inc.title })
-                          ] }),
-                          jsxs('div', { className: 'hh-mono', style: { textAlign: 'right', fontSize: 11, color: 'var(--muted-foreground)', whiteSpace: 'nowrap' }, children: [
-                            jsx('div', { children: formatAge(inc.since) }),
-                            inc.repair_card_id ? jsx('div', { style: { fontSize: 10, marginTop: 2 }, children: inc.repair_card_id }) : null
-                          ] })
-                        ]
-                      }, inc.id || idx)
-                    })
-                  })
-                : jsx('div', { style: { padding: '14px 16px', fontSize: 12.5, color: 'var(--muted-foreground)' }, children: lensFilter ? `No active incidents in the "${lensFilter}" lens.` : 'All systems nominal — no active incidents.' })
-              ) : null
+              incidentsOpen ? jsx('div', { children: displayedIncidents.length ? displayedIncidents.map(inc => {
+                const key = incidentKey(inc)
+                const open = expanded.includes(key)
+                const sev = normalizeStatus(inc.severity)
+                return jsxs('div', { className: 'hh-inline-detail', 'data-incident': inc.id, children: [
+                  jsxs('div', { className: 'hh-chips', children: [
+                    pill(sev === 'degraded' ? 'WARN' : sev.toUpperCase(), sev),
+                    disclosure(inc.title || inc.component || 'Unnamed incident', open, () => store.toggleExpanded(key)),
+                    pill(inc.lens || 'Unknown lens'),
+                    jsx('span', { className: 'hh-mono', title: inc.since, children: formatAge(inc.since) })
+                  ] }),
+                  mitigationBadges(inc),
+                  open ? jsxs('div', { className: 'hh-inline-detail', children: [
+                    inc.detail ? detailText(inc.detail) : null,
+                    jsx('span', { children: [inc.domain, inc.host, inc.component].filter(Boolean).join(' · ') }),
+                    inc.domain ? jsx('button', { type: 'button', className: 'hh-btn', children: 'Domain checks & API',
+                      onClick: () => store.$drawer.set({ mode: 'domain', domainId: inc.domain, tab: 'checks' }) }) : null
+                  ] }) : null
+                ] }, key)
+              }) : jsx('div', { className: 'hh-row', children: 'No active incidents in this view.' }) }) : null
             ]
           }),
 
           jsxs('section', {
-            style: { display: 'flex', flexDirection: 'column', gap: 10 }, 'aria-label': '8-Domain Telemetry Matrix',
+            'aria-label': 'Domain Telemetry',
             children: [
-              jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, children: [
-                jsx('strong', { style: { fontSize: 13.5 }, children: '8-Domain Telemetry Matrix' }),
-                jsx('span', { className: 'hh-mono', style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: `Showing ${domains.length} of ${allDomainCount} domains · Click any card for checks & PromQL` })
-              ] }),
-              domains.length
-                ? jsx('div', {
-                    className: 'hh-grid',
-                    children: domains.map(dom => {
-                      const dStatus = normalizeStatus(dom.status)
-                      const checksNote = dom.total_checks ? `${dom.unhealthy_checks || 0}/${dom.total_checks} bad` : (dom.score != null ? `${dom.score}/100` : '—')
-                      return jsxs('button', {
-                        type: 'button', className: 'hh-domain-card', 'data-status': dStatus, 'data-domain': dom.id,
-                        onClick: () => store.$drawer.set({ mode: 'domain', domainId: dom.id, tab: 'checks' }),
-                        children: [
-                          jsxs('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, children: [
-                            jsx('strong', { style: { fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: dom.name || dom.id }),
-                            jsx('span', { className: 'hh-pill hh-mono', 'data-tone': dStatus, children: dStatus === 'degraded' ? 'WARN' : dStatus })
-                          ] }),
-                          jsxs('div', { className: 'hh-kpi-row', children: [
-                            jsxs('div', { children: [
-                              jsx('div', { style: { fontSize: 11, color: 'var(--muted-foreground)' }, children: dom.headline?.label || 'Status' }),
-                              jsx('div', { className: 'hh-kpi-val hh-mono', children: dom.headline?.value ?? '—' })
-                            ] }),
-                            jsxs('div', { className: 'hh-mono', style: { textAlign: 'right', fontSize: 11, color: 'var(--muted-foreground)' }, children: [
-                              dom.headline?.delta ? jsx('div', { style: { color: 'var(--foreground)', fontWeight: 600 }, children: dom.headline.delta }) : null,
-                              jsx('div', { children: checksNote })
-                            ] })
-                          ] }),
-                          jsx(Sparkline, { sparkline: dom.sparkline, status: dStatus }),
-                          Array.isArray(dom.sub_chips) && dom.sub_chips.length
-                            ? jsx('div', { className: 'hh-chips', children: dom.sub_chips.slice(0, 4).map((ch, idx) => jsx('span', { className: 'hh-chip hh-mono', 'data-tone': ch.tone || 'neutral', children: ch.label || str(ch) }, idx)) })
-                            : null
-                        ]
-                      }, dom.id)
-                    })
-                  })
-                : jsx('div', { className: 'hh-panel', style: { padding: 16, fontSize: 12.5, color: 'var(--muted-foreground)' }, children: 'No unhealthy domains right now.' })
+              jsx('div', { className: 'hh-row', children: jsx('strong', { children: `Domains · ${domains.length}/${allDomainCount}` }) }),
+              jsx('div', { className: 'hh-grid', children: domains.map(dom => {
+                const key = `domain:${dom.id}`
+                const open = expanded.includes(key)
+                const tone = normalizeStatus(dom.status)
+                const checks = list(dom.checks).filter(Boolean)
+                const domainIncidents = allIncidents.filter(inc => inc.domain === dom.id)
+                const ownerIncident = domainIncidents.find(inc => textField(inc.mitigation?.owner)) || domainIncidents[0]
+                return jsxs('article', { className: 'hh-panel', 'data-domain': dom.id, 'data-status': tone, children: [
+                  jsxs('div', { className: 'hh-row', children: [
+                    disclosure(dom.name || dom.id, open, () => store.toggleExpanded(key)),
+                    pill(tone, tone),
+                    jsx('span', { className: 'hh-mono', style: { color: scoreColor(dom.score) },
+                      children: validScore(dom.score) ? `${dom.score}/100` : '—' }),
+                    jsx('span', { children: [dom.headline?.label, dom.headline?.value].filter(v => v != null).join(' · ') })
+                  ] }),
+                  ownerIncident ? jsx('div', { className: 'hh-row', children: mitigationBadges(ownerIncident) }) : null,
+                  open ? jsxs('div', { className: 'hh-inline-detail', children: [
+                    dom.headline?.delta ? jsx('span', { children: dom.headline.delta }) : null,
+                    jsx(Sparkline, { sparkline: dom.sparkline, status: tone }),
+                    jsx('div', { className: 'hh-chips', children: list(dom.sub_chips).filter(Boolean).map((chip, index) =>
+                      jsx('span', { className: 'hh-chip', 'data-tone': chip.tone, children: [chip.label, chip.value].filter(v => v != null).join(' · ') }, index)) }),
+                    ...checks.map((check, index) => jsxs('div', { className: 'hh-check', children: [
+                      jsxs('div', { className: 'hh-chips', children: [
+                        pill(normalizeStatus(check.status), normalizeStatus(check.status)),
+                        jsx('strong', { children: check.name }),
+                        jsx('span', { children: str(check.value) })
+                      ] }),
+                      check.detail ? detailText(check.detail) : null
+                    ] }, index)),
+                    jsx('button', { type: 'button', className: 'hh-btn', children: 'Checks, PromQL & API',
+                      onClick: () => store.$drawer.set({ mode: 'domain', domainId: dom.id, tab: 'checks' }) })
+                  ] }) : jsx(DomainSummary, { checks, sparkline: dom.sparkline, tone })
+                ] }, key)
+              }) }),
+              !domains.length ? jsx('div', { className: 'hh-row', children: allDomainCount ? 'No unhealthy domains.' : 'Domain telemetry unavailable.' }) : null
             ]
           })
         ]
