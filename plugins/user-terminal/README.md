@@ -1,5 +1,7 @@
 # user-terminal
 
+The pre_tool_call ask-command guard refuses structured Kanban/Inbox/action_request command handoffs and routes them to run_in_user_terminal; decisions and GUI-only steps pass. Regression coverage: tests/test_ask_command_guard.py.
+
 Runs a command in an owner-controlled terminal window, or forwards it through the
 Desktop courier when the gateway has no screen. See [REMOTE.md](REMOTE.md) for the
 courier protocol and [OPENER.md](OPENER.md) for local opener responsibility.

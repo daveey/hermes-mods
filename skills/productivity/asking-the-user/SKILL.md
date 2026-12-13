@@ -207,6 +207,10 @@ verifiably in place. If an early one is already open, withdraw it.
   leaves no log, while the tool reports exit 0. Run it in the foreground with a long `wait_s`; when the call times
   out the job keeps running, so keep waiting with its `job_id`. Say a retry is running only after reading its log.
 - ask-gate refuses a final reply that hands such a step back.
+- The `user-terminal` plugin's `pre_tool_call` guard (`ask_command_guard.py`) refuses `kanban_ask_human`, `inbox_post`
+  (`ask.action`), `action_request` and `session_outcome` asks that tell the owner to run or paste a command (sudo, a command
+  in a code span, "run:", "in your terminal"). The refusal means: call `run_in_user_terminal` yourself, block the card only
+  on its `job_id`, and file a human ask only for a true decision or a GUI/physical step with no command in it.
 
 ## Chrome steps
 
