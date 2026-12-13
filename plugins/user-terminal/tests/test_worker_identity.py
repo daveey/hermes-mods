@@ -34,6 +34,15 @@ def test_cp_only_identity_is_a_card(identity):
     assert owner['run_id'] == run and owner['session_id'] == 'exact-session'
 
 
+def test_cp_identity_allows_worker_daemon_boolean_flag(identity, monkeypatch):
+    home, run = identity
+    monkeypatch.setenv('HERMES_KANBAN_WORKER_TASK', '1')
+    owner = ut.job_owner('exact-session')
+    assert owner['kind'] == 'card'
+    assert owner['task_id'] == 'cp-only-card'
+    assert owner['run_id'] == run and owner['session_id'] == 'exact-session'
+
+
 @pytest.mark.parametrize('alias', ['HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HERMES_KANBAN_RUN_ID'])
 @pytest.mark.parametrize('remote', [False, True])
 def test_conflicting_aliases_refuse_before_staging_or_relay(identity, monkeypatch, alias, remote):
