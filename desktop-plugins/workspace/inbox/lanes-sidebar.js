@@ -139,6 +139,7 @@ export function TitlebarNavTabs({ store }) {
 // ── Sidebar Lanes Section (`sidebar.sections`) ──────────────────────────────
 
 import { ResizableLanesList } from './lanes-resize.js'
+import { OrganizedLanes, NewLaneSection } from './lanes-organizer.js'
 
 export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 36px'
 
@@ -166,7 +167,8 @@ export function LanesSidebarSection({ store }) {
     asksHealthy,
     matchLoopForEntry: store.matchLoopForEntry
   })
-  if (!rows.length) return null
+  const organization = useValue(store.$laneOrganization || FALLBACK_BOOL_ATOM)
+  if (!rows.length && !organization?.sections?.length) return null
 
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const deckVisible = Boolean(laneDeckOpen && !laneDeckAutoHidden)
@@ -303,6 +305,7 @@ export function LanesSidebarSection({ store }) {
           jsxs('div', {
             style: { display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 },
             children: [
+              store.addSidebarSection ? jsx(NewLaneSection, { store }) : null,
               jsx('button', {
                 type: 'button',
                 'data-slot': 'lanes-section-toggle',
@@ -334,7 +337,7 @@ export function LanesSidebarSection({ store }) {
                   gridTemplateColumns: LANES_GRID_COLS,
                   columnGap: 5,
                   alignItems: 'center',
-                  padding: '1px 8px 3px'
+                  padding: '1px 8px 3px 22px'
                 },
                 children: [
                   jsx('span', { style: { ...colHdrStyle('left'), paddingLeft: 14 }, children: 'lane' }),
@@ -344,7 +347,7 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
                 ]
               }),
-              ...rows.map(row => {
+              jsx(store.$laneOrganization ? OrganizedLanes : 'div', { store, children: rows.map(row => {
                 const tpmCell = fmtLaneTokensPerMin(row.tokensPerMin)
                 const focusedLane = typeof focusedSid === 'string' && focusedSid && store.matchLaneForSessionId
                   ? store.matchLaneForSessionId(focusedSid)
@@ -401,6 +404,8 @@ export function LanesSidebarSection({ store }) {
                     className: `group/contrib-row w-full min-h-[1.625rem] rounded-md pl-2 pr-2 bg-transparent text-left cursor-pointer hover:bg-(--chrome-action-hover) focus-visible:bg-(--chrome-action-hover) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40${active ? ' bg-(--ui-control-active-background,var(--chrome-action-hover))' : ''}`,
                     style: {
                       display: 'grid',
+                      flex: 1,
+                      minWidth: 0,
                       gridTemplateColumns: LANES_GRID_COLS,
                       columnGap: 5,
                       alignItems: 'center',
@@ -513,7 +518,7 @@ export function LanesSidebarSection({ store }) {
                   row.lane
                 )
                 return mainRow
-              })
+              }) })
             ]
           })
         : null

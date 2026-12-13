@@ -22,6 +22,7 @@ import { createDiscussionStore } from './client-discussion-store.js'
 import { createAskDecisions } from './client-ask-decisions.js'
 import { createVettingStore } from './client-vetting-store.js'
 import { normalizeLaneDeckSections } from './client-lane-model.js'
+import { createLaneOrganization } from './client-lane-order.js'
 
 export {
   ID,
@@ -163,6 +164,7 @@ export {
 } from './client-role-policy.js'
 
 export function createStore(ctx) {
+  const laneOrganization = createLaneOrganization(ctx)
   const $items = atom([])
   const $asks = atom([])
   const $socialSessions = atom([])
@@ -656,6 +658,7 @@ export function createStore(ctx) {
   }
 
   return {
+    ...laneOrganization,
     $items,
     $asks,
     $asksHealthy,
