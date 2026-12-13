@@ -579,6 +579,40 @@ def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_bac
         lane.close()
 
 
+def test_hidden_failure_suspends_retry_wakes_until_demand_returns(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1',))
+    lane.visible_only = True
+    lane.cooldown = 0
+    now = [f.clock()]
+    f.clock = lambda: now[0]
+    f._board_requested['S1'] = now[0] + 1
+    calls = []
+    def timeout(*args, **kwargs):
+        calls.append(now[0])
+        raise TimeoutError('Aurora panel pass deadline exceeded')
+    f.compute = timeout
+    lane.pending['S1'] = time.time()
+    try:
+        lane.service()
+        settle(lane)
+        assert lane.retry_at() == now[0] + 3
+        now[0] += 4
+        # Expiration must suppress the producer deadline even before service
+        # cleans expired demand, and must retain the failure budget.
+        assert lane.retry_at() is None
+        for _ in range(10):
+            lane.service()
+            assert lane.retry_at() is None
+            assert not lane.pending
+        assert len(calls) == 1 and lane.retries['S1'][0] == 1
+        f._board_demands.put((['S1'], now[0] + 60))
+        lane.service()
+        settle(lane)
+        assert len(calls) == 2 and lane.retries['S1'][0] == 2
+    finally:
+        lane.close()
+
+
 def test_deadline_failures_exhaust_despite_visible_ttl_renewals(monkeypatch):
     f, lane = setup(monkeypatch, chats=('S1',))
     lane.cooldown = 0

@@ -113,8 +113,14 @@ class BoardLane:
 
     def retry_at(self):
         with self.feed.lock:
+            now = self.feed.clock()
+            demanded = {s for s, expires in self.feed._board_requested.items() if expires > now}
+            demanded.update(s for s, expires in self.feed._panel_subscribers.values() if expires > now)
+            # Hidden failures retain their budget but must not keep waking the
+            # producer on an overdue deadline. Renewed demand wakes service.
             ats = [at for session, (_, at) in self.retries.items()
-                   if at is not None and session not in self.active and session not in self.pending]
+                   if at is not None and session not in self.active and session not in self.pending
+                   and (not self.visible_only or session in demanded)]
             if self.capture_retry_at is not None:
                 ats.append(self.capture_retry_at)
             return min(ats) if ats else None
