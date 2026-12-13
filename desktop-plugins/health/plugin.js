@@ -1,7 +1,7 @@
 /**
  * Hermes Fleet Health — Precision Telemetry Control Room Desktop Plugin (`desktop-plugins/health`):
  * - Titlebar chip (`titleBar.tools.right`, order 58, span 5): beacon dot, 12-slot uptime strip, compact readout.
- * - Full Fleet Health Dashboard pane (`health:dashboard`, `area: 'panes'`, `placement: 'main'`, no `dock.enforce`).
+ * - Full Fleet Health Dashboard pane (`health:health-dashboard`, `area: 'panes'`, `placement: 'main'`, no `dock.enforce`).
  * - Command Palette entry (`health.showDashboard`, "Show Hermes Fleet Health").
  * Self-contained single-file ES module (no relative imports). Polls `/api/plugins/health/snapshot` on `hermes-hub` every 15s.
  */
@@ -12,7 +12,10 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'health'
-export const HEALTH_PANE_ID = 'health:dashboard'
+// Preserve the registered contribution ID used by existing persisted layouts.
+// ctx.register namespaces the local id; data.id does not override that identity.
+export const HEALTH_PANE_ID = 'health:health-dashboard'
+export const VERSION = '1.1.1'
 export const PANES_AREA = sdk.PANES_AREA || 'panes'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const TITLEBAR_AREA = 'titleBar.tools.right'
@@ -218,7 +221,7 @@ export function chipSummary(snapshot, error = null) {
   const errNote = error ? `\nLast poll error: ${error}` : ''
   return {
     status, label, slots,
-    title: `Hermes Fleet Health (${status.toUpperCase()}${scoreTxt})\n${critCount} critical · ${warnCount} warnings — click to open dashboard${errNote}`
+    title: `Hermes Fleet Health (${status.toUpperCase()}${scoreTxt})\n${critCount} critical · ${warnCount} warnings — click to toggle dashboard\nScore averages domain health; severity follows the worst domain.${errNote}`
   }
 }
 
@@ -675,7 +678,7 @@ function DetailDrawer({ store, snapshot, win }) {
   })
 }
 
-function HealthDashboardPane({ store, onClose }) {
+export function HealthDashboardPane({ store, onClose }) {
   const snapshot = useValue(store.$snapshot)
   const error = useValue(store.$error)
   const consecutiveFailures = useValue(store.$consecutiveFailures)
@@ -708,7 +711,7 @@ function HealthDashboardPane({ store, onClose }) {
   const uptimePct = knownSlots ? `${((100 * strip.filter(s => s === 'healthy').length) / knownSlots).toFixed(1)}%` : '—'
 
   return jsxs('div', {
-    className: 'hh-root', 'data-slot': 'health-dashboard-pane',
+    className: 'hh-root', 'data-slot': 'health-dashboard-pane', 'data-health-version': VERSION,
     children: [
       jsxs('div', {
         className: 'hh-wrap',
@@ -759,13 +762,15 @@ function HealthDashboardPane({ store, onClose }) {
             className: 'hh-verdict', 'data-status': status,
             children: [
               jsxs('div', { className: 'hh-verdict-left', children: [
-                jsx('div', { className: 'hh-verdict-badge hh-mono', style: { color: STATUS_COLOR[status], borderColor: STATUS_COLOR[status] }, children: snap.score != null ? snap.score : '—' }),
+                jsx('div', { className: 'hh-verdict-badge hh-mono', title: 'Average domain health score (not severity)', style: { color: 'var(--foreground)' }, children: snap.score != null ? snap.score : '—' }),
                 jsxs('div', { style: { minWidth: 0 }, children: [
                   jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }, children: [
                     jsx('span', { className: 'hh-pill hh-mono', 'data-tone': status, children: status.toUpperCase() }),
                     jsx('span', { className: 'hh-mono', style: { fontWeight: 600 }, children: `Score ${snap.score ?? '—'} / 100` }),
                     jsx('span', { className: 'hh-mono', style: { fontSize: 11.5, color: 'var(--muted-foreground)' }, children: `${critCount} critical · ${warnCount} warnings · ${allDomainCount} domains` })
                   ] }),
+                  jsx('div', { 'data-slot': 'health-score-explanation', style: { marginTop: 5, fontSize: 11.5, color: 'var(--muted-foreground)' }, children: 'Score averages domain health; severity follows the worst domain. A high average does not clear critical alerts.' }),
+                  critCount > 0 ? jsx('div', { 'data-slot': 'health-critical-reasons', style: { marginTop: 5, fontSize: 12, color: 'var(--hh-crit)' }, children: `${critCount} critical: ${allIncidents.filter(i => normalizeStatus(i.severity) === 'critical').map(i => i.component || i.title || 'Unnamed incident').join(' · ')}` }) : null,
                   jsx('div', { style: { marginTop: 5, fontSize: 12.5, color: 'var(--foreground)' }, children: allIncidents.length
                     ? `${allIncidents[0].component || allIncidents[0].title}: ${allIncidents[0].detail || 'Active incident detected'}`
                     : 'All monitored domains and telemetry sources are operating within healthy thresholds.' })
@@ -914,7 +919,7 @@ export function titlebarTool(store, paneCtrl = null) {
 }
 
 export default {
-  id: ID, name: 'Hermes Fleet Health',
+  id: ID, name: 'Hermes Fleet Health', version: VERSION,
   description: 'Titlebar health chip and Precision Telemetry Control Room dashboard pane for the Hermes fleet.',
   register(ctx) {
     syncHealthStyle(true)

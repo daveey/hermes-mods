@@ -28,7 +28,7 @@ test('module exports and titlebar constants match contract', () => {
   assert.equal(m.TITLEBAR_ORDER, 58)
   assert.equal(m.TITLEBAR_SPAN, 5)
   assert.equal(m.POLL_MS, 15_000)
-  assert.equal(m.HEALTH_PANE_ID, 'health:dashboard')
+  assert.equal(m.HEALTH_PANE_ID, 'health:health-dashboard')
   assert.equal(m.CANONICAL_DOMAIN_ORDER.length, 8)
 })
 
@@ -101,6 +101,25 @@ test('sortIncidents, orderedDomains, sparklineGeometry, and formatAge helpers', 
 const treeNodes = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(treeNodes)]
 const treeText = node => node == null ? '' : typeof node !== 'object' ? String(node) : [node.props?.children].flat(Infinity).map(treeText).join('')
 
+test('score is separate from worst-domain severity and all critical reasons stay visible', () => {
+  const snap = { status: 'critical', score: 79, domains: { a: { status: 'critical' }, b: { status: 'healthy' } },
+    incidents: [{ severity: 'critical', component: 'VetterInferenceFailures', detail: 'inference failed' },
+      { severity: 'critical', component: 'WorkerClaimBounceStorm', detail: 'claims bounced' }] }
+  const store = m.createStore({})
+  store.$snapshot.set(snap)
+  const nodes = treeNodes(m.HealthDashboardPane({ store }))
+  const verdict = nodes.find(n => n.props?.className === 'hh-verdict')
+  assert.equal(verdict.props['data-status'], 'critical')
+  const badge = nodes.find(n => n.props?.className === 'hh-verdict-badge hh-mono')
+  assert.equal(badge.props.children, 79)
+  assert.equal(badge.props.style.color, 'var(--foreground)')
+  assert.match(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-score-explanation')), /Score averages domain health; severity follows the worst domain/)
+  assert.equal(treeText(nodes.find(n => n.props?.['data-slot'] === 'health-critical-reasons')), '2 critical: VetterInferenceFailures · WorkerClaimBounceStorm')
+  assert.equal(m.chipSummary(snap).status, 'critical')
+  assert.match(m.chipSummary(snap).title, /Score 79\/100/)
+  assert.match(m.chipSummary(snap).title, /severity follows the worst domain/)
+})
+
 test('lane health sorts worst lane or MQ status first without mutating the snapshot', () => {
   const lanes = [
     { lane: 'healthy', status: 'healthy', merge_queue: { status: 'idle' } },
@@ -153,8 +172,18 @@ test('lane table renders all snapshot fields, distinct MQ status, details and un
 test('register/dispose lifecycle wires chip, main pane, palette command, and polling fallback', async () => {
   host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
   const revealed = []
-  host.undismissPane = id => revealed.push(['undismiss', id])
-  host.revealPane = id => revealed.push(['reveal', id])
+  // Match production contribution registration: ctx.register namespaces r.id,
+  // and paneVisibility returns false for an unknown (even plausible) ID.
+  const panes = new Map([['other:notes', { visible: true, dismissed: false }]])
+  host.paneVisibility = id => ({ get: () => panes.get(id)?.visible ?? false })
+  host.undismissPane = id => {
+    revealed.push(['undismiss', id])
+    if (panes.has(id)) panes.get(id).dismissed = false
+  }
+  host.revealPane = id => {
+    revealed.push(['reveal', id])
+    if (panes.has(id) && !panes.get(id).dismissed) panes.get(id).visible = true
+  }
 
   const regs = []
   const disposers = []
@@ -166,7 +195,9 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   const ctx = {
     register: r => {
       regs.push(r)
-      return () => { if (r.area === 'panes') paneDisposed++ }
+      const id = `${plugin.id}:${r.id}`
+      if (r.area === 'panes') panes.set(id, { visible: false, dismissed: true })
+      return () => { if (r.area === 'panes') { paneDisposed++; panes.delete(id) } }
     },
     onDispose: fn => disposers.push(fn),
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
@@ -214,7 +245,9 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   const paneReg = regs.find(r => r.area === 'panes')
   assert.ok(paneReg, 'registers health-dashboard pane on first toggle')
   assert.equal(paneReg.id, 'health-dashboard')
-  assert.equal(paneReg.data.id, 'health:dashboard')
+  assert.equal(paneReg.data.id, `${plugin.id}:${paneReg.id}`)
+  assert.equal(host.paneVisibility('health:dashboard').get(), false)
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), true)
   assert.equal(paneReg.data.placement, 'main')
   assert.equal(paneReg.data.dock, undefined, 'never sets dock.enforce')
   assert.equal(paneDisposed, 0)
@@ -234,7 +267,24 @@ test('register/dispose lifecycle wires chip, main pane, palette command, and pol
   assert.equal(regs.filter(r => r.area === 'panes').length, 2, 're-opening mounts pane again')
   paletteReg.data.onSelect()
   await tick()
-  assert.deepEqual(revealed.slice(0, 2), [['undismiss', 'health:dashboard'], ['reveal', 'health:dashboard']])
+  assert.deepEqual(revealed.slice(0, 2), [['undismiss', m.HEALTH_PANE_ID], ['reveal', m.HEALTH_PANE_ID]])
+
+  // Manual host dismissal leaves the contribution registered; next click must
+  // undismiss/reveal it rather than dispose it or add another contribution.
+  chipReg.data.onSelect()
+  const countBeforeDismiss = regs.filter(r => r.area === 'panes').length
+  panes.get(m.HEALTH_PANE_ID).visible = false
+  panes.get(m.HEALTH_PANE_ID).dismissed = true
+  chipReg.data.onSelect()
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), true)
+  assert.equal(regs.filter(r => r.area === 'panes').length, countBeforeDismiss)
+  const currentPane = regs.filter(r => r.area === 'panes').at(-1).render()
+  const close = treeNodes(currentPane.type(currentPane.props)).find(n => n.props?.['data-slot'] === 'health-close-btn')
+  close.props.onClick()
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), false)
+  chipReg.data.onSelect()
+  assert.equal(host.paneVisibility(m.HEALTH_PANE_ID).get(), true)
+  assert.deepEqual(panes.get('other:notes'), { visible: true, dismissed: false })
 
   // Fallback snapshot when initial fetch fails
   failNext = true
