@@ -1,68 +1,75 @@
-"""Read-only CP observed token rates, independent of monetary burn.
-
-Numeric values are observed subtotals, never assertions of complete fleet/lane
-coverage. Missing observations are unknown; measured zero is zero. The legacy
-module name and cp_minutes wire discriminator remain for UI compatibility.
-"""
-from .cp_token_observations import number, read
+"""Reconciled CP run token observations (not the independent sampled IO chart)."""
+from datetime import datetime, timezone
 import time
+
+from .cp_token_observations import lane_rate, number
 
 
 def rates(body, now):
-    result = {'source': 'cp_minutes', 'total': None, 'lanes': {},
-              'minute': int(now // 60) * 60 - 60, 'observed_total': None,
-              'coverage': 'unknown', 'lane_coverage': {}, 'basis': None}
-    rows = body.get('rows') if isinstance(body, dict) else None
+    """Project one bounded CP snapshot, preserving coverage and source time."""
+    result = dict(source='cp_run_usage', total=None, observed_total=None,
+                  coverage='unknown', lanes={}, lane_coverage={},
+                  at=None, window_seconds=None, since=None, until=None,
+                  basis='adjacent cumulative run samples; input + output',
+                  population='CP card runs', freshness='unknown',
+                  unattributed_tokens_per_min=None)
+    if not isinstance(body, dict) or body.get('source') != 'cp_run_usage':
+        return result
+    try:
+        stamp = datetime.fromisoformat(body['at'].replace('Z', '+00:00'))
+        age = now - stamp.timestamp()
+        window = body['window_seconds']
+        if stamp.tzinfo is None or not number(window) or not 0 < window <= 3600:
+            return result
+    except (KeyError, TypeError, ValueError, OverflowError, OSError, AttributeError):
+        return result
+    result.update(at=body['at'], window_seconds=window,
+                  since=stamp.timestamp() - window, until=stamp.timestamp())
+    if not 0 <= age <= 90:
+        result['freshness'] = 'stale' if age > 90 else 'unknown'
+        return result
+    result['freshness'] = 'fresh'
+    rows = body.get('lanes')
     if not isinstance(rows, list) or len(rows) > 4096:
         return result
-    total, seen, observed = 0, set(), False
+    seen = set()
     for row in rows:
-        if not isinstance(row, list) or len(row) != 5:
-            return result
-        gateway, metric, bucket, value, sampled = row
-        if not isinstance(gateway, str) or not isinstance(metric, str):
-            return result
-        if metric != 'tokens_io':
-            continue
-        if (bucket != 0 or isinstance(bucket, bool) or gateway in seen
-                or not isinstance(sampled, int) or isinstance(sampled, bool)
-                or sampled < 0):
-            return result
-        seen.add(gateway)
-        if sampled == 0 or value is None:
-            continue
-        if not number(value):
-            return result
-        total += value
-        observed = True
-    # Partial observation is useful, but is not a complete-fleet receipt.
-    if observed:
-        result['observed_total'] = total
-        result['total'] = total
-        result['coverage'] = 'partial'
-        result['basis'] = 'cp_minutes'
+        if not isinstance(row, dict) or not isinstance(row.get('lane'), str) or not row['lane'] or row['lane'] in seen:
+            return dict(result, freshness='unknown')
+        seen.add(row['lane'])
+    def coverage(row, rate):
+        if rate is None:
+            return 'unknown'
+        return 'complete' if row.get('token_coverage') == 'complete' and not body.get('truncated') else 'partial'
+    for row in rows:
+        lane = row['lane']
+        rate = lane_rate(row)
+        result['lanes'][lane] = rate
+        result['lane_coverage'][lane] = coverage(row, rate)
+    total_row = body.get('total')
+    if not isinstance(total_row, dict):
+        return result
+    total = lane_rate(total_row)
+    cov = coverage(total_row, total)
+    known_lanes = sum(v for v in result['lanes'].values() if v is not None)
+    # A complete total must reconcile to complete lane rows. Rounding in CP's
+    # independent per-row projections can differ by <= .01 per lane.
+    if cov == 'complete':
+        tolerance = .01 * max(1, len(rows))
+        if (any(c != 'complete' for c in result['lane_coverage'].values())
+                or total < known_lanes - tolerance):
+            cov = 'partial'
+        else:
+            result['unattributed_tokens_per_min'] = max(0, round(total - known_lanes, 2))
+    result.update(total=total, observed_total=total, coverage=cov)
     return result
 
 
-def fetch(cp, store):
+def fetch(cp, store=None):
+    """One CP read aligns total and lanes; no unrelated one-minute fallback."""
     now = time.time()
-    minute = int(now // 60) * 60 - 60
-    result = rates(None, now)
     try:
-        sums, sampled = store.bucketed_sampled(minute, minute + 60, 60)
-        rows = [
-            [g, m, 0, arr[0] if arr else None, (sampled.get((g, m)) or [0])[0]]
-            for (g, m), arr in sums.items()
-        ]
-        result = rates({'rows': rows}, now)
+        body = cp('/v1/usage/spend') if callable(cp) else None
     except Exception:
-        pass
-    lanes = read(cp)
-    result['lanes'] = lanes
-    # Only CP's measured token projection establishes lane coverage. Monetary
-    # coverage never does, and a missing lane rate is unknown, not zero.
-    result['lane_coverage'] = {name: 'unknown' if rate is None else 'complete'
-                               for name, rate in lanes.items()}
-    if int(time.time() // 60) != int(now // 60):
-        result = rates(None, now)
-    return dict(result, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)))
+        body = None
+    return rates(body, now)

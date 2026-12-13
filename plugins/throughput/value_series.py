@@ -178,7 +178,8 @@ def efficiency_summary(value_store: ValueStore, since: float, until: float) -> d
         row.setdefault("status", None)
     return dict(waste_token_share_pct=totals.get("waste_token_share_pct"),
                 merged_prs_per_mtok=totals.get("merged_prs_per_mtok"),
-                by_lane=lanes, top_token_sinks=sinks)
+                by_lane=lanes, top_token_sinks=sinks,
+                efficiency_basis={"source": "cp_efficiency_ledger", "population": "whole counters of runs intersecting the window", "since": since, "until": until, "tokens": totals.get("total_tokens"), "classification": "failed/cancelled, pre-winner, archived-unmerged, nonblocking, scout/critic/promoter/retro/judge/shepherd/accelerate/vetter; not avoidable waste"})
 
 
 def build(

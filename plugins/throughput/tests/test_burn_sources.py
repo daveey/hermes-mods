@@ -20,7 +20,7 @@ class Store:
 
 def test_live_spend_lanes_do_not_imply_token_reporting(monkeypatch):
     monkeypatch.setattr(p.time, 'time', lambda: 190)
-    cp = CP({'source': 'cp_run_usage', 'at': '1970-01-01T00:03:10Z',
+    cp = CP({'source': 'cp_run_usage', 'at': '1970-01-01T00:03:10Z', 'window_seconds': 300,
              'lanes': [{'lane': 'alpha', 'coverage': 'incomplete',
                         'usd_per_hour': None, 'known_usd_per_hour': 0.0},
                        {'lane': 'beta', 'coverage': 'complete', 'usd_per_hour': 0.0}],

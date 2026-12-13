@@ -8,15 +8,18 @@ def number(value):
 
 
 def lane_rate(row):
-    """Measured lane tok/min, or None unless CP proved complete token coverage.
+    """Measured rate or explicit observed lower bound, never inferred from cost.
 
-    CP publishes tokens_per_min only when every run in its 5-minute window has
-    adjacent measured samples; anything else is null/incomplete. Cost, coverage
-    of dollars and known_tokens_per_min (a lower bound) never produce a rate.
+    Callers must retain token_coverage: a lower bound is not a complete rate.
+    Missing coverage and malformed counters remain unknown, including zero.
     """
+    coverage = row.get('token_coverage')
     value = row.get('tokens_per_min')
-    if row.get('token_coverage') == 'complete' and number(value):
+    if coverage == 'complete' and number(value):
         return value
+    known = row.get('known_tokens_per_min')
+    if coverage == 'incomplete' and number(known) and known > 0:
+        return known
     return None
 
 
