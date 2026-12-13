@@ -243,7 +243,7 @@ class _AuroraPassReads:
                 except RuntimeError:
                     return
 
-    def _warm_once(self, key, fetch):
+    def _warm_once(self, key, fetch, *, cacheable=lambda value: True):
         # A speculative follower need not wait for the owner's result. Otherwise
         # every coordinator can queue behind one shared ancestor while unrelated
         # lineages and raw HTTP slots sit idle. Foreground consumers still join
@@ -252,7 +252,9 @@ class _AuroraPassReads:
             if key in self._reads or key in self._warming_reads:
                 return
             self._warming_reads.add(key)
-        fetch()
+        # Populate the same singleflight snapshot without cloning a consumer
+        # result which prefetch immediately discards. Keep foreground reads detached.
+        self._read(key, fetch, cacheable=cacheable, copy_result=False)
 
     def _warm(self, ids, statuses, card_limit):
         try:
@@ -272,7 +274,7 @@ class _AuroraPassReads:
                     kwargs = dict(owning_session_id=sid, include_terminal=True,
                                   status=status, limit=_AURORA_TERMINAL_PER_STATUS)
                     self._warm_once(('list', tuple(sorted(kwargs.items()))),
-                                    lambda kwargs=kwargs: self.list_cards(**kwargs))
+                                    lambda kwargs=kwargs: self.client.list_cards(**kwargs))
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
                         if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
@@ -286,7 +288,9 @@ class _AuroraPassReads:
                     if len(seen) > card_limit:
                         return
                     try:
-                        self._warm_once(('card', cid), lambda: self.get_card(cid))
+                        self._warm_once(('card', cid), lambda: self.client.get_card(cid),
+                                        cacheable=lambda value: isinstance(value, dict)
+                                        and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
                     except Exception:
                         pass  # foreground read owns failure reporting and retry
         except Exception:

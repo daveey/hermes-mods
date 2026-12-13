@@ -112,6 +112,33 @@ def test_close_during_inflight_read_does_not_retain_late_snapshot(api):
     assert not reads._reads
 
 
+def test_prefetch_does_not_clone_discarded_consumer_result(api):
+    class Counted(dict):
+        copies = 0
+        def __deepcopy__(self, memo):
+            type(self).copies += 1
+            return type(self)(self)
+
+    class Client:
+        def list_cards(self, **kwargs):
+            return [] if kwargs.get('include_terminal') else [
+                {'id': 'one', 'owning_session_id': 'S', 'status': 'running'}]
+
+        def get_card(self, cid):
+            return Counted(card={'id': cid, 'title': 'original'})
+
+    reads = api._AuroraPassReads(Client())
+    try:
+        reads._warm(['S'], {'running'}, 10)
+        assert Counted.copies == 1  # owned snapshot only, no discarded consumer clone
+        first = reads.get_card('one')
+        assert Counted.copies == 2
+        first['card'] = {'id': 'changed'}
+        assert reads.get_card('one')['card']['id'] == 'one'
+    finally:
+        reads.close()
+
+
 def test_feed_thread_releases_its_own_cp_reader_on_stop(api, tmp_path, monkeypatch):
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     f = api._load_feed().Feed(r, emit=lambda _: None)
