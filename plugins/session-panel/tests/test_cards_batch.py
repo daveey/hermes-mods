@@ -894,7 +894,15 @@ def test_prefetch_does_not_block_a_different_sessions_read_and_closes_on_error(m
         release.set()
     assert r._local.batch is None and r._local.pass_reads is None
     assert cp.active == 0
-    assert all(not thread.is_alive() for thread in captured[0]._pool._threads)
+    # Pass work drained, but its reader-lifetime coordinators remain reusable.
+    assert not captured[0]._prefetch_futures and not captured[0]._reads
+    assert captured[0]._pool is r._aurora_io.coordinators
+    pool = r._aurora_io
+    r.retire()
+    for executor in (pool.coordinators, pool.pool, pool.translators):
+        for thread in executor._threads:
+            thread.join(2)
+        assert all(not thread.is_alive() for thread in executor._threads)
 
 
 def test_unavailable_raw_listing_is_not_a_pass_wide_empty_result():
