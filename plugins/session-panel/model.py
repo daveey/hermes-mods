@@ -25,7 +25,11 @@ def _load_panel_part(mod_name: str, filename: str):
         try:
             # New model parts must follow feed._model's source-byte freshness,
             # not timestamp/size based .pyc reuse during a rolling reload.
-            exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
+            compiler = globals().get('_model_part_code')
+            source = Path(spec.origin).read_bytes()
+            code = (compiler(source, spec.origin) if compiler is not None
+                    else compile(source, spec.origin, 'exec'))
+            exec(code, mod.__dict__)
         except BaseException:
             if prev is None:
                 sys.modules.pop(spec.name, None)
