@@ -457,7 +457,20 @@ def transform_tool_result(tool_name: str = "", args: Any = None, result: Any = N
         return None
 
 
+def guard_command_asks(tool_name: str = "", args: Any = None, **_: Any) -> dict | None:
+    """Keep owner command handoffs out of structured asks as well as chat replies."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        __name__ + "._ask_commands", Path(__file__).with_name("ask_command_guard.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    message = module.check(tool_name, args)
+    return {"action": "block", "message": message} if message else None
+
+
 def register(ctx) -> None:
+    ctx.register_hook("pre_tool_call", guard_command_asks)
     if not has_screen():  # Linux/cloud gateway: relay to the owner's Mac (see module docstring)
         ctx.register_tool(name="run_in_user_terminal", toolset=TOOLSET, schema=REMOTE_SCHEMA, handler=handle_remote,
                           emoji="🖥️", description="Open a terminal on the owner's Mac (via its Desktop), confirm there, run, return output")
