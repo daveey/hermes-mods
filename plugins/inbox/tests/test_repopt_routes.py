@@ -43,7 +43,13 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     mirror_evt.set()
                     return True
 
+                compact_calls = []
+                def compact_view(view):
+                    compact_calls.append(view)
+                    return {**view, "compact": True}
+
                 fake_repopt = SimpleNamespace(
+                    compact_loop_view=compact_view,
                     list_loops_and_repos=lambda h, window="7d": {
                         "available": True,
                         "cp_available": True,
@@ -76,6 +82,11 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     mirror_discuss_comment=_fake_mirror,
                 )
 
+                bridge = _load_module("_test_route_read_bridge", BRIDGE_PATH)
+                bridge.get_loop_view = fake_repopt.get_loop_view
+                bridge.compact_loop_view = compact_view
+                fake_repopt.read_loop_view = bridge.read_loop_view
+
                 fake_inbox = SimpleNamespace(
                     home=home,
                     ensure_discussion=lambda key, **kw: {"ok": True, "session_id": "sess-1", "created": False},
@@ -104,6 +115,11 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     self.assertEqual(r.status_code, 200)
                     self.assertEqual(r.json()["version"], 2)
                     self.assertEqual(r.json()["campaign_id"], "c1")
+                    self.assertNotIn("compact", r.json())
+                    r = client.get("/loops/view?lane=alpha&campaign=c1&compact=1")
+                    self.assertEqual(r.status_code, 200)
+                    self.assertTrue(r.json()["compact"])
+                    self.assertEqual(compact_calls[0]["campaign_id"], "c1")
 
                     self.assertEqual(client.get("/loops/view?lane=missing").status_code, 404)
 

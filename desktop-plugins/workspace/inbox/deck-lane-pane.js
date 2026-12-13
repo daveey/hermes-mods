@@ -85,7 +85,7 @@ export function LaneDeckRightPane({ store }) {
   useEffect(() => {
     setQuickIdeaOpen(false)
     if (laneKey) {
-      void store.fetchLoopView?.(laneKey, { silent: true })
+      void store.fetchLoopView?.(laneKey, { silent: true, compact: true, coalesce: true })
     }
   }, [laneKey, selectedGateway])
 

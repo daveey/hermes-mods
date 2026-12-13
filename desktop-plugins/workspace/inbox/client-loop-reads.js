@@ -2,6 +2,7 @@ import { host } from '@hermes/plugin-sdk'
 import { gatewayIds, hubGateway, routedGateway } from './client-feeds.js'
 import { normalizeLoopSpecs } from './client-lane-model.js'
 import { str } from './client-shared.js'
+import { currentHashPath } from './client-desktop-layout.js'
 
 // Policy writes may need a revision read, then a mutation and a bounded refresh.
 export const LANE_MUTATION_TIMEOUT_MS = 45_000
@@ -167,6 +168,7 @@ export function createLoopReads({
       return loopsInflight
     }
     const controlSnapshot = new Map(laneControlAcks)
+    const viewSnapshot = new Map(loopViewFetchSeq)
     const seq = ++loopsFetchSeq
     loopsInflightWin = win
     loopsInflightLoud = !silent || Boolean($loopsLoading.get())
@@ -237,6 +239,21 @@ export function createLoopReads({
           unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : [],
           system_health: chosen.system_health && typeof chosen.system_health === 'object' ? chosen.system_health : null
         })
+        // Portfolio enrichment already computed these views. Publish seeds in
+        // the same turn as the list so all right-pane sections paint together.
+        const views = { ...($loopViewByLane.get() || {}) }
+        for (const entry of chosen.loops || []) {
+          const lane = str(entry?.lane).trim()
+          const seed = entry?.deck_view
+          const previous = views[lane]
+          if (!lane || !seed || (previous?.gateway === chosenGw && !previous.compact)) continue
+          // A list read must not overwrite a detail read started after it.
+          if ((loopViewFetchSeq.get(lane) || 0) !== (viewSnapshot.get(lane) || 0)) continue
+          views[lane] = { ...seed, gateway: chosenGw,
+            lane_summary: mergeLaneControls(lane, seed.lane_summary, controlSnapshot, 'viewPending', chosenGw),
+            governor: mergeLaneControls(lane, seed.governor, controlSnapshot, 'governorPending', chosenGw) }
+        }
+        $loopViewByLane.set(views)
         void deferred.hydrateThreeColumnAfterLoops()
         if (chosen.cp_available && Array.isArray(chosen.loops) && chosen.loops.some(lp => lp && typeof lp.needs_you === 'number')) {
           const gwAsks = ($asks.get() || []).filter(a => a && a.gateway === chosenGw)
@@ -290,17 +307,18 @@ export function createLoopReads({
   const loopViewInFlight = new Map()
   let loopViewLoadingRequest
 
-  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false, afterInflight = false, signal = null } = {}) => {
+  const fetchLoopView = async (lane, { campaign = null, silent = false, coalesce = false, afterInflight = false, signal = null, compact = currentHashPath() !== '/loops', force = false } = {}) => {
     if (signal?.aborted) return null
     const laneKey = str(lane).trim()
     if (!laneKey) return null
+    if (currentHashPath() === '/loops') compact = false
     const campKey = str(campaign).trim()
     const gateway = selectedLoopsGateway()
-    const inflightKey = JSON.stringify([gateway, laneKey, campKey])
+    const inflightKey = JSON.stringify([gateway, laneKey, campKey, compact])
     if (afterInflight && loopViewInFlight.has(inflightKey)) {
       await loopViewInFlight.get(inflightKey)
       if (gateway !== selectedLoopsGateway()) return null
-      return fetchLoopView(laneKey, { campaign, silent, coalesce: true, signal })
+      return fetchLoopView(laneKey, { campaign, silent, coalesce: true, signal, compact, force })
     }
     if (coalesce && loopViewInFlight.has(inflightKey)) {
       return loopViewInFlight.get(inflightKey)
@@ -319,6 +337,8 @@ export function createLoopReads({
       try {
         const qs = new URLSearchParams({ lane: laneKey })
         if (campKey) qs.set('campaign', campKey)
+        if (compact) qs.set('compact', '1')
+        if (force) qs.set('refresh', '1')
         const res = await ctx.rest(`/loops/view?${qs.toString()}`, { connectionId: gateway, timeoutMs: 25_000 })
         if (!isCurrent()) return null
         if (res && typeof res === 'object') {

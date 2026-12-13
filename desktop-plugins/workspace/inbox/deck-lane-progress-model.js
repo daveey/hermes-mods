@@ -64,7 +64,7 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
 
   const groups = rawGroups.length > 0
     ? rawGroups
-    : [...cardsByMs.keys()].map(ms => ({ id: ms, label: ms, sub: '' }))
+    : [...new Set([...cardsByMs.keys(), ...Object.keys(view?.telemetry?.settledByGroup || {}).filter(Boolean)])].map(ms => ({ id: ms, label: ms, sub: '' }))
 
   const rows = groups.map(g => {
     const id = str(g?.id ?? g?.name ?? '').trim()
@@ -75,14 +75,16 @@ export function buildLaneMilestoneRows(view, { includeEmpty = false } = {}) {
     const byName = (nameKey && nameKey !== id) ? (cardsByMs.get(nameKey) || []) : []
     const gCards = byName.length > 0 ? [...byId, ...byName] : byId
 
-    let done = 0
+    const settled = view?.compact ? view?.telemetry?.settledByGroup || {} : {}
+    const historicalDone = (Number(settled[id]) || 0) + (nameKey && nameKey !== id ? Number(settled[nameKey]) || 0 : 0)
+    let done = historicalDone
     let running = 0
     let ciQueue = 0
     let depGated = 0
     let total = 0
 
-    if (gCards.length > 0) {
-      total = gCards.length
+    if (gCards.length > 0 || historicalDone > 0) {
+      total = gCards.length + historicalDone
       for (const c of gCards) {
         const cls = classifyMilestoneCard(c)
         if (cls.bucket === 'done') done += 1

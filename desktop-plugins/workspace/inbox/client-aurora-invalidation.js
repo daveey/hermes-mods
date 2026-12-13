@@ -30,15 +30,10 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
     const campaign = selectedCampaign()
     await Promise.allSettled([
       Promise.resolve().then(() => !disposed && refresh({ force: true, afterInflight: true, signal: controller.signal })),
-      Promise.resolve().then(async () => {
-        // /loops?refresh=1 invalidates both portfolio and detail TTL caches.
-        // Read detail afterwards so the notification cannot just return a cached
-        // pre-event view. The serial scheduler bounds forced refresh concurrency.
-        await fetchLoops({ silent: true, force: true, afterInflight: true, signal: controller.signal })
-        if (lane && !disposed) await fetchLoopView(lane, {
-          campaign, silent: true, afterInflight: true, signal: controller.signal
-        })
-      })
+      Promise.resolve().then(() => !disposed && fetchLoops({ silent: true, force: true, afterInflight: true, signal: controller.signal })),
+      Promise.resolve().then(() => lane && !disposed && fetchLoopView(lane, {
+        campaign, silent: true, force: true, afterInflight: true, signal: controller.signal
+      }))
     ])
     running = false
     // An event during a read needs a trailing pass, not a join of the stale read.

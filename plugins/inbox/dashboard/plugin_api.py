@@ -1401,12 +1401,12 @@ async def loop_view(
     lane: str,
     campaign: Optional[str] = None,
     profile: Optional[str] = None,
+    compact: bool = False,
+    refresh: bool = False,
 ) -> Dict[str, Any]:
-    inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().get_loop_view(inbox.home, lane, campaign_id=campaign),
-    )
+    home = _inbox(profile).home
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().read_loop_view(
+        home, lane, campaign, compact=compact, refresh=refresh))
 
 
 @router.put("/lanes/{lane}/role-frequency")
