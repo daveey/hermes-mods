@@ -46,7 +46,7 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     omitted = {"commandDocuments", "chronology", "chronologyEvents", "skillRoiRuns", "harnessRoiRuns"}
 
     keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
-            "burnSeries", "role_timeline", "working_soon"}
+            "burnSeries", "role_timeline", "working_soon", "backlogDrift"}
     source_telemetry = view.get("telemetry")
 
     def project(value: Any) -> Any:
@@ -256,6 +256,7 @@ def _compute_loop_view(
     rt_path = f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}/role-telemetry"
 
     captured_lane: dict[str, Any] = {}
+    captured_cards: dict[str, dict[str, Any]] = {}
     if isinstance(_raw_lane, dict):
         captured_lane["lane"] = _raw_lane
     if getter is not None:
@@ -282,6 +283,10 @@ def _compute_loop_view(
                     res = _orig_getter(path, params=params)
             else:
                 res = _orig_getter(path, params=params)
+            if path == "/v1/cards" and isinstance(res, dict):
+                for row in res.get("cards") or []:
+                    if isinstance(row, dict) and row.get("id"):
+                        captured_cards[str(row["id"])] = row
             if path == "/v1/lanes" and isinstance(res, dict) and "lane" not in captured_lane:
                 for item in res.get("lanes") or ():
                     if isinstance(item, dict) and str(item.get("name") or "").strip() == lane_name:
@@ -431,6 +436,7 @@ def _compute_loop_view(
     if isinstance(view, dict):
         _enrich_pending_idea_approvals(view, matched_path)
         _lane_controls().enrich_view(view, captured_lane.get("lane") or {}, wm_entry=wm_entry)
+        _project_backlog_drift(view, captured_lane.get("lane") or {}, list(captured_cards.values()))
     with _CACHE_LOCK:
         _VIEW_LAST_ERROR.pop(cache_key, None)
         if _CACHE_GEN == start_gen:

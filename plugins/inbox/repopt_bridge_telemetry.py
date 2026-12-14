@@ -207,6 +207,32 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _project_backlog_drift(view, lane, cards, *, now=None):
+    """Enrich the Deck and Guardian advice without mutating CP policy on a GET."""
+    tel = view.setdefault("telemetry", {})
+    metrics = tel.get("metrics") or {}
+    drift = _backlog_drift_health(
+        lane, cards, closed_24h=metrics.get("closed24h"),
+        tokens_per_min=view.get("live_tokens_per_min"), now=now,
+    )
+    tel["backlogDrift"] = drift
+    health = view.setdefault("health", {})
+    health["backlog_drift"] = drift
+    if drift["status"] != "warn":
+        return
+    if health.get("status") != "error":
+        health["status"] = "warn"
+    guardian = view.setdefault("guardian", _extract_guardian(lane))
+    # Copy CP-owned state: cached lane rows must not acquire local advice.
+    state = dict(guardian.get("guardian_state") or {})
+    guardian["guardian_state"] = state
+    state["backlog_drift"] = drift
+    if guardian.get("guardian_mode") != "off":
+        suggestions = [s for s in state.get("pending_suggestions", [])
+                       if not isinstance(s, dict) or s.get("id") != "backlog-drift"]
+        state["pending_suggestions"] = [*suggestions, drift["recommendation"]]
+
+
 def _extract_portfolio_telemetry(
     view: dict[str, Any],
     base: dict[str, Any],
@@ -301,6 +327,11 @@ def _extract_portfolio_telemetry(
         val = _opt_int(metrics, src_key) if cast is int else _opt_float(metrics, src_key)
         if val is not None:
             out[dst_key] = round(val, 2) if cast is float else val
+
+    if isinstance(tel.get("backlogDrift"), dict):
+        out["backlog_drift"] = tel["backlogDrift"]
+        if tel["backlogDrift"].get("status") == "warn":
+            out.update(_extract_guardian(view.get("guardian")))
 
     next_gate = tel.get("nextFanoutGate")
     if isinstance(next_gate, dict):

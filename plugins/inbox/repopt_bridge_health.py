@@ -82,6 +82,80 @@ def _parse_timestamp_epoch(val: Any) -> Optional[float]:
     return None
 
 
+_BACKLOG_DRIFT_STALL_S = 2 * 3600
+_BACKLOG_DRIFT_CARDS_24H = 10
+_BACKLOG_DRIFT_TOKENS_PER_MIN = 100_000
+
+
+def _backlog_drift_health(
+    lane: dict[str, Any], cards: list[dict[str, Any]], *,
+    closed_24h: Any = None, tokens_per_min: Any = None,
+    now: Optional[float] = None,
+) -> dict[str, Any]:
+    """Read-only heuristic: busy discovery beside a neglected priority card.
+
+    Lane closures are a churn proxy, not a claim that each closure was created
+    by discover. Require an enabled discover dial; missing observations never
+    imply a stall. Explicit progress time takes precedence over bookkeeping
+    updates (e.g. renewing a stale wait). No heartbeat counts as progress.
+    """
+    import math
+
+    def number(value):
+        try:
+            result = float(value) if not isinstance(value, bool) else 0.0
+            return result if math.isfinite(result) and result >= 0 else 0.0
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    now_ts = time.time() if now is None else now
+    policy = lane.get("effective_role_policy") or lane.get("role_policy") or {}
+    dials = policy.get("dials", policy) if isinstance(policy, dict) else {}
+    enabled = isinstance(dials, dict) and str(dials.get("discover")) in {"low", "med", "high"}
+    closures = number(closed_24h)
+    burn = number(tokens_per_min)
+    busy = closures >= _BACKLOG_DRIFT_CARDS_24H or burn >= _BACKLOG_DRIFT_TOKENS_PER_MIN
+    stalled = []
+    for row in cards:
+        if not isinstance(row, dict):
+            continue
+        if row.get("lane") and lane.get("name") and row["lane"] != lane["name"]:
+            continue
+        if str(row.get("status") or "").lower() not in {"ready", "running", "blocked", "scheduled", "review", "waiting"}:
+            continue
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        important = (
+            row.get("flagship") is True or meta.get("flagship") is True
+            or number(row.get("priority")) >= 2
+            or bool(re.search(r"\b(flagship|pilot|priority)\b", str(row.get("title") or ""), re.I))
+        )
+        if not important:
+            continue
+        progress = _parse_timestamp_epoch(row.get("last_progress_at") or meta.get("last_progress_at"))
+        if progress is None:
+            progress = _parse_timestamp_epoch(row.get("updated_at"))
+        if progress is None or not math.isfinite(progress):
+            continue
+        age = now_ts - progress
+        if age > _BACKLOG_DRIFT_STALL_S:
+            stalled.append({"card_id": row.get("id"), "title": row.get("title"),
+                            "status": row.get("status"), "stalled_s": round(age)})
+    stalled.sort(key=lambda row: (-row["stalled_s"], str(row["card_id"])))
+    active = enabled and busy and bool(stalled)
+    return {
+        "status": "warn" if active else "ok",
+        "discover_enabled": enabled,
+        "closed_24h": closures,
+        "tokens_per_min": burn,
+        "stalled_cards": stalled if active else [],
+        "recommendation": ({
+            "id": "backlog-drift",
+            "summary": "Pause discover and address the stalled flagship/priority card before adding backlog.",
+            "role_policy_patch": {"discover": "off"},
+        } if active else None),
+    }
+
+
 def _fmt_age_short(age_s: Optional[float]) -> str:
     if age_s is None or age_s < 0:
         return ""
