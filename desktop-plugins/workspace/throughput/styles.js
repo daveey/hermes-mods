@@ -213,6 +213,13 @@ export const CSS = `
 .hermes-tp-tiles.is-two{grid-template-columns:repeat(2,minmax(0,1fr))}
 .hermes-tp-breakdowns,.hermes-tp-controls-tab{display:flex;flex-direction:column;gap:6px}
 .hermes-tp-table-wrap{overflow-x:auto;margin-top:4px}
+.hermes-tp-burn-scroll{max-height:260px;overflow:auto}
+.hermes-tp-burn-table{table-layout:fixed}
+.hermes-tp-burn-table tbody tr{cursor:default}
+.hermes-tp-burn-table tbody th{font-size:11.5px;text-transform:none;letter-spacing:normal;font-weight:500}
+.hermes-tp-burn-truncate{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hermes-tp-burn-sort{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+.hermes-tp-burn-sort:focus-visible{outline:2px solid var(--ui-text-primary);outline-offset:2px}
 .hermes-tp-table{width:100%;border-collapse:collapse;font-size:11.5px;font-variant-numeric:tabular-nums}
 .hermes-tp-table th{text-align:left;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:var(--ui-text-tertiary);padding:4px 6px;border-bottom:1px solid var(--ui-stroke-secondary,#2a2f39)}
 .hermes-tp-table td{padding:5px 6px;border-bottom:1px solid rgba(127,127,127,.1);vertical-align:middle}

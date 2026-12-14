@@ -9,12 +9,13 @@ import { ValueChart } from './value-chart.js'
 import { SweeperChart, hasAgySweeper } from './sweeper-chart.js'
 import { BreakdownsView, ConcurrencyGuidance } from './breakdowns.js'
 import { ForecastSection, TokenTiles } from './throttle-controls.js'
+import { BurnRateTable } from './burn-rate.js'
 const PANEL_TABS = [['overview', 'Overview'], ['breakdowns', 'Breakdowns'], ['controls', 'Controls']]
 
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sinkPayload = null, sinkStatus = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
+export function Panel({ spend = null, burnTokens = null, payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sinkPayload = null, sinkStatus = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
   const [localTab, setLocalTab] = useState('overview')
   const rawTab = activeTab ?? localTab
   const pickTab = setActiveTab ?? setLocalTab
@@ -127,6 +128,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
         h('div', { className: 'hermes-tp-foot', key: 'foot' }, `Scorecard = full ${view.range} window (trends = 2nd half vs 1st half); chart rates = last ${nowWindow(view.range)} min; ${payload.bucket_s / 60} min buckets.`)
       ] : [h('div', { className: 'hermes-tp-note hermes-tp-pending', key: 'pending', role: 'status' }, status || `Loading ${view.range}\u2026`)])
     ] : tab === 'breakdowns' ? [
+      h(BurnRateTable, { key: 'burn-rates', spend, tokens: burnTokens }),
       payload
         ? h(BreakdownsView, { key: 'breakdowns', payload, valuePayload, sinkPayload, sinkStatus, modelPayload, modelStatus, view, filter, setFilter, colors, modelColors, onOverride, overrideBusy, overrideError })
         : h('div', { key: 'pending', className: 'hermes-tp-note hermes-tp-pending', role: 'status' }, status || `Loading ${view.range}\u2026`)
