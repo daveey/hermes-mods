@@ -60,7 +60,11 @@ checks and effective rulesets. Never export paid keys to Actions or third partie
 without explicit destination-specific authorization.
 
 Keep one end-to-end PR owner; see `references/pr-owner-waits.md`. For fleet incident
-routing see `references/fleet-incident-conditions.md`. Separate Required Invariant
+routing see `references/fleet-incident-conditions.md`. Verify CP hold projections and
+clear APIs independently: watcher authority can project as transient/shared_wall,
+and a wait registration does not authorize clearing watcher controls. The
+preserve_controls breaker-clear path may accept only owning_session; never widen
+client selection based on a two-state conceptual model alone. Separate Required Invariant
 from Suggested Mechanism in handoffs. A source merge is not loaded deployment;
 never restart busy/unknown hosts, weaken safety controls or add soak blockers.
 
