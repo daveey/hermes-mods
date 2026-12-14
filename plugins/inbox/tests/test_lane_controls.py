@@ -386,7 +386,9 @@ def test_ensure_lane_session_uses_only_cp_binding(env, sid):
         {"name": "relay", "session_id": sid},
     ]}
     result = bridge.ensure_lane_session(home, "relay", {"repo_path": "/code/other", "title": "Other"})
-    assert result == {"ok": True, "created": False, "session_id": sid}
+    assert {k: result[k] for k in ("ok", "created", "session_id")} == {"ok": True, "created": False, "session_id": sid}
+    assert result["contract"]["alignment"] == "not verified"
+    assert "OPTIMIZE.md" in result["context"]
     bridge._cp_request.assert_called_once_with("https://example.com", "test", "GET", "/v1/lanes")
     bridge.invalidate_cache.assert_not_called()
 
@@ -422,7 +424,9 @@ def test_ensure_lane_session_route(env):
         client = TestClient(app)
         resp = client.post("/lanes/relay/ensure-session", json={"repo_path": "/code/relay"})
         assert resp.status_code == 200
-        assert resp.json() == {"ok": True, "created": False, "session_id": "local-relay-1"}
+        result = resp.json()
+        assert result["session_id"] == "local-relay-1" and result["created"] is False
+        assert "OPTIMIZE.md" in result["context"]
         bridge._cp_request.assert_called_once_with("https://example.com", "test", "GET", "/v1/lanes")
 
 

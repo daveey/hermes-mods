@@ -47,7 +47,23 @@ continues covering behavior through the facade.
 Lane chat identity comes only from CP `GET /v1/lanes` → `lane.session_id`.
 The `/loops` projections preserve this binding for configured and CP-only lanes.
 `POST /lanes/{lane}/ensure-session` is a read-only compatibility resolver: it
-returns `{ok, created: false, session_id}` or an error for a missing/unbound lane.
+returns `{ok, created: false, session_id, contract, context}` or an error for a missing/unbound lane.
+`contract` reports local OPTIMIZE.md and active spec availability (present/missing/unavailable),
+not semantic alignment or freshness versus remote main. `context` carries the override workflow.
+The registered `pre_llm_call` hook supplies this context only to CP-bound Desktop/TUI lane chats
+(not workers or title/cwd lookalikes), using a 60-second lane-binding read cache.
+
+Use the registered `lane_contract` tool with `action: status, lane: <lane>` to inspect it.
+When the user explicitly overrides a lane invariant or product direction, use
+`action: update, lane: <lane>, requirement: <exact new direction and rejected alternatives>,
+idempotency_key: <stable per-turn key>`. This files a priority-1 builder card owned by the
+canonical lane chat, requiring a merged PR updating OPTIMIZE.md / affected active specs and
+reconciling contradictory backlog cards. It never edits live repo files or hub-local skills.
+Retries must reuse the key; ambiguous POST failures are not retried internally.
+Discussion of options alone is not approval to realign. Repo specs + Kanban cards are the source
+of truth. Optionally set only `discover` off through existing lane policy while realigning,
+recording its prior value and restoring only your own change after merge; the helper never
+silently pauses/resumes the lane or changes other policy dials.
 It never scans session titles/cwds, creates or unarchives sessions, moves cards,
 or archives historical `project_inbox_*` sessions. CP owns lane-session creation.
 Desktop lane clicks and Discuss in Lane Chat resolve this binding afresh; Discuss

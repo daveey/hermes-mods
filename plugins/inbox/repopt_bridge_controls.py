@@ -41,7 +41,7 @@ def _lane_controls():
 
 
 def _find_lane_repo_path(home: Path, lane: str) -> str:
-    repopt = _load_repopt()
+    repopt = _load_repoptimizer()
     if repopt is None:
         return ""
     for item in _discover_loops(home, repopt):
@@ -54,6 +54,8 @@ def _controls_bridge():
     return SimpleNamespace(_cp_config=_cp_config, _cp_request=_cp_request,
                            _cp_put_or_create_lane=_cp_put_or_create_lane,
                            _find_lane_repo_path=_find_lane_repo_path,
+                           lane_contract_status=lane_contract_status,
+                           lane_contract_context=lane_contract_context,
                            invalidate_cache=invalidate_cache)
 
 

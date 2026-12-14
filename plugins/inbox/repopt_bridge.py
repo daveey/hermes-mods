@@ -1,6 +1,6 @@
 """Backward-compatible facade for the Inbox/repoptimizer bridge.
 
-Implementation lives in focused sibling modules. All bridge functions retain
+Implementation lives in focused sibling modules (including Lane Chat contracts). All bridge functions retain
 this module's globals: callers historically patch private helpers and replace
 cache state here, and each path-based load must own independent locks/caches.
 """

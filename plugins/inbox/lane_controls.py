@@ -542,4 +542,6 @@ def ensure_lane_session(bridge, home, lane, payload=None):
     sid = row.get("session_id")
     if not isinstance(sid, str) or not sid.strip():
         raise RuntimeError(f"Lane {lane_key} has no canonical chat session")
-    return {"ok": True, "created": False, "session_id": sid}
+    contract = bridge.lane_contract_status(home, lane_key)
+    return {"ok": True, "created": False, "session_id": sid,
+            "contract": contract, "context": bridge.lane_contract_context(lane_key, contract)}

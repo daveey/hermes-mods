@@ -225,6 +225,39 @@ def handle_types(args: dict, **_) -> str:
         return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
 
 
+LANE_CONTRACT_SCHEMA = {
+    "name": "lane_contract",
+    "description": "Read a lane's OPTIMIZE.md / active spec contract status and requirement-override guidance. "
+                   "When the user explicitly changes a lane invariant or product direction, use update to file "
+                   "a priority-1 PR card updating repo specs, not only hub-local skills. Discussion is not approval.",
+    "parameters": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["status", "update"]},
+        "lane": {"type": "string"}, "requirement": {"type": "string"},
+        "idempotency_key": {"type": "string", "description": "Stable per-override key; reuse on retries."},
+    }, "required": ["action", "lane"], "additionalProperties": False},
+}
+
+
+def _contract_bridge():
+    return _load_mtime_module(Path(__file__).with_name("repopt_bridge.py"), "_hermes_lane_contract")
+
+
+def handle_lane_contract(args: dict, **context) -> str:
+    try:
+        from hermes_constants import get_hermes_home
+        bridge = _contract_bridge()
+        home = get_hermes_home()
+        if args.get("action") == "status":
+            result = bridge.ensure_lane_session(home, args.get("lane"))
+        elif args.get("action") == "update":
+            result = bridge.create_lane_contract_update(home, args.get("lane"), args)
+        else:
+            raise ValueError("action must be status or update")
+        return json.dumps(result)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+
+
 def _pre_llm_call(session_id=None, **context):
     routed = None
     try:
@@ -237,6 +270,15 @@ def _pre_llm_call(session_id=None, **context):
             log.info("inbox: %s accepted by a user turn", session_id)
     except Exception:
         log.debug("inbox: accept hook failed", exc_info=True)
+    if (session_id and context.get("platform") in ("desktop", "tui")
+            and not os.environ.get("HERMES_KANBAN_TASK")):
+        try:
+            from hermes_constants import get_hermes_home
+            text = _contract_bridge().lane_chat_contract_context(get_hermes_home(), session_id)
+            if text:
+                return {"context": "\n".join(filter(None, [(routed or {}).get("context"), text]))}
+        except Exception:
+            log.debug("inbox: lane contract context unavailable", exc_info=True)
     return routed
 
 
@@ -518,6 +560,8 @@ def register(ctx) -> None:
                       emoji="📥", description="Read back the decision on an Inbox card by key")
     ctx.register_tool(name="inbox_types", toolset="inbox", schema=TYPES_SCHEMA, handler=handle_types,
                       emoji="📥", description="List, show or define Inbox card types")
+    ctx.register_tool(name="lane_contract", toolset="inbox", schema=LANE_CONTRACT_SCHEMA,
+                      handler=handle_lane_contract, emoji="📋", description="Read or realign lane repository contracts")
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     try:
         ctx.register_cli_command("inbox", "Hermes Inbox: post, list, act on and archive proposals", _setup_cli,
