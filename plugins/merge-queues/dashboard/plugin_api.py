@@ -164,12 +164,17 @@ def invalidate():
         _cache.clear()
 
 
+def _status_read(range_key):
+    # ensure/config share the Service lock with Store initialization, which can
+    # make a CP request. Never acquire that lock on the ASGI event loop.
+    service().ensure()
+    return cached_status(range_key)
+
+
 @router.get('/status')
 async def status(range: str = Query('24h', pattern='^(6h|24h|7d)$')):  # noqa: A002 -- public query name
     try:
-        svc = service()
-        svc.ensure()
-        body = await asyncio.to_thread(cached_status, range)
+        body = await asyncio.to_thread(_status_read, range)
     except ValueError:
         raise HTTPException(400, 'invalid_range') from None
     except HTTPException:

@@ -68,6 +68,31 @@ def api(monkeypatch, tmp_path, _sqlite_test_backend):
 AUTH = {'Authorization': f'Bearer {TOKEN}'}
 
 
+def test_status_initialization_does_not_block_event_loop(api, monkeypatch):
+    import asyncio
+    import threading
+
+    svc = api.mod.service()
+    entered, release = threading.Event(), threading.Event()
+    def ensure():
+        entered.set()
+        assert release.wait(2)
+    monkeypatch.setattr(svc, 'ensure', ensure)
+    monkeypatch.setattr(api.mod, 'cached_status', lambda _: {'ok': True})
+    monkeypatch.setattr(api.mod, 'pusher', lambda: types.SimpleNamespace(note=lambda _: None))
+
+    async def check():
+        task = asyncio.create_task(api.mod.status('24h'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            # This coroutine must run while ensure is blocked in another thread.
+            assert not task.done()
+        finally:
+            release.set()
+        assert await task == {'ok': True}
+    asyncio.run(check())
+
+
 def test_status_requires_auth(api):
     assert api.client.get(f'{PREFIX}/status').status_code == 401
     assert api.client.get(f'{PREFIX}/status', headers=AUTH).status_code == 200
