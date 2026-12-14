@@ -307,6 +307,8 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
                         {"ask_id": "a1", "lane": "alpha"},
                         {"ask_id": "a2", "session_id": "project_inbox_alpha"},
                         {"ask_id": "a3", "context": {"lane": "default"}},
+                        {"ask_id": "closed", "lane": "alpha", "status": "closed"},
+                        {"ask_id": "resolved", "lane": "default", "status": "resolved"},
                     ]
                 }
             if path == "/v1/lanes/alpha/role-telemetry":
@@ -563,13 +565,15 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             gamma_live = next(lp for lp in res_live["loops"] if lp["lane"] == "gamma")
             self.assertEqual(gamma_live["needs_you"], 0, "authoritative /v1/asks=[] must not be inflated by next_gate.hasHumanHold")
             self.assertEqual(res_live["aurora_lanes"]["gamma"]["needs_you"], 0)
+            self.assertEqual(next(p for p in res_live["project_role_mixes"] if p["lane"] == "gamma")["needs_you"], 0)
 
             asks_fail[0] = True
             self.bridge.invalidate_cache()
             res_fb = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
             gamma_fb = next(lp for lp in res_fb["loops"] if lp["lane"] == "gamma")
-            self.assertEqual(gamma_fb["needs_you"], 1, "falls back to next_gate.hasHumanHold when /v1/asks fails")
-            self.assertEqual(res_fb["aurora_lanes"]["gamma"]["needs_you"], 1)
+            self.assertEqual(gamma_fb["needs_you"], 0, "does not invent asks from next_gate.hasHumanHold when /v1/asks fails")
+            self.assertEqual(res_fb["aurora_lanes"]["gamma"]["needs_you"], 0)
+            self.assertEqual(next(p for p in res_fb["project_role_mixes"] if p["lane"] == "gamma")["needs_you"], 0)
 
 
 

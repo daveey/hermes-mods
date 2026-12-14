@@ -21,6 +21,46 @@ const sp = await import('../../session-panel/view.js')
 const { atom, host } = await import('@hermes/plugin-sdk')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+const { getLaneBlockingAsks } = await import('../client-lane-model.js')
+test('shared blocking-ask selector keeps sidebar and Deck counts equal across healthy and stale snapshots', () => {
+  const entries = [
+    { uid: 'raw', raw: { lane: ' ALPHA ' } },
+    { uid: 'context', raw: { context: { lane: 'alpha' } } },
+    { uid: 'matched', raw: { lane: 'beta' } },
+    { uid: 'other', raw: { lane: 'beta' } },
+    { uid: 'resolved', resolvedByAgent: true, raw: { lane: 'alpha' } },
+    { uid: 'idea', kind: 'idea_approval', raw: { lane: 'alpha' } },
+    { uid: 'raw-idea', raw: { kind: 'idea_approval', lane: 'alpha' } },
+    { uid: 'unattributed', raw: {} }, null
+  ]
+  const matchLoopForEntry = e => e.uid === 'matched' ? { lane: ' Alpha ' } : null
+  assert.deepEqual(getLaneBlockingAsks(entries, 'ALPHA', matchLoopForEntry).map(e => e.uid), ['raw', 'context', 'matched'])
+  assert.equal(getLaneBlockingAsks(entries).length, 5)
+  assert.deepEqual(getLaneBlockingAsks(null, 'alpha'), [])
+  assert.equal(getLaneBlockingAsks(entries, 'alpha').length, 2)
+  const store = m.createStore({ rest: () => new Promise(() => {}) })
+  try {
+    store.matchLoopForEntry = matchLoopForEntry
+    store.$selectedLoopLane.set('alpha')
+    store.$attention.set(entries)
+    store.$loopsData.set({ loops: [{ lane: 'alpha', needs_you: 99, next_gate: { hasHumanHold: true } }] })
+    for (const healthy of [true, false]) {
+      store.$asksHealthy.set({ local: healthy })
+      store.$asksMeta.set({ stale: !healthy })
+      const rows = m.buildSidebarLaneRows({ loopsData: store.$loopsData.get(), attention: entries, matchLoopForEntry, asksHealthy: { local: healthy } })
+      assert.equal(rows[0].needsYou, 3)
+      const deck = render(m.LaneDeckRightPane({ store }))
+      assert.match(text(slot(deck, 'lane-kpi-waiting')[0]), /Needs You3/)
+      store.$laneDeckWaitingScope.set('all')
+      assert.match(text(slot(render(m.LaneDeckRightPane({ store })), 'lane-kpi-waiting')[0]), /Needs You5/)
+      store.$laneDeckWaitingScope.set('lane')
+    }
+    const rows = m.buildSidebarLaneRows({ loopsData: { lanes_without_loop: [{ lane: 'alpha' }, { lane: 'ghost', needs_you: 99 }] }, attention: entries, matchLoopForEntry })
+    assert.deepEqual(rows.map(r => [r.lane, r.needsYou]), [['alpha', 3]])
+  } finally { store.dispose() }
+})
+
 test('Lane Deck selection-to-committed-hydration RUM is not a background poll timer', async () => {
   const samples = [], effects = []
   host.rum = { action: (...a) => samples.push(a) }
