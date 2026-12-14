@@ -134,7 +134,8 @@ def test_display_project_read_overlaps_metadata_in_request_context(tmp_path, mon
     assert sorted(observations) == [('metadata', 'named', True), ('project', 'named', True)]
 
 
-def test_display_metadata_refusal_joins_project_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize('acquisition_failure', [False, True])
+def test_display_metadata_refusal_joins_project_work(tmp_path, monkeypatch, acquisition_failure):
     inbox = store.Inbox(home=tmp_path)
     joined = []
     class Future:
@@ -153,8 +154,16 @@ def test_display_metadata_refusal_joins_project_work(tmp_path, monkeypatch):
     monkeypatch.setattr(store, '_load_mtime_module', lambda path, name:
                         SimpleNamespace(get=lambda *args: Pool()) if name == '_inbox_display_pools' else original(path, name))
     monkeypatch.setattr(inbox, 'exists', lambda: True)
-    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *args, **kwargs: Side())
-    assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
+    def read(*args, **kwargs):
+        if acquisition_failure:
+            raise RuntimeError('connection refused')
+        return Side()
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', read)
+    if acquisition_failure:
+        with pytest.raises(RuntimeError, match='connection refused'):
+            inbox.display_snapshot()
+    else:
+        assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
     assert joined
 
 
