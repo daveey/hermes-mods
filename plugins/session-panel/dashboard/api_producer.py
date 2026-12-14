@@ -153,6 +153,12 @@ def _run_board(f, lane_type) -> None:
         lane.close()
 
 
+def _tick_timeout_rest(f) -> float:
+    # Source wakes and cold demand must not reset an outage cooldown. Wait on
+    # stopped, not _wake (which is continuously set on an active gateway).
+    return max(0.0, f.__dict__.get('_tick_timeout_until', 0.0) - time.monotonic())
+
+
 def _run(f) -> None:
     saved = (None, None)  # (rev, watched chats) last written
     saved_at = 0.0
@@ -172,6 +178,11 @@ def _run(f) -> None:
                 continue
             if f.stopped.is_set():
                 break
+            rest = _tick_timeout_rest(f)
+            if rest:
+                f.stopped.wait(rest)
+                if f.stopped.is_set():
+                    break
             _settle(f, last)
             if f.stopped.is_set():
                 break
@@ -208,9 +219,14 @@ def _run(f) -> None:
                         tick_started = last = time.monotonic()
                         f.__dict__['_full_pass'] = (tick_started, 0.0)  # a pass that raises earns no rest
                         f.tick()
+                        f.__dict__.pop('_tick_timeout_count', None)
+                        f.__dict__.pop('_tick_timeout_until', None)
                         ended = time.monotonic()
                         f.__dict__['_full_pass'] = (ended, ended - tick_started)
             except TimeoutError as exc:
+                count = min(6, f.__dict__.get('_tick_timeout_count', 0) + 1)
+                f.__dict__['_tick_timeout_count'] = count
+                f.__dict__['_tick_timeout_until'] = time.monotonic() + min(120.0, 6.0 * 2 ** (count - 1))
                 log.warning('session-panel feed tick timed out: %s', exc)
             except Exception as exc:
                 if _load_feed()._is_shutdown_futures_error(exc, f.stopped.is_set()):

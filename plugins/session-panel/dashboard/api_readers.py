@@ -181,8 +181,9 @@ class CoreReaders(_CardDetailReaders):
             yield
             return
         sessions = list(dict.fromkeys(sessions))
-        scope: dict[str, Any] = {'lineages': {}, 'cards': {}}
         held = getattr(self._local, 'pass_reads', None)
+        scope: dict[str, Any] = {'lineages': {}, 'cards': {}, 'deadline':
+            held['deadline'] if held is not None else time.monotonic() + _AURORA_BOARD_BATCH_BUDGET_S}
         self._local.batch = scope
         try:
             try:
@@ -198,8 +199,6 @@ class CoreReaders(_CardDetailReaders):
                         [s, *((rows.get(s) or {}).get('_lineage_ids') or [])]))[:50]
             # Only supported core translators participate. Older cores and the
             # direct HTTP fallback retain their existing serial/error semantics.
-            if held is None:
-                scope['deadline'] = time.monotonic() + _AURORA_BOARD_BATCH_BUDGET_S
             client = self._aurora_pass_client(held if held is not None else scope)
             if client is not None:
                 scope['aurora_client'] = client
@@ -563,7 +562,8 @@ class CoreReaders(_CardDetailReaders):
         unique_ids = list(dict.fromkeys(session_ids))
         rows = {}
         missing_ids = []
-        held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+        held = (getattr(self._local, 'pass_reads', None)
+                or getattr(self._local, 'batch', None))
         if held is None:
             self._aurora_sessions_lock.acquire()
         else:
@@ -596,7 +596,8 @@ class CoreReaders(_CardDetailReaders):
                     return _as.get_sessions_batch(
                         missing_ids, profile_name=profile, include_lineage=include_lineage)
 
-                held = getattr(getattr(self, '_local', None), 'pass_reads', None)
+                held = (getattr(self._local, 'pass_reads', None)
+                        or getattr(self._local, 'batch', None))
                 if held is None:
                     fetched = fetch()
                 else:
