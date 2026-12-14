@@ -177,6 +177,28 @@ class Connection(_base.CPPostgresConnection):
                 return sorted(items, key=lambda row: row['updated_at'], reverse=True)
             after = next_after
 
+    def display_metadata(self):
+        """One read-only SQL batch for display rows and tracking metadata.
+
+        Never used by mutation/conditional reads or transaction snapshots.
+        """
+        if self._closed or self.in_transaction or not self.read_only:
+            raise storage.ProgrammingError('display batch requires a read-only connection')
+        result = self._post('/v1/stores/pg-schema/inbox/exec', {
+            'read_only': True,
+            'statements': [
+                {'sql': "SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC", 'params': []},
+                {'sql': "SELECT target_key, session_id, updated_at FROM discussions "
+                        "UNION ALL SELECT NULL AS target_key, session_id, updated_at FROM items "
+                        "ORDER BY updated_at DESC", 'params': []},
+            ],
+        })
+        parts = result.get('results', [])
+        if len(parts) != 2:
+            raise storage.OperationalError('invalid display metadata batch')
+        return tuple(_base.PGCursor(p['columns'], p['rows'], p.get('rowcount', -1), True).fetchall()
+                     for p in parts)
+
     def get_item(self, session_id):
         try:
             row = self._get('/v1/stores/inbox/items/' + urllib.parse.quote(session_id, safe=''))

@@ -107,3 +107,43 @@ def test_transaction_closed_and_live_test_guards(bridge, monkeypatch):
     conn.base_url = 'https://example.com'
     with pytest.raises(bridge.storage.OperationalError, match='live Aurora access blocked'):
         conn.get_item('a')
+
+
+def test_display_metadata_is_one_read_only_batch(bridge, monkeypatch):
+    posts = []
+    def post(self, path, payload):
+        posts.append((path, payload))
+        return {'results': [
+            {'columns': ['session_id', 'updated_at'], 'rows': [['a', 1]], 'rowcount': 1},
+            {'columns': ['target_key', 'session_id', 'updated_at'], 'rows': [['k', 'd', 2], [None, 'a', 1]], 'rowcount': 2},
+        ]}
+    monkeypatch.setattr(bridge.Connection, '_post', post)
+    conn = bridge.Connection('http://127.0.0.1:1', 'fixture', 'ns')
+    with pytest.raises(bridge.storage.ProgrammingError):
+        conn.display_metadata()  # writers/transaction snapshots never use the display batch
+    conn.read_only = True
+    items, metadata = conn.display_metadata()
+    assert len(posts) == 1 and posts[0][1]['read_only'] is True and len(posts[0][1]['statements']) == 2
+    assert [r['session_id'] for r in items] == ['a']
+    assert [tuple(r) for r in metadata] == [('k', 'd', 2), (None, 'a', 1)]
+
+
+def test_display_batch_failure_falls_back_to_independent_reads(bridge, monkeypatch, tmp_path):
+    """A failed shared batch must not hide open cards that the separate reads can still return."""
+    inbox = store.Inbox(home=tmp_path)
+    class Side:
+        def display_metadata(self):
+            raise RuntimeError('batch timeout')
+        def list_items(self):
+            return [dict(session_id='a', updated_at=1)]
+        def execute(self, sql):
+            raise RuntimeError('discussions unavailable')
+        def close(self):
+            pass
+    seen = []
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *a, **k: Side())
+    monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: None)
+    monkeypatch.setattr(inbox, '_reader', lambda **kw: seen.append(kw) or (_ for _ in ()).throw(RuntimeError('stop')))
+    inbox.display_snapshot()
+    assert seen == [{'preflight': False}]  # rows survived the batch failure; display skips the preflight

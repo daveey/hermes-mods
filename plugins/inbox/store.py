@@ -360,13 +360,15 @@ def _aurora(db) -> bool:
     return getattr(db, "_aurora_primary", False) is True
 
 
-def _open_cp_sessions(home: Path, *, read_only: bool = False):
+def _open_cp_sessions(home: Path, *, read_only: bool = False, preflight: bool = True):
     # Admission precedes even importing core. A file path passed to SessionDB
     # would force SQLite on its reader, and a shared default handle could reuse
     # an already-bound local provider. Bind only the explicit CP repositories.
     url, token = Inbox._pg_bridge().config(home)
     adapter = _load_mtime_module(Path(__file__).with_name("cp_sessions.py"), "_hermes_inbox_cp_sessions")
-    return adapter.CPSessions(Path(home).resolve(), url, token, read_only=read_only)
+    # Pass preflight only when skipping it, so default callers keep the original call shape.
+    extra = {} if preflight else {"preflight": False}
+    return adapter.CPSessions(Path(home).resolve(), url, token, read_only=read_only, **extra)
 
 
 def _call_sessions_repo(db, method: str, *args, **kwargs):
@@ -475,10 +477,13 @@ class Inbox(_Posting, _Noise, _Queries, _Actions, _Discussions):
             return self._db_factory()
         return _open_cp_sessions(self.home)
 
-    def _reader(self):
-        """Use a read-only CP session handle unless a test supplied a factory."""
+    def _reader(self, *, preflight: bool = True):
+        """Use a read-only CP session handle unless a test supplied a factory.
+
+        Only display-only snapshots pass preflight=False (skips the readiness round trip).
+        """
         factory = self._read_factory or self._db_factory
-        return factory() if factory is not None else _open_cp_sessions(self.home, read_only=True)
+        return factory() if factory is not None else _open_cp_sessions(self.home, read_only=True, preflight=preflight)
 
     @staticmethod
     def _close(db) -> None:

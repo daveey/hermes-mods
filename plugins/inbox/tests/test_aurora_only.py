@@ -265,6 +265,10 @@ for read_only, open_sessions in ((True, inbox._reader), (False, inbox._sessions)
     with_session.close()
     assert events[-3:] == [('open', scope_for(home=profile), read_only),
                            ('ready', scope_for(home=profile)), ('close', scope_for(home=profile))]
+# Display-only snapshots may skip the readiness preflight; every other reader keeps it.
+quick = inbox._reader(preflight=False)
+quick.close()
+assert events[-2:] == [('open', scope_for(home=profile), True), ('close', scope_for(home=profile))]
 plugin = load('__init__')
 assert plugin._poster_for('session') == ('cron · default', str(home))
 assert events[-3:] == [('open', scope_for(home=home), True),

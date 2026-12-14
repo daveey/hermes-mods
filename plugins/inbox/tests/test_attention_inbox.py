@@ -151,7 +151,7 @@ def inbox_env(tmp_path, monkeypatch, no_inbox_watcher_leaks):
 
     fake_db = FakeSessionDB(tmp_path / "state.db")
     monkeypatch.setattr(store_mod.Inbox, "_sessions", lambda self: fake_db)
-    monkeypatch.setattr(store_mod.Inbox, "_reader", lambda self: fake_db)
+    monkeypatch.setattr(store_mod.Inbox, "_reader", lambda self, **kw: fake_db)
     yield tmp_path, fake_db, pr_dir
     for watcher in api_mod.WATCHES.values():
         watcher.stop.set()
