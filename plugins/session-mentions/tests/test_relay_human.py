@@ -551,8 +551,11 @@ def test_guard_without_core_module_uses_the_mirror(relay, monkeypatch):
 
 
 def test_real_core_verify_is_guarded(relay, monkeypatch):
-    """End to end against core's own verify() through state.db, where core has the module (PR #1583)."""
+    """Legacy core verify() used a local task connection and returned a relay stamp."""
     krh = pytest.importorskip("hermes_cli.kanban_relayed_human")
+    import inspect
+    if "state_db" not in inspect.signature(krh.verify).parameters:
+        pytest.skip("core uses the canonical transcript verify API (covered below)")
     _sent, home = relay
     monkeypatch.setattr(sm.rf, "_hermes_home", lambda: home)
     monkeypatch.setattr(sm.rh, "_core", lambda: krh)
@@ -568,6 +571,49 @@ def test_real_core_verify_is_guarded(relay, monkeypatch):
         assert named["message_id"] > 0  # core alone would mark this relay ...
         assert _guard(session=session)["action"] == "block"  # ... the guard refuses it first
         assert "refused" in _comment(session=session)  # and the mods cross_task path refuses it too
+
+
+@pytest.mark.parametrize("rows,body,core_refuses,guard_blocks", [
+    (["[coach] Your message ends on a problem you could fix"],
+     "[coach] Your message ends on a problem you could fix", True, True),
+    (["[selfheal-probe] Reply with just: ok"],
+     "[selfheal-probe] Reply with just: ok", True, True),
+    (["[selfheal-probe] Reply with just: ok", "ok"], "ok", False, True),
+    (["use the left one"], "use the left one", False, False),
+    (["use the left one"], "the user chose left", True, False),
+])
+def test_real_core_canonical_verify_and_mods_guard(
+        relay, monkeypatch, rows, body, core_refuses, guard_blocks):
+    """Exercise real core's CP verifier and the additional whole-probe-session guard."""
+    import inspect
+    from types import SimpleNamespace
+
+    krh = pytest.importorskip("hermes_cli.kanban_relayed_human")
+    if "body" not in inspect.signature(krh.verify).parameters:
+        pytest.skip("core predates the canonical transcript verify API")
+    _sent, home = relay
+    monkeypatch.setattr(sm.rh, "_core", lambda: krh)
+    # Bind the real verifier to this test's reference transcript, not a live CP.
+    def page(session_id, **kwargs):
+        return {"session_id": session_id, **sm.rh._message_page(session_id, **kwargs)}
+    monkeypatch.setattr(krh, "aurora_sessions", SimpleNamespace(get_messages=page))
+    from agent import delegation_context
+    monkeypatch.setattr(delegation_context, "is_delegated_child_process_context", lambda: False)
+    for i, content in enumerate(rows):
+        _user_message(home, "chat-1", 1700.0 + i, content)
+
+    if core_refuses:
+        with pytest.raises(ValueError, match="typed user reply|verbatim reply"):
+            krh.verify("chat-1", body=body)
+    else:
+        assert krh.verify("chat-1", body=body) is None
+    result = _guard(body=body)
+    if guard_blocks:
+        assert result["action"] == "block"
+        assert "refused" in _comment(message=body)
+        assert _sent == []
+    else:
+        assert result is None  # core, not the pre-tool guard, enforces verbatim text
 
 
 @pytest.mark.parametrize('raw_id', [1.9, '1', True, 1])
