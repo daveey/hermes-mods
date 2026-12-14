@@ -509,6 +509,68 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             self.assertEqual(def_deg["tokens_per_min"], 300.0, "retains last-good role_mix across transient role-telemetry timeout")
             self.assertIn("default", {p["lane"] for p in degraded_res["project_role_mixes"]})
 
+    def test_authoritative_empty_asks_not_inflated_by_next_gate_human_hold(self) -> None:
+        code_root = Path(self.tmp.name) / "code"
+        gamma = code_root / "gamma"
+        _make_git_dir(gamma)
+        _write_minimal_repopt(gamma, lane="gamma", slug="softmax-universe/gamma")
+
+        asks_fail = [False]
+
+        def _cp_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {
+                            "name": "gamma",
+                            "paused": False,
+                            "running": 5,
+                            "blocked": 3,
+                            "next_gate": {"cardId": "t_1", "hasHumanHold": True},
+                        }
+                    ]
+                }
+            if path == "/v1/asks":
+                if asks_fail[0]:
+                    raise TimeoutError("asks unavailable")
+                return {"asks": []}
+            if path == "/v1/workers":
+                return {"workers": []}
+            return {}
+
+        fake_repopt = _build_fake_repoptimizer()
+        orig_build = fake_repopt.loop_view.build_unified_view
+
+        def _with_hold_gate(getter, lane_name, **kw):
+            base = orig_build(getter, lane_name, **kw)
+            base["telemetry"] = {
+                **(base.get("telemetry") or {}),
+                "nextFanoutGate": {"cardId": "t_1", "hasHumanHold": True},
+            }
+            return base
+
+        fake_repopt.loop_view.build_unified_view = _with_hold_gate
+        fake_cp = SimpleNamespace(config=lambda home: ("http://127.0.0.1:9999", "tok"), get=_cp_get)
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(self.bridge, "_code_root", return_value=code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake_repopt),
+        ):
+            self.bridge.invalidate_cache()
+            res_live = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            gamma_live = next(lp for lp in res_live["loops"] if lp["lane"] == "gamma")
+            self.assertEqual(gamma_live["needs_you"], 0, "authoritative /v1/asks=[] must not be inflated by next_gate.hasHumanHold")
+            self.assertEqual(res_live["aurora_lanes"]["gamma"]["needs_you"], 0)
+
+            asks_fail[0] = True
+            self.bridge.invalidate_cache()
+            res_fb = self.bridge.list_loops_and_repos(self.home, force_refresh=True)
+            gamma_fb = next(lp for lp in res_fb["loops"] if lp["lane"] == "gamma")
+            self.assertEqual(gamma_fb["needs_you"], 1, "falls back to next_gate.hasHumanHold when /v1/asks fails")
+            self.assertEqual(res_fb["aurora_lanes"]["gamma"]["needs_you"], 1)
+
 
 
 def test_cron_delivery_warning_does_not_mask_as_stale_execution_failure(tmp_path):

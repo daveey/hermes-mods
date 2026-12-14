@@ -22,12 +22,33 @@ export function renderWaitingAsks({
     ? jsxs('div', {
         'data-slot': 'lane-deck-waiting',
         'data-empty': 'true',
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, #22c55e 6%, transparent)', fontSize: '0.72rem' },
+        'data-stale': asksStale ? 'true' : undefined,
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          padding: '7px 10px',
+          borderRadius: 8,
+          border: `1px solid ${asksStale ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : C.border}`,
+          background: asksStale ? 'color-mix(in srgb, #f59e0b 6%, transparent)' : 'color-mix(in srgb, #22c55e 6%, transparent)',
+          fontSize: '0.72rem'
+        },
         children: [
-          jsx('span', { style: { color: '#22c55e', fontWeight: 600 }, children: `✓ 0 blocked cards waiting on you in ${row.title}` }),
-          allLanesAskCount > 0
-            ? jsx('button', { type: 'button', className: BTN, onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'), style: { height: 20, padding: '0 7px', fontSize: '0.63rem', color: '#ef4444' }, children: `All Lanes (${allLanesAskCount})` })
-            : null
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+            children: [
+              jsx('span', {
+                style: { color: asksStale ? '#f59e0b' : '#22c55e', fontWeight: 600 },
+                children: asksStale
+                  ? `0 cached blocked cards in ${row.title} · Asks stale`
+                  : `✓ 0 blocked cards waiting on you in ${row.title}`
+              }),
+              allLanesAskCount > 0
+                ? jsx('button', { type: 'button', className: BTN, onClick: () => store.$laneDeckWaitingScope.set(waitingScope === 'all' ? 'lane' : 'all'), style: { height: 20, padding: '0 7px', fontSize: '0.63rem', color: '#ef4444' }, children: `All Lanes (${allLanesAskCount})` })
+                : null
+            ]
+          }),
+          asksStale ? jsx(AsksStaleBanner, { asksMeta, onRetry: () => store.refresh(), compact: true }) : null
         ]
       })
     : jsxs('div', {
