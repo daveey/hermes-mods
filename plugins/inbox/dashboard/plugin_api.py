@@ -240,21 +240,12 @@ def _sidecar_paths() -> list:
     return paths
 
 
+def _cache_support():
+    return _load_mtime_module(Path(__file__).with_name("cache_support.py"), "_inbox_cache_support")
+
+
 def _asks_payload_fingerprint(asks: Any) -> tuple:
-    if not isinstance(asks, list):
-        return ()
-    out = []
-    for a in asks:
-        if not isinstance(a, dict):
-            continue
-        out.append((
-            str(a.get("id") or a.get("ask_id") or ""),
-            str(a.get("card_id") or ""),
-            str(a.get("state") or a.get("status") or ""),
-            str(a.get("updated_at") or ""),
-        ))
-    out.sort()
-    return tuple(out)
+    return _cache_support().asks_fingerprint(asks)
 
 
 def _stream_config():
@@ -344,7 +335,9 @@ class _Watch:
         with self.lock:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
-        _invalidate_items_cache()
+        # Unrelated global CP events are frequent. Keep the last bounded-age
+        # display snapshot for SWR; explicit refresh still waits for canonical data.
+        _invalidate_items_cache(clear=False, stale=True)
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
         ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
@@ -432,20 +425,16 @@ async def ping() -> Dict[str, Any]:
     return {"ok": True, "api": 4}
 
 
-def _evict_oldest_locked(cache: dict, max_entries: int) -> None:
-    while len(cache) > max_entries:
-        oldest_key = min(cache, key=lambda k: cache[k][0])
-        cache.pop(oldest_key, None)
-
-
 _ITEMS_TTL_S = 5.0
 _ITEMS_STALE_TTL_S = 120.0
 _ITEMS_CACHE_MAX = 64
 _ITEMS_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 _ITEMS_CACHE_LOCK = threading.Lock()
 _ITEMS_GEN = 0
+_ITEMS_EVENT_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
 _ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
+_ITEMS_DIRTY: set[ItemsCacheKey] = set()
 
 
 def _items_swr_enabled() -> bool:
@@ -454,11 +443,20 @@ def _items_swr_enabled() -> bool:
     return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-def _invalidate_items_cache(clear: bool = True) -> None:
-    global _ITEMS_GEN
+def _invalidate_items_cache(clear: bool = True, *, stale: bool = False) -> None:
+    global _ITEMS_GEN, _ITEMS_EVENT_GEN
     with _ITEMS_CACHE_LOCK:
-        _ITEMS_GEN += 1
-        _ITEMS_CACHE.clear() if clear else None
+        if stale:
+            _ITEMS_EVENT_GEN += 1
+        else:
+            _ITEMS_GEN += 1
+        if clear:
+            _ITEMS_CACHE.clear()
+            _ITEMS_DIRTY.clear()
+        elif stale:
+            # Preserve timestamps; storms must not extend stale lifetime.
+            _ITEMS_DIRTY.clear()
+            _ITEMS_DIRTY.update(_ITEMS_CACHE)
 
 
 def _items_cache_key() -> tuple[str, str]:
@@ -513,25 +511,24 @@ def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
 
 
 def _items_payload_fingerprint(payload: Optional[Dict[str, Any]]) -> tuple:
-    if not isinstance(payload, dict):
-        return ((), ())
-    items = tuple(sorted(
-        (str(i.get("session_id") or i.get("id") or ""), str(i.get("updated_at") or i.get("state") or ""))
-        for i in (payload.get("items") or []) if isinstance(i, dict)
-    ))
-    asks = _asks_payload_fingerprint(payload.get("asks"))
-    return (items, asks)
+    return _cache_support().items_fingerprint(payload)
 
 
 def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
+        start_event_gen = _ITEMS_EVENT_GEN
     payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload()
     stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
             _ITEMS_CACHE[key] = (time.monotonic(), payload)
-            _evict_oldest_locked(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
+            _cache_support().evict_oldest(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
+            if start_event_gen == _ITEMS_EVENT_GEN:
+                _ITEMS_DIRTY.discard(key)
+            else:
+                _ITEMS_DIRTY.add(key)
+            _ITEMS_DIRTY.intersection_update(_ITEMS_CACHE)
             stored = True
     if stored and prev_payload is not None and _items_payload_fingerprint(payload) != _items_payload_fingerprint(prev_payload):
         try:
@@ -561,7 +558,6 @@ def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[s
 
 
 def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
-    global _ITEMS_GEN
     if not snapshot and not _items_swr_enabled():
         return _gather_items_payload(include_asks=include_asks)
     key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
@@ -573,14 +569,18 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
         hit = _ITEMS_CACHE.get(key)
         if hit is not None:
             age = now - hit[0]
-            if age < _ITEMS_TTL_S:
+            if age < _ITEMS_TTL_S and key not in _ITEMS_DIRTY:
                 return {**hit[1], "cache_state": "fresh"} if snapshot else hit[1]
             stale_hit = hit[1] if age < _ITEMS_STALE_TTL_S or snapshot else None
     if stale_hit is not None:
         _schedule_items_refresh(key, prev_payload=stale_hit)
         return {**stale_hit, "cache_state": "stale"} if snapshot else stale_hit
     if not snapshot:
-        return _refresh_items_cache(key)
+        # A cold or expired entry is shared by overlapping ordinary reads.
+        # Forced reads deliberately use their trailing coalescer instead.
+        with _ITEMS_CACHE_LOCK:
+            generation = _ITEMS_GEN
+        return _cache_support().cold((key, generation), lambda: _refresh_items_cache(key))
     _schedule_items_refresh(key, prev_payload=None)  # cold: never wait on the gather
     return {"items": [], "asks": [], "asks_ok": False, "profile": _profile(), "feed": FEED_ID, "cache_state": "warming"}
 
@@ -958,7 +958,7 @@ def _refresh_vetting_summary_cache(key: tuple[str, str], home: Path, rng: str) -
     with _VETTING_SUMMARY_CACHE_LOCK:
         if _VETTING_SUMMARY_GEN == start_gen:
             _VETTING_SUMMARY_CACHE[key] = (time.monotonic(), res)
-            _evict_oldest_locked(_VETTING_SUMMARY_CACHE, _VETTING_SUMMARY_CACHE_MAX)
+            _cache_support().evict_oldest(_VETTING_SUMMARY_CACHE, _VETTING_SUMMARY_CACHE_MAX)
     return res
 
 
