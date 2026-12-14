@@ -1,6 +1,7 @@
 """Metadata readers select CP even with absent or stale legacy files."""
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import sqlite3
 from sqlite_fixture import _SCHEMA
@@ -108,18 +109,19 @@ def test_display_project_read_overlaps_metadata_in_request_context(tmp_path, mon
     import contextvars
     scope = contextvars.ContextVar('display_scope', default='wrong')
     entered, metadata_started = threading.Event(), threading.Event()
+    observations = []
     inbox = store.Inbox(home=tmp_path)
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript(_SCHEMA)
     def project(*args):
-        assert scope.get() == 'named'
         entered.set()
-        assert metadata_started.wait(2), 'project lookup serialized ahead of metadata'
+        observations.append(('project', scope.get(), metadata_started.wait(2)))
         return None
     def metadata(*args, **kwargs):
-        assert entered.wait(2), 'metadata serialized ahead of project lookup'
+        overlapped = entered.wait(2)
         metadata_started.set()
+        observations.append(('metadata', scope.get(), overlapped))
         return db
     monkeypatch.setattr(inbox, 'exists', lambda: True)
     monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', metadata)
@@ -129,6 +131,31 @@ def test_display_project_read_overlaps_metadata_in_request_context(tmp_path, mon
         assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
     finally:
         scope.reset(token)
+    assert sorted(observations) == [('metadata', 'named', True), ('project', 'named', True)]
+
+
+def test_display_metadata_refusal_joins_project_work(tmp_path, monkeypatch):
+    inbox = store.Inbox(home=tmp_path)
+    joined = []
+    class Future:
+        def result(self):
+            joined.append(True)
+            return '/project'
+    class Pool:
+        def submit(self, *args):
+            return Future()
+    class Side:
+        def execute(self, *args):
+            raise RuntimeError('refused')
+        def close(self):
+            pass
+    original = store._load_mtime_module
+    monkeypatch.setattr(store, '_load_mtime_module', lambda path, name:
+                        SimpleNamespace(get=lambda *args: Pool()) if name == '_inbox_display_pools' else original(path, name))
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *args, **kwargs: Side())
+    assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
+    assert joined
 
 
 def test_empty_display_snapshot_does_not_open_sessions(tmp_path, monkeypatch):

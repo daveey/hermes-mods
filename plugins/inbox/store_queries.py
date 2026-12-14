@@ -336,7 +336,10 @@ class _Queries:
                 # Do not present tracked sessions as social when metadata is unavailable.
                 tracked = set() if side is None else None
             try:
-                pr_dir = project.result() if tracked is not None else None
+                # Join even when metadata failed: never abandon submitted work
+                # and let failed requests occupy the shared project pool.
+                project_path = project.result()
+                pr_dir = project_path if tracked is not None else None
             except Exception:
                 pr_dir = None
             has_social = bool(pr_dir)
