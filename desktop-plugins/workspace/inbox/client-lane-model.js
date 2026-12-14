@@ -57,7 +57,20 @@ export function fmtLaneTokensPerMin(v) {
   return '<1'
 }
 
-export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention = [], asksHealthy = {}, matchLoopForEntry = null } = {}) {
+/** Blocking asks from the attention snapshot; a null lane selects all lanes.
+ * Keep ideas separate and use the same cached snapshot even when asks are stale.
+ */
+export function getLaneBlockingAsks(attention, laneKey = null, matchLoopForEntry = null) {
+  const lane = laneKey == null ? null : str(laneKey).trim().toLowerCase()
+  return (Array.isArray(attention) ? attention : []).filter(entry => {
+    if (!entry || entry.resolvedByAgent || entry.kind === 'idea_approval' || entry.raw?.kind === 'idea_approval') return false
+    if (lane === null) return true
+    const matched = typeof matchLoopForEntry === 'function' ? matchLoopForEntry(entry) : null
+    return str(matched?.lane || entry.raw?.lane || entry.raw?.context?.lane).trim().toLowerCase() === lane
+  })
+}
+
+export function buildSidebarLaneRows({ loopsData, attention = [], matchLoopForEntry = null } = {}) {
   const ld = loopsData && typeof loopsData === 'object' ? loopsData : {}
   const loops = Array.isArray(ld.loops) ? ld.loops : []
   const projectRoleMixes = Array.isArray(ld.project_role_mixes) ? ld.project_role_mixes : []
@@ -75,20 +88,11 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     extraByLane.set(ln, l)
   }
 
-  const liveNeedsYouByLane = new Map()
-  const gwKey = str(loopsGateway).trim()
-  const loopsGwAsksHealthy = gwKey
-    ? Boolean(asksHealthy && typeof asksHealthy === 'object' && asksHealthy[gwKey] === true)
-    : Boolean(asksHealthy && typeof asksHealthy === 'object' && Object.values(asksHealthy).some(Boolean))
-  if (Array.isArray(attention)) {
-    for (const entry of attention) {
-      if (!entry || entry.resolvedByAgent || entry.kind === 'idea_approval' || entry.raw?.kind === 'idea_approval') continue
-      const matched = typeof matchLoopForEntry === 'function' ? matchLoopForEntry(entry) : null
-      const raw = entry.raw && typeof entry.raw === 'object' ? entry.raw : {}
-      const ctxObj = raw.context && typeof raw.context === 'object' ? raw.context : {}
-      const ln = str(matched?.lane || raw.lane || ctxObj.lane).trim().toLowerCase()
-      if (ln) liveNeedsYouByLane.set(ln, (liveNeedsYouByLane.get(ln) || 0) + 1)
-    }
+  const countsByLane = new Map()
+  const blockingCount = lane => {
+    const key = str(lane).trim().toLowerCase()
+    if (!countsByLane.has(key)) countsByLane.set(key, getLaneBlockingAsks(attention, key, matchLoopForEntry).length)
+    return countsByLane.get(key)
   }
 
   const isActiveUnlinked = (ln, l) => Boolean(l) && (
@@ -97,8 +101,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     || (Number(l.scheduled ?? 0) || 0) > 0
     || (Number(l.blocked ?? 0) || 0) > 0
     || (Number(l.cb_tripped ?? 0) || 0) > 0
-    || (Number(l.needs_you ?? 0) || 0) > 0
-    || (liveNeedsYouByLane.get(ln.toLowerCase()) || 0) > 0
+    || blockingCount(ln) > 0
     || (Number(l.tokens_per_min ?? l.tokens_per_sec ?? 0) || 0) > 0
     || parseMaxCap(l.max_concurrent_runs) !== null
     || Boolean(l.paused)
@@ -161,20 +164,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     )
     const isStuck = cbTripped > 0 || (!missingLane && !isPaused && running === 0 && blocked > 0)
     const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, concAttr })
-    const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
-    const hasHold = Boolean(nextGate?.hasHumanHold)
-    const rawBackendNeedsYou = lp?.needs_you ?? pm?.needs_you ?? al?.needs_you
-    const hasExplicitBackendNeedsYou = (
-      (typeof rawBackendNeedsYou === 'number' && Number.isFinite(rawBackendNeedsYou))
-      || (typeof rawBackendNeedsYou === 'string' && rawBackendNeedsYou.trim() !== '' && Number.isFinite(Number(rawBackendNeedsYou)))
-    )
-    const backendNeedsYou = hasExplicitBackendNeedsYou
-      ? Math.max(0, Number(rawBackendNeedsYou))
-      : (hasHold ? 1 : 0)
-    const liveCount = liveNeedsYouByLane.get(lane.toLowerCase()) || 0
-    const needsYou = loopsGwAsksHealthy
-      ? liveCount
-      : Math.max(liveCount, backendNeedsYou)
+    const needsYou = blockingCount(lane)
 
     const explicitTpm = lp?.tokens_per_min ?? pm?.tokens_per_min ?? al?.tokens_per_min
     const explicitTps = lp?.tokens_per_sec ?? pm?.tokens_per_sec ?? al?.tokens_per_sec

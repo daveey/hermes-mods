@@ -186,7 +186,6 @@ def _compute_loops_and_repos(
     role_policy_presets: Optional[Any] = None
     shared_cp_responses: dict[str, dict[str, Any]] = {}
     needs_you_by_lane: dict[str, int] = {}
-    asks_available = False
     if cp_cfg is not None:
         base_url, token = cp_cfg
 
@@ -231,9 +230,8 @@ def _compute_loops_and_repos(
                 shared_cp_responses["/v1/asks"] = asks_resp
                 asks_list = asks_resp.get("asks")
                 if isinstance(asks_list, list):
-                    asks_available = True
                     for ask in asks_list:
-                        if isinstance(ask, dict) and (ask_lane := _ask_lane(ask)):
+                        if isinstance(ask, dict) and ask.get("status", "open") == "open" and (ask_lane := _ask_lane(ask)):
                             needs_you_by_lane[ask_lane] = needs_you_by_lane.get(ask_lane, 0) + 1
         except Exception:
             log.debug("repopt_bridge: GET /v1/asks failed", exc_info=True)
@@ -412,15 +410,9 @@ def _compute_loops_and_repos(
     for entry in loops:
         lname = str(entry.get("lane") or "").strip()
         if lname:
-            ng = entry.get("next_gate")
-            has_hold = bool(isinstance(ng, dict) and ng.get("hasHumanHold"))
             entry["tokens_per_sec"] = tokens_per_sec_by_lane.get(lname, 0.0)
             entry["tokens_per_min"] = tokens_per_min_by_lane.get(lname, 0.0)
-            entry["needs_you"] = (
-                needs_you_by_lane.get(lname, 0)
-                if asks_available
-                else max(needs_you_by_lane.get(lname, 0), 1 if has_hold else 0)
-            )
+            entry["needs_you"] = needs_you_by_lane.get(lname, 0)
             loops_by_lane[lname] = entry
             if lname in role_mix_by_lane:
                 entry["role_mix"] = role_mix_by_lane[lname]
@@ -429,13 +421,6 @@ def _compute_loops_and_repos(
     for name in sorted(raw_aurora_lanes):
         raw_ln = raw_aurora_lanes[name]
         summary = _lane_summary(raw_ln)
-        ng = summary.get("next_gate")
-        has_hold = bool(isinstance(ng, dict) and ng.get("hasHumanHold"))
-        aurora_needs_you = (
-            max(needs_you_by_lane.get(name, 0), int((loops_by_lane.get(name) or {}).get("needs_you") or 0))
-            if asks_available
-            else max(needs_you_by_lane.get(name, 0), int((loops_by_lane.get(name) or {}).get("needs_you") or 0), 1 if has_hold else 0)
-        )
         aurora_entry: dict[str, Any] = {
             **raw_ln,
             **summary,
@@ -444,7 +429,7 @@ def _compute_loops_and_repos(
             "has_loop": name in configured_lanes,
             "tokens_per_sec": tokens_per_sec_by_lane.get(name, 0.0),
             "tokens_per_min": tokens_per_min_by_lane.get(name, 0.0),
-            "needs_you": aurora_needs_you,
+            "needs_you": needs_you_by_lane.get(name, 0),
         }
         if name in role_mix_by_lane:
             aurora_entry["role_mix"] = role_mix_by_lane[name]
@@ -484,7 +469,6 @@ def _compute_loops_and_repos(
             "concurrency_capped": bool((loop_entry or aurora_entry or raw_ln_dict).get("concurrency_capped")),
             "tokens_per_sec": tokens_per_sec_by_lane.get(lname, 0.0),
             "tokens_per_min": tokens_per_min_by_lane.get(lname, 0.0),
-            "needs_you": max(needs_you_by_lane.get(lname, 0), int((loop_entry or {}).get("needs_you") or 0), int((aurora_entry or {}).get("needs_you") or 0)),
             "paused": bool(src_counts.get("paused")),
             "max_concurrent_runs": raw_ln_dict.get("max_concurrent_runs"),
             "max_concurrent_runs_set_by": raw_ln_dict.get("max_concurrent_runs_set_by"),
@@ -493,6 +477,7 @@ def _compute_loops_and_repos(
             **policy_fields,
             **guardian_fields,
             **rmix,
+            "needs_you": needs_you_by_lane.get(lname, 0),
             "role_roi": rmix.get("role_roi") if isinstance(rmix.get("role_roi"), dict) else None,
         })
 

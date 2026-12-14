@@ -670,7 +670,7 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     assert.equal(slot(collapsedSec, 'lane-table-row').length, 0)
     assert.equal(slot(collapsedSec, 'lanes-column-headers').length, 0)
 
-    // Multi-gateway guard: local asksHealthy=true must NOT zero out hub-gw backendNeedsYou when hub-gw /items is unhealthy, owner/repo slugs strip owner/, and watch-main green restore is NOT marked throttled
+    // Counts use the same attention snapshot as Lane Deck, even when a gateway is unhealthy.
     // Also verifies openTasks does not double-count in_ci_mq on top of scheduled + blocked / remaining
     const mgRows = m.buildSidebarLaneRows({
       loopsData: {
@@ -689,9 +689,9 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
       ],
       asksHealthy: { local: true, 'hub-gw': false }
     })
-    assert.equal(mgRows.find(r => r.lane === 'repoptimizer').needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
+    assert.equal(mgRows.find(r => r.lane === 'repoptimizer').needsYou, 0, 'does not invent asks from backend counts when asks are unhealthy')
     assert.equal(mgRows.find(r => r.lane === 'gamma').needsYou, 0, 'explicit backend needs_you=0 is not overridden by next_gate.hasHumanHold or idea_approval')
-    assert.equal(mgRows.find(r => r.lane === 'legacy-hold').needsYou, 1, 'falls back to next_gate.hasHumanHold only when backend needs_you is omitted')
+    assert.equal(mgRows.find(r => r.lane === 'legacy-hold').needsYou, 0, 'does not invent asks from next_gate.hasHumanHold')
     assert.equal(mgRows.find(r => r.lane === 'repoptimizer').title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
     const bbRestored = mgRows.find(r => r.lane === 'babybear')
     assert.equal(bbRestored.openTasks, 10, 'openTasks must not double-count in_ci_mq on top of scheduled + blocked / remaining')

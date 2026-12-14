@@ -16,6 +16,7 @@ import {
   normalizeLoopSpecs,
   str
 } from './aurora-client.js'
+import { getLaneBlockingAsks } from './client-lane-model.js'
 import { buildDagCardMap, resolveDagNodeStatus } from './deck-dag.js'
 import { summarizeLaneGuardian } from './deck-guardian.js'
 import { renderPendingIdeas, renderWaitingAsks } from './deck-lane-asks.js'
@@ -143,15 +144,11 @@ export function LaneDeckRightPane({ store }) {
           : { label: 'IDLE', color: C.muted }
 
   // Waiting on You items (strictly blocking cards preventing work; pending idea approvals live in their own section)
-  const allBlockingAsks = attention.filter(e => e && !e.resolvedByAgent && e.kind !== 'idea_approval' && e.raw?.kind !== 'idea_approval')
+  const allBlockingAsks = getLaneBlockingAsks(attention)
   const allLanesAskCount = allBlockingAsks.length
   const laneAttentionAsks = waitingScope === 'all'
     ? allBlockingAsks
-    : allBlockingAsks.filter(e => {
-        const m = store.matchLoopForEntry?.(e)
-        const raw = e.raw || {}
-        return str(m?.lane || raw.lane || raw.context?.lane || '').trim().toLowerCase() === laneKey.toLowerCase()
-      })
+    : getLaneBlockingAsks(attention, laneKey, store.matchLoopForEntry)
   const rawPendingIdeas = (
     Array.isArray(view?.pending_idea_approvals) && view.pending_idea_approvals.length > 0
       ? view.pending_idea_approvals
