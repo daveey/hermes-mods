@@ -311,6 +311,12 @@ class _Queries:
         """
         result = {"items": [], "social_sessions": [], "discussions": {}}
         side = db = None
+        # Project routing is independent of Inbox metadata. Overlap its remote
+        # read instead of adding its network latency to every profile snapshot.
+        import contextvars
+        pool = _load_mtime_module(Path(__file__).with_name('dashboard') / 'pools.py',
+                                  '_inbox_display_pools').get('inbox-projects', 6)
+        project = pool.submit(contextvars.copy_context().run, routing_module().project_path, self.home, 'pr')
         try:
             side = self._pg_bridge().read_connection(self.home, timeout=2) if self.exists() else None
             try:
@@ -330,7 +336,10 @@ class _Queries:
                 # Do not present tracked sessions as social when metadata is unavailable.
                 tracked = set() if side is None else None
             try:
-                pr_dir = routing_module().project_path(self.home, "pr") if tracked is not None else None
+                # Join even when metadata failed: never abandon submitted work
+                # and let failed requests occupy the shared project pool.
+                project_path = project.result()
+                pr_dir = project_path if tracked is not None else None
             except Exception:
                 pr_dir = None
             has_social = bool(pr_dir)
@@ -348,6 +357,11 @@ class _Queries:
                 result["social_sessions"] = self.social_sessions(_tracked_ids=tracked, _db=db, _pr_dir=pr_dir)
             return result
         finally:
+            # Connection acquisition can also fail before the normal join.
+            try:
+                project.result()
+            except Exception:
+                pass
             if side is not None:
                 side.close()
             if db is not None:
