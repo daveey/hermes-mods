@@ -243,6 +243,15 @@ class _AuroraPassReads:
         Mirror core's exact open-board fast path and per-owner terminal query.
         Never use a truncated terminal list as authority for open membership.
         """
+        # Membership is independent of lineage transport. Start it immediately
+        # so a slow session batch and the open-board snapshot share wall time.
+        opened_kwargs = dict(include_terminal=False, limit=500)
+        try:
+            self._prefetch_futures.append(self._pool.submit(
+                self._warm_once, ('list', tuple(sorted(opened_kwargs.items()))),
+                lambda: self.client.list_cards(**opened_kwargs)))
+        except RuntimeError:
+            return
         for ids in lineages:
             if self._stopped.is_set():
                 return

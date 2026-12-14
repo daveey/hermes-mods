@@ -72,6 +72,8 @@ def _fake_aurora_readers(tmp_path, monkeypatch):
     r = api.CoreReaders.__new__(api.CoreReaders)
     r._state_db = tmp_path / 'state.db'
     r._aurora_sessions_lock = threading.Lock()
+    r._aurora_io_lock = threading.Lock()
+    r._aurora_io = None
     r._aurora_sessions_cache = collections.OrderedDict()
     r.conn = lambda path: None
     r._aurora_profile_gateway = lambda: ('default', '')

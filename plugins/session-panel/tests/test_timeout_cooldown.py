@@ -122,3 +122,28 @@ def test_pass_close_does_not_wait_for_late_coordinator():
     finally:
         release.set()
         pool.shutdown(wait=True)
+
+def test_board_membership_starts_before_session_transport(monkeypatch, tmp_path):
+    api = _load_api()
+    reader = api.CoreReaders(state_db=tmp_path / 'state.db')
+    entered, release = threading.Event(), threading.Event()
+    class Client:
+        def list_cards(self, **kwargs):
+            if not kwargs.get('owning_session_id'):
+                entered.set()
+                assert release.wait(2)
+            return []
+    shared = api._AuroraPassReads(Client())
+    monkeypatch.setattr(reader, '_aurora_pass_client', lambda scope: shared)
+    def rows(sessions, **kwargs):
+        assert entered.wait(1)  # not serialized after lineage HTTP
+        release.set()
+        return {}
+    monkeypatch.setattr(reader, '_aurora_session_rows', rows)
+    try:
+        with reader.batch(['S']):
+            assert reader._batch_scope()['aurora_client'] is shared
+    finally:
+        release.set()
+        shared.close()
+        reader.retire()

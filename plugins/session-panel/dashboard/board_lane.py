@@ -402,7 +402,7 @@ class BoardLane:
                     except Exception:
                         log.warning('session-panel board batch scope unavailable; reading unshared', exc_info=True)
                 while todo:
-                    if (reads and callable(getattr(rd, 'batch_deadline_expired', None))
+                    if (succeeded and callable(getattr(rd, 'batch_deadline_expired', None))
                             and rd.batch_deadline_expired()):
                         break
                     session, _token, _base, admitted_at = todo[0]
