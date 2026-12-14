@@ -48,24 +48,6 @@ def canonical(api, monkeypatch):
     return rows, reads
 
 
-def test_cp_events_keep_bounded_snapshot_but_force_reads_are_fresh(api, canonical):
-    rows, reads = canonical
-    old = api._get_items_cached()
-    key = api._items_cache_key()
-    timestamp = api._ITEMS_CACHE[key][0]
-    pushed = []
-    watcher = api._Watch(emit=lambda payload: pushed.append(payload))
-    rows['items'][0]['state'] = 'new'
-    for _ in range(10):
-        watcher.notify()
-    assert len(pushed) == 10
-    assert api._ITEMS_CACHE[key][0] == timestamp  # events never extend stale lifetime
-    assert api._get_items_cached() is old
-    assert reads == [True]
-    assert api._get_items_cached(refresh=True)['items'][0]['state'] == 'new'
-    assert reads == [True, True]
-
-
 @pytest.mark.parametrize("age", [0, 10])
 def test_refresh_bypasses_warm_and_stale_snapshots(api, canonical, age):
     rows, reads = canonical

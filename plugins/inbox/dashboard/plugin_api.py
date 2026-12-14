@@ -344,9 +344,7 @@ class _Watch:
         with self.lock:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
-        # Keep the bounded SWR snapshot under frequent CP events. Desktop event
-        # reads use refresh=1; ordinary polls must not become cold misses.
-        _invalidate_items_cache(clear=False)
+        _invalidate_items_cache()
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
         ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
