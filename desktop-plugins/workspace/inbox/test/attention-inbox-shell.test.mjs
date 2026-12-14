@@ -683,11 +683,14 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
         ]
       },
       loopsGateway: 'hub-gw',
-      attention: [{ uid: 'local-tweet', category: 'tweets', raw: {} }],
+      attention: [
+        { uid: 'local-tweet', category: 'tweets', raw: {} },
+        { uid: 'idea-1', kind: 'idea_approval', raw: { kind: 'idea_approval', lane: 'gamma' } }
+      ],
       asksHealthy: { local: true, 'hub-gw': false }
     })
     assert.equal(mgRows.find(r => r.lane === 'repoptimizer').needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
-    assert.equal(mgRows.find(r => r.lane === 'gamma').needsYou, 0, 'explicit backend needs_you=0 is not overridden by next_gate.hasHumanHold')
+    assert.equal(mgRows.find(r => r.lane === 'gamma').needsYou, 0, 'explicit backend needs_you=0 is not overridden by next_gate.hasHumanHold or idea_approval')
     assert.equal(mgRows.find(r => r.lane === 'legacy-hold').needsYou, 1, 'falls back to next_gate.hasHumanHold only when backend needs_you is omitted')
     assert.equal(mgRows.find(r => r.lane === 'repoptimizer').title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
     const bbRestored = mgRows.find(r => r.lane === 'babybear')
