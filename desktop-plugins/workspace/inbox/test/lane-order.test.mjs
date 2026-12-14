@@ -83,7 +83,9 @@ test('collapsed sections hide their lanes without discarding them and preserve d
     assert.deepEqual(names(store),['beta'])
     const tree = render(m.LanesSidebarSection({store}))
     assert.equal(slot(tree,'lanes-section-resize').length,1)
-    assert.equal(slot(tree,'lane-group').length,2)
+    assert.equal(slot(tree,'lane-group').length,1)
+    assert.equal(slot(tree,'lane-list').length,1)
+    assert.equal(slot(tree,'lane-group-header').length,1)
     store.updateSidebarSection('section-1',{collapsed:false})
     assert.deepEqual(names(store),['beta','alpha'])
   } finally {store.dispose()}

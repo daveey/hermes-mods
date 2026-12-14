@@ -83,6 +83,16 @@ Required invariant: preserve behavior, registration/disposal, routing, and one
 canonical store per registration. Static acyclic modules are the supported
 mechanism, not permission to introduce another polling/store owner.
 
+## Sidebar sections
+
+Lanes outside named sections remain a plain list without a heading or filled
+container. Named sections use a subtle theme-relative fill, with the chevron and
+title left of lane names and section actions on the right. Populated append
+zones stay four pixels tall during lane drags: expanding them shifts collapsed
+headers under the pointer. Empty named sections retain a visible drop hint.
+Ordering, section membership and collapse persistence use the existing local
+organization store; no lane policy is changed.
+
 ## Tests
 
     node --test desktop-plugins/workspace/inbox/test/ui-contracts.test.mjs
