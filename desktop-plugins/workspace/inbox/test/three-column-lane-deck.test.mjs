@@ -969,6 +969,18 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.match(text(kpiWaiting), /Needs You01 ideas/)
     assert.equal(slot(ideasOnlyTree, 'lane-deck-ideas').length, 1, 'Ideas to Approve stays mounted independently when Waiting on You is empty')
     assert.equal(slot(slot(ideasOnlyTree, 'lane-deck-ideas')[0], 'lane-waiting-idea-card').length, 1)
+
+    // When asks are stale and waitingTotal is 0, render stale warning + retry instead of green "0 blocked cards"
+    const prevAsksMeta = store.$asksMeta.get()
+    store.$asksMeta.set({ stale: true, lastSyncedAt: Date.now() - 60_000, gateway: 'local', reason: 'Control plane unreachable' })
+    const staleEmptyTree = render(m.LaneDeckRightPane({ store }))
+    const waitingStaleEmpty = slot(staleEmptyTree, 'lane-deck-waiting')[0]
+    assert.equal(waitingStaleEmpty.props['data-empty'], 'true')
+    assert.equal(waitingStaleEmpty.props['data-stale'], 'true')
+    assert.match(text(waitingStaleEmpty), /0 cached blocked cards .* Asks stale/)
+    assert.equal(slot(waitingStaleEmpty, 'inbox-asks-stale-banner').length, 1, 'shows compact stale banner with retry when empty lane asks are stale')
+    store.$asksMeta.set(prevAsksMeta)
+
     store.$attention.set(prevAttention)
     store.$decidedSpecFiles.set(prevDecided)
   } finally {

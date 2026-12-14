@@ -676,6 +676,8 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
       loopsData: {
         loops: [
           { lane: 'repoptimizer', title: 'softmax-universe/repoptimizer', running: 1, needs_you: 2, tokens_per_sec: 50 },
+          { lane: 'gamma', title: 'gamma', running: 5, needs_you: 0, next_gate: { hasHumanHold: true } },
+          { lane: 'legacy-hold', title: 'legacy-hold', running: 0, next_gate: { hasHumanHold: true } },
           { lane: 'babybear', title: 'babybear', running: 2, ready: 1, scheduled: 5, blocked: 2, in_ci_mq: 3, remaining: 10, max_concurrent_runs: 16, max_concurrent_runs_set_by: 'repopt:watch-main', max_concurrent_runs_reason: 'main_green_restore: abc123 [restore_cap=16]', concurrency_capped: false },
           { lane: 'craftmax', title: 'craftmax', running: 2, max_concurrent_runs: 12, max_concurrent_runs_set_by: 'david', health: { watch_main: { main_state: 'red' } } }
         ]
@@ -685,6 +687,8 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
       asksHealthy: { local: true, 'hub-gw': false }
     })
     assert.equal(mgRows.find(r => r.lane === 'repoptimizer').needsYou, 2, 'preserves backendNeedsYou when loopsGateway asks are not healthy')
+    assert.equal(mgRows.find(r => r.lane === 'gamma').needsYou, 0, 'explicit backend needs_you=0 is not overridden by next_gate.hasHumanHold')
+    assert.equal(mgRows.find(r => r.lane === 'legacy-hold').needsYou, 1, 'falls back to next_gate.hasHumanHold only when backend needs_you is omitted')
     assert.equal(mgRows.find(r => r.lane === 'repoptimizer').title, 'repoptimizer', 'strips owner/ org prefix from repo slug titles in sidebar lanes')
     const bbRestored = mgRows.find(r => r.lane === 'babybear')
     assert.equal(bbRestored.openTasks, 10, 'openTasks must not double-count in_ci_mq on top of scheduled + blocked / remaining')

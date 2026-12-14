@@ -163,10 +163,11 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const isCiRed = !missingLane && isLaneMainCiRed({ watchMain: wm, concAttr })
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
     const hasHold = Boolean(nextGate?.hasHumanHold)
-    const backendNeedsYou = Math.max(
-      Number(lp?.needs_you ?? pm?.needs_you ?? al?.needs_you ?? 0) || 0,
-      hasHold ? 1 : 0
-    )
+    const rawBackendNeedsYou = lp?.needs_you ?? pm?.needs_you ?? al?.needs_you
+    const hasExplicitBackendNeedsYou = rawBackendNeedsYou != null && Number.isFinite(Number(rawBackendNeedsYou))
+    const backendNeedsYou = hasExplicitBackendNeedsYou
+      ? Math.max(0, Number(rawBackendNeedsYou))
+      : (hasHold ? 1 : 0)
     const liveCount = liveNeedsYouByLane.get(lane.toLowerCase()) || 0
     const needsYou = loopsGwAsksHealthy
       ? liveCount
