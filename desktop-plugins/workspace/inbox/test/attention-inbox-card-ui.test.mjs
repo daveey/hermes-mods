@@ -3,6 +3,44 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { m, host, sleep, render, all, text, slot } from '../test-support/attention-inbox.mjs'
 
+test('ask summaries hydrate peek only when opened, cache the result, and route to the worker', async () => {
+  const calls = []
+  const messages = [{ role: 'assistant', content: 'Lazy worker context' }]
+  const store = m.createStore({
+    storage: { get: (_k, fallback) => fallback, set() {} },
+    rest: async path => {
+      calls.push(path)
+      if (path === '/items') return { items: [], asks: [{
+        ask_id: 'lazy-ask', session_id: 'owner', worker_session_id: 'worker-lazy',
+        title: 'Lazy ask', ask_kind: 'decision', created_at: 1
+      }], social_sessions: [] }
+      if (path.startsWith('/peek?')) return { messages }
+      return {}
+    }
+  })
+  const previous = globalThis.__onUseEffect
+  try {
+    await store.refresh()
+    const entry = store.$attention.get()[0]
+    assert.equal('peek_messages' in entry.raw, false)
+    assert.deepEqual(entry.peekMessages, [])
+    assert.equal(calls.filter(p => p.startsWith('/peek?')).length, 0)
+    globalThis.__onUseEffect = fn => fn()
+    render(m.AttentionCardDetail({ store, entry, isActive: false }))
+    assert.equal(calls.filter(p => p.startsWith('/peek?')).length, 0)
+    render(m.AttentionCardDetail({ store, entry, isActive: true }))
+    await sleep(0)
+    assert.deepEqual(calls.filter(p => p.startsWith('/peek?')), ['/peek?session=worker-lazy'])
+    assert.deepEqual(store.$peekCache.get()[store.peekKeyFor(entry)], messages)
+    render(m.AttentionCardDetail({ store, entry, isActive: true }))
+    await sleep(0)
+    assert.equal(calls.filter(p => p.startsWith('/peek?')).length, 1)
+  } finally {
+    globalThis.__onUseEffect = previous
+    store.dispose()
+  }
+})
+
 test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-place riffItem, 5s Undo toast, and Peek worker session', async () => {
   host.activeConnectionId = () => 'local'
   host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }

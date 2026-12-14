@@ -752,16 +752,36 @@ def test_normalize_attention_ask_and_get_items_canonical_fields(inbox_env, monke
     monkeypatch.setenv("HERMES_INBOX_ENABLE_AURORA_IN_TESTS", "1")
     monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
     monkeypatch.setattr(api_mod, "_aurora_asks", lambda: StubAsks)
+    transcript = [{"role": "tool", "content": "raw-tool-schema-output" * 10000}]
+    raw_open_decision["peek_messages"].extend(transcript)
+    snapshot = {
+        "items": [{"session_id": "proposal", "title": "Proposal", "peek_messages": transcript}],
+        "social_sessions": [{"session_id": "social", "title": "Draft", "peek_messages": transcript}],
+        "discussions": {},
+    }
+    monkeypatch.setattr(store_mod.Inbox, "display_snapshot", lambda self: snapshot)
     app = FastAPI()
     app.include_router(api_mod.router)
     client = TestClient(app)
     resp = client.get("/items")
     assert resp.status_code == 200
-    asks_out = resp.json()["asks"]
+    payload = resp.json()
+    assert payload["items"] and payload["social_sessions"]
+    for collection in ("items", "asks", "social_sessions"):
+        assert all("peek_messages" not in row for row in payload[collection])
+    assert "raw-tool-schema-output" not in resp.text
+    assert "peek_messages" in snapshot["items"][0]  # do not mutate shared snapshots
+    assert "peek_messages" in snapshot["social_sessions"][0]
+    asks_out = payload["asks"]
     assert len(asks_out) == 2
     assert all(a.get("attention_normalized") is True for a in asks_out)
     assert asks_out[0]["recommendation"]["action"] == "open_nuance"
     assert asks_out[1]["category"] == "handson"
+    assert all("peek_messages" not in a for a in asks_out)
+    # Normalization may retain a bounded summary, but never the full transcript.
+    assert "Verified PR #5107 restored lanes" in asks_out[0]["tried"]
+    assert "peek_messages" in raw_open_decision  # shared source not mutated
+
 
 
 def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, monkeypatch):

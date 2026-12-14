@@ -2,6 +2,7 @@
 
 GET  /ping                      {ok, api}   (api 4 = unified attention inbox: items + asks + social_sessions + riff)
 GET  /items[?refresh=1]          {items:[...], asks:[...], social_sessions:[...], profile, feed}
+                                 lightweight summaries only — no inline peek_messages (use GET /peek)
 POST /items                     {title, body, accept_prompt?, key?, poster?, cwd?, prompt_label?, type?, fields?}
                                  -> {session_id, updated}
 GET  /items/{sid}[?profile=p]    item (any state) or 404
@@ -153,7 +154,7 @@ _KEEP = ("session_id", "key", "title", "body", "poster", "accept_prompt", "creat
          "type", "type_label", "fields", "field_specs", "actions", "outcome", "outcome_value", "resolved_at",
          "prompt", "action", "kind", "outcome_task", "keep_in_inbox",
          "riff_count", "last_riff_prompt", "last_riff_at",
-         "drafting", "peek_messages", "latest_assistant_text", "recommended")
+         "drafting", "latest_assistant_text", "recommended")
 
 
 def _public(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -214,6 +215,14 @@ def _asks_configured() -> bool:
         return False
 
 
+def _omit_inline_peek(row: Any) -> Any:
+    """Drop full session transcripts from poll payloads; GET /peek loads them on demand."""
+    if isinstance(row, dict) and "peek_messages" in row:
+        row = dict(row)
+        row.pop("peek_messages", None)
+    return row
+
+
 def _all_asks(prof: str) -> tuple[list, bool]:
     if not _aurora_allowed_in_items():
         return [], True
@@ -223,7 +232,7 @@ def _all_asks(prof: str) -> tuple[list, bool]:
         if not aa.is_configured(home=home):
             return [], True
         raw_asks = aa.list_open_asks(profile=prof, home=home)
-        return [normalize_attention_ask(a) for a in raw_asks if isinstance(a, dict)], True
+        return [_omit_inline_peek(normalize_attention_ask(a)) for a in raw_asks if isinstance(a, dict)], True
     except Exception:
         log.debug("inbox: list_open_asks failed", exc_info=True)
         return [], False
@@ -474,8 +483,8 @@ def _all_profile_payload(prof: str) -> dict:
         except Exception:
             log.debug("inbox: profile display read failed", exc_info=True)
             return {"items": [], "social_sessions": [], "discussions": {}}
-        return {"items": [dict(_public(r), profile=name) for r in data["items"]],
-                "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
+        return {"items": [_omit_inline_peek(dict(_public(r), profile=name)) for r in data["items"]],
+                "social_sessions": [_omit_inline_peek(dict(r, profile=name)) for r in data["social_sessions"]],
                 "discussions": data["discussions"]}
 
     own_f = _pool("inbox-prof-root", 2).submit(contextvars.copy_context().run, read, prof, st.Inbox())
