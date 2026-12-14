@@ -357,6 +357,11 @@ class _Queries:
                 result["social_sessions"] = self.social_sessions(_tracked_ids=tracked, _db=db, _pr_dir=pr_dir)
             return result
         finally:
+            # Connection acquisition can also fail before the normal join.
+            try:
+                project.result()
+            except Exception:
+                pass
             if side is not None:
                 side.close()
             if db is not None:
