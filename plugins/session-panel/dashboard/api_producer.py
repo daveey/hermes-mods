@@ -179,10 +179,16 @@ def _run(f) -> None:
             if f.stopped.is_set():
                 break
             rest = _tick_timeout_rest(f)
-            if rest:
-                f.stopped.wait(rest)
-                if f.stopped.is_set():
-                    break
+            while rest and not f.stopped.is_set():
+                f.stopped.wait(min(rest, max(0.1, getattr(f, 'heartbeat_s', 20.0))))
+                if not f.stopped.is_set():
+                    try:
+                        f.beat()  # memory-only ageing/registrations continue during I/O cooldown
+                    except Exception:
+                        log.warning('session-panel feed heartbeat failed', exc_info=True)
+                rest = _tick_timeout_rest(f)
+            if f.stopped.is_set():
+                break
             _settle(f, last)
             if f.stopped.is_set():
                 break

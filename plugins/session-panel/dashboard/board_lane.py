@@ -192,12 +192,14 @@ class BoardLane:
                     # Board failures cost seconds of work, unlike cheap feed
                     # retries. Bound automatic attempts, retaining the failure
                     # across visibility renewals and stale-bundle TTL refreshes.
-                    if session in self.timeout_counts:
+                    if isinstance(error, TimeoutError):
                         # Timeout cooldown survives a new source generation. An
                         # active owner otherwise resets retries on every write.
                         count = self.timeout_counts[session]
                         self.retries[session] = (count, now + min(120.0, 6.0 * 2 ** (min(count, 6) - 1)))
                     else:
+                        if self.timeout_counts.pop(session, None) is not None:
+                            count = 1  # a different failure starts its own exhaustion budget
                         self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
                                                  if count <= 5 else None)
                 else:
@@ -494,7 +496,7 @@ class BoardLane:
                 f.timing['board_recent'] = (f.timing.get('board_recent', []) + [entry])[-256:]
         except Exception as exc:
             shutting_down = f.stopped.is_set() or sys.is_finalizing() or is_shutdown_futures_error(exc)
-            error = str(exc) or type(exc).__name__
+            error = TimeoutError(str(exc) or type(exc).__name__) if isinstance(exc, TimeoutError) else str(exc) or type(exc).__name__
             if not shutting_down:
                 with f.lock:
                     f._board_failures.add(session)

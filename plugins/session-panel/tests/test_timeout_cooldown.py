@@ -12,6 +12,9 @@ def test_feed_timeouts_back_off_under_continuous_writes_and_reset(monkeypatch):
     api = _api(monkeypatch)
     clock = [100.0]
     f, ticks, _ = _duty_feed(api, monkeypatch, clock, cold=True)
+    beats = []
+    f.beat = lambda: beats.append(clock[0])
+    f.heartbeat_s = 20
     f.stopped.is_set = lambda: len(ticks) >= 9
     def tick():
         ticks.append(clock[0])
@@ -22,6 +25,7 @@ def test_feed_timeouts_back_off_under_continuous_writes_and_reset(monkeypatch):
     gaps = [b - a for a, b in zip(ticks, ticks[1:])]
     assert gaps[:6] == [6, 12, 24, 48, 96, 120]
     assert gaps[6:] == [3, 6]  # success clears consecutive timeout history
+    assert max(b - a for a, b in zip(beats, beats[1:])) <= 20
 
 
 def test_board_timeout_source_admission_preserves_per_session_cooldown(monkeypatch):
@@ -148,3 +152,22 @@ def test_board_membership_starts_before_session_transport(monkeypatch, tmp_path)
         release.set()
         shared.close()
         reader.retire()
+
+def test_non_timeout_after_timeout_retains_failure_exhaustion(monkeypatch):
+    f, lane = setup(monkeypatch, chats=('S1',))
+    lane.capacity = 0
+    token = f._watch_tokens['S1']
+    errors = [TimeoutError('deadline')] + [ValueError('defect')] * 6
+    try:
+        for index, error in enumerate(errors):
+            def compute(*a, **kw):
+                raise error
+            monkeypatch.setattr(f, 'compute', compute)
+            lane._read('S1', token, f.bundles['S1']['bundle'], 0, reader=f.readers)
+            lane.service()
+            if index:
+                assert lane.retries['S1'][0] == index
+                assert 'S1' not in lane.timeout_counts
+        assert lane.retries['S1'] == (6, None)
+    finally:
+        lane.close()
