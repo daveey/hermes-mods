@@ -359,6 +359,7 @@ export function createStore(ctx) {
   })
 
   const {
+    cachedCanonicalLaneSessionId,
     callDesktopCoreApi,
     discussInLaneChat,
     emitLaneDeckChanged,
@@ -469,6 +470,7 @@ export function createStore(ctx) {
     $laneDeckOpen,
     $lastSessionRoute,
     $laneSessionsByLane,
+    cachedCanonicalLaneSessionId,
     openLaneHumanSession,
     resolvePrimaryLaneSessionId
   })

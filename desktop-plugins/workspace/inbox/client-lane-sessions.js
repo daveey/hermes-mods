@@ -124,7 +124,27 @@ export function createLaneSessions({
       if (info?.primarySessionId === plain || info?.primarySessionId === clean) return lane
       if (Array.isArray(info?.threads) && info.threads.some(t => t.id === plain || t.id === clean)) return lane
     }
-    return ''
+    const spec = knownLaneSpecs().find(
+      sp => !Object.prototype.hasOwnProperty.call(byLane, sp.lane)
+        && sp.sessionId
+        && (sp.sessionId === plain || sp.sessionId === clean)
+    )
+    return spec ? spec.lane : ''
+  }
+
+  const cachedCanonicalLaneSessionId = laneKey => {
+    const key = str(laneKey).trim()
+    if (!key) return ''
+    const ld = $loopsData.get() || {}
+    const lists = [ld.loops, ld.project_role_mixes, ld.lanes_without_loop]
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue
+      const entry = list.find(obj => str(obj?.lane || obj?.name).trim() === key)
+      if (entry && Object.prototype.hasOwnProperty.call(entry, 'session_id')) {
+        return typeof entry.session_id === 'string' ? entry.session_id.trim() : ''
+      }
+    }
+    return str($laneSessionsByLane.get()?.[key]?.primarySessionId || '').trim()
   }
 
   const resolveUnknownSessionLane = async sid => {
@@ -158,19 +178,65 @@ export function createLaneSessions({
     return false
   }
 
-  const resolvePrimaryLaneSessionId = async laneKey => {
-    const key = str(laneKey).trim()
-    if (!key) return ''
-    // A failed lookup (including CP's null-binding error) cannot leave an
-    // actionable stale identity behind. Offline is unknown, never authority.
+  const patchLoopsDataSessionId = (key, sessionId) => {
+    const ld = $loopsData.get()
+    if (!ld || typeof ld !== 'object') return
+    const nextSid = sessionId || null
+    let changed = false
+    const patchList = list => {
+      if (!Array.isArray(list)) return list
+      let listChanged = false
+      const next = list.map(obj => {
+        if (!obj || typeof obj !== 'object' || str(obj.lane || obj.name).trim() !== key) return obj
+        if ((obj.session_id || null) === nextSid) return obj
+        listChanged = true
+        return { ...obj, session_id: nextSid }
+      })
+      if (listChanged) changed = true
+      return listChanged ? next : list
+    }
+    const loops = patchList(ld.loops)
+    const project_role_mixes = patchList(ld.project_role_mixes)
+    const lanes_without_loop = patchList(ld.lanes_without_loop)
+    if (changed) {
+      $loopsData.set({ ...ld, loops, project_role_mixes, lanes_without_loop })
+    }
+  }
+
+  const clearCachedLaneSession = key => {
+    patchLoopsDataSessionId(key, null)
     $laneSessionsByLane.set({ ...($laneSessionsByLane.get() || {}), [key]: {
       primarySessionId: '', primaryTitle: '', threads: []
     } })
     emitLaneDeckChanged()
-    const res = await ctx.rest(`/lanes/${encodeURIComponent(key)}/ensure-session`, loopsRestOpts({
-      method: 'POST', timeoutMs: 15_000, body: {}
-    }))
-    const sid = typeof res?.session_id === 'string' ? res.session_id : ''
+  }
+
+  const resolveSeqByLane = new Map()
+
+  const resolvePrimaryLaneSessionId = async (laneKey, { preserveCachedWhilePending = false } = {}) => {
+    const key = str(laneKey).trim()
+    if (!key) return ''
+    const seq = (resolveSeqByLane.get(key) || 0) + 1
+    resolveSeqByLane.set(key, seq)
+    // A failed lookup (including CP's null-binding error) cannot leave an
+    // actionable stale identity behind. Offline is unknown, never authority.
+    if (!preserveCachedWhilePending) clearCachedLaneSession(key)
+    let res
+    try {
+      res = await ctx.rest(`/lanes/${encodeURIComponent(key)}/ensure-session`, loopsRestOpts({
+        method: 'POST', timeoutMs: 15_000, body: {}
+      }))
+    } catch (e) {
+      if (preserveCachedWhilePending && resolveSeqByLane.get(key) === seq) clearCachedLaneSession(key)
+      throw e
+    }
+    const sid = typeof res?.session_id === 'string' ? res.session_id.trim() : ''
+    if (resolveSeqByLane.get(key) !== seq) return sid
+    patchLoopsDataSessionId(key, sid)
+    const prev = ($laneSessionsByLane.get() || {})[key]
+    if (sid && prev?.primarySessionId === sid && Array.isArray(prev.threads) && prev.threads.length > 0) {
+      return sid
+    }
     const title = knownLaneSpecs().find(sp => sp.lane === key)?.title || key
     $laneSessionsByLane.set({ ...($laneSessionsByLane.get() || {}), [key]: {
       primarySessionId: sid, primaryTitle: sid ? title : '',
@@ -214,6 +280,7 @@ export function createLaneSessions({
   }
 
   return {
+    cachedCanonicalLaneSessionId,
     callDesktopCoreApi,
     discussInLaneChat,
     emitLaneDeckChanged,

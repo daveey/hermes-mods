@@ -45,6 +45,7 @@ export function createLaneNavigation({
   $laneDeckOpen,
   $lastSessionRoute,
   $laneSessionsByLane,
+  cachedCanonicalLaneSessionId,
   openLaneHumanSession,
   resolvePrimaryLaneSessionId
 }) {
@@ -183,10 +184,13 @@ export function createLaneNavigation({
 
   const toggleLaneDeck = () => setLaneDeckOpen(!$laneDeckOpen.get() || $laneDeckAutoHidden.get())
 
+  let laneSelectSeq = 0
+
   /** Three-Column Lane Selection: focuses/opens human Lane Chat in Middle Column + opens Lane Deck in Right Column. */
   const selectSidebarLane = (lane, { openChat = true, tab = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) { openLaneDeckPortfolio(); return }
+    const selectSeq = ++laneSelectSeq
     beginLaneTiming($selectedLoopLane, laneKey, str($loopsGateway.get() || ''), true)
     $selectedLoopLane.set(laneKey)
     $loopsMode.set('detail')
@@ -196,16 +200,28 @@ export function createLaneNavigation({
     setLaneDeckOpen(true)
     void fetchLoopView(laneKey, { compact: true, coalesce: true })
     if (openChat) {
-      const curPath = currentHashPath()
-      if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
-        host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
+      const cachedSid = cachedCanonicalLaneSessionId?.(laneKey) || ''
+      if (cachedSid) {
+        // Switch the session pane immediately using the known canonical binding,
+        // then revalidate against CP in the background so explicit rebinds or
+        // null-clears still take effect without blocking click latency.
+        void openLaneHumanSession(cachedSid, { fallbackExitRoute: false })
+      } else {
+        const curPath = currentHashPath()
+        if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
+          host.navigate?.(str($lastSessionRoute.get() || '/').trim() || '/')
+        }
       }
-      // Resolve on each deliberate click so an explicit rebind/null clear is
-      // never overridden by a cached primary or a lookalike session.
-      void resolvePrimaryLaneSessionId(laneKey).then(sid => {
+      void resolvePrimaryLaneSessionId(laneKey, { preserveCachedWhilePending: Boolean(cachedSid) }).then(sid => {
         if (!sid) throw new Error('The lane has no canonical chat session')
-        if ($selectedLoopLane.get() === laneKey) return openLaneHumanSession(sid, { fallbackExitRoute: false })
-      }).catch(e => host.notifyError?.(e, 'Could not open lane chat'))
+        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey && sid !== cachedSid) {
+          return openLaneHumanSession(sid, { fallbackExitRoute: false })
+        }
+      }).catch(e => {
+        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey) {
+          host.notifyError?.(e, 'Could not open lane chat')
+        }
+      })
     }
   }
 
