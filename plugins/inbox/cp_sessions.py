@@ -16,7 +16,11 @@ class CPSessions:
         self._backend = AuroraBackend(read_only=read_only, transport=AuroraTransport(client))
         try:
             self._store = self._backend.open(scope)
-            self._store.ready()
+            # Read repositories validate authority/availability on the actual
+            # request. A preflight list(limit=0) doubles display round trips.
+            # Keep writer boot readiness unchanged.
+            if not read_only:
+                self._store.ready()
         except BaseException:
             self.close()
             raise

@@ -263,11 +263,13 @@ for read_only, open_sessions in ((True, inbox._reader), (False, inbox._sessions)
     with_session = open_sessions()
     assert with_session.get_session('session')['title'] == 'review'
     with_session.close()
-    assert events[-3:] == [('open', scope_for(home=profile), read_only),
-                           ('ready', scope_for(home=profile)), ('close', scope_for(home=profile))]
+    # Read-only display opens defer readiness to the actual repository request.
+    expected = [('open', scope_for(home=profile), read_only)]
+    if not read_only:
+        expected.append(('ready', scope_for(home=profile)))
+    assert events[-len(expected) - 1:] == expected + [('close', scope_for(home=profile))]
 plugin = load('__init__')
 assert plugin._poster_for('session') == ('cron · default', str(home))
-assert events[-3:] == [('open', scope_for(home=home), True),
-                       ('ready', scope_for(home=home)), ('close', scope_for(home=home))]
+assert events[-2:] == [('open', scope_for(home=home), True), ('close', scope_for(home=home))]
 assert not calls and len(list(home.rglob('*.db*'))) == 2
 """

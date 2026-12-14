@@ -319,13 +319,16 @@ class _Queries:
         project = pool.submit(contextvars.copy_context().run, routing_module().project_path, self.home, 'pr')
         try:
             side = self._pg_bridge().read_connection(self.home, timeout=2) if self.exists() else None
+            batch = None
             try:
-                rows = [] if side is None else (side.list_items() if callable(getattr(side, "list_items", None)) else
+                if side is not None and callable(getattr(side, "display_metadata", None)):
+                    batch = side.display_metadata()
+                rows = batch[0] if batch is not None else ([] if side is None else
                         side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall())
             except Exception:
                 rows = []
             try:
-                metadata = side.execute(
+                metadata = batch[1] if batch is not None else side.execute(
                     "SELECT target_key, session_id, updated_at FROM discussions "
                     "UNION ALL SELECT NULL AS target_key, session_id, updated_at FROM items "
                     "ORDER BY updated_at DESC").fetchall() if side is not None else []

@@ -107,3 +107,22 @@ def test_transaction_closed_and_live_test_guards(bridge, monkeypatch):
     conn.base_url = 'https://example.com'
     with pytest.raises(bridge.storage.OperationalError, match='live Aurora access blocked'):
         conn.get_item('a')
+
+
+def test_display_metadata_is_one_read_only_batch(bridge, monkeypatch):
+    posts = []
+    def post(self, path, payload):
+        posts.append((path, payload))
+        return {'results': [
+            {'columns': ['session_id', 'updated_at'], 'rows': [['a', 1]], 'rowcount': 1},
+            {'columns': ['target_key', 'session_id', 'updated_at'], 'rows': [['k', 'd', 2], [None, 'a', 1]], 'rowcount': 2},
+        ]}
+    monkeypatch.setattr(bridge.Connection, '_post', post)
+    conn = bridge.Connection('http://127.0.0.1:1', 'fixture', 'ns')
+    with pytest.raises(bridge.storage.ProgrammingError):
+        conn.display_metadata()  # writers/transaction snapshots never use the display batch
+    conn.read_only = True
+    items, metadata = conn.display_metadata()
+    assert len(posts) == 1 and posts[0][1]['read_only'] is True and len(posts[0][1]['statements']) == 2
+    assert [r['session_id'] for r in items] == ['a']
+    assert [tuple(r) for r in metadata] == [('k', 'd', 2), (None, 'a', 1)]
