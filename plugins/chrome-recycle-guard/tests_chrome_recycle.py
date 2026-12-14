@@ -386,7 +386,7 @@ def test_shared_default_daemon_is_stale_only_when_its_log_is_idle(cdp, daemon):
 
 
 @needs_proc
-def test_unreachable_cdp_refuses_restart(tmp_path, chrome, capsys):
+def test_unreachable_cdp_recovers_after_confirmation(tmp_path, chrome, capsys):
     chrome()
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -394,7 +394,127 @@ def test_unreachable_cdp_refuses_restart(tmp_path, chrome, capsys):
     s.close()  # nothing listens here
     r = run(tmp_path, port, "--pressure-avail-mb", "1e12", "--pressure-threshold-mb", "0")
     v = verdict(capsys)
-    assert "prune_error" in v and v["verdict"] == "in_use" and r.calls == []
+    assert v["cdp_healthy"] is False and v["verdict"] == "recycle"
+    assert r.calls == [["systemctl", "--user", "restart", "hub-chrome.service"]]
+
+
+# ---------------------------------------------------------------- CDP health recovery
+
+
+def test_two_failed_health_checks_recycle_below_threshold(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
+    monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
+    monkeypatch.setattr(cr, "survey", lambda *a: ([], 1))
+    calls = []
+
+    def wedged(port, host="127.0.0.1"):
+        calls.append(port)
+        raise TimeoutError("wedged")
+
+    monkeypatch.setattr(cr, "browser_ws_url", wedged)
+    r = run(tmp_path, 9333, "--threshold-mb", "12000")
+    v = verdict(capsys)
+    assert calls == [9333, 9333]
+    assert v["verdict"] == "recycle" and v["reason"] == "cdp_unhealthy"
+    assert r.calls == [["systemctl", "--user", "restart", "hub-chrome.service"]]
+
+
+def test_truncated_http_responses_trigger_recovery(tmp_path, monkeypatch, capsys):
+    import http.client
+    monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
+    monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
+    monkeypatch.setattr(cr, "survey", lambda *a: ([], 0))
+    calls = []
+
+    def truncated(*a):
+        calls.append(1)
+        raise http.client.IncompleteRead(b"{", 10)
+
+    monkeypatch.setattr(cr, "browser_ws_url", truncated)
+    r = run(tmp_path, 9333)
+    assert verdict(capsys)["verdict"] == "recycle"
+    assert len(calls) == 2 and len(r.calls) == 1
+
+
+def test_health_retry_success_does_not_recycle(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
+    monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
+    monkeypatch.setattr(cr, "survey", lambda *a: ([], 0))
+    replies = iter([TimeoutError("transient"), "ws://127.0.0.1/x"])
+
+    def check(*a):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cr, "browser_ws_url", check)
+    r = run(tmp_path, 9333, "--no-prune", "--no-reap", "--pressure-avail-mb", "0")
+    v = verdict(capsys)
+    assert v["verdict"] == "below" and v["cdp_health_checks"] == 2 and v["cdp_healthy"]
+    assert r.calls == []
+
+
+@pytest.mark.parametrize("mode", ["hold", "cooldown", "dry_run", "restart_failure"])
+def test_unhealthy_recovery_respects_controls(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
+    monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
+    monkeypatch.setattr(cr, "survey", lambda *a: ([], 0))
+    checks = []
+
+    def wedged(*a):
+        checks.append(1)
+        raise TimeoutError("wedged")
+
+    monkeypatch.setattr(cr, "browser_ws_url", wedged)
+    state = tmp_path / "state" / "chrome-recycle.json"
+    if mode == "hold":
+        (tmp_path / "chrome-recycle-hold").touch()
+    if mode == "cooldown":
+        state.parent.mkdir()
+        state.write_text(json.dumps({"last_recycle": time.time()}))
+    r = Runner(rc=1 if mode == "restart_failure" else 0)
+    run(tmp_path, 9333, *(["--dry-run"] if mode == "dry_run" else []), runner=r)
+    v = verdict(capsys)
+    assert v["verdict"] == (mode if mode in ("hold", "cooldown") else "recycle")
+    assert len(checks) == (0 if mode == "hold" else 2)
+    assert len(r.calls) == (1 if mode == "restart_failure" else 0)
+    if mode != "cooldown":
+        assert not state.exists()
+
+
+@pytest.mark.parametrize("trickle", [False, True])
+def test_json_version_probe_times_out_in_five_seconds(trickle):
+    # A real listener accepts but never sends HTTP headers: no mocked socket timeout.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    accepted = []
+
+    def stall():
+        conn, _ = listener.accept()
+        accepted.append(conn)
+        if trickle:
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                for _ in range(12):
+                    conn.sendall(b" ")
+                    time.sleep(0.6)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=stall, daemon=True)
+    thread.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            cr.browser_ws_url(listener.getsockname()[1])
+        assert 4.5 <= time.monotonic() - start < 7
+    finally:
+        listener.close()
+        thread.join(timeout=1)
+        for conn in accepted:
+            conn.close()
 
 
 # ---------------------------------------------------------------- restart decision (no clients connected)

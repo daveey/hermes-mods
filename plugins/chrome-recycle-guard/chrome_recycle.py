@@ -26,6 +26,8 @@ Each run prints one JSON line and takes these steps (all skipped when <home>/chr
    (their sessions are unknown). At least --keep-pages pages always stay open.
 4. Restart decision, in order (first match wins):
    cooldown  last recycle was less than --cooldown-hours ago
+   unhealthy two consecutive /json/version failures (5s timeout each), even below the PSS threshold
+             or with connected clients/busy CPU: CDP cannot serve them. Hold and cooldown still apply.
    below     summed PSS of the Chrome process tree (measured after pruning) is under the threshold
              (--threshold-mb, or --pressure-threshold-mb when MemAvailable < --pressure-avail-mb)
    in_use    a live daemon or a foreign client is still connected, or the targets could not be read. A restart
@@ -38,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
@@ -373,8 +376,22 @@ class CDP:
 
 
 def browser_ws_url(port: int, host: str = "127.0.0.1") -> str:
-    with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=10) as r:
-        return json.load(r)["webSocketDebuggerUrl"]
+    # This Linux maintenance CLI runs on the main thread. Socket timeouts alone
+    # reset on every read and cannot bound a peer trickling headers or a body.
+    def expired(signum, frame):
+        raise TimeoutError("CDP /json/version exceeded 5s deadline")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    timer = signal.setitimer(signal.ITIMER_REAL, 5)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=5) as r:
+            return json.load(r)["webSocketDebuggerUrl"]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if timer[0]:
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, timer[0] - (time.monotonic() - started)), timer[1])
 
 
 # ---------------------------------------------------------------- decisions
@@ -423,7 +440,7 @@ def prune(port: int, protected: set[str], *, trust_attached: bool, keep_pages: i
 
 
 def decide(args, *, now: float, pids: list[int], total_pss: float, avail_mb: float, cpu_pct: Optional[float],
-           last_recycle: float, held: bool, in_use: int = 0) -> tuple[str, dict]:
+           last_recycle: float, held: bool, in_use: int = 0, cdp_unhealthy: bool = False) -> tuple[str, dict]:
     pressure = avail_mb < args.pressure_avail_mb
     threshold = args.pressure_threshold_mb if pressure else args.threshold_mb
     info = {"pss_mb": round(total_pss), "procs": len(pids), "avail_mb": round(avail_mb), "threshold_mb": threshold,
@@ -432,6 +449,9 @@ def decide(args, *, now: float, pids: list[int], total_pss: float, avail_mb: flo
         return "hold", info
     if now - last_recycle < args.cooldown_hours * 3600:
         return "cooldown", info
+    if pids and cdp_unhealthy:
+        info["reason"] = "cdp_unhealthy"
+        return "recycle", info
     if not pids or total_pss < threshold:
         return "below", info
     if in_use:  # some session may be using Chrome: never kill its tabs, memory pressure or not
@@ -491,7 +511,21 @@ def main(argv=None, *, sleep: Callable[[float], None] = time.sleep, runner: Call
     daemons, foreign = survey(args.port, proc)
     in_use = len(daemons) + foreign
     dry_reaped: set[int] = set()  # --dry-run: daemons that would have been reaped count as gone
+    cdp_unhealthy = False
     if pids and not held:
+        # Confirm a failed /json/version probe once before disrupting clients.
+        # A healthy browser is never recycled simply because it has been up a long time.
+        for attempt in range(2):
+            extra["cdp_health_checks"] = attempt + 1
+            try:
+                browser_ws_url(args.port)
+                break
+            except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
+                extra["cdp_health_error"] = f"{type(e).__name__}: {e}"[:200]
+        else:
+            cdp_unhealthy = True
+        extra["cdp_healthy"] = not cdp_unhealthy
+    if pids and not held and not cdp_unhealthy:
         reaped = []
         if not args.no_reap:
             for d in daemons:
@@ -541,9 +575,10 @@ def main(argv=None, *, sleep: Callable[[float], None] = time.sleep, runner: Call
                 extra["prune_error"] = f"{type(e).__name__}: {e}"[:200]
                 in_use += 1  # the targets could not be read: do not restart blind
     total = sum(pss_mb(p, proc) for p in pids)
-    common: dict[str, Any] = dict(pids=pids, total_pss=total, last_recycle=last, held=held, in_use=in_use)
+    common: dict[str, Any] = dict(pids=pids, total_pss=total, last_recycle=last, held=held, in_use=in_use,
+                                cdp_unhealthy=cdp_unhealthy)
     verdict, info = decide(args, now=time.time(), avail_mb=mem_available_mb(), cpu_pct=0.0, **common)
-    if verdict == "recycle":  # only now pay for the CPU sample
+    if verdict == "recycle" and not cdp_unhealthy:  # only memory recycling requires idle CPU
         before = {p: cpu_ticks(p, proc) for p in pids}
         sleep(args.sample_seconds)
         after = {p: cpu_ticks(p, proc) for p in chrome_pids(args.user_data_dir, proc)}
