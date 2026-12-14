@@ -96,6 +96,109 @@ def _sync_ideas_readme_status(repo_dir: Path, *, slug: str, title: str, status: 
     readme_path.write_text(txt + row, encoding="utf-8")
 
 
+def lane_contract_status(home: Path, lane: str) -> dict[str, Any]:
+    """Report local contract availability, never claim semantic alignment or fetch Git."""
+    result: dict[str, Any] = {
+        "status": "unavailable", "repo_path": None, "alignment": "not verified",
+        "optimize": {"path": "OPTIMIZE.md", "status": "unavailable"},
+        "active_specs": {"path": "docs/specs/active/", "status": "unavailable", "files": []},
+    }
+    try:
+        raw = _find_lane_repo_path(home, lane)
+        if not raw or not Path(raw).is_dir():
+            return result
+        repo = Path(raw)
+        result["repo_path"] = str(repo)
+        result["optimize"]["status"] = "present" if (repo / "OPTIMIZE.md").is_file() else "missing"
+        active = repo / "docs/specs/active"
+        files = sorted(str(p.relative_to(repo)) for p in active.glob("*.md")
+                       if p.is_file() and p.name != "README.md")
+        result["active_specs"].update(status="present" if files else "missing", files=files)
+        result["status"] = "present" if result["optimize"]["status"] == "present" else "missing"
+    except OSError:
+        result["status"] = "unavailable"
+    return result
+
+
+_LANE_CHAT_BINDINGS: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def lane_chat_contract_context(home: Path, session_id: str) -> str | None:
+    """Decorate only a CP-bound human chat; cache reads, never infer from titles/cwd."""
+    cfg = _cp_config(home)
+    if cfg is None:
+        return None
+    cache_key = str(home)
+    now = time.monotonic()
+    hit = _LANE_CHAT_BINDINGS.get(cache_key)
+    if hit is None or now - hit[0] >= 60:
+        response = _cp_request(*cfg, "GET", "/v1/lanes", timeout=2.0)
+        rows = response.get("lanes") if isinstance(response, dict) else None
+        if not isinstance(rows, list):
+            return None
+        hit = (now, rows)
+        _LANE_CHAT_BINDINGS[cache_key] = hit
+    row = next((r for r in hit[1] if isinstance(r, dict) and r.get("session_id") == session_id), None)
+    if row is None or not isinstance(row.get("name"), str):
+        return None
+    return lane_contract_context(row["name"], lane_contract_status(home, row["name"]))
+
+
+def lane_contract_context(lane: str, contract: dict[str, Any]) -> str:
+    return (
+        f"Lane {lane} repository contract: {json.dumps(contract, ensure_ascii=False)}. "
+        "Repo OPTIMIZE.md + docs/specs/active/ and Kanban cards are the single source of truth; "
+        "local availability is not verified alignment with this conversation or remote main. "
+        "When the user overrides an invariant or product direction, call lane_contract(action='update', "
+        "lane=<this lane>, requirement=<the explicit new requirement>, idempotency_key=<stable turn key>) "
+        "to create a high-priority (priority 1) PR card updating OPTIMIZE.md and affected active specs. "
+        "Do not only patch hub-local skills. Keep the user's exact requirement and rejected alternatives in the card; "
+        "discussing options alone is not an override. Optionally turn only discover off via existing lane policy "
+        "while realigning; preserve other dials/holds, record the prior value and restore only your own change "
+        "after the PR is merged. Do not claim alignment until the repository update is merged."
+    )
+
+
+def create_lane_contract_update(home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Explicit user override -> one retry-safe builder card, never live spec edits."""
+    requirement = payload.get("requirement")
+    key = payload.get("idempotency_key")
+    if not isinstance(requirement, str) or not requirement.strip() or len(requirement) > 20000:
+        raise ValueError("requirement must be nonempty text (max 20000 characters)")
+    if not isinstance(key, str) or not 1 <= len(key.strip()) <= 128:
+        raise ValueError("idempotency_key is required (1..128 characters)")
+    resolved = ensure_lane_session(home, lane)
+    contract = resolved["contract"]
+    if not contract.get("repo_path"):
+        raise ValueError("No local repository found for this lane; resolve repository mapping first")
+    cfg = _cp_config(home)
+    result = _cp_request(*cfg, "POST", "/v1/cards", body={
+        "title": f"Align {lane} repository contract with Lane Chat requirements",
+        "lane": lane, "priority": 1, "status": "ready", "created_by": "operator:desktop",
+        "human_approved": True, "owning_session_id": resolved["session_id"],
+        "assignee": "default", "workspace_kind": "scratch",
+        "idempotency_key": f"lane-contract:{lane}:{key.strip()}",
+        "body": (
+            f"Repository: {contract['repo_path']}\n\n"
+            "Required invariant: implement this explicit Lane Chat requirement in the repository contract, "
+            "not only a hub-local skill.\n\n" + requirement.strip() + "\n\n"
+            "Suggested mechanism: inspect current OPTIMIZE.md and docs/specs/active/ in an isolated checkout; "
+            "open a high-priority PR updating OPTIMIZE.md and every affected active spec (create missing contract "
+            "documents if needed). Preserve unrelated invariants. Reconcile contradictory backlog cards against "
+            "the new requirement; do not generate synthetic implementation work from superseded specs. "
+            "Add appropriate checks, pass required CI and get the PR merged before completing this card. "
+            "Report the merged SHA and affected paths. Repo specs + Kanban cards remain the source of truth."
+        ),
+        "metadata": {"role": "builder", "card_kind": "code", "source": "lane-chat-requirement-override",
+                     "repo_path": contract["repo_path"], "touch_paths_unknown": True},
+    }, timeout=20.0)
+    card_id = (result.get("card") or {}).get("id")
+    if not card_id:
+        raise RuntimeError("CP did not acknowledge contract update card; retry with the same idempotency_key")
+    invalidate_cache(lane)
+    return {"ok": True, "card_id": card_id, "session_id": resolved["session_id"]}
+
+
 _SPEC_DECISION_LOCK = threading.Lock()
 
 
