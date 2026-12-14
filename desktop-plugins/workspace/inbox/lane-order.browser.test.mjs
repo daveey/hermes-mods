@@ -63,7 +63,7 @@ test('lane organizer real drag, keyboard sections, persistence and refresh stabi
     await handle.waitFor()
     const order = () => page.locator('[data-slot=lane-table-row]').evaluateAll(els => els.map(el => el.dataset.lane))
     const laneHandle = id => page.getByRole('button', {name:`Move lane ${id}`,exact:true})
-    const group = id => page.locator(`[data-slot=lane-group][data-section-id="${id}"]`)
+    const group = id => page.locator(`[data-slot=${id ? 'lane-group' : 'lane-list'}][data-section-id="${id}"]`)
     await page.waitForFunction(() => localStorage.getItem('sidebarLaneOrganization.v1'))
     assert.deepEqual(await order(), ['alpha','beta','gamma'])
     await page.screenshot({path:process.env.LANE_BASELINE_SHOT || join(temp, 'sidebar-lanes-before.png')})
@@ -75,6 +75,47 @@ test('lane organizer real drag, keyboard sections, persistence and refresh stabi
     await page.getByRole('button',{name:'Create section',exact:true}).click()
     await laneHandle('alpha').dragTo(group('section-1').locator('[data-slot=lane-group-drop]'))
     assert.deepEqual(await group('section-1').locator('[data-slot=lane-table-row]').evaluateAll(els=>els.map(el=>el.dataset.lane)),['alpha'])
+    const geometry = await page.evaluate(() => {
+      const normal = document.querySelector('[data-section-id=""]')
+      const section = document.querySelector('[data-slot=lane-group][data-section-id="section-1"]')
+      const header = section.querySelector('[data-slot=lane-group-header]')
+      const title = section.querySelector('[data-slot=lane-group-title]')
+      const laneName = section.querySelector('[data-slot=lane-col-name]>span:nth-child(2)')
+      return { normalHeader: normal?.querySelector('[data-slot=lane-group-header]') !== null,
+        gap: header.getBoundingClientRect().top - [...normal.querySelectorAll('[data-slot=organized-lane]')].at(-1).getBoundingClientRect().bottom,
+        titleLeft: (title || header.querySelector('[aria-expanded]')).getBoundingClientRect().left, laneLeft: laneName.getBoundingClientRect().left,
+        background: getComputedStyle(section).backgroundColor, normalBackground: getComputedStyle(normal).backgroundColor }
+    })
+    assert.equal(geometry.normalHeader, false, 'normal lanes have no pseudo-section header')
+    assert.ok(geometry.gap <= 8, JSON.stringify(geometry))
+    assert.ok(geometry.titleLeft < geometry.laneLeft, JSON.stringify(geometry))
+    assert.notEqual(geometry.background, 'rgba(0, 0, 0, 0)')
+    assert.equal(geometry.normalBackground, 'rgba(0, 0, 0, 0)')
+    assert.doesNotMatch(await page.locator('#lanes').innerText(), /Ungrouped|Unfiled/)
+    console.log(JSON.stringify({geometry}))
+    for (const width of [240, 360, 480]) {
+      for (const light of [false, true]) {
+        await page.evaluate(({width, light}) => {
+          document.querySelector('[data-slot=sidebar-content]').style.width = `${width}px`
+          document.body.style.color = light ? '#222' : '#ddd'
+          document.body.style.background = light ? '#fafafa' : '#18181b'
+        }, {width, light})
+        const bounds = await group('section-1').evaluate(section => {
+          const header = section.querySelector('[data-slot=lane-group-header]')
+          const title = section.querySelector('[data-slot=lane-group-title]')
+          const row = section.querySelector('[data-slot=lane-col-name]>span:nth-child(2)')
+          return {left: title.getBoundingClientRect().left, lane: row.getBoundingClientRect().left,
+            height: header.getBoundingClientRect().height, overflow: section.scrollWidth - section.clientWidth,
+            background: getComputedStyle(section).backgroundColor}
+        })
+        assert.ok(bounds.left < bounds.lane && bounds.height <= 26 && bounds.overflow <= 1, JSON.stringify({width, light, bounds}))
+        assert.notEqual(bounds.background, 'rgba(0, 0, 0, 0)')
+      }
+    }
+    await page.evaluate(() => {
+      document.querySelector('[data-slot=sidebar-content]').style.width = '300px'
+      document.body.style.color = '#ddd'; document.body.style.background = '#18181b'
+    })
     await group('section-1').getByRole('button',{name:'▾ Focus',exact:true}).click()
     await laneHandle('beta').dragTo(group('section-1').locator('[data-slot=lane-group-header]'))
     assert.deepEqual(await order(), ['gamma'])
@@ -99,7 +140,7 @@ test('lane organizer real drag, keyboard sections, persistence and refresh stabi
     await page.getByRole('textbox',{name:'Section name',exact:true}).fill('Work')
     await page.getByRole('button',{name:'Create section',exact:true}).click()
     await page.getByRole('button',{name:'Move section Work',exact:true}).dragTo(group('section-1').locator('[data-slot=lane-group-header]'))
-    assert.deepEqual(await page.locator('[data-slot=lane-group]').evaluateAll(els=>els.map(el=>el.dataset.sectionId)),['','section-2','section-1'])
+    assert.deepEqual(await page.locator('[data-slot=lane-group]').evaluateAll(els=>els.map(el=>el.dataset.sectionId)),['section-2','section-1'])
     const saved = await page.evaluate(() => localStorage.getItem('sidebarLaneOrganization.v1'))
     await page.evaluate(() => window.store.$loopsData.set({loops:[]}))
     await page.waitForTimeout(50)
