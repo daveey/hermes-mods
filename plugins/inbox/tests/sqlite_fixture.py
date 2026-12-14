@@ -244,9 +244,9 @@ def install_sessions(module, monkeypatch):
     monkeypatch.setattr(module, '_state_db_path', _state_db_path, raising=False)
     monkeypatch.setattr(module, '_sqlite_holder', _sqlite_holder, raising=False)
     open_cp = module._open_cp_sessions
-    def open_sessions(home, *, read_only=False):
+    def open_sessions(home, *, read_only=False, **kw):
         if not local_allowed(cls._pg_bridge(), home):
-            return open_cp(home, read_only=read_only)
+            return open_cp(home, read_only=read_only, **kw)
         from hermes_state import SessionDB
         # A new core read-only facade accepts the profile's explicit DB file.
         if Path(home) == module._home():
