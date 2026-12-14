@@ -105,6 +105,82 @@ test('lane clicks ignore cached binding, read current CP binding and fail visibl
   assert.equal(cleared.store.$laneSessionsByLane.get().example.primarySessionId, '')
 })
 
+test('lane clicks switch session pane synchronously before ensure-session resolves and revalidate in background', async () => {
+  const opened = [], errors = []
+  let resolveEnsure
+  host.openSession = async (...args) => opened.push(args)
+  host.notifyError = (...args) => errors.push(args)
+  const store = createStore({
+    storage: { get: (_k, d) => d, set() {} }, onDispose() {},
+    api: async () => ({ sessions: [] }),
+    rest: async (path, opts) => {
+      if (path === '/lanes/example/ensure-session' && opts.method === 'POST') {
+        return new Promise(resolve => { resolveEnsure = resolve })
+      }
+      return {}
+    }
+  })
+  store.$loopsData.set({ loops: [{ lane: 'example', title: 'Example', repo_path: '/code/example', session_id: 'standing' }] })
+  store.$laneSessionsByLane.set({
+    example: { primarySessionId: 'standing', primaryTitle: 'Example', threads: [{ id: 'standing', title: 'Example', isRepoptPrimary: true, unread: true, running: true }] }
+  })
+
+  // Click opens immediately (before ensure-session resolves) and preserves cached metadata while pending
+  store.selectSidebarLane('example')
+  assert.equal(opened.length, 1, 'opens cached canonical lane session synchronously on click')
+  assert.equal(opened[0][0], 'standing')
+  assert.equal(store.$laneSessionsByLane.get().example.primarySessionId, 'standing', 'does not wipe cached binding while revalidating')
+
+  // Background revalidation confirming the same binding does not re-open or clobber unread/running metadata
+  resolveEnsure({ session_id: 'standing', created: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(opened.length, 1, 'does not redundantly re-open when CP confirms the same binding')
+  assert.equal(store.$laneSessionsByLane.get().example.threads[0].unread, true)
+  assert.equal(errors.length, 0)
+})
+
+test('background revalidation switches on explicit rebind, clears on error, and ignores superseded lane clicks', async () => {
+  const opened = [], errors = []
+  const pending = new Map()
+  host.openSession = async (...args) => opened.push(args)
+  host.notifyError = (...args) => errors.push(args)
+  const store = createStore({
+    storage: { get: (_k, d) => d, set() {} }, onDispose() {},
+    api: async () => ({ sessions: [] }),
+    rest: async (path) => new Promise((resolve, reject) => { pending.set(path, { resolve, reject }) })
+  })
+  store.$loopsData.set({
+    loops: [
+      { lane: 'alpha', title: 'Alpha', repo_path: '/code/alpha', session_id: 'alpha-old' },
+      { lane: 'beta', title: 'Beta', repo_path: '/code/beta', session_id: 'beta-cur' }
+    ]
+  })
+
+  // Explicit rebind while still selected: opens cached immediately, then switches to rebound binding
+  store.selectSidebarLane('alpha')
+  assert.equal(opened[0][0], 'alpha-old')
+  pending.get('/lanes/alpha/ensure-session').resolve({ session_id: 'alpha-rebound', created: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(opened.length, 2)
+  assert.equal(opened[1][0], 'alpha-rebound')
+  assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, 'alpha-rebound')
+
+  // Rapid switch alpha -> beta: late failure on alpha clears alpha's cache without error toast or hijacking beta
+  store.selectSidebarLane('alpha')
+  store.selectSidebarLane('beta')
+  assert.equal(opened[opened.length - 1][0], 'beta-cur')
+  pending.get('/lanes/alpha/ensure-session').reject(new Error('cleared'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, '', 'clears stale cache when background revalidation fails')
+  assert.equal(errors.length, 0, 'superseded lane failure does not pop an error over the newly selected lane')
+
+  // Active lane failure still clears cache and notifies error
+  pending.get('/lanes/beta/ensure-session').reject(new Error('cleared'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.$laneSessionsByLane.get().beta.primarySessionId, '')
+  assert.equal(errors.length, 1)
+})
+
 test('Back to Human Chat resolves current binding and refuses cleared/offline lanes', async () => {
   for (const options of [{ binding: 'rebound' }, { binding: null }, { error: true }]) {
     const f = fixture(options)

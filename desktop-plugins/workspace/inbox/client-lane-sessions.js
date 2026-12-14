@@ -124,7 +124,23 @@ export function createLaneSessions({
       if (info?.primarySessionId === plain || info?.primarySessionId === clean) return lane
       if (Array.isArray(info?.threads) && info.threads.some(t => t.id === plain || t.id === clean)) return lane
     }
-    return ''
+    const spec = knownLaneSpecs().find(sp => sp.sessionId && (sp.sessionId === plain || sp.sessionId === clean))
+    return spec ? spec.lane : ''
+  }
+
+  const cachedCanonicalLaneSessionId = laneKey => {
+    const key = str(laneKey).trim()
+    if (!key) return ''
+    const ld = $loopsData.get() || {}
+    const lists = [ld.loops, ld.project_role_mixes, ld.lanes_without_loop]
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue
+      const entry = list.find(obj => str(obj?.lane || obj?.name).trim() === key)
+      if (entry && Object.prototype.hasOwnProperty.call(entry, 'session_id')) {
+        return typeof entry.session_id === 'string' ? entry.session_id.trim() : ''
+      }
+    }
+    return str($laneSessionsByLane.get()?.[key]?.primarySessionId || '').trim()
   }
 
   const resolveUnknownSessionLane = async sid => {
@@ -158,19 +174,33 @@ export function createLaneSessions({
     return false
   }
 
-  const resolvePrimaryLaneSessionId = async laneKey => {
-    const key = str(laneKey).trim()
-    if (!key) return ''
-    // A failed lookup (including CP's null-binding error) cannot leave an
-    // actionable stale identity behind. Offline is unknown, never authority.
+  const clearCachedLaneSession = key => {
     $laneSessionsByLane.set({ ...($laneSessionsByLane.get() || {}), [key]: {
       primarySessionId: '', primaryTitle: '', threads: []
     } })
     emitLaneDeckChanged()
-    const res = await ctx.rest(`/lanes/${encodeURIComponent(key)}/ensure-session`, loopsRestOpts({
-      method: 'POST', timeoutMs: 15_000, body: {}
-    }))
-    const sid = typeof res?.session_id === 'string' ? res.session_id : ''
+  }
+
+  const resolvePrimaryLaneSessionId = async (laneKey, { preserveCachedWhilePending = false } = {}) => {
+    const key = str(laneKey).trim()
+    if (!key) return ''
+    // A failed lookup (including CP's null-binding error) cannot leave an
+    // actionable stale identity behind. Offline is unknown, never authority.
+    if (!preserveCachedWhilePending) clearCachedLaneSession(key)
+    let res
+    try {
+      res = await ctx.rest(`/lanes/${encodeURIComponent(key)}/ensure-session`, loopsRestOpts({
+        method: 'POST', timeoutMs: 15_000, body: {}
+      }))
+    } catch (e) {
+      if (preserveCachedWhilePending) clearCachedLaneSession(key)
+      throw e
+    }
+    const sid = typeof res?.session_id === 'string' ? res.session_id.trim() : ''
+    const prev = ($laneSessionsByLane.get() || {})[key]
+    if (sid && prev?.primarySessionId === sid && Array.isArray(prev.threads) && prev.threads.length > 0) {
+      return sid
+    }
     const title = knownLaneSpecs().find(sp => sp.lane === key)?.title || key
     $laneSessionsByLane.set({ ...($laneSessionsByLane.get() || {}), [key]: {
       primarySessionId: sid, primaryTitle: sid ? title : '',
@@ -214,6 +244,7 @@ export function createLaneSessions({
   }
 
   return {
+    cachedCanonicalLaneSessionId,
     callDesktopCoreApi,
     discussInLaneChat,
     emitLaneDeckChanged,
