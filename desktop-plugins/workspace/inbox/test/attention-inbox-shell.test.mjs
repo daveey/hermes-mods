@@ -2,6 +2,31 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { m, host, sleep, render, all, text, slot } from '../test-support/attention-inbox.mjs'
+const { tokenRatePipFills, TokenRatePips } = await import('../lanes-sidebar.js')
+
+test('token rate circles encode four neutral decades without changing numeric precision', () => {
+  for (const v of [0, -1, null, undefined, NaN, Infinity, 'invalid', 9999]) {
+    assert.deepEqual(tokenRatePipFills(v), [0, 0, 0, 0])
+  }
+  for (const [v, expected] of [
+    [10_000, [0, 0, 0, 0.1]],
+    [99_999, [0, 0, 0, 0.9]],
+    [100_000, [0, 0, 0.1, 1]],
+    [118_000, [0, 0, 0.1, 1]],
+    [803_000, [0, 0, 0.8, 1]],
+    [1_000_000, [0, 0.1, 1, 1]],
+    [10_000_000, [0.1, 1, 1, 1]],
+    [100_000_000, [1, 1, 1, 1]],
+  ]) assert.deepEqual(tokenRatePipFills(v), expected, String(v))
+  const meter = TokenRatePips({ tokensPerMin: 803_000 })
+  assert.equal(meter.type, 'svg')
+  assert.equal(meter.props['aria-hidden'], 'true')
+  assert.ok(meter.props.width <= 25)
+  assert.ok(meter.props.height <= 6)
+  assert.deepEqual(meter.props.children.map(c => c.props['data-place']), ['10M', '1M', '100k', '10k'])
+  assert.deepEqual(meter.props.children.map(c => c.props['data-fill']), ['0', '0', '0.8', '1'])
+  assert.equal(m.fmtLaneTokensPerMin(803_000), '803k')
+})
 
 test('syncInboxSelectionStyle mounts and cleanly removes stylesheet including project_inbox row hiding', () => {
   const children = []
