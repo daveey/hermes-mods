@@ -342,15 +342,11 @@ def _compute_loops_and_repos(
             assert cp_cfg is not None
             return lname, _fetch_lane_role_mix(cp_cfg[0], cp_cfg[1], lname, window=win)
 
-        if enrich_loops or fetch_extra_rmixes:
-            pool = _bridge_pool("_PORTFOLIO_ENRICH_POOL", _PORTFOLIO_ENRICH_MAX_WORKERS, "repopt-enrich")
-            enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
-            rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
-            enriched_results = [f.result() for f in enrich_futs]
-            rmix_results = [f.result() for f in rmix_futs]
-        else:
-            enriched_results = []
-            rmix_results = []
+        pool = _bridge_pool("_PORTFOLIO_ENRICH_POOL", _PORTFOLIO_ENRICH_MAX_WORKERS, "repopt-enrich")
+        enrich_futs = [pool.submit(_enrich_one, entry) for entry in loops] if enrich_loops else []
+        rmix_futs = [pool.submit(_fetch_one_rmix, lname) for lname in extra_rm_lanes] if fetch_extra_rmixes else []
+        enriched_results = [f.result() for f in enrich_futs]
+        rmix_results = [f.result() for f in rmix_futs]
 
         if enriched_results:
             by_lane_patch = {lname: patch for lname, patch, _, _ in enriched_results if patch}
