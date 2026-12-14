@@ -162,7 +162,9 @@ def test_watch_uses_sse_not_cp_watermarks(live, monkeypatch):
             stream.consume(io.BytesIO((frame + '\nid: ' + str(n) + '\ndata: ' +
                 json.dumps({'topic': topic, 'entity_id': 'untrusted-hint'}) + '\n\n').encode()))
             assert stream.cursor == str(n)
-            assert sent[-1] == ('root', {'feed': api.FEED_ID, 'seq': n}, {})
+            assert sent[-1] == ('root', {'feed': api.FEED_ID, 'seq': n},
+                                {('home', 'default'): (0, {'items': ['stale']})})
+            assert ('home', 'default') in api._ITEMS_DIRTY
         asyncio.run(api._changed())  # API write is immediate, not watermark-driven
         assert sent[-1][1]['seq'] == 6
         assert watcher.check(settle=True) is False  # no redundant CP background lane
@@ -221,7 +223,8 @@ def test_sse_reconnect_replays_cursor_and_resync_in_captured_scope(live, monkeyp
     stream.opener, stream.stop = opener, Stop()
     stream.run()  # EOF/reconnect, without real sleeps or mocked consume callbacks
     assert stream.cursor == '27'
-    assert sent == [('named', {}), ('named', {})]
+    assert sent == [('named', {('home', 'named'): (0, {'items': ['old']})})] * 2
+    assert ('home', 'named') in api._ITEMS_DIRTY
     assert requests[1].get_header('Last-event-id') == '19'
     params = urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1].full_url).query)
     assert params == {'cursor': ['19'], 'topics': ['cards,lanes,workers,sessions']}

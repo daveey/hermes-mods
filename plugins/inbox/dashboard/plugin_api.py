@@ -344,7 +344,9 @@ class _Watch:
         with self.lock:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
-        _invalidate_items_cache()
+        # Unrelated global CP events are frequent. Keep the last bounded-age
+        # display snapshot for SWR; explicit refresh still waits for canonical data.
+        _invalidate_items_cache(clear=False, stale=True)
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
         ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
@@ -444,8 +446,11 @@ _ITEMS_CACHE_MAX = 64
 _ITEMS_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 _ITEMS_CACHE_LOCK = threading.Lock()
 _ITEMS_GEN = 0
+_ITEMS_EVENT_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
 _ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
+_ITEMS_DIRTY: set[ItemsCacheKey] = set()
+_ITEMS_COLD: dict[ItemsCacheKey, concurrent.futures.Future] = {}
 
 
 def _items_swr_enabled() -> bool:
@@ -454,11 +459,20 @@ def _items_swr_enabled() -> bool:
     return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-def _invalidate_items_cache(clear: bool = True) -> None:
-    global _ITEMS_GEN
+def _invalidate_items_cache(clear: bool = True, *, stale: bool = False) -> None:
+    global _ITEMS_GEN, _ITEMS_EVENT_GEN
     with _ITEMS_CACHE_LOCK:
-        _ITEMS_GEN += 1
-        _ITEMS_CACHE.clear() if clear else None
+        if stale:
+            _ITEMS_EVENT_GEN += 1
+        else:
+            _ITEMS_GEN += 1
+        if clear:
+            _ITEMS_CACHE.clear()
+            _ITEMS_DIRTY.clear()
+        elif stale:
+            # Do not reset timestamps: event storms must not extend stale lifetime.
+            _ITEMS_DIRTY.intersection_update(_ITEMS_CACHE)
+            _ITEMS_DIRTY.update(_ITEMS_CACHE)
 
 
 def _items_cache_key() -> tuple[str, str]:
@@ -526,12 +540,18 @@ def _items_payload_fingerprint(payload: Optional[Dict[str, Any]]) -> tuple:
 def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
+        start_event_gen = _ITEMS_EVENT_GEN
     payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload()
     stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
             _ITEMS_CACHE[key] = (time.monotonic(), payload)
             _evict_oldest_locked(_ITEMS_CACHE, _ITEMS_CACHE_MAX)
+            if start_event_gen == _ITEMS_EVENT_GEN:
+                _ITEMS_DIRTY.discard(key)
+            else:
+                _ITEMS_DIRTY.add(key)
+            _ITEMS_DIRTY.intersection_update(_ITEMS_CACHE)
             stored = True
     if stored and prev_payload is not None and _items_payload_fingerprint(payload) != _items_payload_fingerprint(prev_payload):
         try:
@@ -573,14 +593,32 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
         hit = _ITEMS_CACHE.get(key)
         if hit is not None:
             age = now - hit[0]
-            if age < _ITEMS_TTL_S:
+            if age < _ITEMS_TTL_S and key not in _ITEMS_DIRTY:
                 return {**hit[1], "cache_state": "fresh"} if snapshot else hit[1]
             stale_hit = hit[1] if age < _ITEMS_STALE_TTL_S or snapshot else None
     if stale_hit is not None:
         _schedule_items_refresh(key, prev_payload=stale_hit)
         return {**stale_hit, "cache_state": "stale"} if snapshot else stale_hit
     if not snapshot:
-        return _refresh_items_cache(key)
+        # A cold or expired entry is shared by overlapping ordinary reads.
+        # Forced reads deliberately use their trailing coalescer instead.
+        with _ITEMS_CACHE_LOCK:
+            pending = _ITEMS_COLD.get(key)
+            owner = pending is None
+            if owner:
+                pending = _ITEMS_COLD[key] = concurrent.futures.Future()
+        if not owner:
+            return pending.result()
+        try:
+            payload = _refresh_items_cache(key)
+            pending.set_result(payload)
+            return payload
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with _ITEMS_CACHE_LOCK:
+                _ITEMS_COLD.pop(key, None)
     _schedule_items_refresh(key, prev_payload=None)  # cold: never wait on the gather
     return {"items": [], "asks": [], "asks_ok": False, "profile": _profile(), "feed": FEED_ID, "cache_state": "warming"}
 

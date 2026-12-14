@@ -48,6 +48,88 @@ def canonical(api, monkeypatch):
     return rows, reads
 
 
+def test_event_burst_keeps_stale_snapshot_and_refreshes_once(api, canonical, monkeypatch):
+    rows, reads = canonical
+    old = api._get_items_cached()
+    key = api._items_cache_key()
+    pushed, scheduled = [], []
+    monkeypatch.setattr(api, "_schedule_items_refresh", lambda key, **kw: scheduled.append(key))
+    watch = api._Watch(emit=pushed.append)
+    for _ in range(20):
+        watch.notify("cards", "unrelated")
+    assert api._ITEMS_CACHE[key][1] is old
+    assert api._get_items_cached() is old
+    assert reads == [True], "global events must not turn every safety read into CP fanout"
+    assert scheduled == [key], "retained event-invalidated entries must be stale, not fresh"
+    assert len(pushed) == 20
+    rows["items"][0]["state"] = "new"
+    assert api._get_items_cached(refresh=True)["items"][0]["state"] == "new"
+
+
+def test_concurrent_cold_reads_share_one_gather(api, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def gather():
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return {"items": ["shared"]}
+    monkeypatch.setattr(api, "_gather_items_payload", gather)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(api._get_items_cached) for _ in range(8)]
+        try:
+            assert entered.wait(5)
+            # All workers must reach the cold-read path before releasing the owner.
+            import time
+            time.sleep(0.05)
+        finally:
+            release.set()
+        results = [f.result(5) for f in futures]
+    assert calls == [1]
+    assert all(result is results[0] for result in results)
+
+
+def test_event_during_gather_keeps_result_dirty(api, canonical, monkeypatch):
+    rows, reads = canonical
+    gather = api._gather_items_payload
+    def interrupted():
+        payload = gather()
+        api._Watch(emit=lambda _: None).notify("cards", "changed")
+        return payload
+    monkeypatch.setattr(api, "_gather_items_payload", interrupted)
+    api._get_items_cached()
+    key = api._items_cache_key()
+    assert key in api._ITEMS_DIRTY
+    monkeypatch.setattr(api, "_gather_items_payload", gather)
+    api._refresh_items_cache(key)
+    assert key not in api._ITEMS_DIRTY
+
+
+def test_event_storm_does_not_extend_stale_lifetime(api, canonical, monkeypatch):
+    old = api._get_items_cached()
+    key = api._items_cache_key()
+    stamp = api.time.monotonic() - api._ITEMS_STALE_TTL_S - 1
+    api._ITEMS_CACHE[key] = (stamp, old)
+    for _ in range(20):
+        api._Watch(emit=lambda _: None).notify("cards", "other")
+    assert api._ITEMS_CACHE[key][0] == stamp
+    monkeypatch.setattr(api, "_schedule_items_refresh", lambda *a, **kw: pytest.fail("expired read must gather"))
+    assert api._get_items_cached() is not old
+    assert len(canonical[1]) == 2
+
+
+def test_cold_failure_is_removed_and_retry_succeeds(api, canonical, monkeypatch):
+    gather = api._gather_items_payload
+    def fail():
+        raise RuntimeError("offline")
+    monkeypatch.setattr(api, "_gather_items_payload", fail)
+    with pytest.raises(RuntimeError, match="offline"):
+        api._get_items_cached()
+    assert not api._ITEMS_COLD
+    monkeypatch.setattr(api, "_gather_items_payload", gather)
+    assert api._get_items_cached()["items"]
+
+
 @pytest.mark.parametrize("age", [0, 10])
 def test_refresh_bypasses_warm_and_stale_snapshots(api, canonical, age):
     rows, reads = canonical

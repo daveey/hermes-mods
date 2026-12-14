@@ -310,7 +310,9 @@ def test_sse_invalidates_warm_asks_without_polling(tmp_path, monkeypatch):
     stream = api._event_stream(('http://127.0.0.1:1', 'fixture-token'), watcher.notify)
     monkeypatch.setattr(api, '_all_asks', lambda *args: pytest.fail('polling asks'))
     # An external CLI resolution commits a cards invalidation, without an
-    # Inbox sidecar change. The next Desktop read must not reuse warm asks.
+    # Inbox sidecar change. Keep a bounded stale display but never call it fresh;
+    # Desktop's event-driven refresh=1 read still bypasses it.
     stream.consume(io.BytesIO(b'event: change\nid: 1\ndata: {"topic":"cards"}\n\n'))
-    assert key not in api._ITEMS_CACHE
+    assert key in api._ITEMS_CACHE
+    assert key in api._ITEMS_DIRTY
     assert pushed == [{"feed": api.FEED_ID, "seq": 1}]
