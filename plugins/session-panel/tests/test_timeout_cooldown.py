@@ -28,6 +28,7 @@ def test_board_timeout_source_admission_preserves_per_session_cooldown(monkeypat
     f, lane = setup(monkeypatch, chats=('S1', 'S2'))
     clock = [100.0]
     f.clock = lambda: clock[0]
+    lane.capacity = 0  # manually drive completions; no racing background reads
     token = f._watch_tokens['S1']
     monkeypatch.setattr(f, 'compute', lambda *a, **kw: (_ for _ in ()).throw(TimeoutError('deadline')))
     for delay in (6, 12, 24, 48, 96, 120, 120):
