@@ -82,7 +82,7 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     : Boolean(asksHealthy && typeof asksHealthy === 'object' && Object.values(asksHealthy).some(Boolean))
   if (Array.isArray(attention)) {
     for (const entry of attention) {
-      if (!entry || entry.resolvedByAgent) continue
+      if (!entry || entry.resolvedByAgent || entry.kind === 'idea_approval' || entry.raw?.kind === 'idea_approval') continue
       const matched = typeof matchLoopForEntry === 'function' ? matchLoopForEntry(entry) : null
       const raw = entry.raw && typeof entry.raw === 'object' ? entry.raw : {}
       const ctxObj = raw.context && typeof raw.context === 'object' ? raw.context : {}
@@ -164,7 +164,10 @@ export function buildSidebarLaneRows({ loopsData, loopsGateway = '', attention =
     const nextGate = lp?.next_gate && typeof lp.next_gate === 'object' ? lp.next_gate : null
     const hasHold = Boolean(nextGate?.hasHumanHold)
     const rawBackendNeedsYou = lp?.needs_you ?? pm?.needs_you ?? al?.needs_you
-    const hasExplicitBackendNeedsYou = rawBackendNeedsYou != null && Number.isFinite(Number(rawBackendNeedsYou))
+    const hasExplicitBackendNeedsYou = (
+      (typeof rawBackendNeedsYou === 'number' && Number.isFinite(rawBackendNeedsYou))
+      || (typeof rawBackendNeedsYou === 'string' && rawBackendNeedsYou.trim() !== '' && Number.isFinite(Number(rawBackendNeedsYou)))
+    )
     const backendNeedsYou = hasExplicitBackendNeedsYou
       ? Math.max(0, Number(rawBackendNeedsYou))
       : (hasHold ? 1 : 0)

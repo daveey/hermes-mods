@@ -378,6 +378,7 @@ export function LaneDeckRightPane({ store }) {
         actionBusy,
         noTasksActive,
         waitingTotal,
+        asksStale,
         rawPendingIdeas,
         liveTpm,
         settledPct,

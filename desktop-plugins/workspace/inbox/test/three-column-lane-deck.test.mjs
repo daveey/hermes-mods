@@ -979,6 +979,9 @@ test('Three-Column UI: Left Lanes -> Middle Human Chat + Right Lane Deck, Govern
     assert.equal(waitingStaleEmpty.props['data-stale'], 'true')
     assert.match(text(waitingStaleEmpty), /0 cached blocked cards .* Asks stale/)
     assert.equal(slot(waitingStaleEmpty, 'inbox-asks-stale-banner').length, 1, 'shows compact stale banner with retry when empty lane asks are stale')
+    const kpiStaleEmpty = slot(staleEmptyTree, 'lane-kpi-waiting')[0]
+    assert.equal(kpiStaleEmpty.props['data-stale'], 'true', 'HUD Needs You KPI reflects stale asks instead of green all-clear')
+    assert.match(text(kpiStaleEmpty), /stale/i)
     store.$asksMeta.set(prevAsksMeta)
 
     store.$attention.set(prevAttention)

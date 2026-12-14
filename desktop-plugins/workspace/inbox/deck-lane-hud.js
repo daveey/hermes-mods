@@ -23,6 +23,7 @@ export function renderLaneHud({
   actionBusy,
   noTasksActive,
   waitingTotal,
+  asksStale = false,
   rawPendingIdeas,
   liveTpm,
   settledPct,
@@ -197,16 +198,17 @@ export function renderLaneHud({
           }),
           jsxs('div', {
             'data-slot': 'lane-kpi-waiting',
+            'data-stale': asksStale ? 'true' : undefined,
             style: {
               padding: '6px 7px',
               borderRadius: 7,
-              border: `1px solid ${waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border}`,
-              background: waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 8%, transparent)' : 'color-mix(in srgb, var(--foreground) 2.5%, transparent)'
+              border: `1px solid ${asksStale ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : (waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 45%, var(--border))' : C.border)}`,
+              background: asksStale ? 'color-mix(in srgb, #f59e0b 7%, transparent)' : (waitingTotal > 0 ? 'color-mix(in srgb, #ef4444 8%, transparent)' : 'color-mix(in srgb, var(--foreground) 2.5%, transparent)')
             },
             children: [
               jsx('div', { style: { fontSize: '0.57rem', color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'Needs You' }),
-              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: waitingTotal > 0 ? '#ef4444' : '#22c55e', fontVariantNumeric: 'tabular-nums' }, children: String(waitingTotal) }),
-              jsx('div', { style: { fontSize: '0.6rem', color: C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: waitingTotal > 0 ? (rawPendingIdeas.length > 0 ? `blocked · ${rawPendingIdeas.length} ideas` : 'blocked') : (rawPendingIdeas.length > 0 ? `${rawPendingIdeas.length} ideas` : 'all clear') })
+              jsx('div', { style: { fontSize: '0.82rem', fontWeight: 700, color: asksStale ? '#f59e0b' : (waitingTotal > 0 ? '#ef4444' : '#22c55e'), fontVariantNumeric: 'tabular-nums' }, children: String(waitingTotal) }),
+              jsx('div', { style: { fontSize: '0.6rem', color: asksStale ? '#f59e0b' : C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: asksStale ? (waitingTotal > 0 ? 'blocked · stale' : (rawPendingIdeas.length > 0 ? `stale · ${rawPendingIdeas.length} ideas` : 'asks stale')) : (waitingTotal > 0 ? (rawPendingIdeas.length > 0 ? `blocked · ${rawPendingIdeas.length} ideas` : 'blocked') : (rawPendingIdeas.length > 0 ? `${rawPendingIdeas.length} ideas` : 'all clear')) })
             ]
           }),
           jsxs('div', {
