@@ -200,12 +200,21 @@ export function createLaneNavigation({
     setLaneDeckOpen(true)
     void fetchLoopView(laneKey, { compact: true, coalesce: true })
     if (openChat) {
+      const isCurrentSelection = () => selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey
+      const reportOpenFailure = e => {
+        if (isCurrentSelection()) host.notifyError?.(e, 'Could not open lane chat')
+      }
+      const openChatSession = async sid => {
+        if (!await openLaneHumanSession(sid, { fallbackExitRoute: false })) {
+          throw new Error('Could not open lane chat')
+        }
+      }
       const cachedSid = cachedCanonicalLaneSessionId?.(laneKey) || ''
       if (cachedSid) {
         // Switch the session pane immediately using the known canonical binding,
         // then revalidate against CP in the background so explicit rebinds or
         // null-clears still take effect without blocking click latency.
-        void openLaneHumanSession(cachedSid, { fallbackExitRoute: false })
+        void openChatSession(cachedSid).catch(reportOpenFailure)
       } else {
         const curPath = currentHashPath()
         if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
@@ -214,14 +223,10 @@ export function createLaneNavigation({
       }
       void resolvePrimaryLaneSessionId(laneKey, { preserveCachedWhilePending: Boolean(cachedSid) }).then(sid => {
         if (!sid) throw new Error('The lane has no canonical chat session')
-        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey && sid !== cachedSid) {
-          return openLaneHumanSession(sid, { fallbackExitRoute: false })
+        if (isCurrentSelection() && sid !== cachedSid) {
+          return openChatSession(sid)
         }
-      }).catch(e => {
-        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey) {
-          host.notifyError?.(e, 'Could not open lane chat')
-        }
-      })
+      }).catch(reportOpenFailure)
     }
   }
 
