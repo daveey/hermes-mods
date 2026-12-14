@@ -141,7 +141,7 @@ export function TitlebarNavTabs({ store }) {
 import { ResizableLanesList } from './lanes-resize.js'
 import { OrganizedLanes, NewLaneSection } from './lanes-organizer.js'
 
-export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 62px'
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 36px'
 
 /** Place-value token-rate meter: one circle per decade, left→right 10M · 1M · 100k · 10k. */
 export const TPM_PIP_PLACES = [10_000_000, 1_000_000, 100_000, 10_000]
@@ -169,7 +169,7 @@ function pipSectorPath(cx, cy, r, frac) {
   return `M${cx} ${cy}L${cx} ${cy - r}A${r} ${r} 0 ${frac > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`
 }
 
-export function TokenRatePips({ tokensPerMin }) {
+export function TokenRatePips({ tokensPerMin, title }) {
   const fills = tokenRatePipFills(tokensPerMin)
   const d = 5
   const gap = 1.5
@@ -177,7 +177,9 @@ export function TokenRatePips({ tokensPerMin }) {
   const w = fills.length * d + (fills.length - 1) * gap
   return jsx('svg', {
     'data-slot': 'lane-tpm-pips',
-    'aria-hidden': 'true',
+    role: 'img',
+    'aria-label': title,
+    title,
     width: w,
     height: d + 1,
     viewBox: `0 -0.5 ${w} ${d + 1}`,
@@ -403,7 +405,7 @@ export function LanesSidebarSection({ store }) {
                   jsx('span', { style: colHdrStyle('right'), title: 'Running processes now', children: 'run' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Total open tasks (running + ready + scheduled + blocked)', children: 'tot' }),
                   jsx('span', { style: colHdrStyle('right'), title: 'Cards waiting for human input', children: 'asks' }),
-                  jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute', children: 'tok/m' })
+                  jsx('span', { style: colHdrStyle('right'), title: 'Tokens per minute. Circles are 10M, 1M, 100k and 10k; hover a row for the exact rate', children: 'tok/m' })
                 ]
               }),
               jsx(store.$laneOrganization ? OrganizedLanes : 'div', { store, children: rows.map(row => {
@@ -565,25 +567,19 @@ export function LanesSidebarSection({ store }) {
                           : cellNumStyle(C.muted, 400, 0.4),
                         children: row.needsYou > 0 ? String(row.needsYou) : '—'
                       }),
-                      jsxs('span', {
+                      jsx('span', {
                         'data-slot': 'lane-col-tpm',
-                        title: row.tokensPerMin > 0
-                          ? `${tpmCell} tok/m · circles = 10M · 1M · 100k · 10k; the leftmost lit circle fills by its leading digit`
-                          : undefined,
+                        title: row.tokensPerMin > 0 ? `${tpmCell} tok/m` : '0 tok/m',
                         style: {
-                          ...(row.tokensPerMin > 0
-                            ? cellNumStyle('var(--ui-text-secondary, var(--foreground))', 400, 0.92)
-                            : cellNumStyle(C.muted, 400, 0.4)),
-                          display: 'inline-flex',
+                          ...cellNumStyle(row.tokensPerMin > 0 ? 'var(--ui-text-secondary, var(--foreground))' : C.muted, 400, row.tokensPerMin > 0 ? 0.92 : 0.4),
+                          display: 'flex',
                           alignItems: 'center',
-                          justifyContent: 'flex-end',
-                          gap: 3,
-                          minWidth: 0
+                          justifyContent: 'flex-end'
                         },
-                        children: [
-                          jsx(TokenRatePips, { tokensPerMin: row.tokensPerMin }),
-                          jsx('span', { 'data-slot': 'lane-tpm-value', children: tpmCell })
-                        ]
+                        children: jsx(TokenRatePips, {
+                          tokensPerMin: row.tokensPerMin,
+                          title: row.tokensPerMin > 0 ? `${tpmCell} tok/m` : '0 tok/m'
+                        })
                       })
                     ]
                   },
