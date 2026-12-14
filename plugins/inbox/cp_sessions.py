@@ -6,7 +6,7 @@ from __future__ import annotations
 class CPSessions:
     _aurora_primary = True
 
-    def __init__(self, home, url, token, *, read_only):
+    def __init__(self, home, url, token, *, read_only, preflight=True):
         from hermes_cli.control_plane import ControlPlaneClient
         from persistence.aurora import AuroraBackend, AuroraTransport
         from persistence_assembly import profile_scope
@@ -16,10 +16,10 @@ class CPSessions:
         self._backend = AuroraBackend(read_only=read_only, transport=AuroraTransport(client))
         try:
             self._store = self._backend.open(scope)
-            # Read repositories validate authority/availability on the actual
-            # request. A preflight list(limit=0) doubles display round trips.
-            # Keep writer boot readiness unchanged.
-            if not read_only:
+            # Display-only callers may skip the preflight (an extra
+            # list(limit=0) round trip): their reads validate authority on the
+            # actual request. Mutation-adjacent callers keep readiness.
+            if preflight:
                 self._store.ready()
         except BaseException:
             self.close()
