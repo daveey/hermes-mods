@@ -158,7 +158,10 @@ export function createLaneSessions({
     if (sid && typeof host.openSession === 'function') {
       const route = routeFor({ gateway: gw, profile: 'default' }, routedGateway(), host.state.gateways?.get?.() ?? [])
       try {
-        await host.openSession(sid, route ? { route } : {})
+        // Always pass an explicit owner profile when on the routed gateway so
+        // Desktop records the session owner hint and paints cached transcripts
+        // synchronously before resolveStoredSession() completes.
+        await host.openSession(sid, route ? { route } : { profile: 'default' })
         const curPath = currentHashPath()
         if (curPath === LOOPS_PATH || curPath === ATTENTION_PATH || curPath === ROLE_LOG_PATH) {
           host.navigate?.(`/${sid}`)
