@@ -141,7 +141,66 @@ export function TitlebarNavTabs({ store }) {
 import { ResizableLanesList } from './lanes-resize.js'
 import { OrganizedLanes, NewLaneSection } from './lanes-organizer.js'
 
-export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 36px'
+export const LANES_GRID_COLS = 'minmax(0, 1fr) 24px 28px 26px 62px'
+
+/** Place-value token-rate meter: one circle per decade, left→right 10M · 1M · 100k · 10k. */
+export const TPM_PIP_PLACES = [10_000_000, 1_000_000, 100_000, 10_000]
+const TPM_PIP_LABELS = ['10M', '1M', '100k', '10k']
+
+/**
+ * Fill (0..1) for each place circle. A place below the rate is empty; places
+ * the rate has passed by a full decade are full; the leading place fills by its
+ * leading digit (1 → 0.1 sliver, 9 → 0.9) so 118k and 803k read differently.
+ */
+export function tokenRatePipFills(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return TPM_PIP_PLACES.map(() => 0)
+  return TPM_PIP_PLACES.map(place => {
+    if (n >= place * 10) return 1
+    if (n < place) return 0
+    return Math.min(9, Math.floor(n / place)) / 10
+  })
+}
+
+function pipSectorPath(cx, cy, r, frac) {
+  const a = frac * 2 * Math.PI
+  const x = cx + r * Math.sin(a)
+  const y = cy - r * Math.cos(a)
+  return `M${cx} ${cy}L${cx} ${cy - r}A${r} ${r} 0 ${frac > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`
+}
+
+export function TokenRatePips({ tokensPerMin }) {
+  const fills = tokenRatePipFills(tokensPerMin)
+  const d = 5
+  const gap = 1.5
+  const r = d / 2
+  const w = fills.length * d + (fills.length - 1) * gap
+  return jsx('svg', {
+    'data-slot': 'lane-tpm-pips',
+    'aria-hidden': 'true',
+    width: w,
+    height: d + 1,
+    viewBox: `0 -0.5 ${w} ${d + 1}`,
+    style: { flexShrink: 0, display: 'block', overflow: 'visible' },
+    children: fills.map((f, i) => {
+      const cx = r + i * (d + gap)
+      const cy = r
+      return jsxs('g', {
+        'data-slot': 'lane-tpm-pip',
+        'data-place': TPM_PIP_LABELS[i],
+        'data-fill': String(f),
+        children: [
+          jsx('circle', { cx, cy, r: r - 0.4, fill: 'none', stroke: 'currentColor', strokeWidth: 0.8, opacity: f > 0 ? 0.75 : 0.3 }),
+          f >= 1
+            ? jsx('circle', { cx, cy, r, fill: 'currentColor' })
+            : f > 0
+              ? jsx('path', { d: pipSectorPath(cx, cy, r, f), fill: 'currentColor' })
+              : null
+        ]
+      }, TPM_PIP_LABELS[i])
+    })
+  })
+}
 
 export function LanesSidebarSection({ store }) {
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
@@ -506,12 +565,25 @@ export function LanesSidebarSection({ store }) {
                           : cellNumStyle(C.muted, 400, 0.4),
                         children: row.needsYou > 0 ? String(row.needsYou) : '—'
                       }),
-                      jsx('span', {
+                      jsxs('span', {
                         'data-slot': 'lane-col-tpm',
-                        style: row.tokensPerMin > 0
-                          ? cellNumStyle('var(--ui-text-secondary, var(--foreground))', 400, 0.92)
-                          : cellNumStyle(C.muted, 400, 0.4),
-                        children: tpmCell
+                        title: row.tokensPerMin > 0
+                          ? `${tpmCell} tok/m · circles = 10M · 1M · 100k · 10k; the leftmost lit circle fills by its leading digit`
+                          : undefined,
+                        style: {
+                          ...(row.tokensPerMin > 0
+                            ? cellNumStyle('var(--ui-text-secondary, var(--foreground))', 400, 0.92)
+                            : cellNumStyle(C.muted, 400, 0.4)),
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          gap: 3,
+                          minWidth: 0
+                        },
+                        children: [
+                          jsx(TokenRatePips, { tokensPerMin: row.tokensPerMin }),
+                          jsx('span', { 'data-slot': 'lane-tpm-value', children: tpmCell })
+                        ]
                       })
                     ]
                   },
