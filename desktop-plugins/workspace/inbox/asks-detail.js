@@ -1,5 +1,6 @@
 // Focused Inbox detail implementation.
 import { useValue } from "@hermes/plugin-sdk"
+import { useEffect } from "react"
 import { str, C, isBoilerplateIfSkipped, counterText, BTN, ACCENT, hasSelectionWithin, ago } from "./aurora-client.js"
 import { CAT_ACCENT, AI_STYLES } from "./asks-styles.js"
 import { jsxs, jsx } from "react/jsx-runtime"
@@ -15,10 +16,19 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
   const nuanceDraft = useValue(store.$nuanceDraft)
   const verifyingMap = useValue(store.$verifying)
 
+  const peekKey = entry ? store.peekKeyFor(entry) : ''
+  useEffect(() => {
+    if (!entry || !isActive) return
+    const sid = str(entry.peekSessionId || entry.workerSessionId || entry.session_id).trim()
+    if (!sid) return
+    if (Array.isArray(peekCacheMap[peekKey]) || (entry.peekMessages || []).length) return
+    if (peekLoadingMap[peekKey]) return
+    void store.fetchPeek(entry)
+  }, [entry?.uid, isActive, peekKey])
+
   if (!entry) return null
   const disabled = Boolean(entry.resolvedByAgent) || busy === entry.uid || busy === entry.session_id
   const workingSid = str(entry.workerSessionId || entry.session_id).trim()
-  const peekKey = store.peekKeyFor(entry)
   const peekMessages = peekCacheMap[peekKey] || entry.peekMessages || []
   const isPeekLoading = !!peekLoadingMap[peekKey]
   const draft = nuanceDraft && nuanceDraft.uid === entry.uid ? nuanceDraft : null

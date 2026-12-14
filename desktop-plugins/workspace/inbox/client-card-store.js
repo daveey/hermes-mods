@@ -279,7 +279,7 @@ export function createCardStore({
     return rec.execute()
   }
 
-  /** Background transcript hydration (`GET /peek?session=<peekSessionId>`) for weekly-drafts fallback & discussion seed context. */
+  /** Lazy transcript hydration (`GET /peek?session=<peekSessionId>`) for weekly-drafts fallback & discussion seed context. */
   const peekKeyFor = entry => `${entry.gateway || LOCAL}:${entry.profile || 'default'}:${entry.peekSessionId || entry.workerSessionId || entry.session_id || ''}`
 
   const fetchPeek = async entry => {
@@ -287,6 +287,9 @@ export function createCardStore({
     const sid = str(entry.peekSessionId || entry.workerSessionId || entry.session_id).trim()
     if (!sid) return []
     const key = peekKeyFor(entry)
+    const cached = $peekCache.get()?.[key]
+    if (Array.isArray(cached)) return cached
+    if ($peekLoading.get()?.[key]) return []
     $peekLoading.set({ ...$peekLoading.get(), [key]: true })
     try {
       const p = entry.profile && entry.profile !== 'default' ? `&profile=${encodeURIComponent(entry.profile)}` : ''

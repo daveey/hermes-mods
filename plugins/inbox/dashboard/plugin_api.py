@@ -153,7 +153,7 @@ _KEEP = ("session_id", "key", "title", "body", "poster", "accept_prompt", "creat
          "type", "type_label", "fields", "field_specs", "actions", "outcome", "outcome_value", "resolved_at",
          "prompt", "action", "kind", "outcome_task", "keep_in_inbox",
          "riff_count", "last_riff_prompt", "last_riff_at",
-         "drafting", "peek_messages", "latest_assistant_text", "recommended")
+         "drafting", "latest_assistant_text", "recommended")
 
 
 def _public(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -223,7 +223,7 @@ def _all_asks(prof: str) -> tuple[list, bool]:
         if not aa.is_configured(home=home):
             return [], True
         raw_asks = aa.list_open_asks(profile=prof, home=home)
-        return [normalize_attention_ask(a) for a in raw_asks if isinstance(a, dict)], True
+        return [{k: v for k, v in normalize_attention_ask(a).items() if k != "peek_messages"} for a in raw_asks if isinstance(a, dict)], True
     except Exception:
         log.debug("inbox: list_open_asks failed", exc_info=True)
         return [], False
@@ -475,7 +475,7 @@ def _all_profile_payload(prof: str) -> dict:
             log.debug("inbox: profile display read failed", exc_info=True)
             return {"items": [], "social_sessions": [], "discussions": {}}
         return {"items": [dict(_public(r), profile=name) for r in data["items"]],
-                "social_sessions": [dict(r, profile=name) for r in data["social_sessions"]],
+                "social_sessions": [dict({k: v for k, v in r.items() if k != "peek_messages"}, profile=name) for r in data["social_sessions"]],
                 "discussions": data["discussions"]}
 
     own_f = _pool("inbox-prof-root", 2).submit(contextvars.copy_context().run, read, prof, st.Inbox())
