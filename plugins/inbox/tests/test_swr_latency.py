@@ -133,7 +133,7 @@ def test_items_swr_latency_and_generation_guard(tmp_path, monkeypatch):
     with api._ITEMS_CACHE_LOCK:
         for i in range(api._ITEMS_CACHE_MAX + 10):
             api._ITEMS_CACHE[(f"/home/{i}", "default")] = (float(i), {"seq": i})
-        api._evict_oldest_locked(api._ITEMS_CACHE, api._ITEMS_CACHE_MAX)
+        api._cache_support().evict_oldest(api._ITEMS_CACHE, api._ITEMS_CACHE_MAX)
         assert len(api._ITEMS_CACHE) == api._ITEMS_CACHE_MAX
     api._invalidate_items_cache()
 
