@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
@@ -375,8 +376,22 @@ class CDP:
 
 
 def browser_ws_url(port: int, host: str = "127.0.0.1") -> str:
-    with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=5) as r:
-        return json.load(r)["webSocketDebuggerUrl"]
+    # This Linux maintenance CLI runs on the main thread. Socket timeouts alone
+    # reset on every read and cannot bound a peer trickling headers or a body.
+    def expired(signum, frame):
+        raise TimeoutError("CDP /json/version exceeded 5s deadline")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    timer = signal.setitimer(signal.ITIMER_REAL, 5)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=5) as r:
+            return json.load(r)["webSocketDebuggerUrl"]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if timer[0]:
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, timer[0] - (time.monotonic() - started)), timer[1])
 
 
 # ---------------------------------------------------------------- decisions
@@ -505,7 +520,7 @@ def main(argv=None, *, sleep: Callable[[float], None] = time.sleep, runner: Call
             try:
                 browser_ws_url(args.port)
                 break
-            except (OSError, ValueError, KeyError) as e:
+            except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
                 extra["cdp_health_error"] = f"{type(e).__name__}: {e}"[:200]
         else:
             cdp_unhealthy = True

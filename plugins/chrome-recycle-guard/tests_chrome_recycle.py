@@ -419,6 +419,23 @@ def test_two_failed_health_checks_recycle_below_threshold(tmp_path, monkeypatch,
     assert r.calls == [["systemctl", "--user", "restart", "hub-chrome.service"]]
 
 
+def test_truncated_http_responses_trigger_recovery(tmp_path, monkeypatch, capsys):
+    import http.client
+    monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
+    monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
+    monkeypatch.setattr(cr, "survey", lambda *a: ([], 0))
+    calls = []
+
+    def truncated(*a):
+        calls.append(1)
+        raise http.client.IncompleteRead(b"{", 10)
+
+    monkeypatch.setattr(cr, "browser_ws_url", truncated)
+    r = run(tmp_path, 9333)
+    assert verdict(capsys)["verdict"] == "recycle"
+    assert len(calls) == 2 and len(r.calls) == 1
+
+
 def test_health_retry_success_does_not_recycle(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cr, "chrome_pids", lambda *a: [123])
     monkeypatch.setattr(cr, "pss_mb", lambda *a: 1.0)
@@ -466,7 +483,8 @@ def test_unhealthy_recovery_respects_controls(tmp_path, monkeypatch, capsys, mod
         assert not state.exists()
 
 
-def test_json_version_probe_times_out_in_five_seconds():
+@pytest.mark.parametrize("trickle", [False, True])
+def test_json_version_probe_times_out_in_five_seconds(trickle):
     # A real listener accepts but never sends HTTP headers: no mocked socket timeout.
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -476,6 +494,14 @@ def test_json_version_probe_times_out_in_five_seconds():
     def stall():
         conn, _ = listener.accept()
         accepted.append(conn)
+        if trickle:
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                for _ in range(12):
+                    conn.sendall(b" ")
+                    time.sleep(0.6)
+            except OSError:
+                pass
 
     thread = threading.Thread(target=stall, daemon=True)
     thread.start()
