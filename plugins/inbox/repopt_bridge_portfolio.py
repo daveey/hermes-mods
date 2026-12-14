@@ -516,7 +516,19 @@ def _compute_loops_and_repos(
         lname = str(entry.get("lane") or "").strip()
         if not lname:
             continue
-        entry["health"] = _lane_health(lname)
+        entry["health"] = dict(_lane_health(lname))
+        drift = entry.get("backlog_drift")
+        if isinstance(drift, dict):
+            entry["health"]["backlog_drift"] = drift
+            if drift.get("status") == "warn":
+                if entry["health"].get("status") != "error":
+                    entry["health"]["status"] = "warn"
+                system_health.setdefault("alerts", []).append({
+                    "id": f"backlog-drift:{lname}", "source": "backlog_drift",
+                    "lane": lname, "severity": "warn", "title": f"Backlog drift on {lname}",
+                    "detail": drift["recommendation"]["summary"],
+                })
+                system_health["degraded_count"] = len(system_health["alerts"])
 
     for name, a_entry in aurora_lanes.items():
         if not name:

@@ -42,6 +42,27 @@ existing plugin/dashboard loaders use the facade's mtime as their cache key.
 lookups, source ownership and the 800-line file-size limit; the existing Inbox suite
 continues covering behavior through the facade.
 
+## Backlog-drift warning
+
+Lane Deck telemetry (`backlogDrift`) and portfolio health (`backlog_drift`)
+warn when discover is enabled and the lane closes at least 10 cards in 24 hours
+or measures at least 100,000 live tokens/minute, while an open flagship/pilot
+or priority >=2 card has had no observed progress for more than two hours.
+Closures are a churn proxy, not attribution of every card to discovery.
+The existing paged CP card reads supply observations; no per-card polling is added.
+Explicit `last_progress_at` is preferred; `updated_at` is the conservative fallback.
+Missing/invalid timestamps, terminal cards and other lanes do not trigger it.
+
+Guardian advice recommends only `discover: off` and addressing the stalled card.
+This is warning-only even in auto mode: viewing a lane never writes policy,
+changes concurrency, or disables build, accelerate or retro_hygiene. Guardian
+mode off suppresses suggestions but retains health telemetry. Existing Guardian
+suggestions and stronger health errors are preserved.
+
+Tests: `tests/test_backlog_drift.py` covers thresholds, progress and terminal
+controls, read-only Guardian modes, full/compact projection and existing CP-read
+integration. Run the complete suite with `scripts/test-all --no-core --exact -k plugins/inbox`.
+
 ## Three-Column lane controls
 
 Lane chat identity comes only from CP `GET /v1/lanes` → `lane.session_id`.
