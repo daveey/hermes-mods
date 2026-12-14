@@ -184,78 +184,54 @@ test('a single-gateway answer older than a full pass never overwrites the newer 
   } finally { delete globalThis.document }
 })
 
-test('failed or timed-out secondary gateway never pins resolved Aurora asks once routed gateway succeeds', async () => {
+test('secondary gateways never supply or pin Aurora asks; the routed gateway is the single source', async () => {
   globalThis.document = fakeDocument()
   try {
     const { ctx, store } = setup()
-    let localFail = true
+    let liveAsks = [{ ask_id: 'ask-resolved-1', card_id: 't_1', source: 'aurora', title: 'Stale red card' }]
     let miniFail = false
-    let liveAsks = [{ ask_id: 'ask-resolved-1', card_id: 't_1', source: 'aurora', lane: 'craftmax', title: 'Stale red card' }]
-    let releaseMini = null
     ctx.rest = async (_path, opts = {}) => {
       const gw = opts.connectionId || 'local'
-      if (gw === 'local') {
-        if (localFail) throw new Error('hub restarting')
-        return { feed: 'feed-local', asks_ok: true, items: [{ session_id: 'loc-1', updated_at: 1 }], asks: liveAsks }
-      }
-      if (releaseMini) await new Promise(r => { releaseMini = r })
+      if (gw === 'local') return { feed: 'feed-local', asks_ok: true, items: [{ session_id: 'loc-1', updated_at: 1 }], asks: liveAsks }
       if (miniFail) throw new Error('mini timed out')
-      return { feed: 'feed-mini', asks_ok: true, items: [{ session_id: 'mini-1', updated_at: 1 }], asks: liveAsks }
-    }
-
-    // Pass 1: routed (local) fails during restart while mini succeeds -> ask gets tagged gateway='mini'
-    await store.refresh()
-    assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`), ['mini:ask-resolved-1'])
-
-    // Pass 2: ask is resolved in Aurora CP; routed (local) recovers while mini stalls then times out
-    localFail = false
-    miniFail = true
-    liveAsks = []
-    let unblockMini
-    ctx.rest = async (_path, opts = {}) => {
-      const gw = opts.connectionId || 'local'
-      if (gw === 'local') {
-        return { feed: 'feed-local', asks_ok: true, items: [{ session_id: 'loc-1', updated_at: 2 }], asks: [] }
-      }
-      await new Promise(r => { unblockMini = r })
-      throw new Error('mini timed out')
-    }
-    const p = store.refresh()
-    await sleep(10)
-    // Even mid-refresh while mini is still pending, routed gateway's authoritative answer clears the stale Aurora ask
-    assert.deepEqual(store.$asks.get(), [], 'commitPartial clears stale Aurora ask immediately')
-    unblockMini()
-    await p
-    assert.deepEqual(store.$asks.get(), [], 'failed secondary gateway does not resurrect resolved Aurora ask')
-    assert.deepEqual(store.$items.get().map(i => `${i.gateway}:${i.session_id}`).sort(), ['local:loc-1', 'mini:mini-1'], 'gateway-local items from failed secondary remain intact')
-  } finally { delete globalThis.document }
-})
-
-test('refreshGateway on routed gateway clears stale Aurora asks tagged to other gateways', async () => {
-  globalThis.document = fakeDocument()
-  try {
-    const { ctx, store } = setup()
-    ctx.rest = async (_path, opts = {}) => {
-      const gw = opts.connectionId || 'local'
-      if (gw === 'local') throw new Error('hub restarting')
       return {
         feed: 'feed-mini',
         asks_ok: true,
         items: [{ session_id: 'mini-1', updated_at: 1 }],
         asks: [
-          { ask_id: 'ask-aurora-1', source: 'aurora', title: 'Resolved Aurora ask' },
-          { ask_id: 'ask-local-only', source: 'custom-local', title: 'Non-Aurora ask' }
+          { ask_id: 'ask-mini-aurora', source: 'aurora', title: 'Ignored secondary Aurora ask' },
+          { ask_id: 'ask-mini-local', source: 'custom-local', title: 'Non-Aurora ask' }
         ]
       }
+    }
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`).sort(), ['local:ask-resolved-1', 'mini:ask-mini-local'])
+
+    // Ask resolved in Aurora CP while the secondary times out: the resolved card is not pinned alive.
+    liveAsks = []
+    miniFail = true
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`), ['mini:ask-mini-local'], 'non-Aurora local ask is preserved')
+    assert.deepEqual(store.$items.get().map(i => `${i.gateway}:${i.session_id}`).sort(), ['local:loc-1', 'mini:mini-1'])
+    assert.equal(store.$asksMeta.get().stale, false)
+  } finally { delete globalThis.document }
+})
+
+test('refreshGateway on routed gateway replaces Aurora asks and keeps non-Aurora asks from other gateways', async () => {
+  globalThis.document = fakeDocument()
+  try {
+    const { ctx, store } = setup()
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') return { feed: 'feed-local', asks_ok: true, items: [], asks: [{ ask_id: 'ask-aurora-1', source: 'aurora', title: 'Aurora ask' }] }
+      return { feed: 'feed-mini', asks_ok: true, items: [{ session_id: 'mini-1', updated_at: 1 }], asks: [{ ask_id: 'ask-local-only', source: 'custom-local', title: 'Non-Aurora ask' }] }
     }
     await store.refresh()
     assert.equal(store.$asks.get().length, 2)
 
     ctx.rest = async (_path, opts = {}) => {
       const gw = opts.connectionId || 'local'
-      if (gw === 'local') {
-        return { feed: 'feed-local', asks_ok: true, items: [], asks: [{ ask_id: 'ask-oob', source: 'aurora', title: 'Live OOB' }] }
-      }
+      if (gw === 'local') return { feed: 'feed-local', asks_ok: true, items: [], asks: [{ ask_id: 'ask-oob', source: 'aurora', title: 'Live OOB' }] }
       throw new Error('mini unreachable')
     }
     await store.refreshGateway('local')
@@ -293,7 +269,7 @@ test('unconfigured secondary gateway does not wipe routed Aurora asks during a r
   } finally { delete globalThis.document }
 })
 
-test('single-source Aurora asks: secondary gateways use include_asks=0 and fallback only when routed fails or is unconfigured', async () => {
+test('single-source Aurora asks: only the routed gateway serves Aurora asks; secondaries use include_asks=0 and never become fallbacks', async () => {
   globalThis.document = fakeDocument()
   try {
     const { ctx, store } = setup()
@@ -311,6 +287,8 @@ test('single-source Aurora asks: secondary gateways use include_asks=0 and fallb
     assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`), ['local:a-live'])
     assert.equal(store.$asksMeta.get().stale, false)
     assert.equal(store.$asksMeta.get().gateway, 'local')
+    assert.equal(store.$asksHealthy.get().local, true)
+    assert.equal(store.$asksHealthy.get().mini, false, 'secondary gateway is never asks-healthy')
 
     // Secondary refreshGateway uses include_asks=0 and does not touch $asks
     seen.length = 0
@@ -318,42 +296,41 @@ test('single-source Aurora asks: secondary gateways use include_asks=0 and fallb
     assert.deepEqual(seen, ['mini:/items?include_asks=0'])
     assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['a-live'])
 
-    // When routed (local) is unconfigured, refresh() falls back to reachable secondary with /items
+    // Routed gateway unconfigured: no fallback probe of secondaries, no Aurora asks, no stale banner
     seen.length = 0
     ctx.rest = async (path, opts = {}) => {
       const gw = opts.connectionId || 'local'
       seen.push(`${gw}:${path}`)
-      if (gw === 'local') {
-        return { feed: 'feed-local', asks_ok: true, asks_configured: false, items: [], asks: [] }
-      }
-      if (path === '/items') {
-        return { feed: 'feed-mini', asks_ok: true, asks_configured: true, items: [], asks: [{ ask_id: 'a-fb', source: 'aurora', title: 'Fallback live' }] }
-      }
-      return { feed: 'feed-mini', asks_ok: true, asks_configured: false, items: [], asks: [] }
+      if (gw === 'local') return { feed: 'feed-local', asks_ok: true, asks_configured: false, items: [], asks: [] }
+      return { feed: 'feed-mini', asks_ok: true, items: [], asks: [{ ask_id: 'a-fb', source: 'aurora', title: 'Not a fallback' }] }
     }
     await store.refresh()
-    assert.ok(seen.includes('mini:/items'), 'falls back to secondary /items when routed is unconfigured')
-    assert.deepEqual(store.$asks.get().map(a => `${a.gateway}:${a.ask_id}`), ['mini:a-fb'])
+    assert.deepEqual(seen.sort(), ['local:/items', 'mini:/items?include_asks=0'], 'no secondary fallback /items read')
+    assert.deepEqual(store.$asks.get(), [])
     assert.equal(store.$asksMeta.get().stale, false)
-    assert.equal(store.$asksMeta.get().gateway, 'mini')
 
-    // When all Aurora-capable gateways fail, $asksMeta.stale becomes true and clears on recovery
+    // Routed gateway down: cached Aurora asks retained and marked stale; recovers on next success
+    ctx.rest = async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local'
+      if (gw === 'local') return { feed: 'feed-local', asks_ok: true, asks_configured: true, items: [], asks: [{ ask_id: 'a-back', source: 'aurora', title: 'Back' }] }
+      return { feed: 'feed-mini', asks_ok: true, items: [], asks: [] }
+    }
+    await store.refresh()
+    assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['a-back'])
     ctx.rest = async () => { throw new Error('all gateways down') }
     await store.refresh()
     assert.equal(store.$asksMeta.get().stale, true)
-    assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['a-fb'], 'cached asks retained while marked stale')
+    assert.deepEqual(store.$asks.get().map(a => a.ask_id), ['a-back'], 'cached asks retained while marked stale')
+    assert.equal(store.$asksHealthy.get().local, false)
 
-    ctx.rest = async (path, opts = {}) => {
+    ctx.rest = async (_path, opts = {}) => {
       const gw = opts.connectionId || 'local'
       if (gw === 'local') return { feed: 'feed-local', asks_ok: true, asks_configured: true, items: [], asks: [] }
-      return { feed: 'feed-mini', asks_ok: true, asks_configured: false, items: [], asks: [] }
+      return { feed: 'feed-mini', asks_ok: true, items: [], asks: [] }
     }
     await store.refresh()
     assert.equal(store.$asksMeta.get().stale, false)
     assert.deepEqual(store.$asks.get(), [])
-    // Skipped secondary gateway never falsely reports asksHealthy=true
-    assert.equal(store.$asksHealthy.get().local, true)
-    assert.equal(store.$asksHealthy.get().mini, false)
   } finally { delete globalThis.document }
 })
 

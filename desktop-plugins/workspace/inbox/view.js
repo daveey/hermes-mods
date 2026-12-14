@@ -405,7 +405,6 @@ export {
   askDedupeKey,
   fmtStaleAge,
   isAuroraAsk,
-  pruneStaleAuroraAsks,
   mergeAsks,
   mergeSocialSessions,
   routeFor,

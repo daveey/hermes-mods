@@ -66,31 +66,6 @@ export function isAuroraAsk(ask) {
   return !src || src === 'aurora'
 }
 
-export function isAuthoritativeAuroraAnswer(ans, routed) {
-  if (!ans || ans.failed || ans.asks_ok === false) return false
-  if (ans.asks_configured === true) return true
-  if (ans.asks_configured === false) return false
-  return ans.gateway === routed || (Array.isArray(ans.asks) && ans.asks.some(isAuroraAsk))
-}
-
-/**
- * When at least one gateway in `answers` returned a live authoritative Aurora CP
- * ask list, drop stale cached Aurora asks carried by failed, unhealthy, or
- * not-yet-resolved gateway snapshots so resolved cards are never pinned alive by
- * an offline/timed-out secondary gateway.
- */
-export function pruneStaleAuroraAsks(answers, { routed = LOCAL, liveGateways = null } = {}) {
-  const list = Array.isArray(answers) ? answers : []
-  const isLive = a => (!liveGateways || liveGateways.has(a.gateway)) && !a.failed && a.asks_ok !== false
-  const hasAuthoritative = list.some(a => isLive(a) && isAuthoritativeAuroraAnswer(a, routed))
-  if (!hasAuthoritative) return list
-  return list.map(a => {
-    if (isLive(a)) return a
-    const asks = Array.isArray(a.asks) ? a.asks.filter(x => !isAuroraAsk(x)) : []
-    return { ...a, asks }
-  })
-}
-
 /** Flatten per-gateway Aurora asks, deduplicating globally by ask_id || card_id || requestId. */
 export function mergeAsks(answers) {
   return mergeByKey(

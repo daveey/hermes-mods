@@ -4,13 +4,11 @@ import {
   askDedupeKey,
   gatewayIds,
   isAuroraAsk,
-  isAuthoritativeAuroraAnswer,
   isHidden,
   mergeAsks,
   mergeItems,
   mergeSocialSessions,
   patchSessionFenced,
-  pruneStaleAuroraAsks,
   routedGateway
 } from './client-feeds.js'
 import { log, str } from './client-shared.js'
@@ -74,20 +72,28 @@ export function createFeedStore({
       )
     })
 
-  const snapshotAnswer = gateway => {
+  // Aurora CP is one global ask store: its asks come only from the routed gateway (the single
+  // authoritative source). Secondary gateways contribute items/social sessions and non-Aurora asks.
+  const snapshotAsks = (gateway, routed) =>
+    $asks.get().filter(x => (isAuroraAsk(x) ? gateway === routed : x.gateway === gateway))
+
+  const snapshotAnswer = (gateway, routed) => {
     const cur = $items.get()
-    const curAsks = $asks.get()
     const curSocial = $socialSessions.get()
-    const curHealth = $asksHealthy.get()
     return {
       gateway,
       items: cur.filter(i => i.gateway === gateway),
-      asks: curAsks.filter(x => x.gateway === gateway),
-      asks_ok: !!curHealth[gateway],
+      asks: snapshotAsks(gateway, routed),
+      asks_ok: !!$asksHealthy.get()[gateway],
       social_sessions: curSocial.filter(s => s.gateway === gateway),
       failed: false
     }
   }
+
+  const asksOk = ans => !!ans && !ans.failed && ans.asks_ok !== false
+
+  // Only the routed gateway serves Aurora asks; every other gateway is never asks-healthy.
+  const healthFor = (gws, routed, ok) => Object.fromEntries(gws.map(g => [g, g === routed && ok]))
 
   const refresh = ({ force = false, afterInflight = false, signal = null } = {}) => {
     if (signal?.aborted) return
@@ -103,24 +109,12 @@ export function createFeedStore({
 
     const commitPartial = () => {
       if (signal?.aborted) return
-      const partial = []
-      const nextHealth = { ...$asksHealthy.get() }
-      for (const gw of gws) {
-        if ((shownGen.get(gw) || 0) > pass) {
-          const snap = snapshotAnswer(gw)
-          partial.push(snap)
-          nextHealth[gw] = !!snap.asks_ok
-        } else if (resolvedByGw.has(gw)) {
-          const a = resolvedByGw.get(gw)
-          partial.push(a)
-          if (!a.failed) nextHealth[gw] = a.asks_ok !== false
-        } else {
-          partial.push(snapshotAnswer(gw))
-        }
-      }
-      const askAnswers = pruneStaleAuroraAsks(partial, { routed, liveGateways: resolvedByGw })
-      $asksHealthy.set(nextHealth)
-      $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass))
+      const partial = gws.map(gw =>
+        (shownGen.get(gw) || 0) > pass || !resolvedByGw.has(gw) ? snapshotAnswer(gw, routed) : resolvedByGw.get(gw)
+      )
+      const primary = partial.find(a => a.gateway === routed)
+      if (primary && resolvedByGw.has(routed) && !primary.failed) $asksHealthy.set(healthFor(gws, routed, asksOk(primary)))
+      $asks.set(filterPendingAsks(mergeAsks(partial), pass))
       $socialSessions.set(mergeSocialSessions(partial))
       $items.set(mergeItems(partial))
     }
@@ -138,17 +132,15 @@ export function createFeedStore({
           .then(r => {
             noteFeed(gateway, r && r.feed)
             const rawAsks = Array.isArray(r && r.asks) ? r.asks : []
-            const asks = isPrimary ? rawAsks : rawAsks.filter(x => !isAuroraAsk(x))
+            const ok = !isPrimary || !(r && r.asks_ok === false)
             const ans = {
               gateway,
               profile: r && r.profile,
               items: r && r.items,
-              asks,
-              asks_ok: isPrimary ? !!(r && r.asks_ok !== false) : false,
-              asks_configured: isPrimary
-                ? (r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined)
-                : false,
-              asks_skipped: !isPrimary,
+              // An unhealthy authoritative read keeps the last known Aurora asks instead of wiping them.
+              asks: isPrimary ? (ok ? rawAsks : snapshotAsks(gateway, routed)) : rawAsks.filter(x => !isAuroraAsk(x)),
+              asks_ok: ok,
+              asks_configured: isPrimary && r && typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
               social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
               discussions: r && typeof r.discussions === 'object' && r.discussions ? r.discussions : null,
               failed: false
@@ -161,8 +153,7 @@ export function createFeedStore({
             return ans
           })
           .catch(() => {
-            const snap = snapshotAnswer(gateway)
-            const ans = { ...snap, asks_ok: false, failed: true }
+            const ans = { ...snapshotAnswer(gateway, routed), asks_ok: false, failed: true }
             resolvedByGw.set(gateway, ans)
             return ans
           })
@@ -170,84 +161,35 @@ export function createFeedStore({
     )
       .then(answers => {
         if (signal?.aborted) return
-        const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
-          if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway)
+          if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway, routed)
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
-        const finalize = (finalAnswers, authAns, fallbackFailed = false) => {
-          if (signal?.aborted) return
-          const nextHealth = { ...curHealth }
-          const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
-          let discChanged = false
-          for (const a of finalAnswers) {
-            nextHealth[a.gateway] = !a.failed && !a.asks_skipped && a.asks_ok !== false
-            if (!a.failed && a.discussions) {
-              nextDiscByGw[a.gateway] = a.discussions
-              discChanged = true
-            }
+        const nextDiscByGw = { ...($discussionsByGw.get() || {}) }
+        let discChanged = false
+        for (const a of answers) {
+          if (!a.failed && a.discussions) {
+            nextDiscByGw[a.gateway] = a.discussions
+            discChanged = true
           }
-          if (discChanged) $discussionsByGw.set(nextDiscByGw)
-          const failedGateways = new Set(finalAnswers.filter(a => a.failed).map(a => a.gateway))
-          const askAnswers = authAns
-            ? pruneStaleAuroraAsks(finalAnswers, { routed: authAns.gateway })
-            : finalAnswers
-          const prevMeta = $asksMeta.get() || {}
-          const hadAsksFailure = fallbackFailed || finalAnswers.some(a => a.failed || (!a.asks_skipped && a.asks_ok === false))
-          if (authAns) {
-            $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway: authAns.gateway, reason: '' })
-          } else if (hadAsksFailure || prevMeta.lastSyncedAt > 0 || $asks.get().some(isAuroraAsk)) {
-            $asksMeta.set({ ...prevMeta, stale: true, reason: 'Control plane unreachable' })
-          } else {
-            $asksMeta.set({ stale: false, lastSyncedAt: 0, gateway: '', reason: '' })
-          }
-          $asksHealthy.set(nextHealth)
-          $asks.set(filterPendingAsks(mergeAsks(askAnswers), pass, { prune: true, failedGateways }))
-          $socialSessions.set(mergeSocialSessions(finalAnswers))
-          $items.set(mergeItems(finalAnswers))
-          markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
         }
-
-        const primaryAuth = answers.find(a => isAuthoritativeAuroraAnswer(a, routed)) || null
-        if (primaryAuth || gws.length <= 1) {
-          finalize(answers, primaryAuth, false)
-          return
+        if (discChanged) $discussionsByGw.set(nextDiscByGw)
+        const primary = answers.find(a => a.gateway === routed)
+        const ok = asksOk(primary)
+        const prevMeta = $asksMeta.get() || {}
+        if (!ok) {
+          $asksMeta.set({ ...prevMeta, stale: true, reason: 'Control plane unreachable' })
+        } else if (primary.asks_configured === false) {
+          $asksMeta.set({ stale: false, lastSyncedAt: 0, gateway: '', reason: '' })
+        } else {
+          $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway: routed, reason: '' })
         }
-        // Single-source fallback: only probe reachable secondary gateways for Aurora asks if primary failed or isn't configured.
-        return (async () => {
-          let authAns = null
-          let fallbackFailed = false
-          for (const a of answers) {
-            if (a.gateway === routed || a.failed) continue
-            const idx = answers.findIndex(x => x.gateway === a.gateway)
-            try {
-              const fb = await restWithTimeout(
-                ctx.rest(force ? '/items?refresh=1' : '/items', { connectionId: a.gateway, timeoutMs: 8000 }),
-                timeoutMs
-              )
-              noteFeed(a.gateway, fb && fb.feed)
-              const fbAns = {
-                ...a,
-                asks: Array.isArray(fb && fb.asks) ? fb.asks : [],
-                asks_ok: !!(fb && fb.asks_ok !== false),
-                asks_configured: fb && typeof fb.asks_configured === 'boolean' ? fb.asks_configured : undefined,
-                asks_skipped: false,
-                failed: false
-              }
-              if (idx >= 0) answers[idx] = fbAns
-              if (!fbAns.asks_ok) fallbackFailed = true
-              if (fbAns.asks_ok && fbAns.asks_configured !== false) {
-                authAns = fbAns
-                break
-              }
-            } catch {
-              fallbackFailed = true
-              if (idx >= 0) answers[idx] = { ...answers[idx], asks_ok: false, asks_skipped: false }
-            }
-          }
-          finalize(answers, authAns, fallbackFailed)
-        })()
+        $asksHealthy.set(healthFor(gws, routed, ok))
+        $asks.set(filterPendingAsks(mergeAsks(answers), pass, { prune: true, failedGateways: new Set(answers.filter(a => a.failed).map(a => a.gateway)) }))
+        $socialSessions.set(mergeSocialSessions(answers))
+        $items.set(mergeItems(answers))
+        markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .finally(() => {
         inflight = null
@@ -265,12 +207,11 @@ export function createFeedStore({
       return inflight
     }
     const routed = routedGateway()
-    const curMeta = $asksMeta.get() || {}
-    const isAsksOwner = gateway === routed || (curMeta.gateway && curMeta.gateway === gateway) || !curMeta.gateway
+    const isAsksOwner = gateway === routed
     const itemsPath = isAsksOwner ? '/items' : '/items?include_asks=0'
     const mine = ++readGen
     return Promise.resolve()
-      .then(() => ctx.rest(itemsPath, gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }))
+      .then(() => ctx.rest(itemsPath, isAsksOwner ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }))
       .then(r => {
         if (!r || !Array.isArray(r.items)) return refresh()
         noteFeed(gateway, r.feed)
@@ -280,28 +221,21 @@ export function createFeedStore({
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
 
         if (isAsksOwner) {
-          const liveAns = {
-            gateway,
-            profile: r.profile,
-            asks: Array.isArray(r.asks) ? r.asks : [],
-            asks_ok: r.asks_ok !== false,
-            asks_configured: typeof r.asks_configured === 'boolean' ? r.asks_configured : undefined,
-            failed: false
-          }
-          const isAuth = isAuthoritativeAuroraAnswer(liveAns, routed)
-            || (Boolean(curMeta.gateway) && curMeta.gateway === gateway && liveAns.asks_ok && liveAns.asks_configured !== false)
-          if (isAuth) {
+          const ok = r.asks_ok !== false
+          if (ok) {
             const otherAsks = $asks.get().filter(a => a.gateway !== gateway && !isAuroraAsk(a))
             const nextAsks = mergeAsks([
-              liveAns,
+              { gateway, profile: r.profile, asks: Array.isArray(r.asks) ? r.asks : [] },
               ...otherAsks.map(a => ({ gateway: a.gateway, profile: a.profile, asks: [a] }))
             ])
-            $asksMeta.set({ stale: false, lastSyncedAt: Date.now(), gateway, reason: '' })
+            $asksMeta.set(r.asks_configured === false
+              ? { stale: false, lastSyncedAt: 0, gateway: '', reason: '' }
+              : { stale: false, lastSyncedAt: Date.now(), gateway, reason: '' })
             $asks.set(filterPendingAsks(nextAsks, mine, { prune: true, gateway }))
-          } else if (r.asks_ok === false) {
-            $asksMeta.set({ ...curMeta, stale: true, reason: 'Aurora asks unavailable' })
+          } else {
+            $asksMeta.set({ ...(($asksMeta.get()) || {}), stale: true, reason: 'Aurora asks unavailable' })
           }
-          $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
+          $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: ok })
         }
         const otherSocial = $socialSessions.get().filter(s => s.gateway !== gateway)
         const nextSocial = mergeSocialSessions([
