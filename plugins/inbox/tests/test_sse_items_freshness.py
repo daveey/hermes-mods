@@ -118,6 +118,32 @@ def test_event_storm_does_not_extend_stale_lifetime(api, canonical, monkeypatch)
     assert len(canonical[1]) == 2
 
 
+def test_post_mutation_read_does_not_join_old_cold_gather(api, canonical, monkeypatch):
+    import asyncio
+    entered, release = threading.Event(), threading.Event()
+    rows, reads = canonical
+    gather = api._gather_items_payload
+    def blocked():
+        payload = gather()
+        if len(reads) == 1:
+            entered.set()
+            assert release.wait(5)
+        return payload
+    monkeypatch.setattr(api, "_gather_items_payload", blocked)
+    monkeypatch.setattr(api, "_watch", lambda: api._Watch(emit=lambda _: None))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(api._get_items_cached)
+        try:
+            assert entered.wait(5)
+            rows["items"][0]["state"] = "new"
+            asyncio.run(api._changed())
+            second = pool.submit(api._get_items_cached)
+            assert second.result(2)["items"][0]["state"] == "new"
+        finally:
+            release.set()
+        assert first.result(2)["items"][0]["state"] == "old"
+
+
 def test_cold_failure_is_removed_and_retry_succeeds(api, canonical, monkeypatch):
     gather = api._gather_items_payload
     def fail():
@@ -125,7 +151,7 @@ def test_cold_failure_is_removed_and_retry_succeeds(api, canonical, monkeypatch)
     monkeypatch.setattr(api, "_gather_items_payload", fail)
     with pytest.raises(RuntimeError, match="offline"):
         api._get_items_cached()
-    assert not api._ITEMS_COLD
+    assert not api._cache_support()._PENDING
     monkeypatch.setattr(api, "_gather_items_payload", gather)
     assert api._get_items_cached()["items"]
 
