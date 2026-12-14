@@ -250,6 +250,18 @@ class _AuroraPassReads:
             if ids not in self._warming:
                 self._warming.add(ids)
                 try:
+                    # A long resumed lineage can have 50 owners: warm receipt
+                    # pages on bounded lanes rather than serializing 100 reads.
+                    # Start receipt pages independently of the (potentially
+                    # large/slow) open-board snapshot, not serially after it.
+                    for sid in ids:
+                        for status in ('done', 'archived'):
+                            kwargs = dict(owning_session_id=sid, include_terminal=True,
+                                          status=status, limit=_AURORA_TERMINAL_PER_STATUS)
+                            key = ('list', tuple(sorted(kwargs.items())))
+                            self._prefetch_futures.append(self._pool.submit(
+                                self._warm_once, key,
+                                lambda kwargs=kwargs: self.client.list_cards(**kwargs)))
                     self._prefetch_futures.append(
                         self._pool.submit(self._warm, ids, frozenset(statuses), card_limit))
                 except RuntimeError:
@@ -315,7 +327,7 @@ class _AuroraPassReads:
         from concurrent.futures import wait
         for future in self._prefetch_futures:
             future.cancel()
-        wait(self._prefetch_futures)
+        wait(self._prefetch_futures, timeout=max(0.0, self.deadline - time.monotonic()))
         self._prefetch_futures.clear()
         if self._owns_io:
             self._io.shutdown()

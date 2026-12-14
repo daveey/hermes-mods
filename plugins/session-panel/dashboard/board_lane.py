@@ -42,6 +42,7 @@ class BoardLane:
         self.batch_max = 1 if os.environ.get(
             'HERMES_PANEL_BOARD_BATCH', '1').lower() in ('0', 'false', 'off', 'no') else BATCH_MAX
         self.read_ends = {}
+        self.timeout_counts = {}  # retained across source admissions, cleared by success/unwatch
         self.cursor = self.stamp = None
         self.pending, self.active, self.retries = {}, {}, {}
         self.completed = queue.SimpleQueue()
@@ -183,6 +184,7 @@ class BoardLane:
                 self.active.pop(session, None)
                 if f._watch_tokens.get(session) is not token:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
                     continue
                 self.read_ends[session] = (token, ended)
                 if error:
@@ -190,13 +192,21 @@ class BoardLane:
                     # Board failures cost seconds of work, unlike cheap feed
                     # retries. Bound automatic attempts, retaining the failure
                     # across visibility renewals and stale-bundle TTL refreshes.
-                    self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
-                                             if count <= 5 else None)
+                    if session in self.timeout_counts:
+                        # Timeout cooldown survives a new source generation. An
+                        # active owner otherwise resets retries on every write.
+                        count = self.timeout_counts[session]
+                        self.retries[session] = (count, now + min(120.0, 6.0 * 2 ** (min(count, 6) - 1)))
+                    else:
+                        self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
+                                                 if count <= 5 else None)
                 else:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
             for session, (_, at) in list(self.retries.items()):
                 if session not in f.interest:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
                     continue
                 if at is not None and now >= at and session not in self.active:
                     self.pending.setdefault(session, time.time())
@@ -357,7 +367,8 @@ class BoardLane:
                 else:
                     self.pending.setdefault(session, at)  # oldest outstanding generation wins service
                 self.feed._board_failures.add(session)
-                self.retries.pop(session, None)
+                if session not in self.timeout_counts:
+                    self.retries.pop(session, None)
 
     def _read_batch(self, items):
         """Hydrate `items` in order with one reader and one hydration scope; each chat publishes on its own.
@@ -391,7 +402,7 @@ class BoardLane:
                     except Exception:
                         log.warning('session-panel board batch scope unavailable; reading unshared', exc_info=True)
                 while todo:
-                    if (succeeded and callable(getattr(rd, 'batch_deadline_expired', None))
+                    if (reads and callable(getattr(rd, 'batch_deadline_expired', None))
                             and rd.batch_deadline_expired()):
                         break
                     session, _token, _base, admitted_at = todo[0]
@@ -488,6 +499,8 @@ class BoardLane:
                 with f.lock:
                     f._board_failures.add(session)
                 if isinstance(exc, TimeoutError):
+                    with f.lock:
+                        self.timeout_counts[session] = min(6, self.timeout_counts.get(session, 0) + 1)
                     # Expected bounded read failure, not a missing card or a fresh
                     # snapshot. Keep the failure/backoff path, without a traceback
                     # for every chat that reaches the shared pass deadline.

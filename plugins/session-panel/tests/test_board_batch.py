@@ -597,8 +597,8 @@ def test_hidden_failure_suspends_retry_wakes_until_demand_returns(monkeypatch):
     try:
         lane.service()
         settle(lane)
-        assert lane.retry_at() == now[0] + 3
-        now[0] += 4
+        assert lane.retry_at() == now[0] + 6
+        now[0] += 7
         # Expiration must suppress the producer deadline even before service
         # cleans expired demand, and must retain the failure budget.
         assert lane.retry_at() is None
@@ -615,7 +615,7 @@ def test_hidden_failure_suspends_retry_wakes_until_demand_returns(monkeypatch):
         lane.close()
 
 
-def test_deadline_failures_exhaust_despite_visible_ttl_renewals(monkeypatch):
+def test_deadline_failures_cool_down_despite_visible_ttl_renewals(monkeypatch):
     f, lane = setup(monkeypatch, chats=('S1',))
     lane.cooldown = 0
     now = [f.clock()]
@@ -640,20 +640,20 @@ def test_deadline_failures_exhaust_despite_visible_ttl_renewals(monkeypatch):
                 lane.service()
             assert len(calls) == attempt
             if at is not None:
-                assert at - now[0] == min(60, 3 * 2 ** (attempt - 1))
-                now[0] = at
-        assert lane.retries['S1'] == (6, None)
-        now[0] += 3600
-        assert lane.retry_at() is None
-        for _ in range(100):
-            f._board_dirty.add('S1')
-            lane.service()
-        assert len(calls) == 6
-        # A real source delta, unlike TTL demand, re-arms the owner.
+                assert at - now[0] == min(120, 6 * 2 ** (attempt - 1))
+                if attempt < 6:
+                    now[0] = at
+        assert lane.retries['S1'] == (6, now[0] + 120)
+        # Source events cannot erase the cooldown either. Eventual recovery
+        # remains possible without a new source event after the bounded delay.
         lane._admit({'S1'}, time.time())
         lane.service()
         settle(lane)
+        assert len(calls) == 6
+        now[0] += 120
+        lane.service()
+        settle(lane)
         assert len(calls) == 7
-        assert lane.retries['S1'][0] == 1
+        assert lane.retries['S1'] == (6, now[0] + 120)
     finally:
         lane.close()
