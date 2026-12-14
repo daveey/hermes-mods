@@ -42,6 +42,7 @@ class BoardLane:
         self.batch_max = 1 if os.environ.get(
             'HERMES_PANEL_BOARD_BATCH', '1').lower() in ('0', 'false', 'off', 'no') else BATCH_MAX
         self.read_ends = {}
+        self.timeout_counts = {}  # retained across source admissions, cleared by success/unwatch
         self.cursor = self.stamp = None
         self.pending, self.active, self.retries = {}, {}, {}
         self.completed = queue.SimpleQueue()
@@ -183,6 +184,7 @@ class BoardLane:
                 self.active.pop(session, None)
                 if f._watch_tokens.get(session) is not token:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
                     continue
                 self.read_ends[session] = (token, ended)
                 if error:
@@ -190,13 +192,23 @@ class BoardLane:
                     # Board failures cost seconds of work, unlike cheap feed
                     # retries. Bound automatic attempts, retaining the failure
                     # across visibility renewals and stale-bundle TTL refreshes.
-                    self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
-                                             if count <= 5 else None)
+                    if isinstance(error, TimeoutError):
+                        # Timeout cooldown survives a new source generation. An
+                        # active owner otherwise resets retries on every write.
+                        count = self.timeout_counts[session]
+                        self.retries[session] = (count, now + min(120.0, 6.0 * 2 ** (min(count, 6) - 1)))
+                    else:
+                        if self.timeout_counts.pop(session, None) is not None:
+                            count = 1  # a different failure starts its own exhaustion budget
+                        self.retries[session] = (count, now + min(60.0, 3.0 * 2 ** (count - 1))
+                                                 if count <= 5 else None)
                 else:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
             for session, (_, at) in list(self.retries.items()):
                 if session not in f.interest:
                     self.retries.pop(session, None)
+                    self.timeout_counts.pop(session, None)
                     continue
                 if at is not None and now >= at and session not in self.active:
                     self.pending.setdefault(session, time.time())
@@ -357,7 +369,8 @@ class BoardLane:
                 else:
                     self.pending.setdefault(session, at)  # oldest outstanding generation wins service
                 self.feed._board_failures.add(session)
-                self.retries.pop(session, None)
+                if session not in self.timeout_counts:
+                    self.retries.pop(session, None)
 
     def _read_batch(self, items):
         """Hydrate `items` in order with one reader and one hydration scope; each chat publishes on its own.
@@ -483,11 +496,13 @@ class BoardLane:
                 f.timing['board_recent'] = (f.timing.get('board_recent', []) + [entry])[-256:]
         except Exception as exc:
             shutting_down = f.stopped.is_set() or sys.is_finalizing() or is_shutdown_futures_error(exc)
-            error = str(exc) or type(exc).__name__
+            error = TimeoutError(str(exc) or type(exc).__name__) if isinstance(exc, TimeoutError) else str(exc) or type(exc).__name__
             if not shutting_down:
                 with f.lock:
                     f._board_failures.add(session)
                 if isinstance(exc, TimeoutError):
+                    with f.lock:
+                        self.timeout_counts[session] = min(6, self.timeout_counts.get(session, 0) + 1)
                     # Expected bounded read failure, not a missing card or a fresh
                     # snapshot. Keep the failure/backoff path, without a traceback
                     # for every chat that reaches the shared pass deadline.
