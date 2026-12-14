@@ -103,6 +103,34 @@ def test_display_snapshot_shares_profile_reads(tmp_path, monkeypatch):
     assert calls == dict(metadata=1, sessions=1, rich=1, closed=1, project=1)
 
 
+def test_display_project_read_overlaps_metadata_in_request_context(tmp_path, monkeypatch):
+    import threading
+    import contextvars
+    scope = contextvars.ContextVar('display_scope', default='wrong')
+    entered, metadata_started = threading.Event(), threading.Event()
+    inbox = store.Inbox(home=tmp_path)
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript(_SCHEMA)
+    def project(*args):
+        assert scope.get() == 'named'
+        entered.set()
+        assert metadata_started.wait(2), 'project lookup serialized ahead of metadata'
+        return None
+    def metadata(*args, **kwargs):
+        assert entered.wait(2), 'metadata serialized ahead of project lookup'
+        metadata_started.set()
+        return db
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', metadata)
+    monkeypatch.setattr(store.routing_module(), 'project_path', project)
+    token = scope.set('named')
+    try:
+        assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
+    finally:
+        scope.reset(token)
+
+
 def test_empty_display_snapshot_does_not_open_sessions(tmp_path, monkeypatch):
     inbox = store.Inbox(home=tmp_path, read_factory=lambda: pytest.fail('empty profile opened sessions'))
     db = sqlite3.connect(':memory:')

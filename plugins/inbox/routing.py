@@ -91,11 +91,12 @@ def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
     remote = bridge.project_connection(home)
     if remote is not None:
         try:
-            row = remote.execute('SELECT id, primary_path FROM projects WHERE slug=? AND archived=0', (slug,)).fetchone()
-            if not row:
-                return None
-            folder = remote.execute('SELECT path FROM project_folders WHERE project_id=? ORDER BY is_primary DESC, added_at LIMIT 1', (row[0],)).fetchone()
-            return (folder[0] if folder else None) or row[1] or None
+            # One CP round trip, including the fallback when no folder exists.
+            row = remote.execute(
+                'SELECT COALESCE(NULLIF((SELECT path FROM project_folders '
+                'WHERE project_id=projects.id ORDER BY is_primary DESC, added_at LIMIT 1), \'\'), '
+                'primary_path) FROM projects WHERE slug=? AND archived=0', (slug,)).fetchone()
+            return (row[0] or None) if row else None
         finally:
             remote.close()
 
