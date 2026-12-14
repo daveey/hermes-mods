@@ -184,10 +184,13 @@ export function createLaneNavigation({
 
   const toggleLaneDeck = () => setLaneDeckOpen(!$laneDeckOpen.get() || $laneDeckAutoHidden.get())
 
+  let laneSelectSeq = 0
+
   /** Three-Column Lane Selection: focuses/opens human Lane Chat in Middle Column + opens Lane Deck in Right Column. */
   const selectSidebarLane = (lane, { openChat = true, tab = null } = {}) => {
     const laneKey = str(lane).trim()
     if (!laneKey) { openLaneDeckPortfolio(); return }
+    const selectSeq = ++laneSelectSeq
     beginLaneTiming($selectedLoopLane, laneKey, str($loopsGateway.get() || ''), true)
     $selectedLoopLane.set(laneKey)
     $loopsMode.set('detail')
@@ -211,11 +214,13 @@ export function createLaneNavigation({
       }
       void resolvePrimaryLaneSessionId(laneKey, { preserveCachedWhilePending: Boolean(cachedSid) }).then(sid => {
         if (!sid) throw new Error('The lane has no canonical chat session')
-        if ($selectedLoopLane.get() === laneKey && sid !== cachedSid) {
+        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey && sid !== cachedSid) {
           return openLaneHumanSession(sid, { fallbackExitRoute: false })
         }
       }).catch(e => {
-        if ($selectedLoopLane.get() === laneKey) host.notifyError?.(e, 'Could not open lane chat')
+        if (selectSeq === laneSelectSeq && $selectedLoopLane.get() === laneKey) {
+          host.notifyError?.(e, 'Could not open lane chat')
+        }
       })
     }
   }

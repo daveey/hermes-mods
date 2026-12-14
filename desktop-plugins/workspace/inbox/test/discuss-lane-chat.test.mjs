@@ -147,7 +147,10 @@ test('background revalidation switches on explicit rebind, clears on error, and 
   const store = createStore({
     storage: { get: (_k, d) => d, set() {} }, onDispose() {},
     api: async () => ({ sessions: [] }),
-    rest: async (path) => new Promise((resolve, reject) => { pending.set(path, { resolve, reject }) })
+    rest: async (path) => new Promise((resolve, reject) => {
+      if (!pending.has(path)) pending.set(path, [])
+      pending.get(path).push({ resolve, reject })
+    })
   })
   store.$loopsData.set({
     loops: [
@@ -156,26 +159,54 @@ test('background revalidation switches on explicit rebind, clears on error, and 
     ]
   })
 
+  // Before $laneSessionsByLane hydrates, matchLaneForSessionId still recognizes canonical $loopsData bindings
+  assert.equal(store.matchLaneForSessionId('alpha-old'), 'alpha')
+
   // Explicit rebind while still selected: opens cached immediately, then switches to rebound binding
   store.selectSidebarLane('alpha')
   assert.equal(opened[0][0], 'alpha-old')
-  pending.get('/lanes/alpha/ensure-session').resolve({ session_id: 'alpha-rebound', created: false })
+  pending.get('/lanes/alpha/ensure-session').shift().resolve({ session_id: 'alpha-rebound', created: false })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(opened.length, 2)
   assert.equal(opened[1][0], 'alpha-rebound')
   assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, 'alpha-rebound')
+  assert.equal(store.matchLaneForSessionId('alpha-old'), '', 'old session_id no longer matches after rebind')
+  assert.equal(store.matchLaneForSessionId('alpha-rebound'), 'alpha')
 
-  // Rapid switch alpha -> beta: late failure on alpha clears alpha's cache without error toast or hijacking beta
+  // Subsequent click on alpha synchronously opens alpha-rebound (not stale alpha-old from $loopsData)
   store.selectSidebarLane('alpha')
+  assert.equal(opened[opened.length - 1][0], 'alpha-rebound', 'subsequent click uses rebound session_id synchronously')
+
+  // Rapid switch alpha -> beta: late failure on alpha clears alpha cache without error toast or hijacking beta
   store.selectSidebarLane('beta')
   assert.equal(opened[opened.length - 1][0], 'beta-cur')
-  pending.get('/lanes/alpha/ensure-session').reject(new Error('cleared'))
+  pending.get('/lanes/alpha/ensure-session').shift().reject(new Error('cleared'))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, '', 'clears stale cache when background revalidation fails')
+  assert.equal(store.matchLaneForSessionId('alpha-rebound'), '', 'cleared lane no longer matches old session_id')
   assert.equal(errors.length, 0, 'superseded lane failure does not pop an error over the newly selected lane')
 
+  // Clicking cleared alpha again does NOT optimistically re-open any stale session
+  const openCountBeforeClearedClick = opened.length
+  store.selectSidebarLane('alpha')
+  assert.equal(opened.length, openCountBeforeClearedClick, 'cleared lane does not optimistically open stale session')
+
+  // Overlapping ensure-session on same lane (double-click): newer request succeeds, older request rejects late
+  store.selectSidebarLane('alpha')
+  const [olderReq, newerReq] = pending.get('/lanes/alpha/ensure-session').splice(0, 2)
+  newerReq.resolve({ session_id: 'alpha-fresh', created: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(opened[opened.length - 1][0], 'alpha-fresh')
+  assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, 'alpha-fresh')
+  olderReq.reject(new Error('stale failure'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.$laneSessionsByLane.get().alpha.primarySessionId, 'alpha-fresh', 'late rejection from older request does not wipe newer valid binding')
+  assert.equal(errors.length, 0, 'late rejection from older request does not pop spurious error toast')
+
   // Active lane failure still clears cache and notifies error
-  pending.get('/lanes/beta/ensure-session').reject(new Error('cleared'))
+  store.selectSidebarLane('beta')
+  const betaReqs = pending.get('/lanes/beta/ensure-session')
+  betaReqs[betaReqs.length - 1].reject(new Error('cleared'))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(store.$laneSessionsByLane.get().beta.primarySessionId, '')
   assert.equal(errors.length, 1)
