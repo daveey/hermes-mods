@@ -129,6 +129,7 @@ test('lane clicks switch session pane synchronously before ensure-session resolv
   store.selectSidebarLane('example')
   assert.equal(opened.length, 1, 'opens cached canonical lane session synchronously on click')
   assert.equal(opened[0][0], 'standing')
+  assert.deepEqual(opened[0][1], { profile: 'default' }, 'passes explicit default profile so Desktop stamps owner hint and paints cached transcript synchronously')
   assert.equal(store.$laneSessionsByLane.get().example.primarySessionId, 'standing', 'does not wipe cached binding while revalidating')
 
   // Background revalidation confirming the same binding does not re-open or clobber unread/running metadata
