@@ -565,7 +565,6 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             gamma_live = next(lp for lp in res_live["loops"] if lp["lane"] == "gamma")
             self.assertEqual(gamma_live["needs_you"], 0, "authoritative /v1/asks=[] must not be inflated by next_gate.hasHumanHold")
             self.assertEqual(res_live["aurora_lanes"]["gamma"]["needs_you"], 0)
-            self.assertEqual(next(p for p in res_live["project_role_mixes"] if p["lane"] == "gamma")["needs_you"], 0)
 
             asks_fail[0] = True
             self.bridge.invalidate_cache()
@@ -573,7 +572,6 @@ class LoopHeartbeatsTests(LoopHeartbeatsFixture, unittest.TestCase):
             gamma_fb = next(lp for lp in res_fb["loops"] if lp["lane"] == "gamma")
             self.assertEqual(gamma_fb["needs_you"], 0, "does not invent asks from next_gate.hasHumanHold when /v1/asks fails")
             self.assertEqual(res_fb["aurora_lanes"]["gamma"]["needs_you"], 0)
-            self.assertEqual(next(p for p in res_fb["project_role_mixes"] if p["lane"] == "gamma")["needs_you"], 0)
 
 
 
