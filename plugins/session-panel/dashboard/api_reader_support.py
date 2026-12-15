@@ -70,11 +70,17 @@ class _AuroraReadPool:
         self.coordinators = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                               thread_name_prefix='panel-aurora-read')
         self.open_board_full = False
+        self._admission_lock = threading.Lock()
+        self._closed = threading.Event()
         self._resolve_poller_reads()
 
     def shutdown(self):
-        for pool in (self.coordinators, self.translators, self.pool):
-            pool.shutdown(wait=False, cancel_futures=True)
+        # Serialize final executor admission with retirement, not network work.
+        # A retained pass must not submit to an executor already shut down.
+        with self._admission_lock:
+            self._closed.set()
+            for pool in (self.coordinators, self.translators, self.pool):
+                pool.shutdown(wait=False, cancel_futures=True)
 
     def _resolve_poller_reads(self):
         # Resolve optional core integration once, not once per HTTP request.
@@ -87,6 +93,8 @@ class _AuroraReadPool:
         self.poller_reads = poller_reads
 
     def submit(self, fetch, deadline):
+        if self._closed.is_set():
+            raise RuntimeError('Aurora panel reader is retired')
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
@@ -96,19 +104,32 @@ class _AuroraReadPool:
         # Future completion owns the reservation, including cancellation before
         # run() starts. A finally inside run leaks slots on queued cancellation.
         def run():
+            if self._closed.is_set():
+                raise RuntimeError('Aurora panel reader is retired')
             if time.monotonic() >= deadline:
                 raise TimeoutError('Aurora panel pass deadline exceeded')
             with self.poller_reads():
                 return fetch()
         try:
-            future = pool.submit(run)
+            with self._admission_lock:
+                if self._closed.is_set():
+                    raise RuntimeError('Aurora panel reader is retired')
+                future = pool.submit(run)
         except BaseException:
             slot.release()
             raise
         future.add_done_callback(lambda _future: slot.release())
         return future
 
+    def coordinate(self, fn, *args):
+        with self._admission_lock:
+            if self._closed.is_set():
+                raise RuntimeError('Aurora panel reader is retired')
+            return self.coordinators.submit(fn, *args)
+
     def translate(self, fetch, deadline):
+        if self._closed.is_set():
+            raise RuntimeError('Aurora panel reader is retired')
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.translation_slot.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
@@ -328,7 +349,7 @@ class _AuroraPassReads:
                             self._queue_warm(key,
                                 lambda kwargs=kwargs: self._list_cards(**kwargs))
                     self._prefetch_futures.append(
-                        self._pool.submit(self._warm, ids, frozenset(statuses), card_limit))
+                        self._io.coordinate(self._warm, ids, frozenset(statuses), card_limit))
                 except RuntimeError:
                     return
 
@@ -340,7 +361,7 @@ class _AuroraPassReads:
             if self._stopped.is_set() or key in self._queued_warms:
                 return
             self._queued_warms.add(key)
-        self._prefetch_futures.append(self._pool.submit(self._warm_once, key, fetch))
+        self._prefetch_futures.append(self._io.coordinate(self._warm_once, key, fetch))
 
     def _warm_once(self, key, fetch, *, cacheable=lambda value: True):
         # A speculative follower need not wait for the owner's result. Otherwise
