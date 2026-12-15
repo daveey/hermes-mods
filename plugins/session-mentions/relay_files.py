@@ -566,13 +566,15 @@ def session_source(target: Any) -> str | None:
 
 
 def worker_task_from_env() -> str:
-    return os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    # Same identities as core tools.kanban_tools: local dispatcher or Aurora daemon.
+    return (os.environ.get("HERMES_KANBAN_TASK")
+            or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID") or "").strip()
 
 
 def worker_send_refusal(target: Any, *, kanban_task: str | None = None, source_lookup=None) -> str | None:
     """Refusal text when a Kanban worker would inject into a human chat; None when the send may proceed.
 
-    ``kanban_task=None`` reads HERMES_KANBAN_TASK (the tool). An explicit string, including ``""``,
+    ``kanban_task=None`` reads local/Aurora worker identity (the tool). An explicit string, including ``""``,
     is the caller's identity and does not consult the process env (the REST route, which runs in
     the dashboard, not the worker).
     """
