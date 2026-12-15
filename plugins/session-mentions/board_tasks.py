@@ -8,9 +8,10 @@ from __future__ import annotations
 def enabled():
     try:
         from hermes_cli.config import load_config
+        cfg = load_config() or {}
     except ImportError:  # standalone plugin tests / older non-core hosts
         return False
-    return load_config().get("session_mentions", {}).get("task_transport") == "board_replica"
+    return (cfg.get("session_mentions") or {}).get("task_transport") == "board_replica"
 
 
 def handle(args):
