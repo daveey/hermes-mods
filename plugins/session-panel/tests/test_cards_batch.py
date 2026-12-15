@@ -311,6 +311,9 @@ def test_shared_prefetch_followers_do_not_starve_other_lineages(stalled):
         assert not release.is_set()
     finally:
         release.set()
+        # close now cancels speculation without draining the pass deadline.
+        from concurrent.futures import wait
+        wait(shared._prefetch_futures, timeout=2)
         shared.close()
     if stalled == 'card':
         assert cp.calls[('card', 'shared-a')] == 1
@@ -577,12 +580,18 @@ def test_io_pool_rechecks_deadline_before_starting_transport(monkeypatch):
     calls = []
     now = [10.0]
     monkeypatch.setattr(api.time, 'monotonic', lambda: now[0])
-    monkeypatch.setattr(io.pool, 'submit', lambda run: queued.append(run))
+    from concurrent.futures import Future
+    future = Future()
+    def enqueue(run):
+        queued.append(run)
+        return future
+    monkeypatch.setattr(io.pool, 'submit', enqueue)
     try:
         io.submit(lambda: calls.append('transport'), 11.0)
         now[0] = 12.0
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError) as expired:
             queued.pop()()
+        future.set_exception(expired.value)
         assert calls == []
         # An expired job must release its reader-lifetime capacity too.
         assert io.slots.acquire(blocking=False)
@@ -829,7 +838,7 @@ def test_singleton_lineage_keeps_core_open_listing_completeness(monkeypatch, tmp
     with r.pass_scope(), r.batch(['root']):
         actual = r.linked(['root'])
     assert [c['id'] for c in actual] == [c['id'] for c in expected]
-    assert len(actual) == (201 if open_count == 201 else 200)
+    assert len(actual) == min(open_count, 500)
 
 
 def test_full_terminal_page_never_hides_newer_open_membership(monkeypatch, tmp_path):

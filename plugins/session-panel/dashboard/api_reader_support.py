@@ -43,6 +43,13 @@ _AURORA_BOARD_BATCH_BUDGET_S = 6.0
 # The panel shows recent receipts, not an owner's lifetime terminal archive.
 # Filter at CP before decoding/enriching; never cap or replace open membership.
 _AURORA_TERMINAL_PER_STATUS = 20
+# Routing hint only, not a data cache. Board batches own fresh CoreReaders;
+# retain saturation across them so startup does not download 500 full rows
+# again for every batch. Owner queries remain fresh even if the board shrinks.
+import threading
+
+_AURORA_FULL_BOARDS = set()
+_AURORA_FULL_BOARDS_LOCK = threading.Lock()
 
 
 class _AuroraReadPool:
@@ -52,16 +59,17 @@ class _AuroraReadPool:
         self.pool = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                        thread_name_prefix='panel-aurora-io')
         self.slots = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
-        # Core enrichment has occasional hidden I/O. A separate single lane
-        # bounds it without occupying raw slots while following singleflight.
-        self.translators = ThreadPoolExecutor(max_workers=1,
+        # Core enrichment has occasional hidden I/O. Bound it separately
+        # without serializing unrelated chats behind one slow translator.
+        self.translators = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                              thread_name_prefix='panel-aurora-translate')
-        self.translation_slot = threading.BoundedSemaphore(1)
+        self.translation_slot = threading.BoundedSemaphore(_AURORA_READ_WORKERS)
         # Coordinators also allocate/decode large snapshots. Reuse their threads
         # across passes instead of leaving a new set of allocator arenas behind
         # on every hydration sweep.
         self.coordinators = ThreadPoolExecutor(max_workers=_AURORA_READ_WORKERS,
                                               thread_name_prefix='panel-aurora-read')
+        self.open_board_full = False
         self._resolve_poller_reads()
 
     def shutdown(self):
@@ -82,41 +90,30 @@ class _AuroraReadPool:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
+        return self._submit_reserved(self.pool, self.slots, fetch, deadline)
+
+    def _submit_reserved(self, pool, slot, fetch, deadline):
+        # Future completion owns the reservation, including cancellation before
+        # run() starts. A finally inside run leaks slots on queued cancellation.
         def run():
-            try:
-                # No Feed/cache mutations here: a late response belongs only to
-                # its abandoned Future, never to a later pass.
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('Aurora panel pass deadline exceeded')
-                with self.poller_reads():
-                    return fetch()
-            finally:
-                self.slots.release()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Aurora panel pass deadline exceeded')
+            with self.poller_reads():
+                return fetch()
         try:
-            return self.pool.submit(run)
+            future = pool.submit(run)
         except BaseException:
-            self.slots.release()
+            slot.release()
             raise
+        future.add_done_callback(lambda _future: slot.release())
+        return future
 
     def translate(self, fetch, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.translation_slot.acquire(timeout=remaining):
             raise TimeoutError('Aurora panel pass deadline exceeded')
 
-        def run():
-            try:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('Aurora panel pass deadline exceeded')
-                with self.poller_reads():
-                    return fetch()
-            finally:
-                self.translation_slot.release()
-
-        try:
-            future = self.translators.submit(run)
-        except BaseException:
-            self.translation_slot.release()
-            raise
+        future = self._submit_reserved(self.translators, self.translation_slot, fetch, deadline)
         return future.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
@@ -134,10 +131,16 @@ class _AuroraPassReads:
         self._owns_io = io_pool is None
         self._io = io_pool if io_pool is not None else _AuroraReadPool()
         self._implicit_client = implicit_client
+        endpoint = getattr(client, 'base_url', None)
+        self._endpoint = endpoint if isinstance(endpoint, str) else None
+        with _AURORA_FULL_BOARDS_LOCK:
+            if self._endpoint in _AURORA_FULL_BOARDS:
+                self._io.open_board_full = True
         self._lock = threading.Lock()
         self._reads = {}
         self._warming = set()
         self._warming_reads = set()
+        self._queued_warms = set()
         self._stopped = threading.Event()
         self._pool = self._io.coordinators
         self._prefetch_futures = []
@@ -178,8 +181,25 @@ class _AuroraPassReads:
         return self._io.translate(lambda: fn(*args, **kwargs), self.deadline)
 
     def list_cards(self, **kwargs):
+        if (self._implicit_client and self._io.open_board_full
+                and kwargs.get('owning_session_id') and not kwargs.get('include_terminal')
+                and kwargs.get('limit') == 200):
+            # A board can shrink below 500 after saturation. Query enough owner
+            # rows to retain the implicit path's small-board completeness then.
+            kwargs = {**kwargs, 'limit': 500}
         key = ('list', tuple(sorted(kwargs.items())))
-        return self._read(key, lambda: self.client.list_cards(**kwargs))
+        return self._read(key, lambda: self._list_cards(**kwargs))
+
+    def _list_cards(self, **kwargs):
+        rows = self.client.list_cards(**kwargs)
+        if kwargs == {'include_terminal': False, 'limit': 500} and len(rows) >= 500:
+            # A full global page cannot answer membership. Remember only this
+            # routing fact, never its rows: later passes query owners directly.
+            self._io.open_board_full = True
+            if self._endpoint is not None:
+                with _AURORA_FULL_BOARDS_LOCK:
+                    _AURORA_FULL_BOARDS.add(self._endpoint)
+        return rows
 
     def get_card(self, card_id):
         return self._read(('card', card_id), lambda: self.client.get_card(card_id),
@@ -220,7 +240,7 @@ class _AuroraPassReads:
         # (<500), whereas its explicit-client singleton path queries only 200.
         # Preserve the implicit path's membership when injecting this client.
         unique = list(dict.fromkeys(str(s).strip() for s in ids if str(s).strip()))
-        if len(unique) != 1 or not self._implicit_client:
+        if len(unique) != 1 or not self._implicit_client or self._io.open_board_full:
             return self
         shared, sid = self, unique[0]
 
@@ -246,10 +266,12 @@ class _AuroraPassReads:
         # Membership is independent of lineage transport. Start it immediately
         # so a slow session batch and the open-board snapshot share wall time.
         opened_kwargs = dict(include_terminal=False, limit=500)
+        if self._stopped.is_set():
+            return
         try:
-            self._prefetch_futures.append(self._pool.submit(
-                self._warm_once, ('list', tuple(sorted(opened_kwargs.items()))),
-                lambda: self.client.list_cards(**opened_kwargs)))
+            if not self._io.open_board_full:
+                self._queue_warm(('list', tuple(sorted(opened_kwargs.items()))),
+                                 lambda: self._list_cards(**opened_kwargs))
         except RuntimeError:
             return
         for ids in lineages:
@@ -268,13 +290,22 @@ class _AuroraPassReads:
                             kwargs = dict(owning_session_id=sid, include_terminal=True,
                                           status=status, limit=_AURORA_TERMINAL_PER_STATUS)
                             key = ('list', tuple(sorted(kwargs.items())))
-                            self._prefetch_futures.append(self._pool.submit(
-                                self._warm_once, key,
-                                lambda kwargs=kwargs: self.client.list_cards(**kwargs)))
+                            self._queue_warm(key,
+                                lambda kwargs=kwargs: self.client.list_cards(**kwargs))
                     self._prefetch_futures.append(
                         self._pool.submit(self._warm, ids, frozenset(statuses), card_limit))
                 except RuntimeError:
                     return
+
+    def _queue_warm(self, key, fetch):
+        # Deduplicate BEFORE executor admission. Shared ancestors can occur in
+        # every resumed chat's lineage; singleflight inside the worker alone
+        # still queues thousands of redundant closures ahead of useful work.
+        with self._lock:
+            if self._stopped.is_set() or key in self._queued_warms:
+                return
+            self._queued_warms.add(key)
+        self._prefetch_futures.append(self._pool.submit(self._warm_once, key, fetch))
 
     def _warm_once(self, key, fetch, *, cacheable=lambda value: True):
         # A speculative follower need not wait for the owner's result. Otherwise
@@ -295,9 +326,9 @@ class _AuroraPassReads:
             # clone the entire board once per watched lineage; external consumers
             # still receive independent deep copies through list_cards().
             opened_kwargs = dict(include_terminal=False, limit=500)
-            opened = self._read(('list', tuple(sorted(opened_kwargs.items()))),
-                                lambda: self.client.list_cards(**opened_kwargs),
-                                copy_result=False)
+            opened = None if self._io.open_board_full else self._read(
+                ('list', tuple(sorted(opened_kwargs.items()))),
+                lambda: self._list_cards(**opened_kwargs), copy_result=False)
             seen = set()
             for sid in ids:
                 if self._stopped.is_set():
@@ -309,7 +340,7 @@ class _AuroraPassReads:
                     self._warm_once(('list', tuple(sorted(kwargs.items()))),
                                     lambda kwargs=kwargs: self.client.list_cards(**kwargs))
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
-                        if len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
+                        if opened is not None and len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
                 for card in rows:
                     if self._stopped.is_set():
@@ -331,12 +362,11 @@ class _AuroraPassReads:
 
     def close(self):
         self._stopped.set()
-        # Only this pass's coordinators must drain; the reader's executor stays
-        # alive for the next pass. Cancellation does not stop running transports.
-        from concurrent.futures import wait
+        # Speculation must not spend the remaining display budget on close.
+        # Running reads own detached Futures; stopped admission and clearing the
+        # cache below prevent late work from publishing into another pass.
         for future in self._prefetch_futures:
             future.cancel()
-        wait(self._prefetch_futures, timeout=max(0.0, self.deadline - time.monotonic()))
         self._prefetch_futures.clear()
         if self._owns_io:
             self._io.shutdown()
@@ -346,5 +376,6 @@ class _AuroraPassReads:
             self._reads.clear()
             self._warming.clear()
             self._warming_reads.clear()
+            self._queued_warms.clear()
 
 

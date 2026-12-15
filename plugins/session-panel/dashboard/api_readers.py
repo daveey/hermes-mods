@@ -7,6 +7,7 @@ class CoreReaders(_CardDetailReaders):
         self._local = threading.local()
         self._aurora_io_lock = threading.Lock()
         self._aurora_io = None
+        self._retired = False
         self._card_pool = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
@@ -65,6 +66,7 @@ class CoreReaders(_CardDetailReaders):
     def retire(self) -> None:
         self.release()
         with self._aurora_io_lock:
+            self._retired = True
             pool, self._aurora_io = self._aurora_io, None
             cards, self._card_pool = self._card_pool, None
         if pool is not None:
@@ -244,10 +246,13 @@ class CoreReaders(_CardDetailReaders):
         # Keep I/O capacity across passes: timed-out calls still occupy their
         # slots until transport completion, instead of spawning replacement pools.
         with self._aurora_io_lock:
+            if self._retired:
+                raise RuntimeError('Aurora panel reader is retired')
             if self._aurora_io is None:
                 self._aurora_io = _AuroraReadPool()
+            io_pool = self._aurora_io
         held['aurora_client'] = _AuroraPassReads(
-            client, implicit_client=bound[0] is None, io_pool=self._aurora_io,
+            client, implicit_client=bound[0] is None, io_pool=io_pool,
             deadline=held.get('deadline'))
         return held['aurora_client']
 
@@ -380,6 +385,12 @@ class CoreReaders(_CardDetailReaders):
         client = scope.get('aurora_client')
         if client is not None:
             terminal = bool(set(statuses) & {'done', 'archived'})
+            if not terminal and client._io.open_board_full:
+                # Core's multi-owner path first downloads 500 full global rows
+                # only to discard them and query owners when that page is full.
+                # Use its explicit singleton path once saturation is observed.
+                return [row for sid in dict.fromkeys(ids)
+                        for row in client.translate(panel_fn, [sid], tuple(statuses), client=client)]
             selected = client.terminal_tasks_client() if terminal else client.session_tasks_client(ids)
             return client.translate(panel_fn, list(ids), tuple(statuses), client=selected)
         return panel_fn(list(ids), tuple(statuses))
@@ -771,6 +782,8 @@ class CoreReaders(_CardDetailReaders):
             # per BFS frontier leaves glibc arenas fragmented after every sweep.
             # Separate from prefetch and raw I/O: these workers may wait on both.
             with self._aurora_io_lock:
+                if self._retired:
+                    raise RuntimeError('Aurora panel reader is retired')
                 if self._card_pool is None:
                     self._card_pool = concurrent.futures.ThreadPoolExecutor(
                         max_workers=_AURORA_READ_WORKERS, thread_name_prefix='panel-card-read')
