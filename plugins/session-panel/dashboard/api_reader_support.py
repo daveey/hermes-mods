@@ -240,9 +240,20 @@ class _AuroraPassReads:
         # (<500), whereas its explicit-client singleton path queries only 200.
         # Preserve the implicit path's membership when injecting this client.
         unique = list(dict.fromkeys(str(s).strip() for s in ids if str(s).strip()))
+        shared = self
+        if len(unique) > 1 and self._io.open_board_full:
+            class OwnerClient:
+                def __getattr__(self, name):
+                    return getattr(shared, name)
+
+                def list_cards(self, **kwargs):
+                    if kwargs.get('owning_session_id') and not kwargs.get('include_terminal'):
+                        kwargs = {**kwargs, 'limit': 500}
+                    return shared.list_cards(**kwargs)
+            return OwnerClient()
         if len(unique) != 1 or not self._implicit_client or self._io.open_board_full:
             return self
-        shared, sid = self, unique[0]
+        sid = unique[0]
 
         class SingletonClient:
             def __getattr__(self, name):

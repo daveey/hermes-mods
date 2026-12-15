@@ -108,6 +108,41 @@ def test_saturated_board_routing_survives_new_reader_without_caching_rows(api):
         second.close()
 
 
+def test_explicit_multi_owner_shrink_keeps_completeness_and_singleton_limit(api):
+    class CP:
+        base_url = 'http://example.invalid/shrink-test'
+        count = 500
+        def list_cards(self, **kwargs):
+            if kwargs.get('owning_session_id') == 'ancestor':
+                return []
+            return [{'id': str(i), 'owning_session_id': 'root'}
+                    for i in range(min(self.count, kwargs['limit']))]
+    cp = CP()
+    first = api._AuroraPassReads(cp, implicit_client=False)
+    try:
+        first.list_cards(include_terminal=False, limit=500)
+    finally:
+        first.close()
+    cp.count = 201
+    second = api._AuroraPassReads(cp, implicit_client=False)
+    try:
+        assert second._io.open_board_full
+        multi = second.session_tasks_client(['root', 'ancestor'])
+        assert len(multi.list_cards(owning_session_id='root', include_terminal=False, limit=200)) == 201
+        singleton = second.session_tasks_client(['root'])
+        assert len(singleton.list_cards(owning_session_id='root', include_terminal=False, limit=200)) == 200
+        cp.count = 202
+        # A fresh reader must revalidate owner rows, not reuse prior membership.
+        third = api._AuroraPassReads(cp, implicit_client=False)
+        try:
+            assert len(third.session_tasks_client(['root', 'ancestor']).list_cards(
+                owning_session_id='root', include_terminal=False, limit=200)) == 202
+        finally:
+            third.close()
+    finally:
+        second.close()
+
+
 def test_retired_reader_cannot_resurrect_card_executor(api, tmp_path, monkeypatch):
     reader = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(reader, '_aurora_kanban_active', lambda: True)

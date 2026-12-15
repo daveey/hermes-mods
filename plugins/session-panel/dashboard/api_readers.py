@@ -389,8 +389,9 @@ class CoreReaders(_CardDetailReaders):
                 # Core's multi-owner path first downloads 500 full global rows
                 # only to discard them and query owners when that page is full.
                 # Use its explicit singleton path once saturation is observed.
+                selected = client.session_tasks_client(ids)
                 return [row for sid in dict.fromkeys(ids)
-                        for row in client.translate(panel_fn, [sid], tuple(statuses), client=client)]
+                        for row in client.translate(panel_fn, [sid], tuple(statuses), client=selected)]
             selected = client.terminal_tasks_client() if terminal else client.session_tasks_client(ids)
             return client.translate(panel_fn, list(ids), tuple(statuses), client=selected)
         return panel_fn(list(ids), tuple(statuses))
