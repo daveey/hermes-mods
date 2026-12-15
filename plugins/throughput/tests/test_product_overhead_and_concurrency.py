@@ -747,13 +747,16 @@ def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
         assert api._get_concurrency_cached()["recommended_max_in_progress"] == 1
     assert len(calls) == 2
     release.set()
-    # Join the refresh through its flight lock, without sleep-based assertions.
-    with api._CONCURRENCY_FLIGHT_LOCK:
-        pass
+    # Join the published outcome, without sleep-based assertions.
+    cache = api._state["concurrency_cache"]
+    with cache.lock:
+        flight = cache.flights.get(("fixture", ""))
+    if flight is not None:
+        flight.result(timeout=1)
     assert api._get_concurrency_cached()["recommended_max_in_progress"] == 2
 
     # Beyond the stale bound, errors propagate; old guidance is never served indefinitely.
-    clock[0] += api._CONCURRENCY_STALE_TTL_S + 1
+    clock[0] += cache.stale_ttl + 1
     def unavailable():
         raise RuntimeError("unavailable")
     monkeypatch.setattr(api, "concurrency_payload", unavailable)
@@ -764,6 +767,69 @@ def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
 # ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
 
 
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_concurrency_failed_flight_shared_then_retried(monkeypatch, expired):
+    import threading
+    import time
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from throughput_under_test import read_cache
+
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_failed_cache_test", api_path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    monkeypatch.setattr(api, "_services", lambda: None)
+    monkeypatch.setattr(api, "_throttle_cache_key", lambda: ("fixture", ""))
+    cache = read_cache.ReadCache()
+    api._state["concurrency_cache"] = cache
+    if expired:
+        cache.values[("fixture", "")] = (time.monotonic() - cache.stale_ttl - 1, {"old": True})
+    entered, release = threading.Event(), threading.Event()
+    joined = threading.Barrier(6)
+    failure = RuntimeError("unavailable")
+    calls = []
+
+    class JoinedFuture(Future):
+        def result(self, timeout=None):
+            if not self.done():
+                joined.wait(timeout=1)
+            return super().result(timeout=1)
+
+    monkeypatch.setattr(read_cache, "Future", JoinedFuture)
+    def fail():
+        calls.append(1)
+        entered.set()
+        assert release.wait(1)
+        raise failure
+    monkeypatch.setattr(api, "concurrency_payload", fail)
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        first = pool.submit(api._get_concurrency_cached)
+        assert entered.wait(1)
+        followers = [pool.submit(api._get_concurrency_cached) for _ in range(5)]
+        # The five followers have selected this outcome before the failure is released.
+        joined.wait(timeout=1)
+        release.set()
+        assert first.exception(timeout=1) is failure
+        assert all(f.exception(timeout=1) is failure for f in followers)
+    assert time.perf_counter() - started < 2
+    assert calls == [1]
+    assert not cache.flights
+    monkeypatch.setattr(read_cache, "Future", Future)
+    monkeypatch.setattr(api, "concurrency_payload", lambda: {"recovered": True})
+    assert api._get_concurrency_cached() == {"recovered": True}
+
+
+def test_concurrency_cache_keys_and_capacity():
+    from throughput_under_test.read_cache import ReadCache
+    cache = ReadCache(max_entries=2)
+    for key in range(10):
+        assert cache.get(key, lambda: key) == key
+        assert len(cache.values) <= 2
+        assert not cache.flights
+    assert cache.get(9, lambda: pytest.fail("fresh key rebuilt")) == 9
 
 
 def test_nonconverging_replan_rework_penalty_preserved_in_net_value(tmp_path):

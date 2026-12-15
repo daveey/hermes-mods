@@ -209,28 +209,18 @@ _spend_payload, spend = importlib.import_module(pkg().__name__ + '.spend_api').r
 
 
 def _concurrency_guidance(
-    *,
-    now: float | None = None,
-    throttle_status: Dict[str, Any] | None = None,
-    value_summary: Dict[str, Any] | None = None,
-    product_summary: Dict[str, Any] | None = None,
+    *, now: float | None = None, throttle_status: Dict[str, Any] | None = None,
+    value_summary: Dict[str, Any] | None = None, product_summary: Dict[str, Any] | None = None,
 ) -> Dict[str, Any] | None:
     try:
         import importlib
         store_mod, _ = _services()
         concurrency = importlib.import_module(pkg().__name__ + ".concurrency")
         root = _state["root"]
-        series_db = store_mod.series_path(root)
-        cur_now = time.time() if now is None else now
-        return concurrency.evaluate(
-            root,
-            series_db,
-            now=cur_now,
-            throttle_status=throttle_status,
-            value_summary=value_summary,
-            product_summary=product_summary,
-            persist=False,
-        )
+        return concurrency.evaluate(root, store_mod.series_path(root),
+                                    now=time.time() if now is None else now,
+                                    throttle_status=throttle_status, value_summary=value_summary,
+                                    product_summary=product_summary, persist=False)
     except Exception:
         return None
 
@@ -731,64 +721,21 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
 
 
 def concurrency_payload(now: float | None = None) -> Dict[str, Any]:
-    _services()
     cg = _concurrency_guidance(now=now)
     if cg is None:
         raise RuntimeError("concurrency guidance unavailable")
     return cg
 
 
-# UI-only advisory cache: never persists hysteresis or alters scheduler admission.
-# Value reads cross the Aurora SQL bridge; rebuilding them for each poll is costly.
-_CONCURRENCY_TTL_S = 15.0
-# Desktop polls can be a minute apart. A 60s stale bound makes every such
-# poll cold (the previous build also took time), bypassing background refresh.
-# Match the bounded series/value SWR window; the payload retains its real `at`.
-_CONCURRENCY_STALE_TTL_S = 300.0
-_CONCURRENCY_CACHE: dict = {}
-_CONCURRENCY_CACHE_LOCK = threading.Lock()
-_CONCURRENCY_FLIGHT_LOCK = threading.Lock()
-_CONCURRENCY_REFRESHING: set = set()
-
-
-def _refresh_concurrency_cache(key):
-    with _CONCURRENCY_FLIGHT_LOCK:
-        with _CONCURRENCY_CACHE_LOCK:
-            hit = _CONCURRENCY_CACHE.get(key)
-            if hit is not None and time.monotonic() - hit[0] < _CONCURRENCY_TTL_S:
-                return hit[1]
-        payload = concurrency_payload()
-        with _CONCURRENCY_CACHE_LOCK:
-            _CONCURRENCY_CACHE[key] = (time.monotonic(), payload)
-            _evict_oldest_locked(_CONCURRENCY_CACHE, _CACHE_MAX)
-        return payload
-
-
 def _get_concurrency_cached():
     _services()
-    key = _throttle_cache_key()
-    with _CONCURRENCY_CACHE_LOCK:
-        hit = _CONCURRENCY_CACHE.get(key)
-        age = time.monotonic() - hit[0] if hit is not None else float("inf")
-        if hit is not None and age < _CONCURRENCY_TTL_S:
-            return hit[1]
-        stale = hit[1] if hit is not None and age < _CONCURRENCY_STALE_TTL_S else None
-        launch = stale is not None and key not in _CONCURRENCY_REFRESHING
-        if launch:
-            _CONCURRENCY_REFRESHING.add(key)
-    if stale is None:
-        return _refresh_concurrency_cache(key)
-    if launch:
-        def refresh():
-            try:
-                _refresh_concurrency_cache(key)
-            except Exception:
-                log.debug("throughput: concurrency refresh failed", exc_info=True)
-            finally:
-                with _CONCURRENCY_CACHE_LOCK:
-                    _CONCURRENCY_REFRESHING.discard(key)
-        threading.Thread(target=refresh, name="throughput-concurrency-refresh", daemon=True).start()
-    return stale
+    import importlib
+    cache_mod = importlib.import_module(pkg().__name__ + ".read_cache")
+    with _lock:
+        if "concurrency_cache" not in _state:
+            _state["concurrency_cache"] = cache_mod.ReadCache()
+        cache = _state["concurrency_cache"]
+    return cache.get(_throttle_cache_key(), concurrency_payload)
 
 
 @router.get("/v1/concurrency")
