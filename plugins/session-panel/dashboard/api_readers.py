@@ -203,11 +203,10 @@ class CoreReaders(_CardDetailReaders):
                 for s in sessions:
                     scope['lineages'][s] = list(dict.fromkeys(
                         [s, *((rows.get(s) or {}).get('_lineage_ids') or [])]))[:50]
-            # Only supported core translators participate. Older cores and the
-            # direct HTTP fallback retain their existing serial/error semantics.
-            client = self._aurora_pass_client(held if held is not None else scope)
-            if client is not None:
-                scope['aurora_client'] = client
+            # The feed's bounded sweep prefetches its selected chunk in parallel.
+            # BoardLane batches instead serve chats sequentially: speculative
+            # details for later chats must not occupy the visible chat's slots.
+            if client is not None and held is not None:
                 client.prefetch((v[:50] for v in scope['lineages'].values() if isinstance(v, list)),
                                 self._DEFAULT_LISTED_STATUSES, _load_feed().CHAIN_CARDS)
             yield
@@ -385,6 +384,8 @@ class CoreReaders(_CardDetailReaders):
         client = scope.get('aurora_client')
         if client is not None:
             terminal = bool(set(statuses) & {'done', 'archived'})
+            if not terminal:
+                client.prefetch([list(ids)[:50]], statuses, _load_feed().CHAIN_CARDS)
             if not terminal and client._io.open_board_full:
                 # Core's multi-owner path first downloads 500 full global rows
                 # only to discard them and query owners when that page is full.
