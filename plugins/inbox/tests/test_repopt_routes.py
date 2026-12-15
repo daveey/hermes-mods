@@ -115,8 +115,11 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                         self.assertEqual(client.get("/loops?revalidate=1").status_code, 200)
                         read.assert_called_once_with(home, revalidate=True)
                         read.reset_mock()
+                        self.assertEqual(client.get("/loops?refresh=1").status_code, 200)
+                        read.assert_called_once_with(home, revalidate=True)
+                        read.reset_mock()
                         self.assertEqual(client.get("/loops?refresh=1&revalidate=1").status_code, 200)
-                        read.assert_called_once_with(home, force_refresh=True)
+                        read.assert_called_once_with(home, revalidate=True)
 
                     r = client.get("/loops/view?lane=alpha&campaign=c1")
                     self.assertEqual(r.status_code, 200)
