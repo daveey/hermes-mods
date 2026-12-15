@@ -58,6 +58,36 @@ def _sources(mapping):
     return lookup
 
 
+@pytest.mark.parametrize("source", ["desktop", "cli", None])
+@pytest.mark.parametrize("legacy", [None, "", "  "])
+def test_aurora_worker_refused_before_local_owner_or_outbox(monkeypatch, source, legacy):
+    # Empty/blank legacy identity must not mask the canonical Aurora card.
+    if legacy is not None:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", legacy)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aurora_fixture")
+    monkeypatch.setattr(sm.rf, "session_source", lambda _t: source)
+    monkeypatch.setattr(sm.lo, "prepare", lambda *a: pytest.fail("worker reached owner discovery"))
+    monkeypatch.setattr(sm.rf, "root", lambda: pytest.fail("worker reached relay storage"))
+    out = json.loads(sm.handle({"action": "send", "target": CLI, "message": "not admitted"}))
+    assert out["ok"] is False
+    assert "cannot send into a human chat" in out["error"]
+    assert "t_aurora_fixture" in out["error"]
+
+
+@pytest.mark.parametrize("legacy", [None, "", "  "])
+def test_aurora_worker_sender_identity_is_propagated(monkeypatch, legacy):
+    if legacy is not None:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", legacy)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aurora_fixture")
+    assert sm._sender_info(None)["kanban_task"] == "t_aurora_fixture"
+
+
+def test_nonempty_legacy_identity_retains_precedence(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", " t_legacy ")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", " t_aurora ")
+    assert sm.rf.worker_task_from_env() == "t_legacy"
+
+
 def test_tool_worker_to_user_chat_is_refused(relay, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fixture")
     monkeypatch.setattr(sm.rf, "session_source", _sources({"20261027_133954_1b6eae": "desktop", "cli-chat": "cli"}))
@@ -74,8 +104,9 @@ def test_tool_worker_to_user_chat_is_refused(relay, monkeypatch):
     assert relay == []
 
 
-def test_tool_worker_to_worker_session_is_allowed(relay, monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fixture")
+@pytest.mark.parametrize("identity", ["HERMES_KANBAN_TASK", "HERMES_CONTROL_PLANE_CARD_ID"])
+def test_tool_worker_to_worker_session_is_allowed(relay, monkeypatch, identity):
+    monkeypatch.setenv(identity, "t_fixture")
     monkeypatch.setattr(sm.rf, "session_source", _sources({"20261028_035724_f6cfc3": "kanban"}))
     out = json.loads(sm.handle({"action": "send", "target": WORKER, "message": "handoff"}))
     assert out["ok"] is True, out

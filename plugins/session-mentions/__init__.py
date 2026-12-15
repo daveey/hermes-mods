@@ -76,7 +76,7 @@ SCHEMA = {
         "- action=list: find sessions on the primary hub or the named `gateway` (optional `query` matches titles).\n"
         "- action=read: transcript of `target` (last `limit` messages, default 40).\n"
         "- action=send: deliver `message` into `target` as a new user turn, attributed to this "
-        "session. A Kanban worker (HERMES_KANBAN_TASK set) cannot send into a human chat "
+        "session. A Kanban worker (local dispatcher or Aurora card identity) cannot send into a human chat "
         "(desktop/cli source); that send is refused and names the card to place instead. "
         "With `wait_for_reply` (seconds; the whole call, reaching the chat included, is held to 400 s, so "
         "the wait is at most 390 and shorter after a busy-chat retry: the result then says so in "
@@ -108,6 +108,9 @@ SCHEMA = {
 
 def _sender_info(session_id: str | None) -> dict:
     info = {"session_id": session_id or "", "title": ""}
+    task = rf.worker_task_from_env()
+    if task:
+        info["kanban_task"] = task
     if not session_id:
         return info
     try:
@@ -123,9 +126,6 @@ def _sender_info(session_id: str | None) -> dict:
         info["profile"] = get_active_profile_name() or "default"
     except Exception:
         info["profile"] = "default"
-    task = os.environ.get("HERMES_KANBAN_TASK", "").strip()
-    if task:
-        info["kanban_task"] = task
     return info
 
 
