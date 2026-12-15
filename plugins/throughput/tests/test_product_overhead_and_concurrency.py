@@ -736,7 +736,9 @@ def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
     assert len(calls) == 1
 
     # An expired fresh value returns immediately during one slow refresh.
-    clock[0] += api._CONCURRENCY_TTL_S + 1
+    # A minute-spaced poll must use SWR too, not repeat the expensive cold read.
+    # Include build/transport jitter beyond the old 60-second stale boundary.
+    clock[0] += 65
     entered.clear()
     release.clear()
     assert api._get_concurrency_cached()["recommended_max_in_progress"] == 1

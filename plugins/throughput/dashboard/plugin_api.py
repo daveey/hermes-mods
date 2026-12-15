@@ -785,7 +785,10 @@ def concurrency_payload(now: float | None = None) -> Dict[str, Any]:
 # UI-only advisory cache: never persists hysteresis or alters scheduler admission.
 # Value reads cross the Aurora SQL bridge; rebuilding them for each poll is costly.
 _CONCURRENCY_TTL_S = 15.0
-_CONCURRENCY_STALE_TTL_S = 60.0
+# Desktop polls can be a minute apart. A 60s stale bound makes every such
+# poll cold (the previous build also took time), bypassing background refresh.
+# Match the bounded series/value SWR window; the payload retains its real `at`.
+_CONCURRENCY_STALE_TTL_S = 300.0
 _CONCURRENCY_CACHE: dict = {}
 _CONCURRENCY_CACHE_LOCK = threading.Lock()
 _CONCURRENCY_FLIGHT_LOCK = threading.Lock()
