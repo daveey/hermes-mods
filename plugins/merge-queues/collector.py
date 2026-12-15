@@ -481,8 +481,9 @@ class Collector:
     def _enrich(self, r, out, now) -> List[Dict]:
         base = f'/repos/{r.repo}'
         done: List[Dict] = []
-        rem = self.gh.rate.remaining
-        if rem is not None and rem < 200 and (self.gh.rate.reset_at is None or now <= self.gh.rate.reset_at):
+        rate = self.gh.rate_for(r.owner)
+        rem = rate.remaining
+        if rem is not None and rem < 200 and (rate.reset_at is None or now <= rate.reset_at):
             for e in out['entries'] + out.get('train_candidates', []):
                 enrich_entry(e, {}, now)
             return done

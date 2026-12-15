@@ -154,9 +154,37 @@ class GitHub:
         self.token = token or TokenSource()
         self.transport = transport or _urllib_transport
         self.api = api
-        self.rate = RateLimit()
+        self._rates = {}
         self._etags: 'OrderedDict[str, Tuple[str, object]]' = OrderedDict()
         self.calls = {'graphql': 0, 'rest': 0, 'rest_304': 0}
+
+    def rate_for(self, owner=""):
+        # Match _headers routing without fetching or retaining a credential. Legacy
+        # zero-argument callbacks provide one credential, regardless of owner.
+        scope = ('org/github' if is_org(owner) else 'user/github') if isinstance(self.token, TokenSource) else 'callback'
+        if scope not in self._rates:
+            self._rates[scope] = RateLimit()
+        return self._rates[scope]
+
+    @property
+    def rate(self):
+        if not isinstance(self.token, TokenSource):
+            return self.rate_for()
+        # Global pacing/status is conservative; admission must use rate_for(owner).
+        aggregate = RateLimit()
+        now = time.time()
+        for remaining, reset in (('remaining', 'reset_at'), ('graphql_remaining', 'graphql_reset_at')):
+            active = [r for r in self._rates.values() if getattr(r, remaining) is not None
+                      and (getattr(r, reset) is None or now <= getattr(r, reset))]
+            if active:
+                lowest = min(active, key=lambda r: getattr(r, remaining))
+                setattr(aggregate, remaining, getattr(lowest, remaining))
+                setattr(aggregate, reset, getattr(lowest, reset))
+                if remaining == 'remaining':
+                    aggregate.limit = lowest.limit
+                else:
+                    aggregate.last_cost = lowest.last_cost
+        return aggregate
 
     def _headers(self, extra=None, owner=""):
         token = self.token(owner) if isinstance(self.token, TokenSource) else self.token()
@@ -170,7 +198,8 @@ class GitHub:
         status, headers, raw = self.transport('POST', f'{self.api}/graphql',
                                               self._headers({'Content-Type': 'application/json'}, owner=owner), body)
         self.calls['graphql'] += 1
-        self.rate.from_headers(headers, graphql=True)
+        rate = self.rate_for(owner)
+        rate.from_headers(headers, graphql=True)
         if status != 200:
             raise GitHubError(f'graphql_http_{status}', status)
         try:
@@ -181,9 +210,9 @@ class GitHub:
         rl = data.get('rateLimit') if isinstance(data, dict) else None
         if isinstance(rl, dict):
             if isinstance(rl.get('remaining'), int):
-                self.rate.graphql_remaining = rl['remaining']
+                rate.graphql_remaining = rl['remaining']
             if isinstance(rl.get('cost'), int):
-                self.rate.last_cost = rl['cost']
+                rate.last_cost = rl['cost']
         errors = [e for e in (doc.get('errors') or []) if isinstance(e, dict)]
         if not data and errors:
             raise GitHubError('graphql_error: ' + str(errors[0].get('type') or errors[0].get('message', ''))[:120])
@@ -196,9 +225,10 @@ class GitHub:
             url += '?' + urllib.parse.urlencode(sorted(params.items()))
         cached = self._etags.get(url)
         extra = {'If-None-Match': cached[0]} if cached else {}
-        status, headers, raw = self.transport('GET', url, self._headers(extra, owner=path.split('/')[2] if path.startswith('/repos/') else ''), None)
+        owner = path.split('/')[2] if path.startswith('/repos/') else ''
+        status, headers, raw = self.transport('GET', url, self._headers(extra, owner=owner), None)
         self.calls['rest'] += 1
-        self.rate.from_headers(headers)
+        self.rate_for(owner).from_headers(headers)
         if status == 304 and cached:
             self.calls['rest_304'] += 1
             self._etags.move_to_end(url)

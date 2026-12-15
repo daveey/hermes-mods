@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 try:
     from .github import GitHubError
@@ -26,7 +27,9 @@ def read_prs(gh, r):
         nonlocal calls
         if calls >= MAX_QUERIES:
             raise GitHubError('train backlog pagination budget exceeded')
-        if gh.rate.graphql_remaining is not None and gh.rate.graphql_remaining < 300:
+        rate = gh.rate_for(r.owner) if hasattr(gh, 'rate_for') else gh.rate
+        if (rate.graphql_remaining is not None and rate.graphql_remaining < 300
+                and (rate.graphql_reset_at is None or time.time() <= rate.graphql_reset_at)):
             raise GitHubError('train backlog deferred: low API budget')
         calls += 1
         data, errors = gh.graphql('query TrainBacklog { ' + q + ' }', owner=r.owner)
