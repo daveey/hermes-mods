@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -56,3 +57,42 @@ def test_stale_replica_opt_in_never_falls_through(monkeypatch, action):
     monkeypatch.setattr(sm, "_hub_route", lambda *a, **kw: pytest.fail("hub fallback"))
     out = json.loads(sm.handle_task({"action": action, "target": "t_123", "message": "not sent"}))
     assert out["ok"] is False and out["rejection"] == "replica_transport_retired"
+
+
+class _Ctx:
+    def __init__(self):
+        self.tools = []
+        self.hooks = []
+
+    def register_tool(self, **kwargs):
+        self.tools.append(kwargs["name"])
+
+    def register_hook(self, name, *args, **kwargs):
+        self.hooks.append(name)
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_task_advertisement_matches_transport(monkeypatch, retired):
+    sm = module(f"advertisement_sm_{retired}", "__init__.py")
+    monkeypatch.setattr(sm.bt, "enabled", lambda: retired)
+    ctx = _Ctx()
+    started = time.perf_counter()
+    sm.register(ctx)
+    assert time.perf_counter() - started < 2
+    assert "cross_session" in ctx.tools
+    assert ("cross_task" in ctx.tools) is (not retired)
+    assert "pre_llm_call" in ctx.hooks
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_prompt_hook_matches_transport(monkeypatch, retired):
+    sm = module(f"prompt_hook_sm_{retired}", "__init__.py")
+    monkeypatch.setattr(sm.bt, "enabled", lambda: retired)
+    started = time.perf_counter()
+    out = sm._pre_llm_call(
+        user_message="see @task:bb@mac-mini/t_bbbb2222 and @task:default/t_aaaa1111")
+    assert time.perf_counter() - started < 2
+    ctx = (out or {}).get("context") or ""
+    assert "kanban_show(task_id=t_aaaa1111, board=default)" in ctx
+    assert ("cross_task" in ctx) is (not retired)
+    assert ("@task:bb@mac-mini/t_bbbb2222" in ctx) is (not retired)

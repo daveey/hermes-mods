@@ -570,7 +570,7 @@ def _pre_llm_call(user_message=None, **_kw):
     remote, local = [], []
     for m in _TASK_REF.finditer(text or ""):
         (remote if m.group(2) else local).append(m)
-    if remote:
+    if remote and not bt.enabled():
         links = sorted({m.group(0).replace("`", "").replace('"', "").replace("'", "") for m in remote})
         notes.append(
             "Task link(s) " + ", ".join(links[:5]) + " point to Kanban tasks on other Hermes gateways "
@@ -619,7 +619,10 @@ def register(ctx) -> None:
         on_unload(stop_watcher)
     ctx.register_tool(name="cross_session", toolset=TOOLSET, schema=SCHEMA, handler=handle, emoji="🔗",
                       description="List/read/message sessions on any Desktop-connected gateway")
-    ctx.register_tool(name="cross_task", toolset=TOOLSET, schema=TASK_SCHEMA, handler=handle_task, emoji="🗂️",
-                      description="List/read/comment on Kanban tasks on any Desktop-connected gateway")
+    # Retired board_replica config must not advertise a usable tool. Stale
+    # handle_task calls still refuse via bt.handle; we do not reroute writes.
+    if not bt.enabled():
+        ctx.register_tool(name="cross_task", toolset=TOOLSET, schema=TASK_SCHEMA, handler=handle_task, emoji="🗂️",
+                          description="List/read/comment on Kanban tasks on any Desktop-connected gateway")
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("pre_tool_call", _relay_guard)
