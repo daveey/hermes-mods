@@ -112,6 +112,7 @@ def test_retired_reader_cannot_resurrect_card_executor(api, tmp_path, monkeypatc
     reader = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(reader, '_aurora_kanban_active', lambda: True)
     reader.retire()
+    monkeypatch.setattr(reader, '_card', lambda *args: None)
     with pytest.raises(RuntimeError, match='reader is retired'):
         reader.cards_batch([('one', 'default'), ('two', 'default')])
     assert reader._card_pool is None
