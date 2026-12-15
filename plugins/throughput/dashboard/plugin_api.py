@@ -239,52 +239,8 @@ _UNSET = object()
 _last_inconsistency_sig: tuple[Any, ...] | None = None
 
 
-def check_storage_consistency(
-    root: Path,
-    store: Any,
-    cards_obj: Any = None,
-    value_store: Any = None,
-) -> bool:
-    """Verify ``store``, ``cards``, and ``value`` agree on Aurora Control Plane backing."""
-    global _last_inconsistency_sig
-    import importlib
-
-    p = pkg()
-    cards_mod = importlib.import_module(p.__name__ + ".cards")
-    store_mod = importlib.import_module(p.__name__ + ".store")
-    value_scorer = importlib.import_module(p.__name__ + ".value_scorer")
-    guard = store_mod._aurora_guard()
-
-    store_aurora = bool(getattr(store, "_aurora", None))
-    cards_aurora = cards_mod._aurora_cards_config(root) is not None
-    explicit_vs = getattr(value_store, "_aurora", _UNSET) if value_store is not None else _UNSET
-    if explicit_vs is not _UNSET:
-        value_aurora = bool(explicit_vs)
-        value_opted_out = False
-    else:
-        value_opted_out = guard["env_value"]("HERMES_AURORA_VALUE", root).lower() in guard["FALSY"]
-        value_aurora = value_scorer.aurora_config(root) is not None
-
-    consistent = (
-        (store_aurora == cards_aurora)
-        if value_opted_out
-        else (store_aurora == cards_aurora == value_aurora)
-    )
-    if not consistent:
-        sig = (str(root), store_aurora, cards_aurora, value_aurora, value_opted_out)
-        if sig != _last_inconsistency_sig:
-            _last_inconsistency_sig = sig
-            log.warning(
-                "throughput HUD storage backend mismatch for %s: store_aurora=%s cards_aurora=%s value_aurora=%s",
-                root,
-                store_aurora,
-                cards_aurora,
-                value_aurora,
-            )
-    else:
-        _last_inconsistency_sig = None
-    return consistent
-
+_dashboard_support = importlib.import_module(pkg().__name__ + '.dashboard_support')
+check_storage_consistency = _dashboard_support.storage_checker(globals())
 
 def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     _, series = _services()
@@ -1121,18 +1077,7 @@ MAX_SERIES_KEYS = 4
 _log = logging.getLogger("hermes.plugins.throughput")
 
 
-def json_safe(v):
-    """``v`` as plain JSON: non-finite floats become null, unknown types their str(), keys strings."""
-    if isinstance(v, float):
-        return v if v == v and v not in (float("inf"), float("-inf")) else None
-    if v is None or isinstance(v, (bool, int, str)):
-        return v
-    if isinstance(v, dict):
-        return {str(k): json_safe(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple, set)):
-        return [json_safe(x) for x in v]
-    return str(v)
-
+json_safe = _dashboard_support.json_safe
 
 def series_key(range_key: str, by: str) -> str:
     return f"{range_key}|{by}"
