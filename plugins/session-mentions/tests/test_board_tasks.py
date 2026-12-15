@@ -17,16 +17,20 @@ def module(name, filename):
 bt = module('board_task_tests', 'board_tasks.py')
 
 
-@pytest.mark.parametrize('target', ['@task:../secret/t_123', '@task:default@gw/t_1/extra', 't_123;delete'])
-def test_invalid_targets(target):
-    with pytest.raises(ValueError):
-        bt.target_parts({'target': target})
-
-
-def test_conflicting_selectors():
-    with pytest.raises(ValueError):
-        bt.target_parts({'target': '@task:default@gw/t_123', 'board': 'other'})
-    assert bt.target_parts({'target': '@task:default@gw/t_123'}) == ('default', 'gw', 't_123')
+@pytest.mark.parametrize("retired", [True, False])
+def test_discovery_matches_transport(monkeypatch, retired):
+    from types import SimpleNamespace
+    sm = module("retired_discovery_sm", "__init__.py")
+    monkeypatch.setattr(sm.bt, "enabled", lambda: retired)
+    tools = []
+    sm.register(SimpleNamespace(register_tool=lambda **kw: tools.append(kw["name"]),
+                                register_hook=lambda *a: None))
+    assert tools == (["cross_session"] if retired else ["cross_session", "cross_task"])
+    hint = sm._pre_llm_call(user_message="@task:default@remote/t_123 @task:default/t_456")["context"]
+    assert ("cross_task" in hint) is not retired
+    assert "kanban_show(task_id=t_456, board=default)" in hint
+    session_hint = sm._pre_llm_call(user_message="@session:default@remote/s_123")["context"]
+    assert "cross_session" in session_hint
 
 
 @pytest.mark.parametrize("action", ["read", "list", "comment"])

@@ -71,7 +71,9 @@ unkeyed compatibility, retention, normalization, validation and concurrent proce
 produces the authorized replica/rehome contract. A stale opt-in returns
 `ok=false`, `rejection=replica_transport_retired` for read, list and comment,
 without opening SQLite, querying Board, submitting a write or falling through
-to Desktop/hub. Select a supported transport explicitly instead. Normal Desktop
+to Desktop/hub. `cross_task` is also left unregistered on that host so models
+use `kanban_show` / `kanban_comment` instead of a tool that always refuses.
+Select a supported transport explicitly instead. Normal Desktop
 and same-gateway owner transport remain independent and unchanged.
 Tests: `test_board_tasks.py` covers every retired action, no-I/O refusal and
 real entry-point dispatch without fallback. Historical replica receipt/pacing

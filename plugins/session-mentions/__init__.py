@@ -260,37 +260,34 @@ def handle(args: dict, session_id: str | None = None, **_kw) -> str:
 TASK_SCHEMA = {
     "name": "cross_task",
     "description": (
-        "List, read, or comment on Kanban tasks. The legacy opt-in "
-        "session_mentions.task_transport=board_replica is retired and refuses all actions. "
-        "Otherwise tasks are reached on ANY gateway connected to the user's Hermes Desktop "
+        "List, read, or comment on Kanban tasks on ANY gateway connected to the user's Hermes Desktop "
         "app (this Mac and remote/Nous-hosted gateways). Use it to resolve task links of the form "
         "`@task:<board>@<gateway>/<task_id>` (a task on another gateway — kanban_show cannot see "
         "those). Plain `@task:<board>/<task_id>` links live on this gateway: kanban_show(task_id, "
-        "board) reads them too.\n"
+        "board) reads them too. This tool is not registered when the retired "
+        "session_mentions.task_transport=board_replica opt-in is still set; use kanban_show / "
+        "kanban_comment instead.\n"
         "- action=list: find tasks on the primary hub or the named `gateway` "
         "(optional `query` matches titles/ids, `status` e.g. \"running,blocked\").\n"
         "- action=read: the task `target` (task link, `<gateway>:<task_id>` or a bare `t_…` id, "
         "which is searched on every gateway): body, status, latest summary, runs, links, "
-        "last `limit` comments/events (default 10). `task.source: replica` + `task.owner` means the "
-        "card lives on another gateway (e.g. a Board worker node) and this is the Board replica copy; "
-        "a ready card carries `task.queue` (its lane and how many cards are ahead), so a long wait "
-        "reads as queued, not stuck.\n"
+        "last `limit` comments/events (default 10). A ready card carries `task.queue` (its lane and "
+        "how many cards are ahead), so a long wait reads as queued, not stuck.\n"
         "- action=comment: add `message` as a comment on `target`, attributed to this session. A card "
-        "reachable only as a replica copy is refused with `rejection: foreign_card` naming its owner. "
+        "this gateway cannot write is refused with `rejection: foreign_card` naming its owner. "
         "When the message passes on the user's reply to a card that asked them, set "
         "`relays_user_message: true`: the card then counts it as a human answer (once per user message).\n"
         "Reading or commenting does not tie the task to this session; `hermes-hub adopt-task` does that when "
         "this session really owns the work.\n"
-        "Gateways no connected Desktop reaches (Board worker nodes `worker-N`) go through the hermes-hub courier: "
-        "comments are queued to the owning gateway (`transport: hub_courier`), reads come from the replica.\n"
-        "Otherwise requires the Hermes Desktop app to be running (it relays the request)."
+        "Gateways no connected Desktop reaches (Board worker nodes `worker-N`) go through the hermes-hub courier "
+        "(`transport: hub_courier`). Otherwise requires the Hermes Desktop app to be running (it relays the request)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["list", "read", "comment"]},
             "target": {"type": "string", "description": "Task link (`@task:...`), `<gateway>:<task_id>` or a bare task id, for read/comment."},
-            "board": {"type": "string", "description": "Headless replica mode: selected board (worker board grants still apply)."},
+            "board": {"type": "string", "description": "Optional board slug for list/read filters."},
             "query": {"type": "string", "description": "list: title / id search terms."},
             "status": {"type": "string", "description": "list: comma-separated statuses to keep."},
             "gateway": {"type": "string", "description": "list: only this gateway (name or id)."},
@@ -572,10 +569,17 @@ def _pre_llm_call(user_message=None, **_kw):
         (remote if m.group(2) else local).append(m)
     if remote:
         links = sorted({m.group(0).replace("`", "").replace('"', "").replace("'", "") for m in remote})
-        notes.append(
-            "Task link(s) " + ", ".join(links[:5]) + " point to Kanban tasks on other Hermes gateways "
-            "(`@task:<board>@<gateway>/<task_id>`). kanban_show cannot see them — use the cross_task "
-            "tool (action=read, target=<link>) to read one, and cross_task action=comment to comment.")
+        if bt.enabled():
+            notes.append(
+                "Task link(s) " + ", ".join(links[:5]) + " point to Kanban tasks on other Hermes gateways "
+                "(`@task:<board>@<gateway>/<task_id>`). The retired board_replica transport is still "
+                "selected, so foreign-gateway tasks cannot be resolved here. Select a supported "
+                "transport explicitly; kanban_show / kanban_comment only address this gateway.")
+        else:
+            notes.append(
+                "Task link(s) " + ", ".join(links[:5]) + " point to Kanban tasks on other Hermes gateways "
+                "(`@task:<board>@<gateway>/<task_id>`). kanban_show cannot see them — use the cross_task "
+                "tool (action=read, target=<link>) to read one, and cross_task action=comment to comment.")
     if local:
         pairs = sorted({f"kanban_show(task_id={m.group(3)}, board={m.group(1) or 'default'})" for m in local})
         notes.append("Task link(s) `@task:<board>/<task_id>` are Kanban tasks on this gateway: read them with "
@@ -619,7 +623,8 @@ def register(ctx) -> None:
         on_unload(stop_watcher)
     ctx.register_tool(name="cross_session", toolset=TOOLSET, schema=SCHEMA, handler=handle, emoji="🔗",
                       description="List/read/message sessions on any Desktop-connected gateway")
-    ctx.register_tool(name="cross_task", toolset=TOOLSET, schema=TASK_SCHEMA, handler=handle_task, emoji="🗂️",
-                      description="List/read/comment on Kanban tasks on any Desktop-connected gateway")
+    if not bt.enabled():
+        ctx.register_tool(name="cross_task", toolset=TOOLSET, schema=TASK_SCHEMA, handler=handle_task, emoji="🗂️",
+                          description="List/read/comment on Kanban tasks on any Desktop-connected gateway")
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("pre_tool_call", _relay_guard)
