@@ -59,9 +59,11 @@ def _sources(mapping):
 
 
 @pytest.mark.parametrize("source", ["desktop", "cli", None])
-def test_aurora_worker_refused_before_local_owner_or_outbox(monkeypatch, source):
-    # Aurora exports this identity without the legacy local-dispatcher variable.
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+@pytest.mark.parametrize("legacy", [None, "", "  "])
+def test_aurora_worker_refused_before_local_owner_or_outbox(monkeypatch, source, legacy):
+    # Empty/blank legacy identity must not mask the canonical Aurora card.
+    if legacy is not None:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", legacy)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aurora_fixture")
     monkeypatch.setattr(sm.rf, "session_source", lambda _t: source)
     monkeypatch.setattr(sm.lo, "prepare", lambda *a: pytest.fail("worker reached owner discovery"))
@@ -72,10 +74,18 @@ def test_aurora_worker_refused_before_local_owner_or_outbox(monkeypatch, source)
     assert "t_aurora_fixture" in out["error"]
 
 
-def test_aurora_worker_sender_identity_is_propagated(monkeypatch):
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+@pytest.mark.parametrize("legacy", [None, "", "  "])
+def test_aurora_worker_sender_identity_is_propagated(monkeypatch, legacy):
+    if legacy is not None:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", legacy)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aurora_fixture")
     assert sm._sender_info(None)["kanban_task"] == "t_aurora_fixture"
+
+
+def test_nonempty_legacy_identity_retains_precedence(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", " t_legacy ")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", " t_aurora ")
+    assert sm.rf.worker_task_from_env() == "t_legacy"
 
 
 def test_tool_worker_to_user_chat_is_refused(relay, monkeypatch):

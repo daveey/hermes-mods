@@ -567,8 +567,8 @@ def session_source(target: Any) -> str | None:
 
 def worker_task_from_env() -> str:
     # Same identities as core tools.kanban_tools: local dispatcher or Aurora daemon.
-    return (os.environ.get("HERMES_KANBAN_TASK")
-            or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID") or "").strip()
+    return (os.environ.get("HERMES_KANBAN_TASK", "").strip()
+            or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID", "").strip())
 
 
 def worker_send_refusal(target: Any, *, kanban_task: str | None = None, source_lookup=None) -> str | None:
