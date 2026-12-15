@@ -653,36 +653,31 @@ class ValueStore:
 
     def stats(self, since: float) -> dict[str, Any]:
         with self._conn(read_only=True) as c:
-            pending = c.execute(
-                "SELECT COUNT(*) FROM value_items WHERE status IN ('pending', 'estimated') AND completed_at IS NOT NULL AND completed_at >= ?",
-                (float(since),),
-            ).fetchone()[0]
-            scored = c.execute(
-                "SELECT COUNT(*), AVG(settled_value) FROM value_items "
-                "WHERE status='settled' AND settled_value IS NOT NULL AND COALESCE(scorer_model, '') != 'deterministic' "
-                "AND COALESCE(completed_at, updated_at) >= ?",
-                (float(since),),
+            # One remote read: conditional aggregates retain the original time/status
+            # predicates without paying five serial CP transport round trips.
+            row = c.execute(
+                "SELECT "
+                "COUNT(CASE WHEN status IN ('pending', 'estimated') AND completed_at >= ? THEN 1 END), "
+                "COUNT(CASE WHEN status='settled' AND settled_value IS NOT NULL "
+                "AND COALESCE(scorer_model, '') != 'deterministic' AND COALESCE(completed_at, updated_at) >= ? THEN 1 END), "
+                "COUNT(CASE WHEN ((kind='card' AND status='settled') OR "
+                "(kind='session' AND status IN ('settled', 'skipped', 'delegated'))) "
+                "AND scorer_model='deterministic' AND COALESCE(completed_at, updated_at) >= ? THEN 1 END), "
+                "AVG(CASE WHEN status='settled' AND COALESCE(scorer_model, '') != 'deterministic' "
+                "AND COALESCE(completed_at, updated_at) >= ? THEN settled_value END), "
+                "COUNT(CASE WHEN status='estimated' AND completed_at IS NULL AND created_at >= ? THEN 1 END), "
+                "SUM(CASE WHEN status='estimated' AND completed_at IS NULL AND created_at >= ? THEN est_value END), "
+                "(SELECT COUNT(*) FROM calibration_examples) FROM value_items",
+                (float(since),) * 6,
             ).fetchone()
-            overhead = c.execute(
-                "SELECT COUNT(*) FROM value_items "
-                "WHERE ((kind='card' AND status='settled') OR (kind='session' AND status IN ('settled', 'skipped', 'delegated'))) "
-                "AND scorer_model='deterministic' "
-                "AND COALESCE(completed_at, updated_at) >= ?",
-                (float(since),),
-            ).fetchone()[0]
-            inflight = c.execute(
-                "SELECT COUNT(*), COALESCE(SUM(est_value), 0.0) FROM value_items WHERE status='estimated' AND completed_at IS NULL AND created_at >= ?",
-                (float(since),),
-            ).fetchone()
-            calibrations = c.execute("SELECT COUNT(*) FROM calibration_examples").fetchone()[0]
             return {
-                "pending_scores": int(pending or 0),
-                "scored_items": int(scored[0] or 0),
-                "overhead_items": int(overhead or 0),
-                "avg_score": None if scored[1] is None else round(float(scored[1]), 2),
-                "inflight_items": int(inflight[0] or 0),
-                "inflight_value": round(float(inflight[1] or 0.0), 1),
-                "calibration_count": int(calibrations or 0),
+                "pending_scores": int(row[0] or 0),
+                "scored_items": int(row[1] or 0),
+                "overhead_items": int(row[2] or 0),
+                "avg_score": None if row[3] is None else round(float(row[3]), 2),
+                "inflight_items": int(row[4] or 0),
+                "inflight_value": round(float(row[5] or 0.0), 1),
+                "calibration_count": int(row[6] or 0),
             }
 
     def set_card_categories(self, cards: Iterable[dict[str, Any]]) -> None:
