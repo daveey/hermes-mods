@@ -150,10 +150,37 @@ class Store:
             row = c.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
         return json.loads(row[0]) if row else default
 
-    # -- reads -----------------------------------------------------------------------------------------------
-    def latest(self) -> Optional[Dict]:
+    @staticmethod
+    def _throughput_query(range_s, now):
+        return ('SELECT m.repo, m.merged_at, COALESCE(q.enqueued_at, m.created_at), m.title, m.train FROM merged m '
+                'LEFT JOIN queue_seen q ON q.repo = m.repo AND q.number = m.number '
+                'WHERE m.merged_at >= ?', (now - max(range_s, 86400),))
+
+    @staticmethod
+    def _jobs_query(range_s, now):
+        return ('SELECT repo, workflow, name, pool, queue_s, run_s FROM jobs WHERE completed_at >= ?', (now - range_s,))
+
+    @staticmethod
+    def _peaks_query(range_s, now):
+        return ('SELECT repo, MAX(depth), MAX(oldest_wait_s), CAST(AVG(depth) AS DOUBLE PRECISION), COUNT(*) FROM snapshots '
+                'WHERE minute >= ? GROUP BY repo', (now - range_s,))
+
+    def status_rows(self, range_s, now):
+        queries = [('SELECT at, body FROM latest WHERE id = 1', ()),
+                   self._throughput_query(range_s, now), self._jobs_query(range_s, now),
+                   self._peaks_query(range_s, now), ('SELECT value FROM meta WHERE key = ?', ('last_error',))]
         with self._conn() as c:
-            row = c.execute('SELECT at, body FROM latest WHERE id = 1').fetchone()
+            if isinstance(c, CPConnection):
+                return c.read_batch([{'sql': sql, 'params': list(params)} for sql, params in queries])
+            # Explicitly injected test backends share the same query/formatting path.
+            return [c.execute(sql, params).fetchall() for sql, params in queries]
+
+    # -- reads -----------------------------------------------------------------------------------------------
+    def latest(self, *, rows=None) -> Optional[Dict]:
+        if rows is None:
+            with self._conn() as c:
+                rows = c.execute('SELECT at, body FROM latest WHERE id = 1').fetchall()
+        row = rows[0] if rows else None
         if not row:
             return None
         body = json.loads(row[1])
@@ -161,18 +188,16 @@ class Store:
         return body
 
     def throughput(self, repos: Iterable[str], range_s: int, now: Optional[float] = None, *,
-                   train_repos: Optional[Iterable[str]] = None) -> Dict[str, Dict]:
+                   train_repos: Optional[Iterable[str]] = None, rows=None) -> Dict[str, Dict]:
         """Per repo: merged in range / 6h / 24h, merges per hour, cycle median + p90 (queue entry, else creation, to merge)."""
         now = now or self.clock()
         repos = list(repos)
         train_repo_set = set(train_repos or ())
         out: Dict[str, Dict[str, Any]] = {r: dict(merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0, cycle_median_s=None,
                        cycle_p90_s=None, cycle_n=0) for r in repos}
-        with self._conn() as c:
-            rows = c.execute(
-                'SELECT m.repo, m.merged_at, COALESCE(q.enqueued_at, m.created_at), m.title, m.train FROM merged m '
-                'LEFT JOIN queue_seen q ON q.repo = m.repo AND q.number = m.number '
-                'WHERE m.merged_at >= ?', (now - max(range_s, 86400),)).fetchall()
+        if rows is None:
+            with self._conn() as c:
+                rows = c.execute(*self._throughput_query(range_s, now)).fetchall()
         non_train_by_repo: Dict[str, List[tuple]] = {r: [] for r in repos}
         train_by_repo: Dict[str, List[tuple]] = {r: [] for r in repos}
         for repo, merged_at, start, title, is_train in rows:
@@ -216,13 +241,13 @@ class Store:
                         cycle_median_s=pct(everything, .5), cycle_p90_s=pct(everything, .9), cycle_n=len(everything))
         return out
 
-    def time_breakdown(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+    def time_breakdown(self, repos: Iterable[str], range_s: int, now: Optional[float] = None, *, rows=None) -> Dict[str, Dict]:
         """Per repo: median/p90 run time by workflow/job, queue wait by runner pool, and queue's share of the total."""
         now = now or self.clock()
         repos = list(repos)
-        with self._conn() as c:
-            rows = c.execute('SELECT repo, workflow, name, pool, queue_s, run_s FROM jobs WHERE completed_at >= ?',
-                             (now - range_s,)).fetchall()
+        if rows is None:
+            with self._conn() as c:
+                rows = c.execute(*self._jobs_query(range_s, now)).fetchall()
         groups: Dict[str, Dict] = {r: {} for r in repos}
         pools: Dict[str, Dict] = {r: {} for r in repos}
         totals = {r: [0, 0] for r in repos}
@@ -252,10 +277,10 @@ class Store:
                 queue_s=int(q), run_s=int(run), queue_share=round(q / (q + run), 3) if q + run else None)
         return out
 
-    def peaks(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+    def peaks(self, repos: Iterable[str], range_s: int, now: Optional[float] = None, *, rows=None) -> Dict[str, Dict]:
         now = now or self.clock()
-        with self._conn() as c:
-            rows = c.execute('SELECT repo, MAX(depth), MAX(oldest_wait_s), CAST(AVG(depth) AS DOUBLE PRECISION), COUNT(*) FROM snapshots '
-                             'WHERE minute >= ? GROUP BY repo', (now - range_s,)).fetchall()
+        if rows is None:
+            with self._conn() as c:
+                rows = c.execute(*self._peaks_query(range_s, now)).fetchall()
         got = {r[0]: dict(peak_depth=r[1], peak_wait_s=r[2], avg_depth=round(r[3] or 0, 2), samples=r[4]) for r in rows}
         return {r: got.get(r, dict(peak_depth=0, peak_wait_s=None, avg_depth=0, samples=0)) for r in repos}

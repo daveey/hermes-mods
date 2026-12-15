@@ -184,6 +184,58 @@ def test_cp_config_precedence_and_profile_boundary(tmp_path, monkeypatch):
     assert aurora_config(live) is None
 
 
+@pytest.mark.parametrize('range_key', ['6h', '24h', '7d'])
+def test_status_uses_one_read_only_batch(tmp_path, monkeypatch, range_key):
+    home = tmp_path / 'home'
+    (home / 'merge-queues.yaml').write_text('repos:\n  - repo: acme/widgets\n    mode: pr_queue\n')
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'fixture')
+    requests = []
+    now = 1000000
+    rows = [
+        [[now, json.dumps({'repos': [], 'poll_interval_s': 60})]],
+        [['acme/widgets', now - 60, now - 120, 'a change', 0]],
+        [['acme/widgets', 'checks', 'unit', 'linux', 10, 30]],
+        [['acme/widgets', 3, 120, 1.5, 10]],
+        [[json.dumps({'error': 'collector_error'})]],
+    ]
+
+    def respond(req, timeout):
+        payload = json.loads(req.data)
+        requests.append(payload)
+        assert payload['read_only'] is True
+        assert all(s['sql'].startswith('SELECT ') for s in payload['statements'])
+        result_rows = rows if len(payload['statements']) == 5 else [[]] * 6
+        data = {'results': [{'rows': r} for r in result_rows]}
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return json.dumps(data).encode()
+        return Response()
+
+    with patch.object(urllib.request, 'urlopen', respond):
+        svc = Service(home, clock=lambda: now)
+        svc.store()  # schema admission is separate from a warm status read
+        requests.clear()
+        body = svc.status(range_key)
+    assert len(requests) == 1
+    assert len(requests[0]['statements']) == 5
+    assert body['summary']['merged'] == 1
+    assert body['repos'][0]['history']['peak_depth'] == 3
+    assert body['time_breakdown']['acme/widgets']['run_s'] == 30
+    assert body['stale_reason'] == 'collector_error'
+    assert not (home / 'merge-queues/history.sqlite').exists()
+
+
+def test_read_batch_refuses_pending_writes():
+    from merge_queues_under_test.pg_bridge import CPConnection
+    with CPConnection('http://127.0.0.1:1', '') as c:
+        c.execute('INSERT INTO meta VALUES (?, ?)', ['a', 'b'])
+        with pytest.raises(storage.ProgrammingError, match='read after buffered write'):
+            c.read_batch([{'sql': 'SELECT 1', 'params': []}])
+        c.rollback()
+
+
 def test_http_integrity_error_and_closed_connection():
     import urllib.error
     from merge_queues_under_test.pg_bridge import CPConnection

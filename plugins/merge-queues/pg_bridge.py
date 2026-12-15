@@ -167,6 +167,12 @@ class CPConnection:
     def executemany(self, sql, parameters):
         return self._run({'sql': sql, 'params_list': [list(row) for row in parameters]})
 
+    def read_batch(self, statements):
+        """Run status reads in one read-only request, without per-query round trips."""
+        if self._pending:
+            raise storage.ProgrammingError('read after buffered write in one atomic batch')
+        return [Cursor(result).fetchall() for result in self._send(statements, True)]
+
     def executescript(self, script):
         # CP migrations own DDL. Check every table instead of masking a missing deployment.
         self._send([{'sql': f'SELECT 1 FROM {table} LIMIT 0'} for table in TABLES], True)

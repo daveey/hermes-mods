@@ -7,6 +7,7 @@ store meta key the loop checks every few seconds (one GitHub poll, at most every
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import socket
@@ -276,18 +277,19 @@ class Service:
             return dict(base, generated_at=None, stale=False, stale_reason='not_configured' if not self.config_error else 'config_error',
                         rate_limit=None, summary=_empty_summary(), bottlenecks=[], repos=[], time_breakdown={})
         store = self.store()
-        latest: Dict[str, Any] = store.latest() or {}
         range_s = RANGES[range_key]
+        latest_rows, throughput_rows, job_rows, peak_rows, error_rows = store.status_rows(range_s, now)
+        latest: Dict[str, Any] = store.latest(rows=latest_rows) or {}
         names = [r.repo for r in cfg.repos]
         snap_repos = {r['repo']: r for r in (latest or {}).get('repos') or []}
         train_repos = {
             rc.repo for rc in cfg.repos
             if (snap_repos.get(rc.repo) or {}).get('mode', rc.mode) == 'merge_train'
         }
-        tp = store.throughput(names, range_s, now, train_repos=train_repos)
-        tb = store.time_breakdown(names, range_s, now)
-        peaks = store.peaks(names, range_s, now)
-        last_error = store.get_meta('last_error')
+        tp = store.throughput(names, range_s, now, train_repos=train_repos, rows=throughput_rows)
+        tb = store.time_breakdown(names, range_s, now, rows=job_rows)
+        peaks = store.peaks(names, range_s, now, rows=peak_rows)
+        last_error = json.loads(error_rows[0][0]) if error_rows else None
         generated = latest.get('generated_at') if latest else None
         stale_reason = None
         if generated is None:
