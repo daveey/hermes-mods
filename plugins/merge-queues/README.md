@@ -36,8 +36,11 @@ Fallback when the file is absent: a `merge_queues:` mapping with the same keys i
 as queued/backed up from the time auto-merge was enabled; other ready manual PRs are listed under **Open PRs (manual)**
 (`summary.manual_open`) without counting toward `summary.total_queued` or raising wait alarms.
 
-GitHub token: `HERMES_MERGE_QUEUES_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` (cached for ten minutes,
-never written anywhere or returned by the API).
+GitHub token: Softmax-Universe requests use `token-broker exec --scope org/github`,
+with an in-memory lease refreshed before expiry and at most every ten minutes. Broker failure
+is explicit and never falls back to a personal token. Other owners use
+`HERMES_MERGE_QUEUES_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` (cached ten minutes).
+Tokens are never written anywhere or returned by the API.
 
 ## Comment-backed train backlog
 
@@ -61,7 +64,7 @@ publishing a false zero or candidate count as the backlog. No per-PR REST calls 
 
 ## API budget
 
-- One batched GraphQL query per poll for all repos: merge-queue entries with their head commit's check rollup, open
+- One batched GraphQL query per credential group (organization / other) per poll: merge-queue entries with their head commit's check rollup, open
   PRs, and PRs merged since the last poll (the first poll fetches 7 days).
 - REST only for repos with queued items or a `main_health_workflow`: the in-progress/queued workflow runs and their
   jobs (at most a few runs per repo per poll), and the health workflow's latest run, all with `If-None-Match`

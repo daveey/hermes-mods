@@ -376,15 +376,35 @@ class Collector:
         self.done_runs: Dict[str, set] = {}
 
     def _fetch_graphql(self, repos, since):
+        # One credential per request: never send a mixed-org batch with a PAT.
+        groups = [[(i, r) for i, r in enumerate(repos)
+                   if (r.owner.casefold() == 'softmax-universe') == org] for org in (True, False)]
+        groups = [g for g in groups if g]
+        if len(groups) <= 1:
+            return self._fetch_graphql_group(repos, since)
+        data, errors = {}, []
+        for group in groups:
+            d, errs = self._fetch_graphql_group([r for _, r in group], since)
+            aliases = {f'{prefix}{j}': f'{prefix}{i}' for j, (i, _) in enumerate(group) for prefix in ('r', 'm')}
+            data.update({aliases.get(k, k): v for k, v in d.items()})
+            for err in errs:
+                path = list(err.get('path') or [])
+                if path:
+                    path[0] = aliases.get(path[0], path[0])
+                    err = dict(err, path=path)
+                errors.append(err)
+        return data, errors
+
+    def _fetch_graphql_group(self, repos, since):
         try:
-            return self.gh.graphql(build_query(repos, since))
+            return self.gh.graphql(build_query(repos, since), owner=repos[0].owner if repos else '')
         except GitHubError as e:
             if e.status not in (502, 504) or len(repos) <= 1:
                 raise
         data, errors = {}, []
         for i, r in enumerate(repos):
             try:
-                d, errs = self.gh.graphql(build_query([r], since))
+                d, errs = self.gh.graphql(build_query([r], since), owner=r.owner)
                 if 'r0' in d:
                     data[f'r{i}'] = d['r0']
                 if 'm0' in d:
