@@ -1389,7 +1389,11 @@ async def list_loops(
     kwargs: Dict[str, Any] = {}
     if window is not None:
         kwargs["window"] = window
-    kwargs.update({"force_refresh": True} if refresh else {"revalidate": True} if revalidate else {})
+    # UI refresh requests revalidation, not a synchronous portfolio rebuild.
+    # Keep the bounded-age snapshot while the existing single-flight worker
+    # refreshes enrichment; forcing every lane here can block reads for tens of seconds.
+    if refresh or revalidate:
+        kwargs["revalidate"] = True
     return await asyncio.to_thread(
         _run_loop_op,
         lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs),
