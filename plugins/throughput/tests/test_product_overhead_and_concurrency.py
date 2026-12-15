@@ -761,6 +761,68 @@ def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
         api._get_concurrency_cached()
 
 
+@pytest.mark.parametrize("failure", ["constructor", "start"])
+def test_concurrency_thread_launch_failure_releases_reservation(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_launch_failure_test", api_path)
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    key = ("fixture", "")
+    monkeypatch.setattr(api, "_services", lambda: None)
+    monkeypatch.setattr(api, "_throttle_cache_key", lambda: key)
+    clock = [100.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
+    original = {"at": 99.0, "recommended_max_in_progress": 1}
+    monkeypatch.setattr(api, "concurrency_payload", lambda: original)
+    assert api._get_concurrency_cached() is original
+    cached = api._CONCURRENCY_CACHE[key]
+    launches = []
+
+    def thread(**kwargs):
+        launches.append(kwargs)
+        if failure == "constructor":
+            raise RuntimeError("constructor failed")
+        def start():
+            raise RuntimeError("start failed")
+        return SimpleNamespace(start=start)
+
+    # Replace only this module's threading reference, not the global Thread class.
+    monkeypatch.setattr(api, "threading", SimpleNamespace(Thread=thread))
+    clock[0] += 65
+    for _ in range(2):
+        assert api._get_concurrency_cached() is original
+        assert key not in api._CONCURRENCY_REFRESHING
+        assert api._CONCURRENCY_CACHE[key] == cached
+    assert len(launches) == 2
+    assert original["at"] == 99.0
+
+    # Strict expiry cannot fall back to stale even when launch previously failed.
+    clock[0] = cached[0] + api._CONCURRENCY_STALE_TTL_S
+    def unavailable():
+        raise RuntimeError("unavailable")
+    monkeypatch.setattr(api, "concurrency_payload", unavailable)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        api._get_concurrency_cached()
+    api._CONCURRENCY_CACHE.clear()
+    with pytest.raises(RuntimeError, match="unavailable"):
+        api._get_concurrency_cached()
+    assert len(launches) == 2
+
+    # A subsequent successful launch can refresh normally.
+    api._CONCURRENCY_CACHE[key] = cached
+    clock[0] = cached[0] + 65
+    updated = {"at": 165.0, "recommended_max_in_progress": 2}
+    monkeypatch.setattr(api, "concurrency_payload", lambda: updated)
+    monkeypatch.setattr(api, "threading", SimpleNamespace(
+        Thread=lambda **kwargs: SimpleNamespace(start=kwargs["target"])))
+    assert api._get_concurrency_cached() is original
+    assert key not in api._CONCURRENCY_REFRESHING
+    assert api._get_concurrency_cached() is updated
+
+
 # ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
 
 

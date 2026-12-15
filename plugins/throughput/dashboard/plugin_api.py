@@ -787,7 +787,12 @@ def _get_concurrency_cached():
             finally:
                 with _CONCURRENCY_CACHE_LOCK:
                     _CONCURRENCY_REFRESHING.discard(key)
-        threading.Thread(target=refresh, name="throughput-concurrency-refresh", daemon=True).start()
+        try:
+            threading.Thread(target=refresh, name="throughput-concurrency-refresh", daemon=True).start()
+        except Exception:
+            with _CONCURRENCY_CACHE_LOCK:
+                _CONCURRENCY_REFRESHING.discard(key)
+            log.debug("throughput: concurrency refresh launch failed", exc_info=True)
     return stale
 
 
