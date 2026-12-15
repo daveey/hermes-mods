@@ -143,6 +143,68 @@ def test_explicit_multi_owner_shrink_keeps_completeness_and_singleton_limit(api)
         second.close()
 
 
+def test_implicit_detail_bounds_apply_to_prefetch_and_concurrent_consumers(api):
+    calls = []
+    class CP:
+        def list_cards(self, **kwargs):
+            if kwargs.get('include_terminal'):
+                return []
+            return [{'id': 'card/one', 'status': 'ready', 'owning_session_id': 'S'}]
+        def get_card(self, cid):
+            pytest.fail('unbounded history/cache decode must not run')
+        def _request(self, method, path, *, query):
+            calls.append((method, path, query))
+            return {'card': {'id': 'card/one', 'status': 'ready'},
+                    'runs': [], 'events': [], 'comments': []}
+    shared = api._AuroraPassReads(CP(), deadline=time.monotonic() + 2)
+    try:
+        shared.prefetch([['S']], {'ready'}, 80)
+        with ThreadPoolExecutor(max_workers=4) as callers:
+            values = list(callers.map(shared.get_card, ['card/one'] * 4))
+        assert len(calls) == 1
+        assert calls[0] == ('GET', '/v1/cards/card%2Fone', {
+            'summary': True, 'events_limit': 30, 'runs_limit': 10, 'comments_limit': 10})
+        values[0]['card']['status'] = 'changed'
+        assert values[1]['card']['status'] == 'ready'
+    finally:
+        shared.close()
+
+
+def test_implicit_membership_uses_summary_pages_for_open_and_receipts(api):
+    calls = []
+    class CP:
+        def list_cards(self, **kwargs):
+            pytest.fail('full-row list/cache decode must not run')
+        def _fetch_card_pages(self, query, limit, offset):
+            calls.append((query, limit, offset))
+            return [{'id': 'one', 'status': query.get('status', 'ready')}]
+    shared = api._AuroraPassReads(CP(), deadline=time.monotonic() + 2)
+    try:
+        assert shared.list_cards(include_terminal=False, limit=500)[0]['id'] == 'one'
+        terminal = shared.terminal_tasks_client()
+        assert len(terminal.list_cards(owning_session_id='S', include_terminal=True)) == 2
+        assert len(calls) == 3
+        assert all(q['view'] == 'summary' for q, _, _ in calls)
+        assert calls[0][1:] == (500, 0)
+        assert [q.get('status') for q, _, _ in calls[1:]] == ['done', 'archived']
+        assert all(limit == 20 for _, limit, _ in calls[1:])
+    finally:
+        shared.close()
+
+
+def test_bound_detail_retains_explicit_client_contract(api):
+    class CP:
+        def _request(self, *args, **kwargs):
+            pytest.fail('explicit transport must not be replaced')
+        def get_card(self, cid):
+            return {'card': {'id': cid}}
+    shared = api._AuroraPassReads(CP(), implicit_client=False)
+    try:
+        assert shared.get_card('one') == {'card': {'id': 'one'}}
+    finally:
+        shared.close()
+
+
 def test_retired_reader_cannot_resurrect_card_executor(api, tmp_path, monkeypatch):
     reader = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(reader, '_aurora_kanban_active', lambda: True)

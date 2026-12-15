@@ -191,7 +191,16 @@ class _AuroraPassReads:
         return self._read(key, lambda: self._list_cards(**kwargs))
 
     def _list_cards(self, **kwargs):
-        rows = self.client.list_cards(**kwargs)
+        pages = getattr(self.client, '_fetch_card_pages', None)
+        if self._implicit_client and callable(pages):
+            # Full rows carry arbitrary bodies and metadata and are capped to 50
+            # per page. The panel consumes the canonical summary projection;
+            # retain core's validated continuation and the same membership cap.
+            limit = max(1, min(int(kwargs.get('limit', 500)), 500))
+            offset = max(0, int(kwargs.get('offset', 0)))
+            rows = pages({**kwargs, 'view': 'summary', 'limit': limit}, limit, offset)
+        else:
+            rows = self.client.list_cards(**kwargs)
         if kwargs == {'include_terminal': False, 'limit': 500} and len(rows) >= 500:
             # A full global page cannot answer membership. Remember only this
             # routing fact, never its rows: later passes query owners directly.
@@ -201,8 +210,23 @@ class _AuroraPassReads:
                     _AURORA_FULL_BOARDS.add(self._endpoint)
         return rows
 
+    def _fetch_card(self, card_id):
+        # Production core's get_card display cache decodes the entire lifetime
+        # graph even on cache hits. Ask CP for exactly the histories the panel
+        # retains, before JSON decoding, singleflight copies and translation.
+        # Explicit injected clients retain their transport contract.
+        request = getattr(self.client, '_request', None)
+        if self._implicit_client and callable(request):
+            from urllib.parse import quote
+            return request('GET', '/v1/cards/' + quote(str(card_id), safe=''), query={
+                'summary': True, 'events_limit': _CardDetailReaders._MAX_CARD_EVENTS,
+                'runs_limit': _CardDetailReaders._MAX_CARD_RUNS,
+                'comments_limit': _CardDetailReaders._MAX_CARD_COMMENTS,
+            })
+        return self.client.get_card(card_id)
+
     def get_card(self, card_id):
-        return self._read(('card', card_id), lambda: self.client.get_card(card_id),
+        return self._read(('card', card_id), lambda: self._fetch_card(card_id),
                           cacheable=lambda value: isinstance(value, dict)
                           and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
 
@@ -302,7 +326,7 @@ class _AuroraPassReads:
                                           status=status, limit=_AURORA_TERMINAL_PER_STATUS)
                             key = ('list', tuple(sorted(kwargs.items())))
                             self._queue_warm(key,
-                                lambda kwargs=kwargs: self.client.list_cards(**kwargs))
+                                lambda kwargs=kwargs: self._list_cards(**kwargs))
                     self._prefetch_futures.append(
                         self._pool.submit(self._warm, ids, frozenset(statuses), card_limit))
                 except RuntimeError:
@@ -349,7 +373,7 @@ class _AuroraPassReads:
                     kwargs = dict(owning_session_id=sid, include_terminal=True,
                                   status=status, limit=_AURORA_TERMINAL_PER_STATUS)
                     self._warm_once(('list', tuple(sorted(kwargs.items()))),
-                                    lambda kwargs=kwargs: self.client.list_cards(**kwargs))
+                                    lambda kwargs=kwargs: self._list_cards(**kwargs))
                 rows = ([c for c in opened if str(c.get('owning_session_id') or '').strip() == sid]
                         if opened is not None and len(opened) < 500 and (len(ids) > 1 or self._implicit_client) else
                         self.list_cards(owning_session_id=sid, include_terminal=False, limit=200))
@@ -363,7 +387,7 @@ class _AuroraPassReads:
                     if len(seen) > card_limit:
                         return
                     try:
-                        self._warm_once(('card', cid), lambda: self.client.get_card(cid),
+                        self._warm_once(('card', cid), lambda: self._fetch_card(cid),
                                         cacheable=lambda value: isinstance(value, dict)
                                         and isinstance(value.get('card'), dict) and bool(value['card'].get('id')))
                     except Exception:
