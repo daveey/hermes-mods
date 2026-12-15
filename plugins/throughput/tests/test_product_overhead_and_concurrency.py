@@ -761,6 +761,43 @@ def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
         api._get_concurrency_cached()
 
 
+@pytest.mark.parametrize("failure", ["construct", "start", "payload"])
+def test_concurrency_refresh_failure_releases_reservation(monkeypatch, failure):
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_concurrency_failure_test", api_path)
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    key = ("fixture", "")
+    stale = {"at": 1}
+    monkeypatch.setattr(api, "_services", lambda: None)
+    monkeypatch.setattr(api, "_throttle_cache_key", lambda: key)
+    monkeypatch.setattr(api.time, "monotonic", lambda: 100.0)
+    api._CONCURRENCY_CACHE[key] = (80.0, stale)
+    calls = []
+
+    def unavailable():
+        raise RuntimeError("unavailable")
+
+    def thread(*, target, **kwargs):
+        calls.append(1)
+        if failure == "construct":
+            raise RuntimeError("unavailable")
+        class ImmediateThread:
+            def start(self):
+                if failure == "start":
+                    raise RuntimeError("unavailable")
+                target()
+        return ImmediateThread()
+
+    monkeypatch.setattr(api, "concurrency_payload", unavailable)
+    monkeypatch.setattr(api.threading, "Thread", thread)
+    for _ in range(2):
+        assert api._get_concurrency_cached() is stale
+        assert key not in api._CONCURRENCY_REFRESHING
+    assert len(calls) == 2
+
+
 # ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
 
 
