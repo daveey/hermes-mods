@@ -61,7 +61,8 @@ def test_comment_requires_message_and_target():
     assert "action must be" in sm.handle_task({"action": "send", "target": "t_aaaa1111"})
 
 
-def test_hint_routes_remote_refs_to_cross_task_and_local_refs_to_kanban_show():
+def test_hint_routes_remote_refs_to_cross_task_and_local_refs_to_kanban_show(monkeypatch):
+    monkeypatch.setattr(sm.bt, "enabled", lambda: False)
     ctx = sm._pre_llm_call(user_message="see @task:bb@mac-mini/t_bbbb2222 and @task:default/t_aaaa1111")["context"]
     assert "cross_task" in ctx and "@task:bb@mac-mini/t_bbbb2222" in ctx
     assert "kanban_show(task_id=t_aaaa1111, board=default)" in ctx
