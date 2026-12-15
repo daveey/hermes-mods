@@ -772,7 +772,7 @@ def test_prefetch_enters_poller_scope_on_its_executor_thread(monkeypatch):
     assert active.get() is False
 
 
-def test_display_passes_reuse_core_stamped_details_without_caching_fresh_reads(monkeypatch):
+def test_explicit_client_reuses_core_stamped_details_without_caching_fresh_reads(monkeypatch):
     ak = pytest.importorskip('hermes_cli.aurora_kanban')
     api = _load_api()
     ak.invalidate_kanban_cache()
@@ -791,7 +791,7 @@ def test_display_passes_reuse_core_stamped_details_without_caching_fresh_reads(m
         for expected in ('first', 'first', 'second'):
             if expected == 'second':
                 card.update(title=expected, version=2)
-            shared = api._AuroraPassReads(cp)
+            shared = api._AuroraPassReads(cp, implicit_client=False)
             try:
                 shared.list_cards()
                 assert shared.get_card('t_display')['card']['title'] == expected
