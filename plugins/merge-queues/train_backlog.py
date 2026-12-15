@@ -29,7 +29,7 @@ def read_prs(gh, r):
         if gh.rate.graphql_remaining is not None and gh.rate.graphql_remaining < 300:
             raise GitHubError('train backlog deferred: low API budget')
         calls += 1
-        data, errors = gh.graphql('query TrainBacklog { ' + q + ' }')
+        data, errors = gh.graphql('query TrainBacklog { ' + q + ' }', owner=r.owner)
         if errors:
             raise GitHubError('train backlog query incomplete')
         return data

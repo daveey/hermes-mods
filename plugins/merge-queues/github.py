@@ -1,7 +1,8 @@
 """Minimal GitHub client: one GraphQL POST per poll and conditional (ETag) REST GETs.
 
-The token comes from ``HERMES_MERGE_QUEUES_TOKEN``, ``GH_TOKEN``, ``GITHUB_TOKEN`` or ``gh auth token`` (cached ten
-minutes, in memory only). It is never logged or returned. ``transport`` is injectable for tests:
+Organization requests use broker ``org/github`` installation tokens (refresh before expiry,
+cached at most ten minutes). Other owners use ``HERMES_MERGE_QUEUES_TOKEN``, ``GH_TOKEN``,
+``GITHUB_TOKEN`` or ``gh auth token`` (cached ten minutes, in memory only). It is never logged or returned. ``transport`` is injectable for tests:
 ``transport(method, url, headers, body) -> (status, headers_dict, body_bytes)``.
 """
 from __future__ import annotations
@@ -48,13 +49,48 @@ def _urllib_transport(method, url, headers, body):
     raise GitHubError(f'network: {type(last_exc).__name__}') from None
 
 
+def is_org(owner):
+    return owner.casefold() == 'softmax-universe'
+
+
 class TokenSource:
-    def __init__(self, env=None, run=subprocess.run, clock=time.monotonic):
+    def __init__(self, env=None, run=subprocess.run, clock=time.monotonic, wall_clock=time.time):
         self.env, self.run, self.clock = env if env is not None else os.environ, run, clock
+        self.wall_clock = wall_clock
         self._cached: Optional[Tuple[str, float]] = None
+        self._org_cached: Optional[Tuple[str, float, float]] = None
         self._lock = threading.Lock()
 
-    def __call__(self) -> str:
+    def _org_token(self):
+        with self._lock:
+            if (self._org_cached and self.clock() - self._org_cached[1] < _TOKEN_TTL_S
+                    and self.wall_clock() < self._org_cached[2] - 60):
+                return self._org_cached[0]
+            broker = shutil.which('token-broker')
+            if not broker:
+                raise GitHubError('org_token_unavailable')
+            # Only an installation token crosses this pipe, never the App signing key.
+            code = ('import json,os; from datetime import datetime; '
+                    'print(json.dumps({"token":os.environ["GH_TOKEN"],'
+                    '"expires_at":datetime.fromisoformat(os.environ["GITHUB_TOKEN_EXPIRES_AT"].replace("Z","+00:00")).timestamp()}))')
+            try:
+                import sys
+                out = self.run([broker, 'exec', '--scope', 'org/github', '--reason',
+                                'merge-queues: organization polling', '--', sys.executable, '-c', code],
+                               capture_output=True, text=True, timeout=20)
+                doc = json.loads(out.stdout or '{}')
+                token, expiry = doc['token'], float(doc['expires_at'])
+                if (out.returncode or not isinstance(token, str) or not token
+                        or any(c.isspace() for c in token) or not expiry > self.wall_clock() + 60):
+                    raise ValueError('invalid lease')
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                raise GitHubError('org_token_unavailable') from None
+            self._org_cached = (token, self.clock(), expiry)
+            return token
+
+    def __call__(self, owner='') -> str:
+        if is_org(owner):
+            return self._org_token()
         for key in ('HERMES_MERGE_QUEUES_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
             v = (self.env.get(key) or '').strip()
             if v:
@@ -122,16 +158,17 @@ class GitHub:
         self._etags: 'OrderedDict[str, Tuple[str, object]]' = OrderedDict()
         self.calls = {'graphql': 0, 'rest': 0, 'rest_304': 0}
 
-    def _headers(self, extra=None):
-        h = {'Authorization': f'Bearer {self.token()}', 'Accept': 'application/vnd.github+json',
+    def _headers(self, extra=None, owner=""):
+        token = self.token(owner) if isinstance(self.token, TokenSource) else self.token()
+        h = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
              'User-Agent': 'hermes-merge-queues', 'X-GitHub-Api-Version': '2022-11-28'}
         h.update(extra or {})
         return h
 
-    def graphql(self, query: str, variables: Optional[Dict] = None):
+    def graphql(self, query: str, variables: Optional[Dict] = None, *, owner=""):
         body = json.dumps({'query': query, 'variables': variables or {}}).encode()
         status, headers, raw = self.transport('POST', f'{self.api}/graphql',
-                                              self._headers({'Content-Type': 'application/json'}), body)
+                                              self._headers({'Content-Type': 'application/json'}, owner=owner), body)
         self.calls['graphql'] += 1
         self.rate.from_headers(headers, graphql=True)
         if status != 200:
@@ -159,7 +196,7 @@ class GitHub:
             url += '?' + urllib.parse.urlencode(sorted(params.items()))
         cached = self._etags.get(url)
         extra = {'If-None-Match': cached[0]} if cached else {}
-        status, headers, raw = self.transport('GET', url, self._headers(extra), None)
+        status, headers, raw = self.transport('GET', url, self._headers(extra, owner=path.split('/')[2] if path.startswith('/repos/') else ''), None)
         self.calls['rest'] += 1
         self.rate.from_headers(headers)
         if status == 304 and cached:

@@ -117,7 +117,7 @@ class Scripted:
         self.queries = []
         self.rate = github.RateLimit()
 
-    def graphql(self, q):
+    def graphql(self, q, *, owner=''):
         self.queries.append(q)
         return next(self.pages), []
 
