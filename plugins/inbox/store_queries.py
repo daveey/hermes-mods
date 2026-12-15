@@ -355,12 +355,35 @@ class _Queries:
                     db = self._reader(preflight=False)
                 except Exception:
                     return result
-            if rows:
-                try:
-                    result["items"] = self._open_items(side, db, rows)
-                except Exception:
-                    pass
-            if has_social:
+            social = None
+            if rows and has_social:
+                # Independent display components must not serialize CP latency.
+                # Give the worker its own read-only handle: repository handles
+                # and their request-local caches are not shared across threads.
+                def read_social():
+                    reader = None
+                    try:
+                        reader = self._reader(preflight=False)
+                        return self.social_sessions(_tracked_ids=tracked, _db=reader, _pr_dir=pr_dir)
+                    except Exception:
+                        return []
+                    finally:
+                        if reader is not None:
+                            self._close(reader)
+                social_pool = _load_mtime_module(Path(__file__).with_name('dashboard') / 'pools.py',
+                                                '_inbox_display_pools').get('inbox-social', 6)
+                social = social_pool.submit(contextvars.copy_context().run, read_social)
+            try:
+                if rows:
+                    try:
+                        result["items"] = self._open_items(side, db, rows)
+                    except Exception:
+                        pass
+            finally:
+                # Join before closing handles or returning, including failures.
+                if social is not None:
+                    result["social_sessions"] = social.result()
+            if has_social and social is None:
                 result["social_sessions"] = self.social_sessions(_tracked_ids=tracked, _db=db, _pr_dir=pr_dir)
             return result
         finally:

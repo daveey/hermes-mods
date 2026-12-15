@@ -147,3 +147,58 @@ def test_display_batch_failure_falls_back_to_independent_reads(bridge, monkeypat
     monkeypatch.setattr(inbox, '_reader', lambda **kw: seen.append(kw) or (_ for _ in ()).throw(RuntimeError('stop')))
     inbox.display_snapshot()
     assert seen == [{'preflight': False}]  # rows survived the batch failure; display skips the preflight
+
+
+@pytest.mark.parametrize('items_fail,social_fail', [(False, False), (True, False), (False, True)])
+def test_display_items_and_social_overlap_with_owned_handles(bridge, monkeypatch, tmp_path,
+                                                             items_fail, social_fail):
+    import contextvars
+    import threading
+    marker = contextvars.ContextVar('display_fixture', default='missing')
+    marker.set('request')
+    rendezvous = threading.Barrier(2)
+    handles = []
+    class Reader:
+        def __init__(self):
+            self.owner = threading.get_ident()
+            self.closed = False
+        def close(self):
+            assert self.owner == threading.get_ident()
+            self.closed = True
+    def reader(**kw):
+        assert kw == {'preflight': False}
+        r = Reader()
+        handles.append(r)
+        return r
+    class Side:
+        closed = False
+        def display_metadata(self):
+            return ([{'session_id': 'a'}], [('key', 'discussion', 1)])
+        def close(self):
+            self.closed = True
+    side = Side()
+    inbox = store.Inbox(home=tmp_path)
+    monkeypatch.setattr(inbox, 'exists', lambda: True)
+    monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *a, **k: side)
+    monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: '/workspace/pr')
+    monkeypatch.setattr(inbox, '_reader', reader)
+    def component(db, fail):
+        assert marker.get() == 'request'
+        assert db.owner == threading.get_ident() and not db.closed
+        rendezvous.wait(timeout=2)  # serialized implementation cannot pass
+        if fail:
+            raise RuntimeError('component unavailable')
+    def items(side, db, rows):
+        component(db, items_fail)
+        return rows
+    def social(**kw):
+        assert kw['_tracked_ids'] == {'discussion'}
+        component(kw['_db'], social_fail)
+        return [{'session_id': 'social'}]
+    monkeypatch.setattr(inbox, '_open_items', items)
+    monkeypatch.setattr(inbox, 'social_sessions', social)
+    out = inbox.display_snapshot()
+    assert out == {'items': [] if items_fail else [{'session_id': 'a'}],
+                   'social_sessions': [] if social_fail else [{'session_id': 'social'}],
+                   'discussions': {'key': 'discussion'}}
+    assert len(handles) == 2 and all(r.closed for r in handles) and side.closed
