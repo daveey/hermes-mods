@@ -101,7 +101,9 @@ def test_display_snapshot_shares_profile_reads(tmp_path, monkeypatch):
     assert [r['session_id'] for r in data['items']] == ['tracked-item']
     assert [r['session_id'] for r in data['social_sessions']] == ['draft']
     assert data['discussions'] == {'card': 'tracked-discussion'}
-    assert calls == dict(metadata=1, sessions=1, rich=1, closed=1, project=1)
+    # Components overlap with independently owned handles; metadata/project
+    # remain one read per profile and every acquired handle is closed.
+    assert calls == dict(metadata=1, sessions=2, rich=1, closed=2, project=1)
 
 
 def test_display_project_read_overlaps_metadata_in_request_context(tmp_path, monkeypatch):
