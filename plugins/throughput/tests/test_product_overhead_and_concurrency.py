@@ -703,6 +703,62 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
     assert "concurrency:" in v_lines
 
 
+def test_concurrency_read_cache_singleflight_and_bounded_stale(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_concurrency_cache_test", api_path)
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    monkeypatch.setattr(api, "_services", lambda: None)
+    monkeypatch.setattr(api, "_throttle_cache_key", lambda: ("fixture", ""))
+    clock = [100.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def build():
+        calls.append(1)
+        entered.set()
+        assert release.wait(2)
+        return {"at": clock[0], "recommended_max_in_progress": len(calls)}
+
+    monkeypatch.setattr(api, "concurrency_payload", build)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        first = pool.submit(api._get_concurrency_cached)
+        assert entered.wait(1)
+        followers = [pool.submit(api._get_concurrency_cached) for _ in range(5)]
+        release.set()
+        assert first.result()["recommended_max_in_progress"] == 1
+        assert all(f.result()["recommended_max_in_progress"] == 1 for f in followers)
+    assert len(calls) == 1
+
+    # An expired fresh value returns immediately during one slow refresh.
+    clock[0] += api._CONCURRENCY_TTL_S + 1
+    entered.clear()
+    release.clear()
+    assert api._get_concurrency_cached()["recommended_max_in_progress"] == 1
+    assert entered.wait(1)
+    for _ in range(5):
+        assert api._get_concurrency_cached()["recommended_max_in_progress"] == 1
+    assert len(calls) == 2
+    release.set()
+    # Join the refresh through its flight lock, without sleep-based assertions.
+    with api._CONCURRENCY_FLIGHT_LOCK:
+        pass
+    assert api._get_concurrency_cached()["recommended_max_in_progress"] == 2
+
+    # Beyond the stale bound, errors propagate; old guidance is never served indefinitely.
+    clock[0] += api._CONCURRENCY_STALE_TTL_S + 1
+    def unavailable():
+        raise RuntimeError("unavailable")
+    monkeypatch.setattr(api, "concurrency_payload", unavailable)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        api._get_concurrency_cached()
+
+
 # ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
 
 
