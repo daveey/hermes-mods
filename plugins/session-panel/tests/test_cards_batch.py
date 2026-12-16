@@ -182,7 +182,10 @@ def _current_core_reader(monkeypatch, tmp_path, cp):
     api = _load_api()
     monkeypatch.setattr(ak, 'is_primary', lambda: True)
     monkeypatch.setattr(ak, 'AuroraKanbanClient', lambda: cp)
-    monkeypatch.setattr(ak, '_OPEN_CARDS_CACHE', None)
+    if hasattr(ak, '_OPEN_CARDS_CACHE'):
+        monkeypatch.setattr(ak, '_OPEN_CARDS_CACHE', None)
+    else:
+        ak.invalidate_kanban_cache()
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(r, '_aurora_session_rows', lambda ids, **kw: {
         s: {'_lineage_ids': [s, 'shared']} for s in ids})
