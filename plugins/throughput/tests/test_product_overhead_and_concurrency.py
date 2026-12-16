@@ -822,6 +822,59 @@ def test_concurrency_failed_flight_shared_then_retried(monkeypatch, expired):
     assert api._get_concurrency_cached() == {"recovered": True}
 
 
+@pytest.mark.parametrize("fail_at", ["construct", "start"])
+def test_concurrency_refresh_launch_failure_releases_reservation(monkeypatch, fail_at):
+    import time
+    from throughput_under_test import read_cache
+
+    clock = [1000.0]
+    monkeypatch.setattr(read_cache.time, "monotonic", lambda: clock[0])
+    cache = read_cache.ReadCache()
+    key = ("fixture", "")
+    cache.values[key] = (clock[0] - cache.ttl - 1, {"old": True})
+    real_thread = read_cache.threading.Thread
+    launches = []
+
+    class FailingThread(real_thread):
+        def __init__(self, *args, **kwargs):
+            launches.append(1)
+            if fail_at == "construct":
+                raise RuntimeError("cannot construct")
+            super().__init__(*args, **kwargs)
+
+        def start(self):
+            raise RuntimeError("cannot start")
+
+    started = time.perf_counter()
+    monkeypatch.setattr(read_cache.threading, "Thread", FailingThread)
+    built = []
+    assert cache.get(key, lambda: built.append(1) or {"new": True}) == {"old": True}
+    assert not cache.flights and not built
+    assert cache.values[key][1] == {"old": True}  # `at` is not refreshed
+    assert cache.get(key, lambda: {"new": True}) == {"old": True}
+    assert launches == [1, 1]  # the next stale read retried the launch
+
+    monkeypatch.setattr(read_cache.threading, "Thread", real_thread)
+    done = []
+    def build():
+        done.append(1)
+        return {"new": True}
+    assert cache.get(key, build) == {"old": True}
+    for _ in range(200):
+        with cache.lock:
+            if not cache.flights:
+                break
+        time.sleep(0.005)
+    assert done == [1] and cache.get(key, build) == {"new": True}
+
+    # Expiry stays strict: once past the stale bound the failure propagates.
+    cache.values[key] = (clock[0] - cache.stale_ttl - 1, {"old": True})
+    with pytest.raises(RuntimeError, match="boom"):
+        cache.get(key, lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert not cache.flights
+    assert time.perf_counter() - started < 2
+
+
 def test_concurrency_cache_keys_and_capacity():
     from throughput_under_test.read_cache import ReadCache
     cache = ReadCache(max_entries=2)
