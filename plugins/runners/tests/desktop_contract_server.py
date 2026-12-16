@@ -69,6 +69,8 @@ def workers(args, **kwargs):
 
 
 api._run_workers = workers
+# This server explicitly exercises the legacy CLI desktop contract.
+api._native_scaler = lambda: None
 app = FastAPI()
 app.dependency_overrides[api.authorize] = lambda: None
 app.include_router(api.router, prefix='/api/plugins/runners')
