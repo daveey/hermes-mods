@@ -403,7 +403,7 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
         running = by_holder.get(name, [])
         canonical = canonical_rows.get(name) if canonical_rows is not None else None
         if canonical is not None:
-            if canonical['status'] == 'offline' and canonical['busy_slots'] == 0:
+            if canonical['status'] in ('offline', 'terminated', 'retired') and canonical['busy_slots'] == 0 and not running:
                 continue
         elif entry is not None and entry.get('state') not in (None, 'active'):
             if not running:
@@ -415,7 +415,7 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
             slots, slots_source = local_cap, 'local'
         seen = entry.get('last_seen') if entry else None
         if canonical is not None:
-            state = ('lost' if canonical['status'] == 'offline' else
+            state = ('lost' if canonical['status'] in ('offline', 'terminated', 'retired') else
                      'draining' if canonical['trouble_reason'] == 'draining' else 'active')
             reason = canonical['trouble_reason']
         elif registry is None:

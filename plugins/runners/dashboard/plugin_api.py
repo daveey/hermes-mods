@@ -355,7 +355,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'metrics': raw_metrics,
             # CP presence is authoritative. The fleet builder omits inactive
             # workers without leases, but retains lost workers holding cards.
-            'state': 'inactive' if canonical['status'] == 'offline' else 'active',
+            'state': 'inactive' if canonical['status'] in ('offline', 'terminated', 'retired') else 'active',
         }
         for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
             v = w.get(k) if w.get(k) is not None else meta.get(k)
@@ -811,8 +811,79 @@ def _caps_run_job():
                 return
 
 
+def _aurora_cp_scaler_cfg():
+    cp = _aurora_cp()
+    hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
+    cfg = cp['config'](hermes_root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
+    return (cp, cfg[0], cfg[1]) if cfg is not None else None
+
+
+def _native_scaler_status():
+    cp_cfg = _aurora_cp_scaler_cfg()
+    if cp_cfg is None:
+        return None
+    cp, base_url, token = cp_cfg
+    try:
+        status = cp['get'](base_url, token, '/v1/workers/scaler/status', timeout=3.0)
+    except Exception:
+        return None
+    if not isinstance(status, dict) or not isinstance(status.get('config'), dict):
+        return None
+    if status['config'].get('mode') == 'off':
+        return None
+    return cp, base_url, token, status
+
+
+def _native_limits_body(status):
+    cfg = status['config']
+    slots = status.get('slots') if isinstance(status.get('slots'), list) else []
+    active = sum(1 for s in slots if isinstance(s, dict) and s.get('step') == 'ACTIVE')
+    asg_max = min(len(slots), SCALER_MAX_WORKERS) if slots else SCALER_MAX_WORKERS
+    return dict(
+        ok=True,
+        min=cfg.get('min_workers'),
+        max=cfg.get('max_workers'),
+        active=active,
+        asg_max=asg_max,
+    )
+
+
+def _native_caps_body(status, *, mutation=False):
+    cfg = status['config']
+    default = cfg.get('slots_per_worker')
+    raw_slots = status.get('slots') if isinstance(status.get('slots'), list) else []
+    slots = []
+    for row in raw_slots:
+        if not isinstance(row, dict) or not _cap_slot(row.get('slot')):
+            continue
+        step = row.get('step')
+        if step == 'ACTIVE':
+            delivery, adopted = 'delivered', True
+        elif step in ('FREE', 'OFF'):
+            delivery, adopted = 'not_live', None
+        else:
+            delivery, adopted = 'pending', False
+        entry = dict(slot=row['slot'], cap=default, override=False,
+                     delivery=delivery, adopted=adopted, error=None)
+        if mutation:
+            entry['applied'] = True
+        slots.append(entry)
+    if mutation:
+        return dict(contract_version=1, ok=True, default=default, overrides={}, slots=slots)
+    return dict(cap_default=default, slots=slots)
+
+
+def _put_native_scaler_config(cp, base_url, token, current_cfg, updates):
+    body = {k: v for k, v in current_cfg.items() if k != 'updated_at'}
+    body.update(updates)
+    return cp['request_json'](base_url, token, 'PUT', '/v1/workers/scaler/config', body=body, timeout=5.0)
+
+
 @router.get('/scaler/caps')
 def scaler_caps():
+    native = _native_scaler_status()
+    if native is not None:
+        return _caps_response(_native_caps_body(native[3]))
     return _caps_response(_workers_command(['status'], caps=True))
 
 
@@ -829,6 +900,17 @@ def set_scaler_caps(payload: dict):
         args = ['--slot', payload['slot'], '--clear']
     else:
         raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
+    native = _native_scaler_status()
+    if native is not None:
+        cp, base_url, token, status = native
+        if keys != {'all'}:
+            raise HTTPException(400, 'per-slot overrides unsupported by native scaler')
+        try:
+            updated_cfg = _put_native_scaler_config(cp, base_url, token, status['config'], {'slots_per_worker': payload['all']})
+        except Exception as exc:
+            raise HTTPException(503, f'scaler_unavailable: {exc}') from None
+        updated_status = {**status, 'config': updated_cfg if isinstance(updated_cfg, dict) else {**status['config'], 'slots_per_worker': payload['all']}}
+        return _caps_response(_native_caps_body(updated_status, mutation=True), mutation=True)
     with _caps_job_lock:
         if _caps_stopping:
             raise HTTPException(503, 'scaler router is shutting down')
@@ -855,6 +937,9 @@ def set_scaler_caps(payload: dict):
 
 @router.get('/scaler/limits')
 def scaler_limits():
+    native = _native_scaler_status()
+    if native is not None:
+        return _limits_response(_native_limits_body(native[3]))
     return _limits_response(_workers_command(['status']))
 
 
@@ -864,6 +949,20 @@ def set_scaler_limits(payload: dict):
             or type(payload['min']) is not int or type(payload['max']) is not int
             or not 0 <= payload['min'] <= payload['max'] <= SCALER_MAX_WORKERS):
         raise HTTPException(400, f'limits must be integers with 0 <= min <= max <= {SCALER_MAX_WORKERS}')
+    native = _native_scaler_status()
+    if native is not None:
+        cp, base_url, token, status = native
+        try:
+            updated_cfg = _put_native_scaler_config(
+                cp, base_url, token, status['config'],
+                {'min_workers': payload['min'], 'max_workers': payload['max']},
+            )
+        except Exception as exc:
+            raise HTTPException(503, f'scaler_unavailable: {exc}') from None
+        updated_status = {**status, 'config': updated_cfg if isinstance(updated_cfg, dict) else {
+            **status['config'], 'min_workers': payload['min'], 'max_workers': payload['max'],
+        }}
+        return _limits_response(_native_limits_body(updated_status))
     body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
     if body.get('ok') is not True:
         raise HTTPException(503, 'invalid_scaler_response')
