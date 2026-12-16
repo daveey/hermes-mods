@@ -11,6 +11,7 @@ class CoreReaders(_CardDetailReaders):
         self._card_pool = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
+        self._aurora_sessions_inflight = {}
         self._unavailable_lock = threading.Lock()
         self._unavailable_hits: set[str] = set()
         self.unavailable_scopes = frozenset()
@@ -75,6 +76,7 @@ class CoreReaders(_CardDetailReaders):
             cards.shutdown(wait=False, cancel_futures=True)
         with self._aurora_sessions_lock:
             self._aurora_sessions_cache.clear()
+            self._aurora_sessions_inflight.clear()
 
     def stamps(self):
         return self.external_stamps()
@@ -577,62 +579,49 @@ class CoreReaders(_CardDetailReaders):
         identity = (profile, _as.aurora_cp_url(), _AURORA_INVALIDATION,
                     hashlib.sha256(self._session_credential(_as.aurora_cp_url()).encode()).digest())
         unique_ids = list(dict.fromkeys(session_ids))
-        rows = {}
-        missing_ids = []
+        from concurrent.futures import Future
+        rows, waiting, owned = {}, {}, {}
         held = (getattr(getattr(self, '_local', None), 'pass_reads', None)
                 or getattr(getattr(self, '_local', None), 'batch', None))
-        if held is None:
-            self._aurora_sessions_lock.acquire()
-        else:
-            remaining = held['deadline'] - time.monotonic()
-            if remaining <= 0 or not self._aurora_sessions_lock.acquire(timeout=remaining):
+        deadline = held['deadline'] if held is not None else None
+
+        def check_deadline():
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError('Aurora panel pass deadline exceeded')
-        try:
-            if held is not None and time.monotonic() >= held['deadline']:
-                raise TimeoutError('Aurora panel pass deadline exceeded')
+
+        check_deadline()
+        with self._aurora_sessions_lock:
+            if self._retired:
+                raise RuntimeError('Aurora panel reader is retired')
             if getattr(self, '_aurora_sessions_identity', None) != identity:
                 self._aurora_sessions_cache.clear()
                 self._aurora_sessions_identity = identity
             now = time.monotonic()
             for sid in unique_ids:
                 cached = self._aurora_sessions_cache.get(sid)
-                if cached is not None and now - cached[0] < 3.0:
-                    row = cached[1]
-                    if include_lineage and isinstance(row, dict) and '_lineage_ids' not in row:
-                        missing_ids.append(sid)
-                        continue
+                if (cached is not None and now - cached[0] < 3.0
+                        and not (include_lineage and isinstance(cached[1], dict)
+                                 and '_lineage_ids' not in cached[1])):
                     self._aurora_sessions_cache.move_to_end(sid)
-                    if row is not None:
-                        rows[sid] = copy.deepcopy(row)
-                else:
-                    missing_ids.append(sid)
-            if missing_ids:
-                # Current core owns protocol compatibility (including old-server
-                # fallback); the panel must never invent a per-session fallback.
-                def fetch():
-                    return _as.get_sessions_batch(
-                        missing_ids, profile_name=profile, include_lineage=include_lineage)
+                    rows[sid] = cached[1]
+                    continue
+                key = (identity, sid, include_lineage)
+                future = self._aurora_sessions_inflight.get(key)
+                if future is None:
+                    future = self._aurora_sessions_inflight[key] = Future()
+                    owned[sid] = future
+                waiting[sid] = future
 
-                held = (getattr(getattr(self, '_local', None), 'pass_reads', None)
-                        or getattr(getattr(self, '_local', None), 'batch', None))
-                if held is None:
-                    fetched = fetch()
-                else:
-                    # Session/lineage hydration is transport too: it must share
-                    # the card-read capacity and the same absolute pass deadline.
-                    # Only this foreground owner may publish into the TTL cache.
-                    with self._aurora_io_lock:
-                        if self._aurora_io is None:
-                            self._aurora_io = _AuroraReadPool()
-                    deadline = held['deadline']
-                    future = self._aurora_io.submit(fetch, deadline)
-                    fetched = future.result(timeout=max(0.0, deadline - time.monotonic()))
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError('Aurora panel pass deadline exceeded')
+        if owned:
+            # Reserve per-key futures under the cache lock, but never acquire
+            # transport capacity, submit, or wait while holding that lock.
+            def fetch():
+                fetched = _as.get_sessions_batch(
+                    list(owned), profile_name=profile, include_lineage=include_lineage)
                 if not isinstance(fetched, dict):
                     raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
-                fetched_at = time.monotonic()
-                for sid in missing_ids:
+                result = {}
+                for sid in owned:
                     row = fetched.get(sid)
                     # Defense in depth: a batch response is not authority to
                     # expose a foreign session/profile, even from a stale CP.
@@ -640,15 +629,72 @@ class CoreReaders(_CardDetailReaders):
                             or row.get('id') != sid
                             or row.get('profile_name') != profile):
                         row = None
-                    self._aurora_sessions_cache[sid] = (fetched_at, copy.deepcopy(row))
+                    result[sid] = copy.deepcopy(row)
+                return result
+
+            def complete(transport):
+                # Complete/evict even after every caller has timed out. Only a
+                # still-admitted foreground caller may publish into the TTL cache.
+                try:
+                    fetched = transport.result()
+                except BaseException as exc:
+                    for future in owned.values():
+                        future.set_exception(exc)
+                else:
+                    for sid, future in owned.items():
+                        future.set_result(fetched[sid])
+                finally:
+                    with self._aurora_sessions_lock:
+                        for sid, future in owned.items():
+                            key = (identity, sid, include_lineage)
+                            if self._aurora_sessions_inflight.get(key) is future:
+                                del self._aurora_sessions_inflight[key]
+
+            try:
+                if deadline is None:
+                    transport = Future()
+                    try:
+                        transport.set_result(fetch())
+                    except BaseException as exc:
+                        transport.set_exception(exc)
+                else:
+                    with self._aurora_io_lock:
+                        if self._retired:
+                            raise RuntimeError('Aurora panel reader is retired')
+                        if self._aurora_io is None:
+                            self._aurora_io = _AuroraReadPool()
+                        io_pool = self._aurora_io
+                    transport = io_pool.submit(fetch, deadline)
+            except BaseException as exc:
+                transport = Future()
+                transport.set_exception(exc)
+            transport.add_done_callback(complete)
+
+        for sid, future in waiting.items():
+            check_deadline()
+            rows[sid] = future.result(timeout=None if deadline is None else
+                                      max(0.0, deadline - time.monotonic()))
+        check_deadline()
+        fetched_at = time.monotonic()
+        with self._aurora_sessions_lock:
+            # Invalidation/identity rotation or retirement while I/O was in
+            # flight must not seed a newer generation's cache with stale rows.
+            check_deadline()
+            if (not self._retired and identity[2] == _AURORA_INVALIDATION
+                    and self._aurora_sessions_identity == identity):
+                for sid in waiting:
+                    row = rows[sid]
+                    previous = self._aurora_sessions_cache.get(sid)
+                    # A plain read must not downgrade a concurrent lineage read.
+                    if (previous is not None and isinstance(previous[1], dict)
+                            and '_lineage_ids' in previous[1] and isinstance(row, dict)
+                            and '_lineage_ids' not in row):
+                        continue
+                    self._aurora_sessions_cache[sid] = (fetched_at, row)
                     self._aurora_sessions_cache.move_to_end(sid)
-                    while len(self._aurora_sessions_cache) > 512:
-                        self._aurora_sessions_cache.popitem(last=False)
-                    if row is not None:
-                        rows[sid] = copy.deepcopy(row)
-        finally:
-            self._aurora_sessions_lock.release()
-        return rows
+                while len(self._aurora_sessions_cache) > 512:
+                    self._aurora_sessions_cache.popitem(last=False)
+        return {sid: copy.deepcopy(row) for sid, row in rows.items() if row is not None}
 
     def _aurora_session_outcomes(self, session_ids):
         rows = self._aurora_session_rows(session_ids)

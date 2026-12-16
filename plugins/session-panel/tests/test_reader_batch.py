@@ -1,5 +1,7 @@
 """CP graph fixtures and batch retry/resource custody regressions."""
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 from test_core_readers import api
 from test_cards_batch import CountingCP, _current_core_reader
@@ -18,6 +20,184 @@ def graph(tmp_path, monkeypatch):
         yield reader, 'shared-first', 'shared-second', cp
     finally:
         reader.retire()
+
+
+@pytest.fixture
+def session_reader(tmp_path, monkeypatch):
+    from test_aurora_inputs_and_reply import _fake_aurora_readers
+    api, reader, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    reader._local = threading.local()
+    try:
+        yield api, reader, rows, calls
+    finally:
+        reader.retire()
+
+
+def session_read(reader, ids, budget=0.6, **kwargs):
+    reader._local.pass_reads = {'deadline': time.monotonic() + budget}
+    try:
+        return reader._aurora_session_rows(ids, **kwargs)
+    finally:
+        del reader._local.pass_reads
+
+
+def test_distinct_session_batches_do_not_serialize_network_io(session_reader, monkeypatch):
+    _, reader, _, _ = session_reader
+    import sys
+    barrier = threading.Barrier(8)
+    calls = []
+    def fetch(ids, **kwargs):
+        calls.append(tuple(ids))
+        time.sleep(0.25)
+        return {sid: {'id': sid, 'profile_name': 'default'} for sid in ids}
+    monkeypatch.setattr(sys.modules['hermes_cli.aurora_sessions'], 'get_sessions_batch', fetch)
+    def read(i):
+        barrier.wait(5)
+        return session_read(reader, [str(i)])
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(read, range(8)))
+    assert time.monotonic() - started < 0.6
+    assert len(calls) == 8
+    assert [list(result) for result in results] == [[str(i)] for i in range(8)]
+
+
+def test_overlapping_session_batches_share_only_matching_keys(session_reader, monkeypatch):
+    import sys
+    _, reader, _, _ = session_reader
+    entered, release, disjoint = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    def fetch(ids, *, include_lineage, **kwargs):
+        calls.append((tuple(ids), include_lineage))
+        if ids == ['shared', 'first']:
+            entered.set()
+            assert release.wait(5)
+        else:
+            disjoint.set()
+        return {sid: {'id': sid, 'profile_name': 'default',
+                      **({'_lineage_ids': [sid]} if include_lineage else {})} for sid in ids}
+    monkeypatch.setattr(sys.modules['hermes_cli.aurora_sessions'], 'get_sessions_batch', fetch)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(session_read, reader, ['shared', 'first'], 5)
+        assert entered.wait(5)
+        second = pool.submit(session_read, reader, ['shared', 'second'], 5)
+        try:
+            assert disjoint.wait(2), 'disjoint portion must fetch before shared flight ends'
+            # Lineage requests have a distinct flight key and cannot join a plain read.
+            lineage = pool.submit(session_read, reader, ['shared'], 5, include_lineage=True)
+            assert lineage.result(2)['shared']['_lineage_ids'] == ['shared']
+        finally:
+            release.set()
+        one, two = first.result(5), second.result(5)
+    assert sorted(calls) == sorted([(('shared', 'first'), False), (('second',), False),
+                                   (('shared',), True)])
+    one['shared']['id'] = 'mutated'
+    assert two['shared']['id'] == 'shared'
+    assert reader._aurora_session_rows(['shared'], include_lineage=True)['shared']['_lineage_ids'] == ['shared']
+    assert not reader._aurora_sessions_inflight
+
+
+def test_session_waiters_have_independent_deadlines(session_reader, monkeypatch):
+    import sys
+    _, reader, _, _ = session_reader
+    entered, release, joined = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    def fetch(ids, **kwargs):
+        calls.append(tuple(ids))
+        entered.set()
+        assert release.wait(5)
+        return {'shared': {'id': 'shared', 'profile_name': 'default'}}
+    monkeypatch.setattr(sys.modules['hermes_cli.aurora_sessions'], 'get_sessions_batch', fetch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(session_read, reader, ['shared'], 0.15)
+        assert entered.wait(5)
+        # Observe the follower joining the exact existing future before releasing
+        # transport; no timing guess about the follower's thread scheduling.
+        future = next(iter(reader._aurora_sessions_inflight.values()))
+        original_result = future.result
+        def result(*args, **kwargs):
+            joined.set()
+            return original_result(*args, **kwargs)
+        monkeypatch.setattr(future, 'result', result)
+        waiter = pool.submit(session_read, reader, ['shared'], 2)
+        try:
+            assert joined.wait(5)
+            with pytest.raises(TimeoutError):
+                owner.result(2)
+            assert not reader._aurora_sessions_cache
+        finally:
+            release.set()
+        assert waiter.result(2)['shared']['id'] == 'shared'
+    assert calls == [('shared',)]
+    assert reader._aurora_sessions_cache['shared'][1]['id'] == 'shared'
+
+
+@pytest.mark.parametrize('change', ['invalidation', 'identity', 'retire'])
+def test_session_flights_cannot_publish_across_generation_change(session_reader, monkeypatch, change):
+    import sys
+    api, reader, _, _ = session_reader
+    entered, release = threading.Event(), threading.Event()
+    def fetch(ids, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {'shared': {'id': 'shared', 'profile_name': 'default'}}
+    monkeypatch.setattr(sys.modules['hermes_cli.aurora_sessions'], 'get_sessions_batch', fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(session_read, reader, ['shared'], 5)
+        assert entered.wait(5)
+        try:
+            if change == 'invalidation':
+                monkeypatch.setattr(api, '_AURORA_INVALIDATION', api._AURORA_INVALIDATION + 1)
+            elif change == 'identity':
+                monkeypatch.setattr(reader, '_session_credential', lambda url: 'rotated')
+                reader._aurora_session_rows([])  # establish the new identity
+            else:
+                reader.retire()
+        finally:
+            release.set()
+        assert pending.result(5)['shared']['id'] == 'shared'
+    assert not reader._aurora_sessions_cache
+    assert not reader._aurora_sessions_inflight
+
+
+def test_session_shared_failure_is_evicted_and_scope_filter_preserved(session_reader, monkeypatch):
+    import sys
+    _, reader, _, _ = session_reader
+    entered, release, joined = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    def fetch(ids, **kwargs):
+        calls.append(tuple(ids))
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError('offline')
+    fake = sys.modules['hermes_cli.aurora_sessions']
+    monkeypatch.setattr(fake, 'get_sessions_batch', fetch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(session_read, reader, ['shared'], 5)
+        assert entered.wait(5)
+        future = next(iter(reader._aurora_sessions_inflight.values()))
+        original_result = future.result
+        def result(*args, **kwargs):
+            joined.set()
+            return original_result(*args, **kwargs)
+        monkeypatch.setattr(future, 'result', result)
+        waiter = pool.submit(session_read, reader, ['shared'], 5)
+        try:
+            assert joined.wait(5)
+        finally:
+            release.set()
+        for pending in (owner, waiter):
+            with pytest.raises(RuntimeError, match='offline'):
+                pending.result(5)
+    assert calls == [('shared',)]
+    assert not reader._aurora_sessions_cache and not reader._aurora_sessions_inflight
+    monkeypatch.setattr(fake, 'get_sessions_batch', lambda ids, **kwargs: {
+        'shared': {'id': 'shared', 'profile_name': 'default'},
+        'wrong-id': {'id': 'other', 'profile_name': 'default'},
+        'wrong-profile': {'id': 'wrong-profile', 'profile_name': 'foreign'},
+        'malformed': 'invalid'})
+    assert session_read(reader, ['shared', 'wrong-id', 'wrong-profile', 'malformed']) == {
+        'shared': {'id': 'shared', 'profile_name': 'default'}}
 
 
 def stable(value):
