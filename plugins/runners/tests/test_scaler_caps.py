@@ -4,7 +4,7 @@ import threading
 import time
 import pytest
 from test_api import api, PREFIX, TOKEN  # noqa: F401
-from test_scaler_limits import cli  # noqa: F401
+from test_scaler_limits import cli, legacy_scaler  # noqa: F401
 
 
 def caps(n=16, **extra):

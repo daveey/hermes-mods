@@ -7,8 +7,14 @@ import pytest
 from test_api import api, PREFIX, TOKEN  # noqa: F401 -- shared real-core auth fixture
 
 
+@pytest.fixture(autouse=True)
+def legacy_scaler(api, monkeypatch):
+    module, _, _ = api
+    monkeypatch.setattr(module, "_native_scaler", lambda: None)
+
+
 @pytest.fixture
-def cli(api, monkeypatch):
+def cli(api, monkeypatch, legacy_scaler):
     module, client, _ = api
     calls = []
     answer = SimpleNamespace(returncode=0, stdout=json.dumps(
@@ -34,7 +40,7 @@ def test_accept_returns_cli_readback(cli):
 
 
 @pytest.mark.parametrize('method', ['get', 'post'])
-def test_cli_runs_without_the_servers_python_settings(api, monkeypatch, tmp_path, method):
+def test_cli_runs_without_the_servers_python_settings(api, monkeypatch, tmp_path, method, legacy_scaler):
     """Real subprocess: the server's PYTHONPATH (its own site-packages) must not reach the CLI.
 
     On the scaler host that leak broke the CLI's AWS imports under the system interpreter, so

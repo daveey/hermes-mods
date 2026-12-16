@@ -4,7 +4,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { SCALER_COMMIT_MS, createScalerClient } from './scaler-client.js'
 import { POLL_OPEN_MS, busySlots, text } from './core.js'
 
-const validCap = n => Number.isInteger(n) && n >= 1 && n <= 32
+const validCap = n => Number.isInteger(n) && n >= 1 && n <= 64
 function validCaps(body) {
   if (body?.contract_version !== 1 || body.ok !== true || !validCap(body.default) ||
       !Array.isArray(body.slots) || !body.slots.every(row => /^worker-a[1-9][0-9]*$/.test(row.slot) &&
@@ -101,7 +101,7 @@ export function CapsControls({ caps }) {
   if (!caps.source && !caps.error) return null
   return h('div', { className: 'hermes-fleet-scaler' },
     caps.source ? h('label', { title: 'Default for all managed workers; explicit per-worker overrides are preserved' },
-      'Slots per worker ', h('input', { type: 'range', min: 1, max: 32, step: 1,
+      'Slots per worker ', h('input', { type: 'range', min: 1, max: 64, step: 1,
         'aria-label': 'Slots per worker',
         value: caps.draft ?? caps.source.limits.default,
         onChange: e => caps.change(e.target.value), onPointerUp: caps.commit, onKeyUp: caps.commit, onBlur: caps.commit }),
@@ -124,7 +124,7 @@ export function CapEditor({ m, caps, row }) {
       pending ? h('span', { 'data-cap-pending': true, 'aria-label': 'Saved, pending worker adoption',
         style: { opacity: .6, marginLeft: '3px' } }, '◌') : null),
     open ? h('span', { className: 'hermes-fleet-cap-editor', role: 'group', 'aria-label': `Edit ${m.name}` },
-      h('input', { type: 'number', min: 1, max: 32, step: 1, value,
+      h('input', { type: 'number', min: 1, max: 64, step: 1, value,
         'aria-label': `Slots for ${m.name}`, onChange: e => setValue(e.target.value) }),
       h('button', { type: 'button', 'data-action': 'save-cap', disabled: !/^\d+$/.test(value) || !validCap(Number(value)),
         onClick: () => { setOpen(false); void caps.save({ slot: m.name, cap: Number(value) }) } }, 'Save'),

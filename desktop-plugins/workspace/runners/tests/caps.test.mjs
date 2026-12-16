@@ -16,6 +16,11 @@ const machine = name => ({ name, state: 'active', slots: 16, running: [], load: 
 const view = { at: Date.now(), gateways: { state: 'ready', machines: ['worker-a2', 'worker-a99'].map(machine) }, ci: { state: 'ready', machines: [] } }
 const body = (n=16, delivery='pending', adopted=null, error=null) => ({ contract_version: 1, ok: true,
   default: n, overrides: {}, slots: [{ slot: 'worker-a2', cap: n, override: false, delivery, adopted, error }] })
+test('native slot range accepts 64 and rejects 65', async () => {
+  const client = n => P.createCapsClient({ rest: async () => body(n) }, hubHost(route.connectionId))
+  assert.equal((await client(64).read()).limits.default, 64)
+  await assert.rejects(client(65).read(), /Invalid scaler response/)
+})
 const source = (...args) => ({ route, limits: body(...args) })
 const slider = ui => ui.container.querySelector('[aria-label="Slots per worker"]')
 const busy = ui => ui.container.querySelector('[aria-label="Edit slots for worker-a2"]')

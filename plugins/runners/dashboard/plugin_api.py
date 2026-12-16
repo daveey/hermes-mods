@@ -702,6 +702,71 @@ def _workers_command(args, *, caps=False):
 
 
 SCALER_MAX_WORKERS = 10
+_NATIVE_SCALER_CONFIG = '/v1/workers/scaler/config'
+_NATIVE_SCALER_STATUS = '/v1/workers/scaler/status'
+_NATIVE_SCALER_FIELDS = ('mode', 'min_workers', 'max_workers', 'slots_per_worker',
+                         'rotate_interval_s', 'max_scaleups_per_day', 'drain_max_s', 'idle_s')
+_native_scaler_lock = threading.Lock()
+
+
+def _native_scaler():
+    cp = _aurora_cp()
+    root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser()
+    cfg = cp['config'](root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
+    return (cp, *cfg) if cfg is not None else None
+
+
+def _native_request(native, method, path, body=None):
+    cp, url, token = native
+    try:
+        return cp['request_json'](url, token, method, path, body=body, timeout=5.0)
+    except Exception:
+        # Never fall back to the retired writer when native CP is unavailable.
+        raise HTTPException(503, 'scaler_unavailable') from None
+
+
+def _native_status(native):
+    body = _native_request(native, 'GET', _NATIVE_SCALER_STATUS)
+    config = body.get('config') if isinstance(body, dict) else None
+    slots = body.get('slots') if isinstance(body, dict) else None
+    if (not isinstance(config, dict) or not isinstance(slots, list)
+            or any(not isinstance(row, dict) or not _cap_slot(row.get('slot'))
+                   or not isinstance(row.get('step'), str) for row in slots)
+            or len({row['slot'] for row in slots}) != len(slots)):
+        raise HTTPException(503, 'invalid_scaler_response')
+    _limits_response(dict(min=config.get('min_workers'), max=config.get('max_workers'),
+                          active=sum(row['step'] == 'ACTIVE' for row in slots), asg_max=SCALER_MAX_WORKERS))
+    if type(config.get('slots_per_worker')) is not int or not 1 <= config['slots_per_worker'] <= 64:
+        raise HTTPException(503, 'invalid_scaler_response')
+    return config, slots
+
+
+def _native_save(native, changes):
+    # CP PUT is a full replacement. Preserve every unrelated native setting;
+    # never submit response metadata such as updated_at or reset fields to defaults.
+    body = _native_request(native, 'GET', _NATIVE_SCALER_CONFIG)
+    config = body.get('config') if isinstance(body, dict) else None
+    if not isinstance(config, dict) or any(key not in config for key in _NATIVE_SCALER_FIELDS):
+        raise HTTPException(503, 'invalid_scaler_response')
+    saved = {key: config[key] for key in _NATIVE_SCALER_FIELDS}
+    saved.update(changes)
+    _native_request(native, 'PUT', _NATIVE_SCALER_CONFIG, saved)
+
+
+def _native_limits(native):
+    config, slots = _native_status(native)
+    # Native scaler has no ASG limit; the compatibility field is its hard ceiling.
+    return _limits_response(dict(min=config['min_workers'], max=config['max_workers'],
+        active=sum(row['step'] == 'ACTIVE' for row in slots), asg_max=SCALER_MAX_WORKERS))
+
+
+def _native_caps(native):
+    config, slots = _native_status(native)
+    # Native config is global; no legacy per-slot overrides or delivery claims.
+    return dict(contract_version=1, ok=True, default=config['slots_per_worker'], overrides={},
+                slots=[dict(slot=row['slot'], cap=config['slots_per_worker'], override=False,
+                            delivery='pending' if row['step'] == 'ACTIVE' else 'not_live',
+                            adopted=None, error=None) for row in slots])
 
 
 def _limits_response(body):
@@ -813,6 +878,9 @@ def _caps_run_job():
 
 @router.get('/scaler/caps')
 def scaler_caps():
+    native = _native_scaler()
+    if native is not None:
+        return _native_caps(native)
     return _caps_response(_workers_command(['status'], caps=True))
 
 
@@ -820,6 +888,13 @@ def scaler_caps():
 def set_scaler_caps(payload: dict):
     """Save/read back synchronously; deliver latest desired config independently of the HTTP request."""
     global _caps_active_saves
+    native = _native_scaler()
+    if native is not None:
+        if set(payload) != {'all'} or type(payload['all']) is not int or not 1 <= payload['all'] <= 64:
+            raise HTTPException(400, 'native scaler supports only all:1..64; per-slot overrides are unsupported')
+        with _native_scaler_lock:
+            _native_save(native, {'slots_per_worker': payload['all']})
+            return _native_caps(native)
     keys = set(payload)
     if keys == {'all'} and _cap(payload['all']):
         args = ['--all', str(payload['all'])]
@@ -855,6 +930,9 @@ def set_scaler_caps(payload: dict):
 
 @router.get('/scaler/limits')
 def scaler_limits():
+    native = _native_scaler()
+    if native is not None:
+        return _native_limits(native)
     return _limits_response(_workers_command(['status']))
 
 
@@ -864,6 +942,11 @@ def set_scaler_limits(payload: dict):
             or type(payload['min']) is not int or type(payload['max']) is not int
             or not 0 <= payload['min'] <= payload['max'] <= SCALER_MAX_WORKERS):
         raise HTTPException(400, f'limits must be integers with 0 <= min <= max <= {SCALER_MAX_WORKERS}')
+    native = _native_scaler()
+    if native is not None:
+        with _native_scaler_lock:
+            _native_save(native, {'min_workers': payload['min'], 'max_workers': payload['max']})
+            return _native_limits(native)
     body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
     if body.get('ok') is not True:
         raise HTTPException(503, 'invalid_scaler_response')
