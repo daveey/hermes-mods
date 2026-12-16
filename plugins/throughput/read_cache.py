@@ -48,5 +48,7 @@ class ReadCache:
                 with self.lock:
                     self.flights.pop(key, None)
                 flight.set_exception(exc)
-                raise
+                if stale is None:
+                    raise
+                logging.getLogger(__name__).debug("advisory refresh launch failed", exc_info=True)
         return stale if stale is not None else flight.result()
