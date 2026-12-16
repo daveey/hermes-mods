@@ -69,12 +69,7 @@ def _fake_aurora_readers(tmp_path, monkeypatch):
     fake.list_sessions = lambda **kw: pytest.fail("must not scan all 5000 sessions")
     monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", fake)
     monkeypatch.setattr(parent, "aurora_sessions", fake, raising=False)
-    r = api.CoreReaders.__new__(api.CoreReaders)
-    r._state_db = tmp_path / 'state.db'
-    r._aurora_sessions_lock = threading.Lock()
-    r._aurora_io_lock = threading.Lock()
-    r._aurora_io = None
-    r._aurora_sessions_cache = collections.OrderedDict()
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
     r.conn = lambda path: None
     r._aurora_profile_gateway = lambda: ('default', '')
     r._session_credential = lambda url: 'test-token'
