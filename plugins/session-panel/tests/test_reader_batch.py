@@ -132,6 +132,40 @@ def test_session_waiters_have_independent_deadlines(session_reader, monkeypatch)
     assert reader._aurora_sessions_cache['shared'][1]['id'] == 'shared'
 
 
+def test_session_waiter_retries_admission_after_owner_deadline(session_reader, monkeypatch):
+    import sys
+    api, reader, _, _ = session_reader
+    io = reader._aurora_io = api._AuroraReadPool()
+    for _ in range(api._AURORA_READ_WORKERS):
+        assert io.slots.acquire(timeout=1)
+    calls, joined = [], threading.Event()
+    monkeypatch.setattr(sys.modules['hermes_cli.aurora_sessions'], 'get_sessions_batch',
+                        lambda ids, **kw: calls.append(tuple(ids)) or {
+                            sid: {'id': sid, 'profile_name': 'default'} for sid in ids})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(session_read, reader, ['shared'], 0.15)
+        # Synchronize at transport submission, after the shared key reservation.
+        limit = time.monotonic() + 2
+        while not reader._aurora_sessions_inflight and time.monotonic() < limit:
+            time.sleep(0.001)
+        future = next(iter(reader._aurora_sessions_inflight.values()))
+        original_result = future.result
+        def result(*args, **kwargs):
+            joined.set()
+            return original_result(*args, **kwargs)
+        monkeypatch.setattr(future, 'result', result)
+        waiter = pool.submit(session_read, reader, ['shared'], 2)
+        try:
+            assert joined.wait(2)
+            with pytest.raises(TimeoutError):
+                owner.result(2)
+        finally:
+            for _ in range(api._AURORA_READ_WORKERS):
+                io.slots.release()
+        assert waiter.result(2)['shared']['id'] == 'shared'
+    assert calls == [('shared',)]
+
+
 @pytest.mark.parametrize('change', ['invalidation', 'identity', 'retire'])
 def test_session_flights_cannot_publish_across_generation_change(session_reader, monkeypatch, change):
     import sys

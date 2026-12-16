@@ -1,5 +1,9 @@
 # Control Plane session readers and pass-local caches.
 # Loaded in plugin_api's generation-local namespace (see its compatibility contract).
+class _AuroraSessionAdmissionExpired(TimeoutError):
+    """A shared flight expired before it could start transport."""
+
+
 class CoreReaders(_CardDetailReaders):
     """Canonical Control Plane reads with thread/pass-local hydration."""
 
@@ -561,6 +565,16 @@ class CoreReaders(_CardDetailReaders):
         return copy.deepcopy(value)
 
     def _aurora_session_rows(self, session_ids, *, include_lineage: bool = False):
+        session_ids = list(session_ids)
+        while True:
+            try:
+                return self._aurora_session_rows_once(session_ids, include_lineage=include_lineage)
+            except _AuroraSessionAdmissionExpired:
+                # Another caller may own a shorter capacity-admission budget.
+                # Retry reservation using this caller's unchanged absolute deadline.
+                continue
+
+    def _aurora_session_rows_once(self, session_ids, *, include_lineage: bool = False):
         """Read only watched sessions; a bounded 3s cache coalesces stamps and decisions.
 
         Failure propagates to the feed's retry fence rather than becoming deletion.
@@ -615,7 +629,10 @@ class CoreReaders(_CardDetailReaders):
         if owned:
             # Reserve per-key futures under the cache lock, but never acquire
             # transport capacity, submit, or wait while holding that lock.
+            started = threading.Event()
+
             def fetch():
+                started.set()
                 fetched = _as.get_sessions_batch(
                     list(owned), profile_name=profile, include_lineage=include_lineage)
                 if not isinstance(fetched, dict):
@@ -635,20 +652,21 @@ class CoreReaders(_CardDetailReaders):
             def complete(transport):
                 # Complete/evict even after every caller has timed out. Only a
                 # still-admitted foreground caller may publish into the TTL cache.
+                with self._aurora_sessions_lock:
+                    for sid, future in owned.items():
+                        key = (identity, sid, include_lineage)
+                        if self._aurora_sessions_inflight.get(key) is future:
+                            del self._aurora_sessions_inflight[key]
                 try:
                     fetched = transport.result()
                 except BaseException as exc:
+                    if isinstance(exc, TimeoutError) and not started.is_set():
+                        exc = _AuroraSessionAdmissionExpired(str(exc))
                     for future in owned.values():
                         future.set_exception(exc)
                 else:
                     for sid, future in owned.items():
                         future.set_result(fetched[sid])
-                finally:
-                    with self._aurora_sessions_lock:
-                        for sid, future in owned.items():
-                            key = (identity, sid, include_lineage)
-                            if self._aurora_sessions_inflight.get(key) is future:
-                                del self._aurora_sessions_inflight[key]
 
             try:
                 if deadline is None:
