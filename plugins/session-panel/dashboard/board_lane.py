@@ -478,6 +478,13 @@ class BoardLane:
         try:
             rd = self.reader_factory() if reader is None else reader
             read_at = f.clock() if read_at is None else read_at
+            # A failed first chat can exhaust the shared scope without making
+            # progress. Spend the remaining chats' retry budgets, but do not
+            # enter compute repeatedly on a deadline that cannot perform I/O.
+            # Successful batches instead hand unread chats back above.
+            expired = getattr(rd, 'batch_deadline_expired', None)
+            if reader is not None and callable(expired) and expired():
+                raise TimeoutError('shared board hydration deadline exceeded')
             bundle = f.compute(session, readers=rd, base=base, stages=stages)
             bundle['computed_at'] = read_at
             # No shared flights: joining a sweep could adopt a pre-event snapshot.

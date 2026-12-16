@@ -578,6 +578,56 @@ def test_http_default_projects_but_explicit_full_preserves_explorer(tmp_path):
         assert view["telemetry"]["commandDocuments"] == ["large"]
 
 
+def test_compact_does_not_traverse_discarded_card_history():
+    bridge = _load_module("compact_no_history_walk", BRIDGE_PATH)
+    class NoWalk(dict):
+        def items(self):
+            raise AssertionError("discarded card history traversed")
+    card = {"id": "c1", "st": "running", "runs": [NoWalk(secret="history")],
+            "body": NoWalk(large="body"), "wait": {"kind": "ci"}}
+    view = {"telemetry": {"cards": [card]}}
+    result = bridge.compact_loop_view(view)
+    assert result["telemetry"]["cards"] == [{"id": "c1", "st": "running", "wait": {"kind": "ci"}}]
+    assert "runs" in card
+    result["telemetry"]["cards"][0]["wait"]["kind"] = "changed"
+    assert card["wait"]["kind"] == "ci"
+
+
+def test_discovery_single_flight_ttl_isolation_and_failure(tmp_path):
+    from types import SimpleNamespace
+    from concurrent.futures import ThreadPoolExecutor
+    bridge = _load_module("discovery_cache_test", BRIDGE_PATH)
+    now = [100.0]
+    calls = []
+    def discover(home, **kw):
+        calls.append(str(home))
+        return [{"lane": "alpha", "nested": {"value": 1}}]
+    registry = SimpleNamespace(discover=discover)
+    repopt = SimpleNamespace(loop_registry=registry)
+    with mock.patch.object(bridge, "_code_root", return_value=tmp_path), \
+         mock.patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(lambda _: bridge._discover_loops(tmp_path, repopt), range(20)))
+        assert len(calls) == 1
+        rows[0][0]["nested"]["value"] = 2
+        assert bridge._discover_loops(tmp_path, repopt)[0]["nested"]["value"] == 1
+        now[0] += 36
+        bridge._discover_loops(tmp_path, repopt)
+        assert len(calls) == 2
+        bridge.invalidate_cache()
+        bridge._discover_loops(tmp_path, repopt)
+        assert len(calls) == 3
+        bridge._discover_loops(tmp_path / "other", repopt)
+        assert len(calls) == 4
+        registry2 = SimpleNamespace(discover=mock.Mock(side_effect=RuntimeError("offline")))
+        with __import__('pytest').raises(RuntimeError):
+            bridge._discover_loops(tmp_path, SimpleNamespace(loop_registry=registry2))
+        registry2.discover = mock.Mock(return_value=[])
+        assert bridge._discover_loops(tmp_path, SimpleNamespace(loop_registry=registry2)) == []
+        assert bridge._discover_loops(tmp_path, SimpleNamespace(loop_registry=registry2)) == []
+        assert registry2.discover.call_count == 1
+
+
 def test_compact_preserves_lane_health_circuit_breaker_fields():
     bridge = _load_module("compact_health_test", BRIDGE_PATH)
     fields = {"rc": 3, "mr": 3, "cc": 4, "mc": 4, "run_count": 3,
