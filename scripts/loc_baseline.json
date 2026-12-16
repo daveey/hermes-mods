@@ -12,7 +12,7 @@
   "plugins/session-panel/dashboard/feed.py": 2120,
   "plugins/slack-workspace/__init__.py": 1133,
   "plugins/tailnet/heavy_classifier.py": 1638,
-  "plugins/throughput/dashboard/plugin_api.py": 1284,
+  "plugins/throughput/dashboard/plugin_api.py": 1231,
   "plugins/throughput/value_scorer.py": 1909,
   "scripts/test-all": 1124,
   "skills/apple/invisible-chrome-agent/scripts/hermes-chrome-agent": 1987
