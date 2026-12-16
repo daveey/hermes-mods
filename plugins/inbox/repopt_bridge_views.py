@@ -48,6 +48,17 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
             "burnSeries", "role_timeline", "working_soon", "backlogDrift"}
     source_telemetry = view.get("telemetry")
+    terminal = {"done", "settled", "completed"}
+    source_cards = source_telemetry.get("cards", []) if isinstance(source_telemetry, dict) else []
+    # Summarize terminal cards before copying: their detail is discarded below.
+    # Keep the originals only for DAG status lookup; never mutate the full view.
+    by_id = {str(card.get("id") or card.get("card_id")): card
+             for card in source_cards if isinstance(card, dict)}
+    done_by_group: dict[str, int] = {}
+    for card in source_cards:
+        if isinstance(card, dict) and card.get("st", card.get("status")) in terminal:
+            group = str(card.get("ms") or card.get("milestone") or card.get("group") or "")
+            done_by_group[group] = done_by_group.get(group, 0) + 1
     card_fields = {"id", "card_id", "title", "st", "status", "ms", "milestone", "group",
                    "wait", "unmet", "cbTripped", "cb_tripped", "circuit_breaker", "pr",
                    "wk", "worker", "rs", "sa", "rc", "mr", "deps", "blockKind", "block_kind",
@@ -57,7 +68,8 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     def project(value: Any) -> Any:
         if isinstance(value, dict):
             return {key: ([{field: project(data) for field, data in card.items() if field in card_fields}
-                           for card in item if isinstance(card, dict)]
+                           for card in item if isinstance(card, dict)
+                           and card.get("st", card.get("status")) not in terminal]
                           if value is source_telemetry and key == "cards" and isinstance(item, list)
                           else project(item))
                     for key, item in value.items()
@@ -72,9 +84,6 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
         # Lane Deck uses these summaries only; kaizen, calibration and role ROI
         # drilldowns belong to the full explorer response.
         result["telemetry"] = {key: value for key, value in telemetry.items() if key in keep}
-        cards = result["telemetry"].get("cards", [])
-        terminal = {"done", "settled", "completed"}
-        by_id = {str(card.get("id") or card.get("card_id")): card for card in cards if isinstance(card, dict)}
         for node in result["telemetry"].get("dagNodes", []):
             if not isinstance(node, dict) or node.get("status") or node.get("st"):
                 continue
@@ -83,21 +92,6 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
                 if card:
                     node["status"] = card.get("st") or card.get("status")
                     break
-        done_by_group: dict[str, int] = {}
-        live_cards = []
-        for card in cards:
-            if not isinstance(card, dict):
-                continue
-            card.pop("runs", None)
-            if card.get("st", card.get("status")) in terminal:
-                group = str(card.get("ms") or card.get("milestone") or card.get("group") or "")
-                done_by_group[group] = done_by_group.get(group, 0) + 1
-            else:
-                live_cards.append(card)
-        result["telemetry"]["cards"] = [
-            {key: value for key, value in card.items() if key in card_fields}
-            for card in live_cards
-        ]
         result["telemetry"]["settledByGroup"] = done_by_group
     return {**result, "compact": True}
 

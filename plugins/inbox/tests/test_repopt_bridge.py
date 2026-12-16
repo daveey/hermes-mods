@@ -569,6 +569,24 @@ def test_compact_loop_view_strips_heavy_fields_without_mutating_cache():
     assert len(json.dumps(summary)) < 150_000
 
 
+def test_compact_does_not_walk_settled_card_fields():
+    bridge = _load_module("compact_no_settled_walk", BRIDGE_PATH)
+
+    class NoWalk(dict):
+        def items(self):
+            raise AssertionError("settled card detail traversed")
+
+    view = {"telemetry": {"cards": [
+        {"id": "done-1", "st": "done", "ms": "m1", "title": NoWalk(large="history")},
+        {"id": "held-1", "st": "blocked", "wait": {"kind": "human"}},
+    ], "dagNodes": [{"cardIds": ["done-1"]}]}}
+    result = bridge.compact_loop_view(view)
+    assert result["telemetry"]["cards"] == [{"id": "held-1", "st": "blocked", "wait": {"kind": "human"}}]
+    assert result["telemetry"]["settledByGroup"] == {"m1": 1}
+    assert result["telemetry"]["dagNodes"][0]["status"] == "done"
+    assert len(view["telemetry"]["cards"]) == 2
+
+
 def test_http_default_projects_but_explicit_full_preserves_explorer(tmp_path):
     bridge = _load_module("http_default_test", BRIDGE_PATH)
     view = {"lane": "alpha", "telemetry": {"cards": [], "commandDocuments": ["large"]}}
