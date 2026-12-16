@@ -130,13 +130,34 @@ def _repopt_submod(repopt: Any, name: str) -> Any:
     return importlib.import_module(f"repoptimizer.{name}")
 
 
+_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, Any, list[dict[str, Any]]]] = {}
+_DISCOVERY_TTL_S = 35.0
+
+
 def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
     if repopt is None:
         return []
     loop_registry = _repopt_submod(repopt, "loop_registry")
     code_dir = _code_root()
-    search_dirs = [code_dir] if code_dir.is_dir() else []
-    return list(loop_registry.discover(Path(hermes_home).expanduser(), search_dirs=search_dirs))
+    home = Path(hermes_home).expanduser()
+    key = (str(home), str(code_dir))
+    # Discovery parses every repository manifest, including git-show fallbacks
+    # for absent worktree files. Portfolio and per-lane refreshes share this
+    # single flight; negative results are cached too. Never retain a failure.
+    with _DISCOVERY_LOCK:
+        hit = _DISCOVERY_CACHE.get(key)
+        if hit is not None and hit[1] is loop_registry and time.monotonic() - hit[0] < _DISCOVERY_TTL_S:
+            rows = hit[2]
+        else:
+            search_dirs = [code_dir] if code_dir.is_dir() else []
+            rows = list(loop_registry.discover(home, search_dirs=search_dirs))
+            if len(_DISCOVERY_CACHE) >= 32:
+                _DISCOVERY_CACHE.clear()
+            _DISCOVERY_CACHE[key] = (time.monotonic(), loop_registry, rows)
+        # Mutation callers and enrichment must not modify discovery's cache.
+        import copy
+        return copy.deepcopy(rows)
 
 
 def _validate_code_repo_dir(repo_path: str) -> Path:

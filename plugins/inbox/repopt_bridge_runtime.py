@@ -398,6 +398,10 @@ def _opt_nonneg_int(val: Any) -> Optional[int]:
 def invalidate_cache(lane: Optional[str] = None) -> None:
     """Clear TTL cache entries (all entries if `lane` is None, else list + matching lane views)."""
     global _GATEWAY_HEALTH_CACHE, _CACHE_GEN
+    # Match discovery -> cache lock order; a mutation must invalidate a scan
+    # already in progress, not let it repopulate stale configuration afterward.
+    with _DISCOVERY_LOCK:
+        _DISCOVERY_CACHE.clear()
     with _CACHE_LOCK:
         _CACHE_GEN += 1
         _LIST_CACHE.clear()

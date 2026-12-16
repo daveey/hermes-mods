@@ -571,9 +571,10 @@ def test_bare_timeout_error_on_first_chat_does_not_count_as_progress_or_skip_bac
         settle(lane)
         failures = [r for r in caplog.records if 'session-panel board hydration' in r.getMessage()]
         assert len(failures) == 2
-        assert all(bool(r.exc_info) == (not isinstance(error, TimeoutError)) for r in failures)
+        assert bool(failures[0].exc_info) == (not isinstance(error, TimeoutError))
+        assert not failures[1].exc_info  # remaining chat fails cheaply on the shared deadline
         assert all(f.bundles[s]['bundle'] is before[s] for s in before)
-        assert calls == ['S1', 'S2']
+        assert calls == ['S1']  # expired scope spends S2's retry without re-entering compute
         assert len(BatchReaders.made) == 1  # did not hand S2 back into a spin-retry batch
         assert 'S1' in lane.retries and 'S2' in lane.retries
         assert {'S1', 'S2'} <= f._board_failures
