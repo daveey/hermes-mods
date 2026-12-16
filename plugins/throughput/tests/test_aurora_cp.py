@@ -228,6 +228,46 @@ def test_request_json_etag_304_roundtrip():
     assert seen_headers == [None, '"etag-w1"']
 
 
+def test_etag_cache_keeps_wire_json_without_recursive_python_copy(monkeypatch):
+    """Large board replies must not contend on Python deepcopy per 200/304."""
+    import copy
+    import io
+    from urllib.error import HTTPError
+
+    mod = _load_aurora_cp()
+
+    class Response:
+        headers = {"ETag": '"board-v1"'}
+        def read(self):
+            return b'{"cards":[{"metadata":{"values":[1,2,3]}}]}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    calls = []
+    def opener(req, timeout=5):
+        calls.append(req)
+        if len(calls) > 1:
+            raise HTTPError(req.full_url, 304, "Not Modified", {}, io.BytesIO())
+        return Response()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("ETag responses must not recursively deepcopy JSON")
+
+    monkeypatch.setattr(copy, "deepcopy", forbidden)
+    first = mod["request_json"]("http://127.0.0.1:19999", "test", "GET",
+                                "/v1/cards", urlopen_fn=opener)
+    first["cards"][0]["metadata"]["values"].append(4)
+    second = mod["request_json"]("http://127.0.0.1:19999", "test", "GET",
+                                 "/v1/cards", urlopen_fn=opener)
+    assert second["cards"][0]["metadata"]["values"] == [1, 2, 3]
+    second["cards"].clear()
+    third = mod["request_json"]("http://127.0.0.1:19999", "test", "GET",
+                                "/v1/cards", urlopen_fn=opener)
+    assert len(third["cards"]) == 1
+
+
 def test_aurora_primary_value_scorer_skips_local_state_dbs_and_linked_cards_uses_summary_view(tmp_path, monkeypatch, sqlite_stores):
     import sqlite3
     from throughput_under_test import store, value_scorer, value_series, value_store

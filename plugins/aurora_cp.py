@@ -24,7 +24,6 @@ the default) a bearer token is present (``HERMES_AURORA_CP_TOKEN``,
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -43,7 +42,7 @@ from urllib.request import Request, urlopen
 _ETAG_PATHS = frozenset({"/v1/cards", "/v1/workers"})
 _ETAG_CACHE_MAX = 128
 _ETAG_LOCK = threading.Lock()
-_ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
+_ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 
 
 def is_real_urlopen(fn: Any) -> bool:
@@ -504,7 +503,7 @@ def request_json(
         headers["Authorization"] = f"Bearer {token}"
     use_etag = method_up == "GET" and path in _ETAG_PATHS
     etag_key: Optional[tuple[str, str]] = None
-    cached_data: Optional[dict[str, Any]] = None
+    cached_data: Optional[str] = None
     if use_etag:
         tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         etag_key = (url, tok_hash)
@@ -530,7 +529,9 @@ def request_json(
                 etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
                 if etag:
                     with _ETAG_LOCK:
-                        _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(data))
+                        # Retain immutable wire JSON: no Python recursive copy while
+                        # holding the shared cache lock; 304 callers decode privately.
+                        _ETAG_CACHE[etag_key] = (str(etag), raw)
                         _ETAG_CACHE.move_to_end(etag_key)
                         while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
                             _ETAG_CACHE.popitem(last=False)
@@ -539,7 +540,7 @@ def request_json(
             return data if isinstance(data, dict) else {}
     except HTTPError as exc:
         if exc.code == 304 and cached_data is not None:
-            return copy.deepcopy(cached_data)
+            return json.loads(cached_data)
         raise
 
 
