@@ -321,7 +321,7 @@ def test_native_scaler_limits_and_caps_read_and_write_via_aurora_cp(monkeypatch)
         assert 'updated_at' not in body
         puts.append(dict(body))
         state.update(body)
-        return dict(state)
+        return {'config': dict(state)}
 
     fake_cp['request_json'] = fake_request
     monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)

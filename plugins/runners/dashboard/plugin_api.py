@@ -811,6 +811,9 @@ def _caps_run_job():
                 return
 
 
+_native_scaler_lock = threading.Lock()
+
+
 def _aurora_cp_scaler_cfg():
     cp = _aurora_cp()
     hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
@@ -819,16 +822,21 @@ def _aurora_cp_scaler_cfg():
 
 
 def _native_scaler_status():
+    import urllib.error
     cp_cfg = _aurora_cp_scaler_cfg()
     if cp_cfg is None:
         return None
     cp, base_url, token = cp_cfg
     try:
         status = cp['get'](base_url, token, '/v1/workers/scaler/status', timeout=3.0)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise HTTPException(503, 'scaler_unavailable') from None
     except Exception:
-        return None
+        raise HTTPException(503, 'scaler_unavailable') from None
     if not isinstance(status, dict) or not isinstance(status.get('config'), dict):
-        return None
+        raise HTTPException(503, 'invalid_scaler_response')
     if status['config'].get('mode') == 'off':
         return None
     return cp, base_url, token, status
@@ -876,7 +884,11 @@ def _native_caps_body(status, *, mutation=False):
 def _put_native_scaler_config(cp, base_url, token, current_cfg, updates):
     body = {k: v for k, v in current_cfg.items() if k != 'updated_at'}
     body.update(updates)
-    return cp['request_json'](base_url, token, 'PUT', '/v1/workers/scaler/config', body=body, timeout=5.0)
+    resp = cp['request_json'](base_url, token, 'PUT', '/v1/workers/scaler/config', body=body, timeout=5.0)
+    cfg = resp.get('config') if isinstance(resp, dict) else None
+    if not isinstance(cfg, dict):
+        raise HTTPException(503, 'invalid_scaler_response')
+    return cfg
 
 
 @router.get('/scaler/caps')
@@ -900,17 +912,19 @@ def set_scaler_caps(payload: dict):
         args = ['--slot', payload['slot'], '--clear']
     else:
         raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
-    native = _native_scaler_status()
-    if native is not None:
-        cp, base_url, token, status = native
-        if keys != {'all'}:
-            raise HTTPException(400, 'per-slot overrides unsupported by native scaler')
-        try:
-            updated_cfg = _put_native_scaler_config(cp, base_url, token, status['config'], {'slots_per_worker': payload['all']})
-        except Exception as exc:
-            raise HTTPException(503, f'scaler_unavailable: {exc}') from None
-        updated_status = {**status, 'config': updated_cfg if isinstance(updated_cfg, dict) else {**status['config'], 'slots_per_worker': payload['all']}}
-        return _caps_response(_native_caps_body(updated_status, mutation=True), mutation=True)
+    with _native_scaler_lock:
+        native = _native_scaler_status()
+        if native is not None:
+            cp, base_url, token, status = native
+            if keys != {'all'}:
+                raise HTTPException(400, 'per-slot overrides unsupported by native scaler')
+            try:
+                updated_cfg = _put_native_scaler_config(cp, base_url, token, status['config'], {'slots_per_worker': payload['all']})
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(503, 'scaler_unavailable') from None
+            return _caps_response(_native_caps_body({**status, 'config': updated_cfg}, mutation=True), mutation=True)
     with _caps_job_lock:
         if _caps_stopping:
             raise HTTPException(503, 'scaler router is shutting down')
@@ -949,20 +963,20 @@ def set_scaler_limits(payload: dict):
             or type(payload['min']) is not int or type(payload['max']) is not int
             or not 0 <= payload['min'] <= payload['max'] <= SCALER_MAX_WORKERS):
         raise HTTPException(400, f'limits must be integers with 0 <= min <= max <= {SCALER_MAX_WORKERS}')
-    native = _native_scaler_status()
-    if native is not None:
-        cp, base_url, token, status = native
-        try:
-            updated_cfg = _put_native_scaler_config(
-                cp, base_url, token, status['config'],
-                {'min_workers': payload['min'], 'max_workers': payload['max']},
-            )
-        except Exception as exc:
-            raise HTTPException(503, f'scaler_unavailable: {exc}') from None
-        updated_status = {**status, 'config': updated_cfg if isinstance(updated_cfg, dict) else {
-            **status['config'], 'min_workers': payload['min'], 'max_workers': payload['max'],
-        }}
-        return _limits_response(_native_limits_body(updated_status))
+    with _native_scaler_lock:
+        native = _native_scaler_status()
+        if native is not None:
+            cp, base_url, token, status = native
+            try:
+                updated_cfg = _put_native_scaler_config(
+                    cp, base_url, token, status['config'],
+                    {'min_workers': payload['min'], 'max_workers': payload['max']},
+                )
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(503, 'scaler_unavailable') from None
+            return _limits_response(_native_limits_body({**status, 'config': updated_cfg}))
     body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
     if body.get('ok') is not True:
         raise HTTPException(503, 'invalid_scaler_response')
