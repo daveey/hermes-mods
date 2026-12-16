@@ -355,7 +355,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
             'metrics': raw_metrics,
             # CP presence is authoritative. The fleet builder omits inactive
             # workers without leases, but retains lost workers holding cards.
-            'state': 'inactive' if canonical['status'] == 'offline' else 'active',
+            'state': 'inactive' if canonical['status'] in ('offline', 'terminated', 'retired') else 'active',
         }
         for k in ('health_guard', 'claim_blocked_reason', 'claim_errors', 'ambiguous_claim_hold', 'claim_hold_reason'):
             v = w.get(k) if w.get(k) is not None else meta.get(k)
@@ -704,16 +704,7 @@ def _workers_command(args, *, caps=False):
 SCALER_MAX_WORKERS = 10
 
 
-def _limits_response(body):
-    values = {key: body.get(key) for key in ('min', 'max', 'active')}
-    asg = body.get('asg')
-    asg_max = body.get('asg_max') if 'asg_max' in body else (asg.get('max') if isinstance(asg, dict) else None)
-    if (not all(type(v) is int for v in values.values())
-            or not 0 <= values['min'] <= values['max'] <= SCALER_MAX_WORKERS
-            or not 0 <= values['active'] <= SCALER_MAX_WORKERS
-            or type(asg_max) is not int or not 0 <= asg_max <= SCALER_MAX_WORKERS):
-        raise HTTPException(503, 'invalid_scaler_response')
-    return dict(contract_version=1, ok=True, **values, asg_max=asg_max)
+def _limits_response(body): return _native_scaler()['limits_response'](body, HTTPException)
 
 
 def _cap(value):
@@ -811,9 +802,12 @@ def _caps_run_job():
                 return
 
 
+def _native_scaler(): return _load_helper_vars(Path(__file__).resolve().parents[1] / 'native_scaler.py')
+
 @router.get('/scaler/caps')
 def scaler_caps():
-    return _caps_response(_workers_command(['status'], caps=True))
+    body = _native_scaler()['get_caps'](_aurora_cp(), HTTPException)
+    return _caps_response(body if body is not None else _workers_command(['status'], caps=True))
 
 
 @router.post('/scaler/caps')
@@ -829,6 +823,9 @@ def set_scaler_caps(payload: dict):
         args = ['--slot', payload['slot'], '--clear']
     else:
         raise HTTPException(400, 'expected all:1..32, slot/cap:1..32 or slot/clear:true')
+    native = _native_scaler()['set_caps'](_aurora_cp(), keys, payload, HTTPException)
+    if native is not None:
+        return _caps_response(native, mutation=True)
     with _caps_job_lock:
         if _caps_stopping:
             raise HTTPException(503, 'scaler router is shutting down')
@@ -855,7 +852,8 @@ def set_scaler_caps(payload: dict):
 
 @router.get('/scaler/limits')
 def scaler_limits():
-    return _limits_response(_workers_command(['status']))
+    body = _native_scaler()['get_limits'](_aurora_cp(), HTTPException)
+    return _limits_response(body if body is not None else _workers_command(['status']))
 
 
 @router.post('/scaler/limits')
@@ -864,7 +862,9 @@ def set_scaler_limits(payload: dict):
             or type(payload['min']) is not int or type(payload['max']) is not int
             or not 0 <= payload['min'] <= payload['max'] <= SCALER_MAX_WORKERS):
         raise HTTPException(400, f'limits must be integers with 0 <= min <= max <= {SCALER_MAX_WORKERS}')
-    body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
+    body = _native_scaler()['set_limits'](_aurora_cp(), payload['min'], payload['max'], HTTPException)
+    if body is None:
+        body = _workers_command(['scale', '--min', str(payload['min']), '--max', str(payload['max'])])
     if body.get('ok') is not True:
         raise HTTPException(503, 'invalid_scaler_response')
     return _limits_response(body)

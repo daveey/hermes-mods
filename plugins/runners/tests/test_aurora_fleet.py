@@ -269,3 +269,71 @@ def test_canonical_busy_offline_worker_survives_missing_details_and_registry(mon
     assert row['state'] == 'lost'
     assert row['busy_slots'] == 3
     assert row['running'] == []
+
+
+def test_aurora_terminated_and_retired_workers_hidden_unless_holding_running_cards(monkeypatch):
+    api = _load_plugin_api()
+    real_cp = api._aurora_cp()
+    now_ms = real_cp['parse_ts']('2026-12-08T09:21:00+00:00') * 1000
+    workers = [
+        dict(worker_id='worker-a1', status='online', max_slots=16, last_seen_at='2026-12-08T09:20:55+00:00', metadata={}),
+        dict(worker_id='worker-a5', status='terminated', max_slots=25, last_seen_at='2026-12-08T08:00:00+00:00', metadata={}),
+        dict(worker_id='daveey-mini-0', status='retired', max_slots=1, last_seen_at='2026-12-08T08:00:00+00:00', metadata={}),
+        dict(worker_id='worker-a3', status='terminated', max_slots=16, last_seen_at='2026-12-08T08:00:00+00:00', metadata={}),
+    ]
+    running = [dict(id='t_still_running', title='Leased on terminated', lane='default',
+                    status='running', lease_owner='worker-a3')]
+    fake_cp = dict(real_cp)
+    fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
+    fake_cp['get'] = lambda _u, _t, path, **_kw: {'workers': workers} if path == '/v1/workers' else capacity(workers)
+    fake_cp['list_cards'] = lambda *_a, status=None, **_kw: running if status == 'running' else []
+    monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
+    monkeypatch.setattr(api, '_local_cap', lambda: None)
+
+    section = api._aurora_cp_gateway_section(fleet_mod, now_ms)
+    by_name = {m['name']: m for m in section['machines']}
+    assert set(by_name) == {'worker-a1', 'worker-a3'}
+
+
+def test_native_scaler_limits_and_caps_read_and_write_via_aurora_cp(monkeypatch):
+    api = _load_plugin_api()
+    real_cp = api._aurora_cp()
+    state = {
+        'mode': 'on', 'min_workers': 3, 'max_workers': 5, 'slots_per_worker': 16,
+        'rotate_interval_s': 3600, 'max_scaleups_per_day': 36, 'drain_max_s': 7200,
+        'idle_s': 1800, 'updated_at': '2026-12-15T16:47:35+00:00',
+    }
+    slots = [
+        {'slot': 'worker-a1', 'step': 'ACTIVE'},
+        {'slot': 'worker-a2', 'step': 'ACTIVE'},
+        {'slot': 'worker-a3', 'step': 'ACTIVE'},
+        {'slot': 'worker-a4', 'step': 'ACTIVE'},
+        {'slot': 'worker-a5', 'step': 'FREE'},
+        {'slot': 'worker-a6', 'step': 'ACTIVE'},
+    ]
+    puts = []
+    fake_cp = dict(real_cp)
+    fake_cp['config'] = lambda *_a, **_kw: ('http://127.0.0.1:8780', 'tok')
+    fake_cp['get'] = lambda _u, _t, path, **_kw: {'config': dict(state), 'slots': slots} if path == '/v1/workers/scaler/status' else {}
+
+    def fake_request(_u, _t, method, path, *, body=None, **_kw):
+        assert method == 'PUT' and path == '/v1/workers/scaler/config'
+        assert 'updated_at' not in body
+        puts.append(dict(body))
+        state.update(body)
+        return {'config': dict(state)}
+
+    fake_cp['request_json'] = fake_request
+    monkeypatch.setattr(api, '_aurora_cp', lambda: fake_cp)
+
+    assert api.scaler_limits() == dict(contract_version=1, ok=True, min=3, max=5, active=5, asg_max=6)
+    assert api.set_scaler_limits({'min': 4, 'max': 6}) == dict(contract_version=1, ok=True, min=4, max=6, active=5, asg_max=6)
+    assert puts[-1]['min_workers'] == 4 and puts[-1]['max_workers'] == 6
+
+    caps = api.scaler_caps()
+    assert caps['ok'] is True and caps['default'] == 16 and caps['overrides'] == {}
+    assert {s['slot']: s['delivery'] for s in caps['slots']}['worker-a1'] == 'delivered'
+    assert {s['slot']: s['delivery'] for s in caps['slots']}['worker-a5'] == 'not_live'
+
+    saved = api.set_scaler_caps({'all': 20})
+    assert saved['ok'] is True and saved['default'] == 20 and puts[-1]['slots_per_worker'] == 20
