@@ -48,10 +48,19 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     keep = {"cards", "groups", "dagNodes", "dagEdges", "rootBlockers", "metrics",
             "burnSeries", "role_timeline", "working_soon", "backlogDrift"}
     source_telemetry = view.get("telemetry")
+    card_fields = {"id", "card_id", "title", "st", "status", "ms", "milestone", "group",
+                   "wait", "unmet", "cbTripped", "cb_tripped", "circuit_breaker", "pr",
+                   "wk", "worker", "rs", "sa", "rc", "mr", "deps", "blockKind", "block_kind",
+                   "blockReason", "block_reason", "cc", "mc", "comment_count", "max_comments",
+                   "run_count", "max_runs", "up", "updated_at", "working_session_id", "worker_session_id"}
 
     def project(value: Any) -> Any:
         if isinstance(value, dict):
-            return {key: project(item) for key, item in value.items()
+            return {key: ([{field: project(data) for field, data in card.items() if field in card_fields}
+                           for card in item if isinstance(card, dict)]
+                          if value is source_telemetry and key == "cards" and isinstance(item, list)
+                          else project(item))
+                    for key, item in value.items()
                     if key not in omitted and (value is not source_telemetry or key in keep)}
         if isinstance(value, list):
             return [project(item) for item in value]
@@ -85,11 +94,6 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
                 done_by_group[group] = done_by_group.get(group, 0) + 1
             else:
                 live_cards.append(card)
-        card_fields = {"id", "card_id", "title", "st", "status", "ms", "milestone", "group",
-                       "wait", "unmet", "cbTripped", "cb_tripped", "circuit_breaker", "pr",
-                       "wk", "worker", "rs", "sa", "rc", "mr", "deps", "blockKind", "block_kind",
-                       "blockReason", "block_reason", "cc", "mc", "comment_count", "max_comments",
-                       "run_count", "max_runs", "up", "updated_at", "working_session_id", "worker_session_id"}
         result["telemetry"]["cards"] = [
             {key: value for key, value in card.items() if key in card_fields}
             for card in live_cards

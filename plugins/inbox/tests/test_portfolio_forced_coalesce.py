@@ -26,6 +26,24 @@ def test_compact_projection_does_not_traverse_discarded_telemetry():
     assert "calibration" in view["telemetry"]
 
 
+def test_compact_projection_skips_discarded_card_payloads():
+    bridge = _load_module("_portfolio_card_projection", BRIDGE_PATH)
+
+    class Unreadable(dict):
+        def items(self):
+            raise AssertionError("discarded card payload traversed")
+
+    view = {"telemetry": {"cards": [
+        {"id": "a", "status": "ready", "runs": [Unreadable()],
+         "body": Unreadable(), "title": "Active"},
+        {"id": "b", "status": "done", "group": "g", "runs": [Unreadable()]},
+    ]}}
+    result = bridge.compact_loop_view(view)
+    assert result["telemetry"]["cards"] == [{"id": "a", "status": "ready", "title": "Active"}]
+    assert result["telemetry"]["settledByGroup"] == {"g": 1}
+    assert "runs" in view["telemetry"]["cards"][0]
+
+
 def test_forced_burst_shares_trailing_read(tmp_path):
     bridge = _load_module("_portfolio_burst", BRIDGE_PATH)
     started, release = threading.Event(), threading.Event()
