@@ -82,9 +82,8 @@ MAX_LLM_PER_PASS = 12
 MAX_ESTIMATES_PER_PASS = 6
 MIN_SESSION_SLOTS_PER_PASS = 3
 MAX_ONDEMAND_CARDS = 5
-# Headroom for reasoning-enabled fast models: hidden thinking tokens count against
-# max_tokens and previously truncated the settlement JSON mid-object.
-LLM_MAX_TOKENS = 1024
+LLM_MAX_TOKENS = 1024  # headroom: hidden reasoning tokens count against it
+LLM_REASONING_EFFORT = "low"
 LLM_TIER = "fast"
 OFF_ENV = "HERMES_VALUE_SCORER_OFF"
 _WARN_LOCK = threading.Lock()
@@ -403,9 +402,6 @@ def is_human_message(content: Optional[str], display_kind: Optional[str] = None)
         if rest.startswith("["):
             return False, ""
     return True, text
-
-
-LLM_REASONING_EFFORT = "low"
 
 
 def default_llm(system: str, user: str, *, root: Optional[Path] = None) -> tuple[str, str]:
