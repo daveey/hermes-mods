@@ -135,3 +135,10 @@ def encode_json_bytes(slot_key: tuple, payload: object, fallback_encoder=None) -
             _JSON_BYTES_CACHE[slot_key] = (time.monotonic(), payload, raw)
             evict_oldest(_JSON_BYTES_CACHE, _JSON_BYTES_CACHE_MAX)
     return raw
+
+
+def json_response(slot_key: tuple, payload: object):
+    from fastapi import Response
+    from fastapi.encoders import jsonable_encoder
+
+    return Response(content=encode_json_bytes(slot_key, payload, jsonable_encoder), media_type="application/json")
