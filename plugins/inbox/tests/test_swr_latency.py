@@ -316,3 +316,63 @@ def test_sse_invalidates_warm_asks_without_polling(tmp_path, monkeypatch):
     assert key in api._ITEMS_CACHE
     assert key in api._ITEMS_DIRTY
     assert pushed == [{"feed": api.FEED_ID, "seq": 1}]
+
+
+def test_items_swr_hit_isolated_from_wedged_default_executor(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    api = _load_api("_inbox_items_exec_isolation")
+    monkeypatch.setattr(api, "_ITEMS_SWR_ENABLED", True)
+    monkeypatch.setattr(api, "_profile", lambda: "default")
+    monkeypatch.setattr(api, "_store", lambda: SimpleNamespace(_home=lambda: tmp_path))
+    monkeypatch.setattr(api, "_watch", lambda: SimpleNamespace(thread=object(), start=lambda: None))
+    monkeypatch.setattr(api, "_emit", lambda payload: None)
+    monkeypatch.setattr(
+        api,
+        "_gather_items_payload",
+        lambda *, include_asks=True: {
+            "items": [{"session_id": "s-1"}],
+            "asks": [],
+            "asks_ok": True,
+            "social_sessions": [],
+            "discussions": {},
+            "profile": "default",
+            "feed": api.FEED_ID,
+        },
+    )
+
+    # Warm cache before wedging the default loop executor.
+    first = asyncio.run(api.items())
+    assert first["items"] == [{"session_id": "s-1"}]
+
+    gate = threading.Event()
+
+    async def _probe_under_wedged_default_executor():
+        loop = asyncio.get_running_loop()
+        wedged = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="wedged-default")
+        loop.set_default_executor(wedged)
+        fut = wedged.submit(gate.wait, 5.0)
+        try:
+            t0 = time.monotonic()
+            warm = await api.items()
+            warm_elapsed = time.monotonic() - t0
+            assert warm["items"] == [{"session_id": "s-1"}]
+            assert warm_elapsed < 0.050, f"warm hit blocked on default executor ({warm_elapsed:.3f}s)"
+
+            # Mark cache dirty (SSE invalidation) and verify stale SWR hit still bypasses default executor.
+            api._invalidate_items_cache(clear=False, stale=True)
+            t1 = time.monotonic()
+            stale = await api.items()
+            stale_elapsed = time.monotonic() - t1
+            assert stale["items"] == [{"session_id": "s-1"}]
+            assert stale_elapsed < 0.050, f"stale hit blocked on default executor ({stale_elapsed:.3f}s)"
+        finally:
+            gate.set()
+            fut.result(timeout=2.0)
+            wedged.shutdown(wait=True)
+
+    asyncio.run(_probe_under_wedged_default_executor())
+    api._invalidate_items_cache()
+
