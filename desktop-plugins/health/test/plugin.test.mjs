@@ -79,6 +79,62 @@ test('aggregate endpoint labels and incomplete healthy rows never imply SLA cove
   }
 })
 
+const attritionFixture = () => ({ available: true, window: '24h', gross_tokens: 1000,
+  direct_waste_tokens: 250, direct_waste_pct: 25,
+  buckets: ['waste', 'in_flight', 'interactive', 'shipped'].map((kind, i) => ({ id: kind, label: kind, kind, tokens: [250, 150, 100, 500][i] })),
+  cache_miss_tax: { eligible_input_tokens: 500, cache_read_tokens: 300, tokens: 100, pct: 10, target_hit_pct: 80 } })
+
+test('token formatter uses compact units and unknowns', () => {
+  for (const [n, text] of [[5.2e9, '5.20B'], [344.9e6, '344.9M'], [18700, '18.7k'], [0, '0'], [null, '—']]) assert.equal(model.fmtTokens(n), text)
+})
+
+test('attrition collapsed summary, boundaries, and unavailable fallback', () => {
+  for (const [pct, status] of [[0, 'healthy'], [24.99, 'healthy'], [25, 'degraded'], [44.99, 'degraded'], [45, 'critical'], [100, 'critical']]) {
+    const panel = m.TokenAttritionPanel({ attrition: { ...attritionFixture(), direct_waste_pct: pct } })
+    assert.equal(panel.props['data-status'], status)
+    assert.equal(treeNodes(panel).filter(n => n.type === 'table').length, 0)
+    assert.equal(treeNodes(panel).find(n => n.type === 'button').props['aria-expanded'], false)
+  }
+  assert.match(treeText(m.TokenAttritionPanel({ attrition: attritionFixture() })), /1.0k spent · 25% wasted \(250\) · 50% shipped · 60% cache hit/)
+  assert.equal(m.TokenAttritionPanel({}), null)
+  const unknown = m.TokenAttritionPanel({ attrition: { available: false, reason: 'warming' }, expanded: ['panel:attrition'] })
+  assert.equal(unknown.props['data-status'], 'unknown')
+  assert.match(treeText(unknown), /Unavailable · warming/)
+  assert.equal(treeNodes(unknown).filter(n => n.type === 'button' || n.type === 'table').length, 0)
+  assert.equal(m.TokenAttritionPanel({ attrition: { ...attritionFixture(), gross_tokens: 0 } }).props['data-status'], 'unknown')
+})
+
+test('attrition disclosure persists, waterfall is MECE and toolbar includes present panel', () => {
+  const old = globalThis.localStorage
+  const saved = new Map()
+  globalThis.localStorage = { getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v) }
+  try {
+    const store = m.createStore({})
+    store.$snapshot.set({ status: 'healthy', domains: {}, token_attrition: attritionFixture() })
+    const panel = () => { const n = treeNodes(m.HealthDashboardPane({ store })).find(n => n.type === m.TokenAttritionPanel); return n.type(n.props) }
+    const button = label => treeNodes(m.HealthDashboardPane({ store })).find(n => n.type === 'button' && treeText(n) === label)
+    treeNodes(panel()).find(n => n.type === 'button').props.onClick()
+    assert.ok(m.createStore({}).$expanded.get().includes('panel:attrition'))
+    const nodes = treeNodes(panel())
+    assert.deepEqual(nodes.filter(n => n.type === 'th' && n.props.scope === 'col').map(treeText), ['Bucket', 'Tokens', '% Gross', 'Remaining', 'Uncached'])
+    assert.deepEqual(nodes.find(n => n.type === 'tbody').props.children.map(r => r.props.children.slice(1).map(treeText)), [
+      ['250', '25%', '750', '—'], ['150', '15%', '600', '—'], ['100', '10%', '500', '—'], ['500', '50%', '0', '—']
+    ])
+    assert.match(treeText(panel()), /Orthogonal Prompt-Cache Tax · 100 \(10% of gross\) vs 80% target/)
+    assert.deepEqual(nodes.find(n => n.props?.className === 'hh-attrition-bar').props.children.map(n => n.props.style.width), ['25%', '15%', '10%', '50%'])
+    treeNodes(panel()).find(n => n.type === 'button').props.onClick()
+    assert.equal(treeNodes(panel()).filter(n => n.type === 'table').length, 0)
+    button('Expand All').props.onClick()
+    assert.ok(store.$expanded.get().includes('panel:attrition'))
+    button('Collapse All').props.onClick()
+    assert.ok(!store.$expanded.get().includes('panel:attrition'))
+    store.$snapshot.set({ status: 'healthy', domains: {} })
+    button('Expand All').props.onClick()
+    assert.ok(!store.$expanded.get().includes('panel:attrition'))
+    assert.equal(panel(), null)
+  } finally { globalThis.localStorage = old }
+})
+
 const host = globalThis.__host
 const tick = () => new Promise(r => setTimeout(r, 10))
 

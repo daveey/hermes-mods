@@ -1,6 +1,14 @@
 export const POLL_MS = 15_000
 export const WINDOWS = ['1h', '24h', '7d']
 
+export function fmtTokens(n) {
+  if (!Number.isFinite(n) || n < 0) return '—'
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
 export const CANONICAL_DOMAIN_ORDER = [
   'aurora-cp', 'worker-fleet', 'hub-core', 'kanban-lanes',
   'llm-pool', 'mac-fleet', 'e2e-ci', 'telemetry-self'

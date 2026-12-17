@@ -11,7 +11,7 @@ import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
-  POLL_MS, WINDOWS, STATUS_RANK, STATUS_COLOR, str, validScore, scoreColor, textField, list,
+  POLL_MS, WINDOWS, STATUS_RANK, STATUS_COLOR, str, fmtTokens, validScore, scoreColor, textField, list,
   normalizeStatus, normalizeLens, sortIncidents, chipSummary, buildFallbackSnapshot, orderedDomains,
   LANE_RANK, mqTone, laneRank, validLaneCount, laneCount, orderedLanes, formatQueueAge,
   formatAge, sparklineGeometry, snapshotFreshness, latencySlaChecks, missingLatencySlaCoverage, completeLatencySla
@@ -44,7 +44,7 @@ const LENS_META = [
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
 const expansionKeys = value => [...new Set(list(value).filter(key =>
-  typeof key === 'string' && /^(?:panel:(?:score|incidents|lanes)$|(?:domain|lane|incident):\s*\S)/.test(key) &&
+  typeof key === 'string' && /^(?:panel:(?:score|incidents|lanes|attrition)$|(?:domain|lane|incident):\s*\S)/.test(key) &&
   key.length <= 512 && !/[\u0000-\u001f\u007f]/.test(key)
 ))].slice(0, 512)
 
@@ -71,6 +71,55 @@ export function pickHubConnectionId(list) {
       /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`)
   )
   return named ? named.id : null
+}
+
+// Cache tax is orthogonal: never add it to direct waste or the MECE bar.
+export function TokenAttritionPanel({ attrition: a, window = '24h', expanded = [], toggleExpanded = () => {} }) {
+  if (!a) return null
+  const available = a.available !== false
+  const gross = a.gross_tokens
+  const wastePct = a.direct_waste_pct
+  const status = !available || !(gross > 0) || !Number.isFinite(wastePct) ? 'unknown'
+    : wastePct >= 45 ? 'critical' : wastePct >= 25 ? 'degraded' : 'healthy'
+  const open = available && expanded.includes('panel:attrition')
+  const buckets = list(a.buckets).filter(b => b && typeof b === 'object')
+  const groups = [['waste', 'Waste'], ['in_flight', 'Open Backlog'], ['interactive', 'Interactive'], ['shipped', 'Shipped']]
+    .map(([kind, label]) => ({ kind, label, tokens: buckets.filter(b => b.kind === kind).reduce((n, b) => n + (Number.isFinite(b.tokens) ? b.tokens : 0), 0) }))
+  const pct = n => Number.isFinite(n) ? `${Number(n.toFixed(1))}%` : '—'
+  const share = n => gross > 0 && Number.isFinite(n) ? 100 * n / gross : gross === 0 ? 0 : NaN
+  const cache = a.cache_miss_tax || {}
+  const hit = cache.eligible_input_tokens > 0 ? 100 * cache.cache_read_tokens / cache.eligible_input_tokens : NaN
+  const summary = available
+    ? `Token Attrition (${a.window || window}) · ${fmtTokens(gross)} spent · ${pct(wastePct)} wasted (${fmtTokens(a.direct_waste_tokens)}) · ${pct(share(groups[3].tokens))} shipped · ${pct(hit)} cache hit`
+    : `Token Attrition (${a.window || window}) · Unavailable${a.reason ? ` · ${str(a.reason)}` : ''}`
+  let remaining = gross
+  const rows = buckets.map((b, i) => {
+    remaining = Number.isFinite(remaining) && Number.isFinite(b.tokens) ? Math.max(0, remaining - b.tokens) : NaN
+    return jsxs('tr', { children: [
+      jsx('th', { scope: 'row', children: b.label || b.id }),
+      ...[fmtTokens(b.tokens), pct(share(b.tokens)), fmtTokens(remaining), fmtTokens(b.uncached_tokens)].map((text, col) => jsx('td', { children: text }, col))
+    ] }, b.id || i)
+  })
+  return jsxs('section', { className: 'hh-attrition', 'data-status': status, 'aria-label': 'Token Attrition', children: [
+    jsxs('div', { className: 'hh-attrition-summary', children: [
+      jsx('span', { className: 'hh-dot', style: { background: STATUS_COLOR[status] } }),
+      pill(status.toUpperCase(), status),
+      jsx('span', { className: 'hh-mono hh-attrition-text', children: summary }),
+      available ? disclosure('Details', open, () => toggleExpanded('panel:attrition')) : null
+    ] }),
+    open ? jsxs('div', { className: 'hh-attrition-details', children: [
+      jsx('div', { className: 'hh-attrition-bar', role: 'img', 'aria-label': groups.map(g => `${g.label}: ${pct(share(g.tokens))}`).join(' · '), children: groups.map(g => jsx('span', {
+        'data-kind': g.kind, style: { width: `${Math.max(0, Math.min(100, share(g.tokens) || 0))}%` }, title: `${g.label}: ${fmtTokens(g.tokens)} (${pct(share(g.tokens))})`
+      }, g.kind)) }),
+      jsx('div', { className: 'hh-attrition-legend', children: groups.map(g => jsx('span', { 'data-kind': g.kind, children: `${g.label} ${pct(share(g.tokens))}` }, g.kind)) }),
+      jsx('div', { className: 'hh-lane-scroll', children: jsxs('table', { className: 'hh-waterfall hh-mono', children: [
+        jsx('caption', { children: 'MECE Token Waterfall' }),
+        jsx('thead', { children: jsx('tr', { children: ['Bucket', 'Tokens', '% Gross', 'Remaining', 'Uncached'].map(label => jsx('th', { scope: 'col', children: label }, label)) }) }),
+        jsx('tbody', { children: rows })
+      ] }) }),
+      jsx('div', { className: 'hh-attrition-tax', children: `Orthogonal Prompt-Cache Tax · ${fmtTokens(cache.tokens)} (${pct(cache.pct)} of gross) vs ${pct(cache.target_hit_pct)} target · ${pct(hit)} cache hit · Not included in waste. Uncached per bucket is unavailable when shown as —.` })
+    ] }) : null
+  ] })
 }
 
 export function LaneHealthTable({ snapshot, unhealthyOnly = false, expanded = [], toggleExpanded = () => {} }) {
@@ -657,6 +706,7 @@ export function HealthDashboardPane({ store, onClose }) {
   const incidentsOpen = expanded.includes('panel:incidents')
   const visibleKeys = [
     'panel:score', 'panel:incidents', 'panel:lanes',
+    ...(snap.token_attrition ? ['panel:attrition'] : []),
     ...domains.map(dom => `domain:${dom.id}`),
     ...displayedIncidents.map(incidentKey),
     ...orderedLanes(snap, { unhealthyOnly }).map(lane => `lane:${lane.lane}`)
@@ -755,6 +805,8 @@ export function HealthDashboardPane({ store, onClose }) {
               ] }) : null
             ]
           }),
+
+          jsx(TokenAttritionPanel, { attrition: snap.token_attrition, window: win, expanded, toggleExpanded: store.toggleExpanded }),
 
           jsx('section', {
             className: 'hh-lenses', 'aria-label': 'Triage Lenses',
