@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import importlib.util
 import logging
 import os
@@ -56,7 +57,7 @@ async def _offload(fn: Callable[[], _T]) -> _T:
             if ex is None:
                 ex = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="session-mentions-api")
                 sh.api_exec = ex
-    return await asyncio.get_running_loop().run_in_executor(ex, fn)
+    return await asyncio.get_running_loop().run_in_executor(ex, contextvars.copy_context().run, fn)
 
 
 @router.get("/sessions")
