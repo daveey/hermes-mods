@@ -82,7 +82,9 @@ MAX_LLM_PER_PASS = 12
 MAX_ESTIMATES_PER_PASS = 6
 MIN_SESSION_SLOTS_PER_PASS = 3
 MAX_ONDEMAND_CARDS = 5
-LLM_MAX_TOKENS = 260
+# Headroom for reasoning-enabled fast models: hidden thinking tokens count against
+# max_tokens and previously truncated the settlement JSON mid-object.
+LLM_MAX_TOKENS = 1024
 LLM_TIER = "fast"
 OFF_ENV = "HERMES_VALUE_SCORER_OFF"
 _WARN_LOCK = threading.Lock()
@@ -403,11 +405,11 @@ def is_human_message(content: Optional[str], display_kind: Optional[str] = None)
     return True, text
 
 
-LLM_THINKING = {"type": "disabled"}
+LLM_REASONING_EFFORT = "low"
 
 
 def default_llm(system: str, user: str, *, root: Optional[Path] = None) -> tuple[str, str]:
-    """Call hermes-llm fast tier with thinking disabled; returns ``(text, model_name)``."""
+    """Call hermes-llm fast tier with minimal reasoning; returns ``(text, model_name)``."""
     scope_root = Path(root) if root is not None else hermes_root()
     with _profile_scope_ctx(scope_root):
         base_url = store_mod.resolve_hermes_llm_url()
@@ -422,6 +424,7 @@ def default_llm(system: str, user: str, *, root: Optional[Path] = None) -> tuple
                     {"role": "user", "content": user},
                 ],
                 "max_tokens": LLM_MAX_TOKENS,
+                "reasoning_effort": LLM_REASONING_EFFORT,
                 "stream": False,
             },
             timeout=45.0,
