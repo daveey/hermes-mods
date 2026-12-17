@@ -116,14 +116,15 @@ test('registered loop timer obeys health lease but keeps safety and disconnect f
   } finally { disposers.forEach(fn => fn()); Date.now = realNow; delete globalThis.window }
 })
 
-test('all CP topics and null resync invalidate items, portfolio and selected campaign; bursts coalesce', async () => {
+test('CP topics and null resync invalidate portfolio and selected campaign; only cards/sessions/null force items refresh', async () => {
   const { store, calls } = setup()
   try {
     for (const topic of ['cards', 'lanes', 'workers', 'sessions', null]) {
       calls.length = 0
       for (let i = 0; i < 10; i++) notify(store, topic)
       await sleep(460)
-      assert.deepEqual(counts(calls), [1, 1, 1], `topic ${topic}`)
+      const expectItems = topic === null || topic === 'cards' || topic === 'sessions' ? 1 : 0
+      assert.deepEqual(counts(calls), [expectItems, 1, 1], `topic ${topic}`)
       assert.ok(calls.includes('/loops?revalidate=1'), 'push requests SWR without evicting every lane view')
       assert.ok(calls.includes('/loops/view?lane=alpha&campaign=campaign-a&compact=1&refresh=1'))
     }
@@ -135,23 +136,25 @@ test('all CP topics and null resync invalidate items, portfolio and selected cam
   } finally { store.dispose() }
 })
 
-test('hidden invalidations wait for visibility; selected lane is resolved at flush', async () => {
+test('hidden invalidations wait for visibility and preserve itemsDirty across telemetry events', async () => {
   globalThis.document = { hidden: true }
   const { store, calls } = setup()
   try {
     notify(store, 'cards')
+    notify(store, 'workers')
     await sleep(450)
     assert.deepEqual(calls, [])
     store.$selectedLoopLane.set('beta')
     globalThis.document.hidden = false
     await store.onShow()
     await sleep(460)
+    assert.ok(calls.includes('/items?refresh=1'))
     assert.ok(calls.includes('/loops/view?lane=beta&campaign=campaign-a&compact=1&refresh=1'))
     assert.equal(counts(calls)[1], 1)
   } finally { store.dispose(); delete globalThis.document }
 })
 
-test('event during push refresh gets one trailing pass; dispose cancels trailing work', async () => {
+test('event during push refresh gets one trailing pass; worker-only trailing burst skips redundant items refresh', async () => {
   const { store, calls, hold, pending } = setup()
   try {
     hold(true)
@@ -164,11 +167,11 @@ test('event during push refresh gets one trailing pass; dispose cancels trailing
     hold(false)
     pending.splice(0).forEach(resolve => resolve())
     await sleep(460)
-    assert.deepEqual(counts(calls), [2, 2, 2])
+    assert.deepEqual(counts(calls), [1, 2, 2], 'worker telemetry refreshes loops without forcing /items?refresh=1')
     notify(store, null)
     store.dispose()
     await sleep(460)
-    assert.deepEqual(counts(calls), [2, 2, 2])
+    assert.deepEqual(counts(calls), [1, 2, 2])
     notify(store, 'cards')
     await store.onShow()
     await sleep(460)
@@ -214,7 +217,12 @@ test('plugin subscription delivers Aurora events and unregisters on disposal wit
     assert.equal(typeof callbacks.get(m.AURORA_EVENT), 'function')
     callbacks.get(m.AURORA_EVENT)({ payload: { topic: 'lanes', entity_id: 'alpha' } })
     await sleep(460)
-    assert.deepEqual(counts(calls), [1, 1, 0])
+    assert.deepEqual(counts(calls), [0, 1, 0])
+    calls.length = 0
+    callbacks.get(m.AURORA_EVENT)({ payload: { topic: 'cards', entity_id: 't_1' } })
+    await sleep(460)
+    assert.equal(counts(calls)[0], 1)
+    assert.ok(calls.includes('/items?refresh=1'))
     assert.deepEqual(intervals.map(i => i.ms), [300_000, 20_000])
   } finally { disposers.forEach(fn => fn()) }
   assert.equal(callbacks.size, 0)
