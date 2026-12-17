@@ -1,32 +1,10 @@
 {
  "disabled": false,
  "disabled_reason": null,
- "entries": {
-  "feat/token-attrition": {
-   "enqueued_at": "2026-12-17T08:43:30Z",
-   "files": [
-    "desktop-plugins/health/plugin.js",
-    "desktop-plugins/health/snapshot-model.js",
-    "desktop-plugins/health/styles.js",
-    "desktop-plugins/health/test/plugin.test.mjs",
-    "plugins/runners/tests/desktop_contract_server.py"
-   ],
-   "head": "96624f5aa98b3d9db4eae3a2c895e228e8e12039",
-   "host": "hermes-worker-a3",
-   "owner_board": null,
-   "pr": 1178,
-   "renewed_at": "2026-12-17T08:43:30Z",
-   "task": "t_f983832e192f45c6",
-   "ticket": 7,
-   "turn_at": "2026-12-17T08:43:30Z",
-   "turn_head": null,
-   "yielded_at": null,
-   "yielded_why": null
-  }
- },
+ "entries": {},
  "last": {
-  "action": "turn",
-  "at": "2026-12-17T08:43:30Z",
+  "action": "leave",
+  "at": "2026-12-17T08:43:41Z",
   "branch": "feat/token-attrition",
   "host": "hermes-worker-a3"
  },
