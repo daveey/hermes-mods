@@ -16,6 +16,20 @@ The card ends with the full **Proposed:** prompt, or, when the poster passes `pr
 
 Re-posting with the same `key` updates the open message (new assistant note, title, prompt; marked unread again) instead of adding a duplicate. Once you replied to it (accepted, not archived), a re-post with that key lands in that chat as an unread update instead of opening a second card; after Archive the next post is a new card. At most 20 open messages are kept. Past that, the oldest read ones are archived.
 
+## Interactive items reads
+
+Ordinary `GET /items` serves warm and dirty SWR hits immediately. A cold or
+expired read waits at most 200 ms for a shared background refresh, then returns
+an explicitly marked `cache_state: warming` (empty, `asks_ok: false`) or `stale`
+snapshot. The refresh continues and pushes `swr_changed` when content arrives;
+upstream latency does not tie up the HTTP pool. Snapshot age is not reset by
+invalidation. `?refresh=1` remains an explicit canonical read and can take longer.
+Watcher startup runs outside the response path. `?include_asks=0` retains its
+separate cache identity.
+
+Tests: `tests/test_api.py` exercises slow cold/expired/dirty HTTP reads, refresh
+singleflight, generation isolation, forced freshness and slow watcher startup.
+
 ## Store implementation layout
 
 `store.py` remains the public, path-loadable facade, including existing private/test
