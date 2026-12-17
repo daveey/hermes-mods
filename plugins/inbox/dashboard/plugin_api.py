@@ -427,6 +427,7 @@ async def ping() -> Dict[str, Any]:
     return {"ok": True, "api": 4}
 
 
+_ITEMS_READ_BUDGET_S = 0.2  # ordinary cold reads; canonical refresh=1 deliberately waits
 _ITEMS_TTL_S = 5.0
 _ITEMS_STALE_TTL_S = 120.0
 _ITEMS_CACHE_MAX = 64
@@ -437,6 +438,7 @@ _ITEMS_EVENT_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
 _ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
 _ITEMS_DIRTY: set[ItemsCacheKey] = set()
+_ITEMS_PENDING: dict[ItemsCacheKey, tuple[int, concurrent.futures.Future]] = {}
 
 
 def _items_swr_enabled() -> bool:
@@ -540,23 +542,30 @@ def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str,
     return payload
 
 
-def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> None:
+def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> concurrent.futures.Future:
     with _ITEMS_CACHE_LOCK:
-        if key in _ITEMS_REFRESHING:
-            return
+        current = _ITEMS_PENDING.get(key)
+        if current is not None and current[0] == _ITEMS_GEN:
+            return current[1]
+        pending = concurrent.futures.Future()
+        _ITEMS_PENDING[key] = (_ITEMS_GEN, pending)
         _ITEMS_REFRESHING.add(key)
     ctx = contextvars.copy_context()
 
     def _worker() -> None:
         try:
-            ctx.run(_refresh_items_cache, key, prev_payload=prev_payload)
-        except Exception:
+            pending.set_result(ctx.run(_refresh_items_cache, key, prev_payload=prev_payload))
+        except Exception as exc:
+            pending.set_exception(exc)
             log.debug("inbox: background items refresh failed", exc_info=True)
         finally:
             with _ITEMS_CACHE_LOCK:
-                _ITEMS_REFRESHING.discard(key)
+                if _ITEMS_PENDING.get(key, (None, None))[1] is pending:
+                    _ITEMS_REFRESHING.discard(key)
+                    _ITEMS_PENDING.pop(key, None)
 
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
+    return pending
 
 
 def _try_items_fast_hit(*, include_asks: bool = True, snapshot: bool = False) -> Optional[Dict[str, Any]]:
@@ -607,9 +616,25 @@ async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dic
     if not refresh and watcher.thread is not None and _get_items_cached is _DEFAULT_GET_ITEMS_CACHED:
         if (fast := _try_items_fast_hit(include_asks=inc, snapshot=snap)) is not None:
             return fast
-    payload = await _in_pool("inbox-items-http", 6, lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})))
+    if not refresh and not snap and _items_swr_enabled() and _get_items_cached is _DEFAULT_GET_ITEMS_CACHED:
+        key: ItemsCacheKey = _items_cache_key() if inc else (*_items_cache_key(), False)
+        with _ITEMS_CACHE_LOCK:
+            previous = _ITEMS_CACHE.get(key, (0, None))[1]
+        pending = _schedule_items_refresh(key, prev_payload=previous if previous is not None else {})
+        try:
+            # Shield: timing out a reader must not cancel the shared refresh.
+            payload = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(pending)), _ITEMS_READ_BUDGET_S)
+        except asyncio.TimeoutError:
+            payload = _try_items_fast_hit(include_asks=inc, snapshot=True)
+            assert payload is not None  # snapshot always yields stale data or a warming envelope
+    else:
+        payload = await _in_pool("inbox-items-http", 6, lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})))
     if watcher.thread is None:
-        await _in_pool("inbox-items-http", 6, watcher.start)
+        # Stream configuration/initial local baseline may perform I/O too.
+        if _items_swr_enabled():
+            _pool("inbox-watch-start", 1).submit(contextvars.copy_context().run, watcher.start)
+        else:
+            await _in_pool("inbox-items-http", 6, watcher.start)
     return payload
 
 

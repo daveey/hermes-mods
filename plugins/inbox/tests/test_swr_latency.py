@@ -68,8 +68,8 @@ def test_items_swr_latency_and_generation_guard(tmp_path, monkeypatch):
     app.include_router(api.router)
     client = TestClient(app)
 
-    # 1. Cold miss populates cache
-    r1 = client.get("/items")
+    # 1. Explicit canonical read populates cache (ordinary cold reads are bounded).
+    r1 = client.get("/items?refresh=1")
     assert r1.status_code == 200
     assert r1.json()["seq"] == 1
     assert calls == 1
