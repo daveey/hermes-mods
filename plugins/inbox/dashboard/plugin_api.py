@@ -183,7 +183,9 @@ def _aurora_allowed_in_items() -> bool:
     return True
 
 
-def _pool(name: str, max_workers: int): return _load_mtime_module(Path(__file__).with_name("pools.py"), "_inbox_pools").get(name, max_workers)
+def _pools(): return _load_mtime_module(Path(__file__).with_name("pools.py"), "_inbox_pools")
+def _pool(name: str, max_workers: int): return _pools().get(name, max_workers)
+async def _in_pool(name: str, max_workers: int, fn, *args): return await _pools().run(name, max_workers, fn, *args)
 
 
 def _map_named_profiles(st, fn, empty):
@@ -557,12 +559,10 @@ def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[s
     threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
 
 
-def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
+def _try_items_fast_hit(*, include_asks: bool = True, snapshot: bool = False) -> Optional[Dict[str, Any]]:
     if not snapshot and not _items_swr_enabled():
-        return _gather_items_payload(include_asks=include_asks)
-    key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
-    if refresh:
-        return _coalescer().forced(key, lambda: _invalidate_items_cache(clear=False), _refresh_items_cache)
+        return None
+    key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)
     now = time.monotonic()
     stale_hit: Optional[Dict[str, Any]] = None
     with _ITEMS_CACHE_LOCK:
@@ -575,21 +575,41 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
     if stale_hit is not None:
         _schedule_items_refresh(key, prev_payload=stale_hit)
         return {**stale_hit, "cache_state": "stale"} if snapshot else stale_hit
-    if not snapshot:
-        # A cold or expired entry is shared by overlapping ordinary reads.
-        # Forced reads deliberately use their trailing coalescer instead.
-        with _ITEMS_CACHE_LOCK:
-            generation = _ITEMS_GEN
-        return _cache_support().cold((key, generation), lambda: _refresh_items_cache(key))
-    _schedule_items_refresh(key, prev_payload=None)  # cold: never wait on the gather
-    return {"items": [], "asks": [], "asks_ok": False, "profile": _profile(), "feed": FEED_ID, "cache_state": "warming"}
+    if snapshot:
+        _schedule_items_refresh(key, prev_payload=None)
+        return {"items": [], "asks": [], "asks_ok": False, "profile": _profile(), "feed": FEED_ID, "cache_state": "warming"}
+    return None
+
+
+def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snapshot: bool = False) -> Dict[str, Any]:
+    if not refresh:
+        fast = _try_items_fast_hit(include_asks=include_asks, snapshot=snapshot)
+        if fast is not None:
+            return fast
+    if not snapshot and not _items_swr_enabled():
+        return _gather_items_payload(include_asks=include_asks)
+    key: ItemsCacheKey = _items_cache_key() if include_asks else (*_items_cache_key(), False)  # asks-free: own identity
+    if refresh:
+        return _coalescer().forced(key, lambda: _invalidate_items_cache(clear=False), _refresh_items_cache)
+    # A cold or expired entry is shared by overlapping ordinary reads.
+    # Forced reads deliberately use their trailing coalescer instead.
+    with _ITEMS_CACHE_LOCK:
+        generation = _ITEMS_GEN
+    return _cache_support().cold((key, generation), lambda: _refresh_items_cache(key))
+
+
+_DEFAULT_GET_ITEMS_CACHED = _get_items_cached
 
 
 @router.get("/items")
 async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dict[str, Any]:
-    payload = await asyncio.to_thread(_get_items_cached, include_asks=bool(include_asks), refresh=bool(refresh), **({"snapshot": True} if cached else {}))
-    if (watcher := _watch()).thread is None:
-        await asyncio.to_thread(watcher.start)
+    inc, snap, watcher = bool(include_asks), bool(cached), _watch()
+    if not refresh and watcher.thread is not None and _get_items_cached is _DEFAULT_GET_ITEMS_CACHED:
+        if (fast := _try_items_fast_hit(include_asks=inc, snapshot=snap)) is not None:
+            return fast
+    payload = await _in_pool("inbox-items-http", 6, lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})))
+    if watcher.thread is None:
+        await _in_pool("inbox-items-http", 6, watcher.start)
     return payload
 
 
@@ -1379,34 +1399,19 @@ def _run_loop_op(fn):
 
 
 @router.get("/loops")
-async def list_loops(
-    profile: Optional[str] = None,
-    window: Optional[str] = None,
-    refresh: bool = False,
-    revalidate: bool = False,
-) -> Dict[str, Any]:
+async def list_loops(profile: Optional[str] = None, window: Optional[str] = None, refresh: bool = False, revalidate: bool = False) -> Dict[str, Any]:
     inbox = _inbox(profile)
     kwargs: Dict[str, Any] = {}
     if window is not None:
         kwargs["window"] = window
     kwargs.update({"revalidate": True} if refresh or revalidate else {})  # Bounded-age SWR, never force a rebuild.
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs),
-    )
+    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs))
 
 
 @router.get("/loops/view")
-async def loop_view(
-    lane: str,
-    campaign: Optional[str] = None,
-    profile: Optional[str] = None,
-    compact: bool = True,
-    refresh: bool = False,
-) -> Dict[str, Any]:
+async def loop_view(lane: str, campaign: Optional[str] = None, profile: Optional[str] = None, compact: bool = True, refresh: bool = False) -> Dict[str, Any]:
     home = _inbox(profile).home
-    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().read_loop_view(
-        home, lane, campaign, compact=compact, refresh=refresh))
+    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh))
 
 
 @router.put("/lanes/{lane}/role-frequency")
@@ -1467,76 +1472,40 @@ async def read_lane_policy(lane: str, profile: Optional[str] = None) -> Dict[str
 
 @router.put("/loops/lanes/{lane}/role-policy")
 @router.post("/loops/lanes/{lane}/role-policy")
-async def loop_lane_role_policy(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
-    return await asyncio.to_thread(
-        _run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload)
-    )
+async def loop_lane_role_policy(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload))
 
 
 @router.put("/loops/lanes/{lane}/guardian")
-async def loop_lane_guardian(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_guardian(inbox.home, lane, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_guardian(inbox.home, lane, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/trigger")
-async def loop_lane_guardian_trigger(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_trigger(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().trigger_lane_guardian(inbox.home, lane, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().trigger_lane_guardian(inbox.home, lane, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/apply")
-async def loop_lane_guardian_suggestion_apply(
-    lane: str,
-    suggestion_id: str,
-    payload: Optional[Dict[str, Any]] = Body(default=None),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_suggestion_apply(lane: str, suggestion_id: str, payload: Optional[Dict[str, Any]] = Body(default=None), profile: Optional[str] = None) -> Dict[str, Any]:
     if payload is not None and not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().apply_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().apply_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/dismiss")
-async def loop_lane_guardian_suggestion_dismiss(
-    lane: str,
-    suggestion_id: str,
-    payload: Optional[Dict[str, Any]] = Body(default=None),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_suggestion_dismiss(lane: str, suggestion_id: str, payload: Optional[Dict[str, Any]] = Body(default=None), profile: Optional[str] = None) -> Dict[str, Any]:
     if payload is not None and not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().dismiss_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().dismiss_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload))
 
 
 @router.post("/loops/bootstrap/preview")
@@ -1548,10 +1517,7 @@ async def loop_bootstrap_preview(payload: Dict[str, Any] = Body(...)) -> Dict[st
 
 
 @router.post("/loops/bootstrap")
-async def loop_bootstrap_apply(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_bootstrap_apply(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1559,10 +1525,7 @@ async def loop_bootstrap_apply(
 
 
 @router.post("/loops/idea")
-async def loop_create_idea(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_create_idea(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1570,10 +1533,7 @@ async def loop_create_idea(
 
 
 @router.post("/loops/doctor")
-async def loop_run_doctor(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_run_doctor(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1581,10 +1541,7 @@ async def loop_run_doctor(
 
 
 @router.post("/loops/spec-decision")
-async def loop_spec_decision(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_spec_decision(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
