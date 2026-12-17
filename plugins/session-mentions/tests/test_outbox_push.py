@@ -311,3 +311,46 @@ def test_gateway_sessions_route_uses_the_canonical_local_projection(tmp_path, mo
         response = client.get(path)
         assert response.status_code == 501
         assert "does not support gateway-scoped session listing" in response.json()["detail"]
+
+
+def test_ping_and_outbox_offload_sync_io_off_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    api = _api(tmp_path, monkeypatch)
+    seen_threads: list[int] = []
+    rf = api._rf()
+    orig_device_info = rf.device_info
+    orig_claim_pending = rf.claim_pending
+
+    def slow_device_info():
+        seen_threads.append(threading.get_ident())
+        time.sleep(0.12)
+        return orig_device_info()
+
+    def slow_claim_pending(**kwargs):
+        seen_threads.append(threading.get_ident())
+        time.sleep(0.12)
+        return orig_claim_pending(**kwargs)
+
+    monkeypatch.setattr(rf, "device_info", slow_device_info)
+    monkeypatch.setattr(rf, "claim_pending", slow_claim_pending)
+    req = types.SimpleNamespace(query_params={})
+
+    async def _exercise():
+        loop_thread = threading.get_ident()
+        ticks = 0
+
+        async def _ticker():
+            nonlocal ticks
+            for _ in range(8):
+                await asyncio.sleep(0.015)
+                ticks += 1
+
+        ping_res, outbox_res, _ = await asyncio.gather(api.ping(req), api.outbox(req), _ticker())
+        assert ping_res["ok"] is True
+        assert outbox_res["requests"] == []
+        assert ticks >= 5, f"event loop stalled during sync I/O (ticks={ticks})"
+        assert all(tid != loop_thread for tid in seen_threads)
+
+    asyncio.run(_exercise())
