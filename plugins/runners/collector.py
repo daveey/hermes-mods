@@ -644,10 +644,23 @@ class Collector:
             rows = self._runners()
             # An investigation context is not a failure assertion. Persist its
             # identity once so repeated clicks/reloads share the same context,
-            # including online or readiness-unverified registrations.
-            contexts = {i['entity_id']: i for i in self.store.active('Incident')
-                        if i['dimension'] == 'investigation' and not i['resolved_at']}
-            for entity_id in [r['id'] for r in rows] + [h['resource_id'] for h in self.config['hosts']]:
+            # including online or readiness-unverified registrations. Also sweep
+            # orphaned empty investigation placeholders for retired/removed entities.
+            live_entities = [r['id'] for r in rows] + [h['resource_id'] for h in self.config['hosts']]
+            live_entity_set = set(live_entities)
+            active_incidents = self.store.active('Incident')
+            swept = 0
+            for incident in active_incidents:
+                if (incident['dimension'] == 'investigation' and not incident['resolved_at']
+                        and not incident['transitions'] and incident['entity_id'] not in live_entity_set):
+                    self.store.put('Incident', dict(incident, resolved_at=iso(now), last_seen=iso(now)), at=now)
+                    swept += 1
+                    if swept >= 256:
+                        break
+            contexts = {i['entity_id']: i for i in active_incidents
+                        if i['dimension'] == 'investigation' and not i['resolved_at']
+                        and i['entity_id'] in live_entity_set}
+            for entity_id in live_entities:
                 context = contexts.get(entity_id) or dict(id=ident('incident'),
                     entity_id=entity_id, dimension='investigation', opened_at=iso(now),
                     last_seen=iso(now), resolved_at=None, transitions=[])
