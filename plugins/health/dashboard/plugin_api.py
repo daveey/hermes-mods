@@ -31,7 +31,8 @@ _CACHE_MAX = 32
 _SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 CacheKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
 _PROXY_CACHE: Dict[CacheKey, Tuple[float, Dict[str, Any]]] = {}
-_INFLIGHT: Dict[CacheKey, "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]"] = {}
+InflightTask = "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]"
+_LOOP_INFLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[CacheKey, InflightTask]]" = weakref.WeakKeyDictionary()
 _LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 
 CANONICAL_DOMAINS = (
@@ -290,7 +291,7 @@ async def _fetch_bridge_once(
         return data, None, base_url
     except httpx.TimeoutException:
         return None, f"timeout after {timeout:.1f}s", base_url
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return None, str(exc) or exc.__class__.__name__, base_url
     except ValueError as exc:
         return None, f"invalid JSON: {exc}", base_url
@@ -303,22 +304,29 @@ def _start_inflight_refresh(
     clean_params: Dict[str, Any],
     timeout: float,
 ) -> "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]":
-    existing = _INFLIGHT.get(key)
+    loop = asyncio.get_running_loop()
+    loop_inflight = _LOOP_INFLIGHT.get(loop)
+    if loop_inflight is None:
+        loop_inflight = {}
+        _LOOP_INFLIGHT[loop] = loop_inflight
+    existing = loop_inflight.get(key)
     if existing is not None and not existing.done():
         return existing
 
     async def _runner() -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
+        cur = asyncio.current_task()
         try:
             data, err, resolved_base = await _fetch_bridge_once(base_url, path, clean_params, timeout)
             if data is not None:
                 _store_cache_entry(key, data)
             return data, err, resolved_base
         finally:
-            if _INFLIGHT.get(key) is task:
-                _INFLIGHT.pop(key, None)
+            if cur is not None and loop_inflight.get(key) is cur:
+                loop_inflight.pop(key, None)
 
     task = asyncio.create_task(_runner())
-    _INFLIGHT[key] = task
+    if not task.done():
+        loop_inflight[key] = task
     return task
 
 

@@ -277,3 +277,31 @@ def test_snapshot_swr_warm_stale_and_unreachable_expiry(monkeypatch):
             assert r4.json()["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
     finally:
         bridge.close()
+
+
+def test_swr_invalid_url_and_sequential_loops_do_not_poison_inflight(monkeypatch):
+    api = _load_api()
+    monkeypatch.setattr(api, "_SWR_ENABLED", True)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/health")
+
+    # Malformed URL (httpx.InvalidURL) must return 200 fallback, never 500 or NameError
+    monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", "http://[::1")
+    with TestClient(app) as client_bad:
+        r_bad = client_bad.get("/api/plugins/health/snapshot")
+        assert r_bad.status_code == 200
+        assert r_bad.json()["status"] == "critical"
+
+    # Separate TestClient instances (distinct event loops) must not collide on _LOOP_INFLIGHT
+    bridge = _BridgeFixture(lambda path, params: (200, {"schema_version": "hermes-health/v1", "status": "healthy", "score": 100}))
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        with TestClient(app) as c1:
+            assert c1.get("/api/plugins/health/snapshot", params={"window": "1h"}).json()["score"] == 100
+        key = next(k for k in api._PROXY_CACHE if k[0] == bridge.url)
+        ts, payload = api._PROXY_CACHE[key]
+        api._PROXY_CACHE[key] = (ts - (api._CACHE_TTL_S + 1.0), payload)
+        with TestClient(app) as c2:
+            assert c2.get("/api/plugins/health/snapshot", params={"window": "1h"}).json()["score"] == 100
+    finally:
+        bridge.close()
