@@ -145,7 +145,7 @@ def root() -> Path:
 
 
 def atomic_write(path: Path, payload: Any) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(payload))
     os.replace(tmp, path)
 

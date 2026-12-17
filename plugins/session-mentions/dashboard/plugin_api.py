@@ -29,6 +29,9 @@ re-executes relay_files.py whenever the file changes, so protocol fixes land wit
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import contextvars
 import importlib.util
 import logging
 import os
@@ -37,28 +40,44 @@ import threading
 import time
 import types
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict, TypeVar
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 router = APIRouter()
+_T = TypeVar("_T")
+
+
+async def _offload(fn: Callable[[], _T]) -> _T:
+    sh = _shared()
+    ex = getattr(sh, "api_exec", None)
+    if ex is None:
+        with _WATCH_LOCK:
+            ex = getattr(sh, "api_exec", None)
+            if ex is None:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="session-mentions-api")
+                sh.api_exec = ex
+    return await asyncio.get_running_loop().run_in_executor(ex, contextvars.copy_context().run, fn)
 
 
 @router.get("/sessions")
-def gateway_sessions(
+async def gateway_sessions(
     limit: int = Query(500, ge=1, le=500),
     offset: int = Query(0, ge=0),
     exclude_sources: str | None = None,
 ):
     """Use the canonical projection without Desktop's cross-gateway list interception."""
-    try:
-        from hermes_cli.web_routers.profiles import get_profiles_sessions
-    except ImportError as exc:
-        raise HTTPException(501, "This gateway does not support gateway-scoped session listing") from exc
-    return get_profiles_sessions(
-        limit=limit, offset=offset, order="recent", profile="all",
-        min_messages=1, archived="exclude", exclude_sources=exclude_sources,
-    )
+    def _run():
+        try:
+            from hermes_cli.web_routers.profiles import get_profiles_sessions
+        except ImportError as exc:
+            raise HTTPException(501, "This gateway does not support gateway-scoped session listing") from exc
+        return get_profiles_sessions(
+            limit=limit, offset=offset, order="recent", profile="all",
+            min_messages=1, archived="exclude", exclude_sources=exclude_sources,
+        )
+
+    return await _offload(_run)
 
 
 WATCH_TICK_S = 1.0
@@ -216,61 +235,75 @@ def _courier_args(rf, q) -> Dict[str, Any]:
 
 @router.get("/ping")
 async def ping(request: Request) -> Dict[str, Any]:
-    ensure_watcher()
-    rf = _rf()
-    q = request.query_params
-    info = rf.device_info() if hasattr(rf, "device_info") else {}
-    if "courier" in q and hasattr(rf, "register_courier"):
-        # The courier's liveness heartbeat between drains: refresh its record, claim nothing.
-        a = _courier_args(rf, q)
-        rf.register_courier(rf.root(), a["courier"], a["aliases"], a["reach"],
-                            str(q.get("home") or "") in ("1", "true"), a.get("plugin"))
-    feed = rf.feed_id() if hasattr(rf, "feed_id") else ""
-    return {"ok": True, "home_courier": bool(rf.home_courier_alive()), "forwarding": True, "targeting": True,
-            "gateway": "", **info, "feed": feed, "push": bool(feed)}
+    q = dict(request.query_params)
+
+    def _run() -> Dict[str, Any]:
+        ensure_watcher()
+        rf = _rf()
+        info = rf.device_info() if hasattr(rf, "device_info") else {}
+        if "courier" in q and hasattr(rf, "register_courier"):
+            # The courier's liveness heartbeat between drains: refresh its record, claim nothing.
+            a = _courier_args(rf, q)
+            rf.register_courier(rf.root(), a["courier"], a["aliases"], a["reach"],
+                                str(q.get("home") or "") in ("1", "true"), a.get("plugin"))
+        feed = rf.feed_id() if hasattr(rf, "feed_id") else ""
+        return {"ok": True, "home_courier": bool(rf.home_courier_alive()), "forwarding": True, "targeting": True,
+                "gateway": "", **info, "feed": feed, "push": bool(feed)}
+
+    return await _offload(_run)
 
 
 @router.get("/outbox")
 async def outbox(request: Request) -> Dict[str, Any]:
-    ensure_watcher()
-    q = request.query_params
-    home = str(q.get("home") or "") in ("1", "true")
-    rf = _rf()
-    feed = {"feed": rf.feed_id()} if hasattr(rf, "feed_id") else {}
-    if "courier" not in q:  # legacy courier
-        return {"requests": rf.claim_pending(home=home), **feed}
-    return {"requests": rf.claim_pending(home=home, replay_user_terminal=q.get("replay_user_terminal") == "1",
-                                          **_courier_args(rf, q)), **feed}
+    q = dict(request.query_params)
+
+    def _run() -> Dict[str, Any]:
+        ensure_watcher()
+        home = str(q.get("home") or "") in ("1", "true")
+        rf = _rf()
+        feed = {"feed": rf.feed_id()} if hasattr(rf, "feed_id") else {}
+        if "courier" not in q:  # legacy courier
+            return {"requests": rf.claim_pending(home=home), **feed}
+        return {"requests": rf.claim_pending(home=home, replay_user_terminal=q.get("replay_user_terminal") == "1",
+                                              **_courier_args(rf, q)), **feed}
+
+    return await _offload(_run)
 
 
 @router.post("/result")
 async def result(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    res = payload.get("result")
-    if not isinstance(res, dict):
-        res = {"ok": False, "error": "courier posted no result"}
-    return {"ok": bool(_rf().write_result(payload.get("id"), res))}
+    def _run() -> Dict[str, Any]:
+        res = payload.get("result")
+        if not isinstance(res, dict):
+            res = {"ok": False, "error": "courier posted no result"}
+        return {"ok": bool(_rf().write_result(payload.get("id"), res))}
+
+    return await _offload(_run)
 
 
 @router.post("/enqueue")
 async def enqueue(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    rf = _rf()
-    req = payload.get("request")
-    if isinstance(req, dict) and req.get("action") == "send" and hasattr(rf, "worker_send_refusal"):
-        sender = req.get("sender")
-        args = req.get("args")
-        sender_task = sender.get("kanban_task") if isinstance(sender, dict) else ""
-        target = args.get("target") if isinstance(args, dict) else None
-        err = rf.worker_send_refusal(target, kanban_task=str(sender_task or ""))
-        if err:
-            return {"ok": False, "error": err}
-    return {"ok": bool(rf.enqueue(req))}
+    def _run() -> Dict[str, Any]:
+        rf = _rf()
+        req = payload.get("request")
+        if isinstance(req, dict) and req.get("action") == "send" and hasattr(rf, "worker_send_refusal"):
+            sender = req.get("sender")
+            args = req.get("args")
+            sender_task = sender.get("kanban_task") if isinstance(sender, dict) else ""
+            target = args.get("target") if isinstance(args, dict) else None
+            err = rf.worker_send_refusal(target, kanban_task=str(sender_task or ""))
+            if err:
+                return {"ok": False, "error": err}
+        return {"ok": bool(rf.enqueue(req))}
+
+    return await _offload(_run)
 
 
 @router.get("/status/{req_id}")
 async def status(req_id: str) -> Dict[str, Any]:
-    return _rf().request_status(req_id)
+    return await _offload(lambda: _rf().request_status(req_id))
 
 
 @router.post("/cancel")
 async def cancel(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    return {"ok": bool(_rf().cancel(payload.get("id")))}
+    return await _offload(lambda: {"ok": bool(_rf().cancel(payload.get("id")))})

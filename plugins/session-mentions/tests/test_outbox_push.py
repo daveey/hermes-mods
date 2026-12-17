@@ -311,3 +311,60 @@ def test_gateway_sessions_route_uses_the_canonical_local_projection(tmp_path, mo
         response = client.get(path)
         assert response.status_code == 501
         assert "does not support gateway-scoped session listing" in response.json()["detail"]
+
+
+def test_ping_and_outbox_offload_sync_io_off_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    import contextvars
+    import threading
+
+    scope_var = contextvars.ContextVar("sm_test_scope", default="unscoped")
+    api = _api(tmp_path, monkeypatch)
+    seen_threads: list[int] = []
+    seen_scopes: list[str] = []
+    rf = api._rf()
+    orig_device_info = rf.device_info
+    orig_claim_pending = rf.claim_pending
+
+    def slow_device_info():
+        seen_threads.append(threading.get_ident())
+        seen_scopes.append(scope_var.get())
+        time.sleep(0.12)
+        return orig_device_info()
+
+    def slow_claim_pending(**kwargs):
+        seen_threads.append(threading.get_ident())
+        seen_scopes.append(scope_var.get())
+        time.sleep(0.12)
+        return orig_claim_pending(**kwargs)
+
+    monkeypatch.setattr(rf, "device_info", slow_device_info)
+    monkeypatch.setattr(rf, "claim_pending", slow_claim_pending)
+    req = types.SimpleNamespace(query_params={"courier": "macbook", "aliases": "macbook", "reach": "hub"})
+
+    async def _exercise():
+        token = scope_var.set("profile-work")
+        try:
+            loop_thread = threading.get_ident()
+            ticks = 0
+
+            async def _ticker():
+                nonlocal ticks
+                for _ in range(8):
+                    await asyncio.sleep(0.015)
+                    ticks += 1
+
+            results = await asyncio.gather(
+                *(api.ping(req) for _ in range(4)),
+                *(api.outbox(req) for _ in range(4)),
+                _ticker(),
+            )
+            assert all(r["ok"] is True for r in results[:4])
+            assert all(r["requests"] == [] for r in results[4:8])
+            assert ticks >= 5, f"event loop stalled during sync I/O (ticks={ticks})"
+            assert all(tid != loop_thread for tid in seen_threads)
+            assert seen_scopes and all(s == "profile-work" for s in seen_scopes)
+        finally:
+            scope_var.reset(token)
+
+    asyncio.run(_exercise())
