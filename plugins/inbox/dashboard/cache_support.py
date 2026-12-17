@@ -4,7 +4,9 @@ from __future__ import annotations
 from concurrent.futures import Future
 import asyncio
 import contextvars
+import json
 import threading
+import time
 
 
 async def bounded_read(pending, budget, fallback):
@@ -90,3 +92,46 @@ def evict_oldest(cache, max_entries):
     while len(cache) > max_entries:
         oldest_key = min(cache, key=lambda k: cache[k][0])
         cache.pop(oldest_key, None)
+
+
+_JSON_BYTES_LOCK = threading.Lock()
+_JSON_BYTES_CACHE: dict[tuple, tuple[float, object, bytes]] = {}
+_JSON_BYTES_CACHE_MAX = 64
+
+
+def encode_json_bytes(slot_key: tuple, payload: object, fallback_encoder=None) -> bytes:
+    """Serialize ``payload`` to compact UTF-8 JSON bytes off the event loop, memoized by identity.
+
+    Large SWR snapshots (e.g. ``/loops`` ~3.3 MB and ``/loops/view``) otherwise trigger FastAPI's
+    recursive ``jsonable_encoder`` + ``json.dumps`` synchronously on the single asyncio event loop
+    thread (~240 ms per hit), stalling concurrent interactive routes such as ``/items``.
+    Holding a strong reference to ``payload`` in ``_JSON_BYTES_CACHE`` prevents ``id()`` reuse
+    aliasing while naturally dropping old snapshots as soon as a cache entry is replaced.
+    """
+    cacheable = isinstance(payload, dict)
+    if cacheable:
+        with _JSON_BYTES_LOCK:
+            hit = _JSON_BYTES_CACHE.get(slot_key)
+            if hit is not None and hit[1] is payload:
+                return hit[2]
+    try:
+        raw = json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            default=fallback_encoder,
+        ).encode("utf-8")
+    except TypeError:
+        encoded = fallback_encoder(payload) if fallback_encoder is not None else payload
+        raw = json.dumps(
+            encoded,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    if cacheable:
+        with _JSON_BYTES_LOCK:
+            _JSON_BYTES_CACHE[slot_key] = (time.monotonic(), payload, raw)
+            evict_oldest(_JSON_BYTES_CACHE, _JSON_BYTES_CACHE_MAX)
+    return raw

@@ -262,6 +262,73 @@ class FastApiLoopRoutesTests(unittest.TestCase):
         finally:
             sys.modules.pop("_test_repopt_bridge_factory_share", None)
 
+    def test_loops_and_loop_view_memoize_json_bytes_off_event_loop(self) -> None:
+        try:
+            import fastapi
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("fastapi/httpx not installed in this python interpreter")
+
+        from datetime import datetime, timezone
+        api = _load_module("_test_inbox_plugin_api_json_memo", API_PATH)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                home = Path(tmpdir)
+                cached_loops = {
+                    "available": True,
+                    "loops": [{"lane": "alpha", "path": Path("/tmp/alpha"), "at": datetime(2026, 12, 17, tzinfo=timezone.utc)}],
+                }
+                current_loops = [cached_loops]
+                cached_view = {"version": 2, "lane": "alpha", "compact": True, "tags": {"a"}}
+                current_view = [cached_view]
+
+                fake_repopt = SimpleNamespace(
+                    list_loops_and_repos=lambda h, **kw: current_loops[0],
+                    read_loop_view=lambda h, lane, campaign=None, **kw: current_view[0],
+                )
+                fake_inbox = SimpleNamespace(home=home)
+                cs = api._cache_support()
+
+                app = fastapi.FastAPI()
+                app.include_router(api.router)
+
+                with (
+                    mock.patch.object(api, "_repopt", return_value=fake_repopt),
+                    mock.patch.object(api, "_inbox", return_value=fake_inbox),
+                    mock.patch.object(api, "_store", return_value=SimpleNamespace()),
+                    mock.patch.object(cs.json, "dumps", wraps=cs.json.dumps) as spy_dumps,
+                ):
+                    client = TestClient(app)
+                    r1 = client.get("/loops")
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertTrue(r1.headers["content-type"].startswith("application/json"))
+                    self.assertEqual(r1.json()["loops"][0]["path"], "/tmp/alpha")
+                    self.assertEqual(spy_dumps.call_count, 1)
+
+                    # Repeated SWR hit with identical dict object reuses pre-encoded UTF-8 bytes (0 dumps).
+                    r2 = client.get("/loops?revalidate=1")
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(r2.content, r1.content)
+                    self.assertEqual(spy_dumps.call_count, 1)
+
+                    # Replacing the cached dict object immediately re-encodes and updates the slot.
+                    current_loops[0] = {"available": True, "loops": [{"lane": "beta"}]}
+                    r3 = client.get("/loops")
+                    self.assertEqual(r3.json()["loops"][0]["lane"], "beta")
+                    self.assertEqual(spy_dumps.call_count, 2)
+
+                    # /loops/view likewise memoizes by identity and handles non-JSON types (set) via fallback.
+                    v1 = client.get("/loops/view?lane=alpha")
+                    self.assertEqual(v1.status_code, 200)
+                    self.assertEqual(v1.json()["tags"], ["a"])
+                    self.assertEqual(spy_dumps.call_count, 3)
+
+                    v2 = client.get("/loops/view?lane=alpha&refresh=1")
+                    self.assertEqual(v2.content, v1.content)
+                    self.assertEqual(spy_dumps.call_count, 3)
+        finally:
+            sys.modules.pop("_test_inbox_plugin_api_json_memo", None)
+
 
 if __name__ == "__main__":
     unittest.main()
