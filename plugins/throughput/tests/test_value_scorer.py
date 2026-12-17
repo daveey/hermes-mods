@@ -382,3 +382,21 @@ def test_aurora_card_evidence_reaches_settlement(tmp_path):
     assert cards[0]['total_tokens'] == 123
     assert scorer._score_settle(cards[0], [], NOW)
     assert store.get_item('card:t_ship')['delivery_factor'] == 1
+
+
+def test_default_llm_leaves_headroom_and_minimizes_reasoning(tmp_path, monkeypatch):
+    """Reasoning tokens share max_tokens; a tight budget truncated settlement JSON."""
+    seen = {}
+
+    def fake_request(base_url, method, path, payload=None, timeout=None):
+        seen.update(path=path, payload=payload)
+        return {'model': 'm', 'choices': [{'message': {'content': '{"score": 3.5}'}}]}
+
+    monkeypatch.setattr(S.store_mod, 'resolve_hermes_llm_url', lambda *a, **k: 'http://llm')
+    monkeypatch.setattr(S.store_mod, '_hermes_llm_request', fake_request)
+    text, model = S.default_llm('sys', 'usr', root=tmp_path)
+    assert (text, model) == ('{"score": 3.5}', 'm')
+    assert seen['path'] == '/v1/chat/completions'
+    assert seen['payload']['max_tokens'] >= 1024
+    assert seen['payload']['reasoning_effort'] == 'low'
+    assert seen['payload']['model'] == 'class:fast'
