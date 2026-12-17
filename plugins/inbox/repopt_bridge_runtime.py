@@ -29,7 +29,8 @@ log = logging.getLogger("inbox.repopt_bridge")
 
 _TTL_S = 35.0
 _STALE_TTL_S = 600.0
-_PORTFOLIO_ENRICH_MAX_WORKERS = 4
+_PORTFOLIO_ENRICH_MAX_WORKERS = 2
+_PORTFOLIO_BG_EXPIRED_BUDGET = 2
 _CP_VIEW_GET_TIMEOUT_S = 15.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
 
