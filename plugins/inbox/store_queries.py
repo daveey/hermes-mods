@@ -206,6 +206,10 @@ class _Queries:
                     include_archived=False,
                     include_hidden=False,
                     include_pinned=True,
+                    exclude_sources=sorted(_NON_INTERACTIVE_SOCIAL_SOURCES),
+                    include_children=False,
+                    include_subagents=False,
+                    compact_rows=True,
                 )
             elif callable(getattr(db, "list_sessions", None)):
                 cand = db.list_sessions(limit=80)

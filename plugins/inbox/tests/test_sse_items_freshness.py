@@ -258,3 +258,18 @@ def test_items_route_forwards_refresh_flag(api, monkeypatch, query, expected):
     assert response.status_code == 200
     assert response.json() == {"items": []}
     assert calls == [expected]
+
+
+def test_worker_and_lane_events_broadcast_without_dirtying_items_cache(api, canonical, monkeypatch):
+    _, reads = canonical
+    cached = api._get_items_cached()
+    key = api._items_cache_key()
+    pushed, scheduled = [], []
+    monkeypatch.setattr(api, "_schedule_items_refresh", lambda *a, **kw: scheduled.append(1))
+    watch = api._Watch(emit=pushed.append)
+    watch.notify("workers", "worker-a2")
+    watch.notify("lanes", "hermes")
+    assert len(pushed) == 2
+    assert key not in api._ITEMS_DIRTY
+    assert api._get_items_cached() is cached
+    assert reads == [True] and scheduled == []
