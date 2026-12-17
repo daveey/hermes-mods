@@ -268,8 +268,9 @@ def test_items_swr_background_refresh_pushes_when_asks_change(tmp_path, monkeypa
     app.include_router(api.router)
     client = TestClient(app)
 
-    # Cold miss caches 1 open ask
-    r1 = client.get("/items")
+    # Canonical priming caches 1 open ask without a background wakeup.
+    # Ordinary cold fills now emit a wakeup for clients that saw warming.
+    r1 = client.get("/items?refresh=1")
     assert r1.status_code == 200
     assert len(r1.json()["asks"]) == 1
     assert pushed == []

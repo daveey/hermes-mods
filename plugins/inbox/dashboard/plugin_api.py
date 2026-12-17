@@ -543,30 +543,9 @@ def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str,
 
 
 def _schedule_items_refresh(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str, Any]] = None) -> concurrent.futures.Future:
-    with _ITEMS_CACHE_LOCK:
-        current = _ITEMS_PENDING.get(key)
-        if current is not None and current[0] == _ITEMS_GEN:
-            return current[1]
-        pending = concurrent.futures.Future()
-        _ITEMS_PENDING[key] = (_ITEMS_GEN, pending)
-        _ITEMS_REFRESHING.add(key)
-    ctx = contextvars.copy_context()
-
-    def _worker() -> None:
-        try:
-            pending.set_result(ctx.run(_refresh_items_cache, key, prev_payload=prev_payload))
-        except Exception as exc:
-            pending.set_exception(exc)
-            log.debug("inbox: background items refresh failed", exc_info=True)
-        finally:
-            with _ITEMS_CACHE_LOCK:
-                if _ITEMS_PENDING.get(key, (None, None))[1] is pending:
-                    _ITEMS_REFRESHING.discard(key)
-                    _ITEMS_PENDING.pop(key, None)
-
-    threading.Thread(target=_worker, name="inbox-items-refresh", daemon=True).start()
-    return pending
-
+    return _cache_support().background_refresh(
+        key, lambda: _ITEMS_GEN, _ITEMS_PENDING, _ITEMS_REFRESHING, _ITEMS_CACHE_LOCK,
+        lambda: _refresh_items_cache(key, prev_payload=prev_payload), log)
 
 def _try_items_fast_hit(*, include_asks: bool = True, snapshot: bool = False) -> Optional[Dict[str, Any]]:
     if not snapshot and not _items_swr_enabled():
@@ -621,12 +600,8 @@ async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dic
         with _ITEMS_CACHE_LOCK:
             previous = _ITEMS_CACHE.get(key, (0, None))[1]
         pending = _schedule_items_refresh(key, prev_payload=previous if previous is not None else {})
-        try:
-            # Shield: timing out a reader must not cancel the shared refresh.
-            payload = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(pending)), _ITEMS_READ_BUDGET_S)
-        except asyncio.TimeoutError:
-            payload = _try_items_fast_hit(include_asks=inc, snapshot=True)
-            assert payload is not None  # snapshot always yields stale data or a warming envelope
+        payload = await _cache_support().bounded_read(pending, _ITEMS_READ_BUDGET_S,
+            lambda: _try_items_fast_hit(include_asks=inc, snapshot=True))
     else:
         payload = await _in_pool("inbox-items-http", 6, lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})))
     if watcher.thread is None:

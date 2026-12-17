@@ -2,7 +2,44 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+import asyncio
+import contextvars
 import threading
+
+
+async def bounded_read(pending, budget, fallback):
+    # A reader timeout must not cancel the shared refresh.
+    try:
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(pending)), budget)
+    except asyncio.TimeoutError:
+        return fallback()
+
+
+def background_refresh(key, generation, inflight, refreshing, lock, gather, log):
+    """Share background reads only within one mutation generation and request context."""
+    with lock:
+        current = inflight.get(key)
+        if current is not None and current[0] == generation():
+            return current[1]
+        pending = Future()
+        inflight[key] = (generation(), pending)
+        refreshing.add(key)
+    ctx = contextvars.copy_context()
+
+    def worker():
+        try:
+            pending.set_result(ctx.run(gather))
+        except Exception as exc:
+            pending.set_exception(exc)
+            log.debug('inbox: background items refresh failed', exc_info=True)
+        finally:
+            with lock:
+                if inflight.get(key, (None, None))[1] is pending:
+                    refreshing.discard(key)
+                    inflight.pop(key, None)
+
+    threading.Thread(target=worker, name='inbox-items-refresh', daemon=True).start()
+    return pending
 
 _LOCK = threading.Lock()
 _PENDING: dict[tuple, Future] = {}
