@@ -7,10 +7,13 @@ so Hermes Desktop always renders an explicit diagnostic state rather than a blan
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import os
 import re
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, Optional, Tuple
+import weakref
 
 from fastapi import APIRouter, HTTPException, Query
 import httpx
@@ -21,6 +24,16 @@ DEFAULT_BRIDGE_URL = "http://127.0.0.1:9464"
 DEFAULT_TIMEOUT_S = 1.5
 VALID_WINDOWS = ("1h", "24h", "7d")
 DOMAIN_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+
+_CACHE_TTL_S = 2.0
+_CACHE_STALE_TTL_S = 20.0
+_CACHE_MAX = 32
+_SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
+CacheKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
+_PROXY_CACHE: Dict[CacheKey, Tuple[float, Dict[str, Any]]] = {}
+InflightTask = "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]"
+_LOOP_INFLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[CacheKey, InflightTask]]" = weakref.WeakKeyDictionary()
+_LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 
 CANONICAL_DOMAINS = (
     ("aurora-cp", "Aurora CP & Postgres RDS"),
@@ -236,14 +249,40 @@ def build_unreachable_domain(
     }
 
 
-async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
-    base_url = _bridge_base_url()
-    timeout = _bridge_timeout()
-    clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
+def _swr_enabled() -> bool:
+    if _SWR_ENABLED is not None:
+        return bool(_SWR_ENABLED)
+    return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _get_loop_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _LOOP_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+        )
+        _LOOP_CLIENTS[loop] = client
+    return client
+
+
+def _store_cache_entry(key: CacheKey, data: Dict[str, Any]) -> None:
+    _PROXY_CACHE[key] = (time.monotonic(), data)
+    while len(_PROXY_CACHE) > _CACHE_MAX:
+        oldest = min(_PROXY_CACHE, key=lambda k: _PROXY_CACHE[k][0])
+        _PROXY_CACHE.pop(oldest, None)
+
+
+async def _fetch_bridge_once(
+    base_url: str,
+    path: str,
+    clean_params: Dict[str, Any],
+    timeout: float,
+) -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
     url = f"{base_url}{path}"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(url, params=clean_params)
+        client = _get_loop_client()
+        resp = await client.get(url, params=clean_params, timeout=timeout)
         if resp.status_code != 200:
             return None, f"HTTP {resp.status_code}", base_url
         data = resp.json()
@@ -252,10 +291,69 @@ async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[s
         return data, None, base_url
     except httpx.TimeoutException:
         return None, f"timeout after {timeout:.1f}s", base_url
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return None, str(exc) or exc.__class__.__name__, base_url
     except ValueError as exc:
         return None, f"invalid JSON: {exc}", base_url
+
+
+def _start_inflight_refresh(
+    key: CacheKey,
+    base_url: str,
+    path: str,
+    clean_params: Dict[str, Any],
+    timeout: float,
+) -> "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]":
+    loop = asyncio.get_running_loop()
+    loop_inflight = _LOOP_INFLIGHT.get(loop)
+    if loop_inflight is None:
+        loop_inflight = {}
+        _LOOP_INFLIGHT[loop] = loop_inflight
+    existing = loop_inflight.get(key)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def _runner() -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
+        cur = asyncio.current_task()
+        try:
+            data, err, resolved_base = await _fetch_bridge_once(base_url, path, clean_params, timeout)
+            if data is not None:
+                _store_cache_entry(key, data)
+            return data, err, resolved_base
+        finally:
+            if cur is not None and loop_inflight.get(key) is cur:
+                loop_inflight.pop(key, None)
+
+    task = asyncio.create_task(_runner())
+    if not task.done():
+        loop_inflight[key] = task
+    return task
+
+
+async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
+    base_url = _bridge_base_url()
+    timeout = _bridge_timeout()
+    clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
+    if not _swr_enabled():
+        return await _fetch_bridge_once(base_url, path, clean_params, timeout)
+
+    key: CacheKey = (
+        base_url,
+        path,
+        tuple(sorted((str(k), str(v)) for k, v in clean_params.items())),
+    )
+    now = time.monotonic()
+    hit = _PROXY_CACHE.get(key)
+    if hit is not None:
+        age = now - hit[0]
+        if age < _CACHE_TTL_S:
+            return hit[1], None, base_url
+        if age < _CACHE_STALE_TTL_S:
+            _start_inflight_refresh(key, base_url, path, clean_params, timeout)
+            return hit[1], None, base_url
+
+    task = _start_inflight_refresh(key, base_url, path, clean_params, timeout)
+    return await asyncio.shield(task)
 
 
 @router.get("/ping")

@@ -200,3 +200,108 @@ def test_timeout_and_http_error_fallback(make_client, monkeypatch):
         assert "HTTP 503" in r_503.json()["incidents"][0]["detail"]
     finally:
         bridge.close()
+
+
+def test_snapshot_swr_warm_stale_and_unreachable_expiry(monkeypatch):
+    api = _load_api()
+    monkeypatch.setattr(api, "_SWR_ENABLED", True)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/health")
+
+    seq = 0
+    healthy = True
+
+    def slow_bridge(path, params):
+        nonlocal seq
+        if not healthy:
+            return 503, {"error": "down"}
+        seq += 1
+        cur = seq
+        time.sleep(0.25)
+        return 200, {
+            "schema_version": "hermes-health/v1",
+            "status": "healthy",
+            "score": 100,
+            "window": params.get("window", "24h"),
+            "seq": cur,
+            "incidents": [],
+            "domains": {},
+        }
+
+    bridge = _BridgeFixture(slow_bridge)
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        with TestClient(app) as client:
+            # 1. Cold miss populates cache
+            r1 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            assert r1.status_code == 200
+            assert r1.json()["seq"] == 1
+            assert len(bridge.requests) == 1
+
+            # 2. Warm hit returns in <50ms with zero upstream requests
+            t0 = time.monotonic()
+            r2 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            warm_dt = time.monotonic() - t0
+            assert r2.status_code == 200
+            assert r2.json()["seq"] == 1
+            assert warm_dt < 0.050, f"warm hit took {warm_dt:.3f}s"
+            assert len(bridge.requests) == 1
+
+            # 3. Stale hit returns immediately (<50ms) and triggers background refresh
+            assert len(api._PROXY_CACHE) == 1
+            key = next(iter(api._PROXY_CACHE))
+            ts, cached_payload = api._PROXY_CACHE[key]
+            api._PROXY_CACHE[key] = (ts - (api._CACHE_TTL_S + 1.0), cached_payload)
+
+            t0 = time.monotonic()
+            r3 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            stale_dt = time.monotonic() - t0
+            assert r3.status_code == 200
+            assert r3.json()["seq"] == 1
+            assert stale_dt < 0.050, f"stale hit took {stale_dt:.3f}s"
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if api._PROXY_CACHE[key][1].get("seq") == 2:
+                    break
+                time.sleep(0.02)
+            assert client.get("/api/plugins/health/snapshot", params={"window": "24h"}).json()["seq"] == 2
+
+            # 4. Past _CACHE_STALE_TTL_S, unreachable bridge surfaces TelemetryBridgeUnreachable
+            healthy = False
+            ts2, cached_payload2 = api._PROXY_CACHE[key]
+            api._PROXY_CACHE[key] = (ts2 - (api._CACHE_STALE_TTL_S + 1.0), cached_payload2)
+            r4 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            assert r4.status_code == 200
+            assert r4.json()["status"] == "critical"
+            assert r4.json()["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
+    finally:
+        bridge.close()
+
+
+def test_swr_invalid_url_and_sequential_loops_do_not_poison_inflight(monkeypatch):
+    api = _load_api()
+    monkeypatch.setattr(api, "_SWR_ENABLED", True)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/health")
+
+    # Malformed URL (httpx.InvalidURL) must return 200 fallback, never 500 or NameError
+    monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", "http://[::1")
+    with TestClient(app) as client_bad:
+        r_bad = client_bad.get("/api/plugins/health/snapshot")
+        assert r_bad.status_code == 200
+        assert r_bad.json()["status"] == "critical"
+
+    # Separate TestClient instances (distinct event loops) must not collide on _LOOP_INFLIGHT
+    bridge = _BridgeFixture(lambda path, params: (200, {"schema_version": "hermes-health/v1", "status": "healthy", "score": 100}))
+    try:
+        monkeypatch.setenv("HERMES_TELEMETRY_BRIDGE_URL", bridge.url)
+        with TestClient(app) as c1:
+            assert c1.get("/api/plugins/health/snapshot", params={"window": "1h"}).json()["score"] == 100
+        key = next(k for k in api._PROXY_CACHE if k[0] == bridge.url)
+        ts, payload = api._PROXY_CACHE[key]
+        api._PROXY_CACHE[key] = (ts - (api._CACHE_TTL_S + 1.0), payload)
+        with TestClient(app) as c2:
+            assert c2.get("/api/plugins/health/snapshot", params={"window": "1h"}).json()["score"] == 100
+    finally:
+        bridge.close()
