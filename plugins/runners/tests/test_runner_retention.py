@@ -165,3 +165,33 @@ def test_retire_after_is_validated():
     for bad in (0, -1, True, '3600'):
         with pytest.raises(ValueError):
             Collector(None, config(), None, retire_after=bad)
+
+
+def test_collector_sweeps_orphaned_empty_investigation_contexts_after_prune(tmp_path):
+    from plugins.runners.collector import iso
+    from plugins.runners.health import State
+    from plugins.runners.store import Store
+    clock = [200_000.0]
+    gone = runner(1, display_name='blacksmith-4vcpu-ephemeral', lifecycle='ephemeral')
+    keep = runner(2, display_name='persistent-box', lifecycle='persistent')
+    with Store(tmp_path / 'state.sqlite') as store:
+        _seed(store, [gone, keep], at=clock[0] - 90_000)
+        _tick(store, clock, Adapter(clock, [keep]))  # mints investigation contexts for gone + keep + HOST
+        orphan_ctx = next(i for i in store.active('Incident') if i['entity_id'] == gone['id'])
+        # Non-empty transition incident and non-investigation incident on gone remain retained independently.
+        real_inc = dict(
+            F['Incident'],
+            id='incident_' + _hex(77),
+            entity_id=gone['id'],
+            dimension='investigation',
+            resolved_at=None,
+            transitions=[F['Transition']],
+        )
+        store.put('Incident', real_inc, at=clock[0])
+        clock[0] += 30
+        store.retire_runner(gone['id'], at=clock[0])
+        assert store.get('Runner', gone['id']) is None
+        # Next collector tick sweeps only the empty investigation placeholder, preserving transitioned incidents.
+        _tick(store, clock, Adapter(clock, [keep]))
+        assert store.get('Incident', orphan_ctx['id'])['resolved_at'] is not None
+        assert store.get('Incident', real_inc['id'])['resolved_at'] is None
