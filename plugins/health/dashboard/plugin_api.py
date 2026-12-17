@@ -25,8 +25,10 @@ DEFAULT_TIMEOUT_S = 1.5
 VALID_WINDOWS = ("1h", "24h", "7d")
 DOMAIN_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 
-_CACHE_TTL_S = 2.0
-_CACHE_STALE_TTL_S = 20.0
+_CACHE_TTL_S = 5.0
+# Span Desktop's 15s foreground poll plus Chromium's 60s background-tab timer coalescing
+# so backgrounded windows still get <5ms SWR hits while surfacing a dead bridge within 90s.
+_CACHE_STALE_TTL_S = 90.0
 _CACHE_MAX = 32
 _SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 CacheKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
