@@ -204,6 +204,7 @@ def test_timeout_and_http_error_fallback(make_client, monkeypatch):
 
 def test_snapshot_swr_warm_stale_and_unreachable_expiry(monkeypatch):
     api = _load_api()
+    assert api._CACHE_STALE_TTL_S >= 75.0, "must span 15s Desktop poll + 60s Chromium background timer coalescing"
     monkeypatch.setattr(api, "_SWR_ENABLED", True)
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/health")
