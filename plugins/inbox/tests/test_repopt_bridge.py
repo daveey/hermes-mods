@@ -723,3 +723,32 @@ def test_schedule_list_refresh_preserves_fresh_view_cache_and_reuses_pools(tmp_p
     assert bridge._VIEW_CACHE[view_key][0] == fresh_ts
     assert bridge._bridge_pool("_SHARED_CP_POOL", 3, "repopt-shared") is bridge._bridge_pool("_SHARED_CP_POOL", 3, "repopt-shared")
     assert bridge._bridge_pool("_CP_PREFETCH_POOL", 4, "repopt-cp") is bridge._bridge_pool("_CP_PREFETCH_POOL", 4, "repopt-cp")
+
+
+def test_revalidate_coalesces_fresh_list_and_view_snapshots_and_memoizes_compact_view(tmp_path):
+    bridge = _load_module("revalidate_coalesce_test", BRIDGE_PATH)
+    list_key = f"{tmp_path}|7d"
+    view_key = (str(tmp_path), "alpha", None)
+    now = bridge.time.monotonic()
+    bridge._LIST_CACHE[list_key] = (now, {"loops": [{"lane": "alpha"}]})
+    full_view = {"lane": "alpha", "telemetry": {"cards": [{"id": "t_1", "st": "ready", "title": "x"}], "commandDocuments": ["big"]}}
+    bridge._VIEW_CACHE[view_key] = (now, full_view)
+
+    with mock.patch.object(bridge, "_compute_loops_and_repos") as compute_list, \
+         mock.patch.object(bridge, "_compute_loop_view") as compute_view:
+        # Sub-5s revalidate bursts return cached snapshots without spawning rebuild threads.
+        assert bridge.list_loops_and_repos(tmp_path, revalidate=True)["loops"][0]["lane"] == "alpha"
+        first_compact = bridge.read_loop_view(tmp_path, "alpha", refresh=True)
+        second_compact = bridge.read_loop_view(tmp_path, "alpha", refresh=True)
+        assert first_compact is second_compact
+        assert "commandDocuments" not in first_compact["telemetry"]
+        compute_list.assert_not_called()
+        compute_view.assert_not_called()
+
+    # Once snapshot age exceeds _REVALIDATE_MIN_AGE_S, revalidate schedules a background refresh.
+    old = bridge.time.monotonic() - bridge._REVALIDATE_MIN_AGE_S - 1.0
+    bridge._LIST_CACHE[list_key] = (old, {"loops": [{"lane": "alpha"}]})
+    done = threading.Event()
+    with mock.patch.object(bridge, "_compute_loops_and_repos", side_effect=lambda *a: done.set() or {"loops": []}):
+        bridge.list_loops_and_repos(tmp_path, revalidate=True)
+        assert done.wait(3)

@@ -90,6 +90,7 @@ def _ask_lane(ask: dict[str, Any]) -> str:
 
 
 _LIST_DIRTY: set[str] = set()
+_REVALIDATE_MIN_AGE_S = 5.0
 
 
 def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, cache_key: str,
@@ -99,6 +100,10 @@ def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, ca
             if revalidate:
                 _LIST_DIRTY.add(cache_key)
             return
+        if revalidate:
+            hit = _LIST_CACHE.get(cache_key)
+            if hit is not None and (time.monotonic() - hit[0]) < _REVALIDATE_MIN_AGE_S:
+                return
         _LIST_REFRESHING.add(cache_key)
 
     def _worker() -> None:
@@ -108,12 +113,18 @@ def _schedule_list_refresh(home: Path, repopt: Any, win: str, win_hours: int, ca
                     _compute_loops_and_repos(home, repopt, win, win_hours, cache_key)
             except Exception:
                 log.debug("repopt_bridge: background list refresh failed for %s", cache_key, exc_info=True)
+            wait_s = 0.0
             with _CACHE_LOCK:
                 if cache_key in _LIST_DIRTY:
                     _LIST_DIRTY.discard(cache_key)
-                    continue
-                _LIST_REFRESHING.discard(cache_key)
-                return
+                    hit = _LIST_CACHE.get(cache_key)
+                    if hit is not None:
+                        wait_s = max(0.0, _REVALIDATE_MIN_AGE_S - (time.monotonic() - hit[0]))
+                else:
+                    _LIST_REFRESHING.discard(cache_key)
+                    return
+            if wait_s > 0.0:
+                time.sleep(wait_s)
 
     threading.Thread(target=_worker, name=f"repopt-list-{win}", daemon=True).start()
 
@@ -315,7 +326,7 @@ def _compute_loops_and_repos(
                     _shared_responses=shared_cp_responses or None,
                 )
                 patch, workers = _extract_portfolio_telemetry(view, entry)
-                patch["deck_view"] = compact_loop_view(view)
+                patch["deck_view"] = _memoized_compact_loop_view((str(home), lname, None), view)
                 tel = view.get("telemetry") if isinstance(view, dict) else None
                 if win == "7d" and isinstance(tel, dict):
                     view_attempted_7d_role_mix = True

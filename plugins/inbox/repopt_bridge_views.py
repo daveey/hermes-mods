@@ -27,6 +27,22 @@ import urllib.parse
 
 log = logging.getLogger("inbox.repopt_bridge")
 
+_VIEW_COMPACT_CACHE: dict[tuple[str, str, Optional[str]], tuple[dict[str, Any], dict[str, Any]]] = {}
+
+
+def _memoized_compact_loop_view(cache_key: tuple[str, str, Optional[str]], view: dict[str, Any]) -> dict[str, Any]:
+    if getattr(compact_loop_view, "__code__", None) is not _ORIG_COMPACT_LOOP_VIEW_CODE or not isinstance(view, dict):
+        return compact_loop_view(view)
+    with _CACHE_LOCK:
+        cached = _VIEW_COMPACT_CACHE.get(cache_key)
+        if cached is not None and cached[0] is view:
+            return cached[1]
+    projected = compact_loop_view(view)
+    with _CACHE_LOCK:
+        _VIEW_COMPACT_CACHE[cache_key] = (view, projected)
+    return projected
+
+
 def read_loop_view(home, lane, campaign=None, *, compact=True, refresh=False):
     """HTTP reads default to the Deck projection; refresh requests use SWR.
 
@@ -35,7 +51,12 @@ def read_loop_view(home, lane, campaign=None, *, compact=True, refresh=False):
     """
     kwargs = {"revalidate": True} if refresh else {}
     view = get_loop_view(home, lane, campaign_id=campaign, **kwargs)
-    return compact_loop_view(view) if compact else view
+    if not compact:
+        return view
+    lane_name = str(lane or "").strip()
+    camp = str(campaign).strip() if campaign is not None and str(campaign).strip() else None
+    cache_key = (str(Path(home).expanduser()), lane_name, camp)
+    return _memoized_compact_loop_view(cache_key, view)
 
 
 def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
@@ -96,16 +117,25 @@ def compact_loop_view(view: dict[str, Any]) -> dict[str, Any]:
     return {**result, "compact": True}
 
 
+_ORIG_COMPACT_LOOP_VIEW_CODE = compact_loop_view.__code__
+
+
 def _schedule_view_refresh(
     home: Path,
     repopt: Any,
     lane_name: str,
     camp: Optional[str],
     cache_key: tuple[str, str, Optional[str]],
+    *,
+    revalidate: bool = False,
 ) -> None:
     with _CACHE_LOCK:
         if cache_key in _VIEW_REFRESHING:
             return
+        if revalidate:
+            hit = _VIEW_CACHE.get(cache_key)
+            if hit is not None and (time.monotonic() - hit[0]) < _REVALIDATE_MIN_AGE_S:
+                return
         _VIEW_REFRESHING.add(cache_key)
 
     def _worker() -> None:
@@ -167,7 +197,7 @@ def get_loop_view(
         raise RuntimeError("repoptimizer is not available")
 
     if stale_hit is not None:
-        _schedule_view_refresh(home, repopt, lane_name, camp, cache_key)
+        _schedule_view_refresh(home, repopt, lane_name, camp, cache_key, revalidate=revalidate)
         if stale_err:
             return {**stale_hit, "view_stale": True, "view_stale_error": stale_err}
         return stale_hit
