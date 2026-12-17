@@ -183,13 +183,9 @@ def _aurora_allowed_in_items() -> bool:
     return True
 
 
-def _pool(name: str, max_workers: int): return _load_mtime_module(Path(__file__).with_name("pools.py"), "_inbox_pools").get(name, max_workers)
-
-
-async def _in_pool(name: str, max_workers: int, fn, *args):
-    loop = asyncio.get_running_loop()
-    ctx = contextvars.copy_context()
-    return await loop.run_in_executor(_pool(name, max_workers), ctx.run, fn, *args)
+def _pools(): return _load_mtime_module(Path(__file__).with_name("pools.py"), "_inbox_pools")
+def _pool(name: str, max_workers: int): return _pools().get(name, max_workers)
+async def _in_pool(name: str, max_workers: int, fn, *args): return await _pools().run(name, max_workers, fn, *args)
 
 
 def _map_named_profiles(st, fn, empty):
@@ -607,18 +603,11 @@ _DEFAULT_GET_ITEMS_CACHED = _get_items_cached
 
 @router.get("/items")
 async def items(include_asks: int = 1, refresh: int = 0, cached: int = 0) -> Dict[str, Any]:
-    inc = bool(include_asks)
-    snap = bool(cached)
-    watcher = _watch()
+    inc, snap, watcher = bool(include_asks), bool(cached), _watch()
     if not refresh and watcher.thread is not None and _get_items_cached is _DEFAULT_GET_ITEMS_CACHED:
-        fast = _try_items_fast_hit(include_asks=inc, snapshot=snap)
-        if fast is not None:
+        if (fast := _try_items_fast_hit(include_asks=inc, snapshot=snap)) is not None:
             return fast
-    payload = await _in_pool(
-        "inbox-items-http",
-        6,
-        lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})),
-    )
+    payload = await _in_pool("inbox-items-http", 6, lambda: _get_items_cached(include_asks=inc, refresh=bool(refresh), **({"snapshot": True} if snap else {})))
     if watcher.thread is None:
         await _in_pool("inbox-items-http", 6, watcher.start)
     return payload
@@ -1410,36 +1399,19 @@ def _run_loop_op(fn):
 
 
 @router.get("/loops")
-async def list_loops(
-    profile: Optional[str] = None,
-    window: Optional[str] = None,
-    refresh: bool = False,
-    revalidate: bool = False,
-) -> Dict[str, Any]:
+async def list_loops(profile: Optional[str] = None, window: Optional[str] = None, refresh: bool = False, revalidate: bool = False) -> Dict[str, Any]:
     inbox = _inbox(profile)
     kwargs: Dict[str, Any] = {}
     if window is not None:
         kwargs["window"] = window
     kwargs.update({"revalidate": True} if refresh or revalidate else {})  # Bounded-age SWR, never force a rebuild.
-    return await _in_pool(
-        "inbox-loops-http",
-        4,
-        _run_loop_op,
-        lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs),
-    )
+    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs))
 
 
 @router.get("/loops/view")
-async def loop_view(
-    lane: str,
-    campaign: Optional[str] = None,
-    profile: Optional[str] = None,
-    compact: bool = True,
-    refresh: bool = False,
-) -> Dict[str, Any]:
+async def loop_view(lane: str, campaign: Optional[str] = None, profile: Optional[str] = None, compact: bool = True, refresh: bool = False) -> Dict[str, Any]:
     home = _inbox(profile).home
-    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().read_loop_view(
-        home, lane, campaign, compact=compact, refresh=refresh))
+    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh))
 
 
 @router.put("/lanes/{lane}/role-frequency")
@@ -1500,76 +1472,40 @@ async def read_lane_policy(lane: str, profile: Optional[str] = None) -> Dict[str
 
 @router.put("/loops/lanes/{lane}/role-policy")
 @router.post("/loops/lanes/{lane}/role-policy")
-async def loop_lane_role_policy(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
-    return await asyncio.to_thread(
-        _run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload)
-    )
+async def loop_lane_role_policy(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_role_policy(_inbox(profile).home, lane, payload))
 
 
 @router.put("/loops/lanes/{lane}/guardian")
-async def loop_lane_guardian(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().update_lane_guardian(inbox.home, lane, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().update_lane_guardian(inbox.home, lane, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/trigger")
-async def loop_lane_guardian_trigger(
-    lane: str,
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_trigger(lane: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().trigger_lane_guardian(inbox.home, lane, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().trigger_lane_guardian(inbox.home, lane, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/apply")
-async def loop_lane_guardian_suggestion_apply(
-    lane: str,
-    suggestion_id: str,
-    payload: Optional[Dict[str, Any]] = Body(default=None),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_suggestion_apply(lane: str, suggestion_id: str, payload: Optional[Dict[str, Any]] = Body(default=None), profile: Optional[str] = None) -> Dict[str, Any]:
     if payload is not None and not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().apply_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().apply_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload))
 
 
 @router.post("/loops/lanes/{lane}/guardian/suggestions/{suggestion_id}/dismiss")
-async def loop_lane_guardian_suggestion_dismiss(
-    lane: str,
-    suggestion_id: str,
-    payload: Optional[Dict[str, Any]] = Body(default=None),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_lane_guardian_suggestion_dismiss(lane: str, suggestion_id: str, payload: Optional[Dict[str, Any]] = Body(default=None), profile: Optional[str] = None) -> Dict[str, Any]:
     if payload is not None and not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
-    return await asyncio.to_thread(
-        _run_loop_op,
-        lambda: _repopt().dismiss_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload),
-    )
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().dismiss_lane_guardian_suggestion(inbox.home, lane, suggestion_id, payload))
 
 
 @router.post("/loops/bootstrap/preview")
@@ -1581,10 +1517,7 @@ async def loop_bootstrap_preview(payload: Dict[str, Any] = Body(...)) -> Dict[st
 
 
 @router.post("/loops/bootstrap")
-async def loop_bootstrap_apply(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_bootstrap_apply(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1592,10 +1525,7 @@ async def loop_bootstrap_apply(
 
 
 @router.post("/loops/idea")
-async def loop_create_idea(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_create_idea(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1603,10 +1533,7 @@ async def loop_create_idea(
 
 
 @router.post("/loops/doctor")
-async def loop_run_doctor(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_run_doctor(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)
@@ -1614,10 +1541,7 @@ async def loop_run_doctor(
 
 
 @router.post("/loops/spec-decision")
-async def loop_spec_decision(
-    payload: Dict[str, Any] = Body(...),
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def loop_spec_decision(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     inbox = _inbox(profile)

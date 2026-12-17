@@ -3,7 +3,7 @@
   "desktop-plugins/compute-rentals/plugin.js": 1472,
   "desktop-plugins/session-mentions/plugin.js": 2162,
   "plugins/browser-focus/live_cdp.py": 1095,
-  "plugins/inbox/dashboard/plugin_api.py": 1591,
+  "plugins/inbox/dashboard/plugin_api.py": 1548,
   "plugins/live-checkout-guard/skill_publish.py": 1139,
   "plugins/live-checkout-guard/stash_retirement.py": 1386,
   "plugins/runners/dashboard/plugin_api.py": 1232,
