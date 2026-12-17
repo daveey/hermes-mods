@@ -114,6 +114,7 @@ def test_forced_error_retry_and_key_isolation(tmp_path):
 
 def test_background_portfolio_refresh_staggers_expired_views_while_computing_cold_views(tmp_path):
     bridge = _load_module("_portfolio_bg_stagger", BRIDGE_PATH)
+    bridge._PORTFOLIO_BG_EXPIRED_BUDGET = 2
     now = time.monotonic()
     lanes = ["l1", "l2", "l3", "l4", "cold"]
     discovered = [{"lane": ln, "repo": f"org/{ln}", "repo_path": str(tmp_path / ln), "status": "active"} for ln in lanes]
@@ -134,7 +135,8 @@ def test_background_portfolio_refresh_staggers_expired_views_while_computing_col
         return view
 
     cache_key = f"{tmp_path}|7d"
-    with mock.patch.object(bridge, "_discover_loops", return_value=discovered), \
+    with mock.patch.object(bridge, "_load_repoptimizer", return_value=object()), \
+         mock.patch.object(bridge, "_discover_loops", return_value=discovered), \
          mock.patch.object(bridge, "_cp_config", return_value=None), \
          mock.patch.object(bridge, "_fetch_hermes_llm_lane_rates", return_value={}), \
          mock.patch.object(bridge, "_collect_loop_heartbeats", return_value={"system_health": {"status": "ok", "alerts": []}, "per_lane": {}}), \
@@ -142,18 +144,60 @@ def test_background_portfolio_refresh_staggers_expired_views_while_computing_col
         bridge._BG_REFRESH.active = True
         try:
             res1 = bridge._compute_loops_and_repos(tmp_path, object(), "7d", 168, cache_key)
-            # Budget=2 oldest expired (l1, l2) + uncached ("cold") compute immediately; l3/l4 reuse SWR views and mark dirty.
+            # Budget=2 oldest expired (l1, l2) + uncached ("cold") compute immediately; l3/l4 reuse SWR views without self-dirtying.
             assert set(recomputed) == {"l1", "l2", "cold"}
-            assert cache_key in bridge._LIST_DIRTY
+            assert cache_key not in bridge._LIST_DIRTY
             by_lane1 = {lp["lane"]: lp["deck_view"]["telemetry"]["cards"][0]["id"] for lp in res1["loops"]}
             assert by_lane1 == {"l1": "new-l1", "l2": "new-l2", "l3": "old-l3", "l4": "old-l4", "cold": "new-cold"}
 
-            bridge._LIST_DIRTY.discard(cache_key)
             recomputed.clear()
             res2 = bridge._compute_loops_and_repos(tmp_path, object(), "7d", 168, cache_key)
             assert set(recomputed) == {"l3", "l4"}
             assert cache_key not in bridge._LIST_DIRTY
             by_lane2 = {lp["lane"]: lp["deck_view"]["telemetry"]["cards"][0]["id"] for lp in res2["loops"]}
             assert by_lane2 == {"l1": "new-l1", "l2": "new-l2", "l3": "new-l3", "l4": "new-l4", "cold": "new-cold"}
+        finally:
+            bridge._BG_REFRESH.active = False
+
+
+def test_background_portfolio_refresh_rotates_past_failing_expired_views(tmp_path):
+    bridge = _load_module("_portfolio_bg_fail_rotate", BRIDGE_PATH)
+    bridge._PORTFOLIO_BG_EXPIRED_BUDGET = 2
+    now = time.monotonic()
+    lanes = ["bad1", "bad2", "good1", "good2"]
+    discovered = [{"lane": ln, "repo": f"org/{ln}", "repo_path": str(tmp_path / ln), "status": "active"} for ln in lanes]
+    for idx, ln in enumerate(lanes):
+        age = bridge._TTL_S + 30.0 - idx
+        bridge._VIEW_CACHE[(str(tmp_path), ln, None)] = (
+            now - age,
+            {"lane": ln, "telemetry": {"cards": [{"id": f"old-{ln}", "status": "ready"}]}},
+        )
+
+    attempted: list[str] = []
+
+    def fake_compute_loop_view(home, repopt, lname, camp, vkey, **kwargs):
+        attempted.append(lname)
+        if lname.startswith("bad"):
+            raise RuntimeError(f"boom {lname}")
+        view = {"lane": lname, "telemetry": {"cards": [{"id": f"new-{lname}", "status": "ready"}]}}
+        bridge._VIEW_CACHE[vkey] = (time.monotonic(), view)
+        return view
+
+    cache_key = f"{tmp_path}|7d"
+    with mock.patch.object(bridge, "_load_repoptimizer", return_value=object()), \
+         mock.patch.object(bridge, "_discover_loops", return_value=discovered), \
+         mock.patch.object(bridge, "_cp_config", return_value=None), \
+         mock.patch.object(bridge, "_fetch_hermes_llm_lane_rates", return_value={}), \
+         mock.patch.object(bridge, "_collect_loop_heartbeats", return_value={"system_health": {"status": "ok", "alerts": []}, "per_lane": {}}), \
+         mock.patch.object(bridge, "_compute_loop_view", side_effect=fake_compute_loop_view):
+        bridge._BG_REFRESH.active = True
+        try:
+            bridge._compute_loops_and_repos(tmp_path, object(), "7d", 168, cache_key)
+            assert set(attempted) == {"bad1", "bad2"}
+            attempted.clear()
+            res2 = bridge._compute_loops_and_repos(tmp_path, object(), "7d", 168, cache_key)
+            assert set(attempted) == {"good1", "good2"}
+            by_lane2 = {lp["lane"]: lp["deck_view"]["telemetry"]["cards"][0]["id"] for lp in res2["loops"]}
+            assert by_lane2["good1"] == "new-good1" and by_lane2["good2"] == "new-good2"
         finally:
             bridge._BG_REFRESH.active = False

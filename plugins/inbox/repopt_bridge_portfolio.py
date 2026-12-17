@@ -315,15 +315,16 @@ def _compute_loops_and_repos(
     fetch_extra_rmixes = cp_cfg is not None and bool(extra_rm_lanes)
     role_mix_by_lane: dict[str, dict[str, Any]] = {}
     deferred_stale_views: dict[str, dict[str, Any]] = {}
-    selected_expired_ts: dict[str, float] = {}
-    has_deferred_expired_views = False
 
     if background and enrich_loops:
-        # Pace expired SWR view recomputations across background passes so 15+ lanes
-        # expiring together do not create a multi-second Python GIL herd in ui-api.
+        # Pace expired SWR view recomputations across client-driven background passes so
+        # 15+ lanes expiring together do not create a multi-second Python GIL herd in ui-api.
+        # Sort by max(cached_ts, last_bg_attempt_ts) ascending so failing lanes rotate cleanly
+        # without starving healthy expired lanes, and never self-requeue _LIST_DIRTY.
         now_mono = time.monotonic()
         home_key = str(home)
-        expired_candidates: list[tuple[float, float, str, dict[str, Any]]] = []
+        budget = max(1, int(globals().get("_PORTFOLIO_BG_EXPIRED_BUDGET", 3)))
+        expired_candidates: list[tuple[float, str, tuple[str, str, Optional[str]], dict[str, Any]]] = []
         with _CACHE_LOCK:
             for entry in loops:
                 lname = str(entry.get("lane") or "").strip()
@@ -331,19 +332,21 @@ def _compute_loops_and_repos(
                     continue
                 vkey = (home_key, lname, None)
                 hit = _VIEW_CACHE.get(vkey)
-                if hit is None or vkey in _VIEW_LAST_ERROR:
+                if hit is None:
                     continue
                 age = now_mono - hit[0]
                 if _TTL_S <= age < _STALE_TTL_S:
-                    expired_candidates.append((age, hit[0], lname, hit[1]))
-        budget = max(1, int(globals().get("_PORTFOLIO_BG_EXPIRED_BUDGET", 2)))
-        if len(expired_candidates) > budget:
-            expired_candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, old_ts, lname, _ in expired_candidates[:budget]:
-                selected_expired_ts[lname] = old_ts
-            for _, _, lname, cached_view in expired_candidates[budget:]:
-                deferred_stale_views[lname] = cached_view
-            has_deferred_expired_views = True
+                    last_touch = max(hit[0], _BG_VIEW_ATTEMPT_AT.get(vkey, 0.0))
+                    expired_candidates.append((last_touch, lname, vkey, hit[1]))
+            if len(expired_candidates) > budget:
+                expired_candidates.sort(key=lambda item: (item[0], item[1]))
+                for _, _, vkey, _ in expired_candidates[:budget]:
+                    _BG_VIEW_ATTEMPT_AT[vkey] = now_mono
+                for _, lname, _, cached_view in expired_candidates[budget:]:
+                    deferred_stale_views[lname] = cached_view
+            else:
+                for _, _, vkey, _ in expired_candidates:
+                    _BG_VIEW_ATTEMPT_AT[vkey] = now_mono
 
     if enrich_loops or fetch_extra_rmixes:
         def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], Optional[dict[str, Any]]]:
@@ -608,9 +611,4 @@ def _compute_loops_and_repos(
     with _CACHE_LOCK:
         if _CACHE_GEN == start_gen:
             _LIST_CACHE[cache_key] = (time.monotonic(), result)
-            if has_deferred_expired_views and any(
-                (new_hit := _VIEW_CACHE.get((str(home), lname, None))) is not None and new_hit[0] > old_ts
-                for lname, old_ts in selected_expired_ts.items()
-            ):
-                _LIST_DIRTY.add(cache_key)
     return result

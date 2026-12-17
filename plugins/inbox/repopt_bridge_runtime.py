@@ -30,7 +30,7 @@ log = logging.getLogger("inbox.repopt_bridge")
 _TTL_S = 35.0
 _STALE_TTL_S = 600.0
 _PORTFOLIO_ENRICH_MAX_WORKERS = 2
-_PORTFOLIO_BG_EXPIRED_BUDGET = 2
+_PORTFOLIO_BG_EXPIRED_BUDGET = 3
 _CP_VIEW_GET_TIMEOUT_S = 15.0
 _AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
 
@@ -45,6 +45,7 @@ _CACHE_GEN = 0
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
 _VIEW_LAST_ERROR: dict[tuple[str, str, Optional[str]], str] = {}
+_BG_VIEW_ATTEMPT_AT: dict[tuple[str, str, Optional[str]], float] = {}
 _FORCED_LIST_READS = None
 _SHARED_CP_POOL: Optional[ThreadPoolExecutor] = None
 _PORTFOLIO_ENRICH_POOL: Optional[ThreadPoolExecutor] = None
@@ -410,6 +411,7 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
         if lane is None:
             _VIEW_CACHE.clear()
             _VIEW_LAST_ERROR.clear()
+            _BG_VIEW_ATTEMPT_AT.clear()
             _ROLE_MIX_LAST_GOOD.clear()
             _GATEWAY_HEALTH_CACHE = None
         else:
@@ -417,5 +419,7 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
                 _VIEW_CACHE.pop(k, None)
             for k in [k for k in _VIEW_LAST_ERROR if k[1] == lane]:
                 _VIEW_LAST_ERROR.pop(k, None)
+            for k in [k for k in _BG_VIEW_ATTEMPT_AT if k[1] == lane]:
+                _BG_VIEW_ATTEMPT_AT.pop(k, None)
             for rk in [k for k in _ROLE_MIX_LAST_GOOD if k[2] == lane]:
                 _ROLE_MIX_LAST_GOOD.pop(rk, None)
