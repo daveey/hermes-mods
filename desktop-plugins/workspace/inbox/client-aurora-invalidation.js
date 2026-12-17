@@ -2,12 +2,15 @@ import { isHidden, routedGateway } from './client-feeds.js'
 
 export const AURORA_EVENT = 'plugin.session-panel.aurora'
 const TOPICS = new Set(['cards', 'lanes', 'workers', 'sessions'])
+// Worker/lane telemetry events never mutate inbox items, asks, or social sessions.
+const ITEMS_TOPICS = new Set(['cards', 'sessions'])
 
 // Notifications are invalidations, never row patches. Card/session/worker IDs
 // cannot reliably identify a lane, so refresh the aggregate and selected detail.
 // Keep non-CP Inbox polls and a safety loop poll for inputs outside this stream.
 export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, selectedLane, selectedCampaign, loopsGateway }) {
   let dirty = false
+  let itemsDirty = false
   let timer = null
   let running = false
   let disposed = false
@@ -24,12 +27,14 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
   const flush = async () => {
     timer = null
     if (disposed || isHidden()) return
+    const refreshItems = itemsDirty
     dirty = false
+    itemsDirty = false
     running = true
     const lane = selectedLane()
     const campaign = selectedCampaign()
     await Promise.allSettled([
-      Promise.resolve().then(() => !disposed && refresh({ force: true, afterInflight: true, signal: controller.signal })),
+      Promise.resolve().then(() => refreshItems && !disposed && refresh({ force: true, afterInflight: true, signal: controller.signal })),
       Promise.resolve().then(() => !disposed && fetchLoops({ silent: true, revalidate: true, afterInflight: true, signal: controller.signal })),
       Promise.resolve().then(() => lane && !disposed && fetchLoopView(lane, {
         campaign, silent: true, force: true, afterInflight: true, signal: controller.signal
@@ -57,6 +62,7 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
       // A health heartbeat renews a lease, never invalidates canonical data.
       if (!validTopic) return
       dirty = true
+      if (payload.topic === null || ITEMS_TOPICS.has(payload.topic)) itemsDirty = true
       schedule()
     },
     shouldPollLoops() {
@@ -73,6 +79,7 @@ export function createAuroraInvalidation({ refresh, fetchLoops, fetchLoopView, s
       disposed = true
       controller.abort()
       dirty = false
+      itemsDirty = false
       if (timer !== null) clearTimeout(timer)
       timer = null
     }
