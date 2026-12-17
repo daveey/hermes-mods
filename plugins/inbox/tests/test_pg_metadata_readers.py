@@ -178,3 +178,23 @@ def test_empty_display_snapshot_does_not_open_sessions(tmp_path, monkeypatch):
     monkeypatch.setattr(inbox._pg_bridge(), 'read_connection', lambda *a, **kw: db)
     monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: None)
     assert inbox.display_snapshot() == dict(items=[], social_sessions=[], discussions={})
+
+
+def test_social_sessions_pushes_compact_rows_and_excluded_sources(tmp_path, monkeypatch):
+    captured = {}
+
+    class RecordingSessions(Sessions):
+        def list_sessions_rich(self, **kwargs):
+            captured.update(kwargs)
+            return [dict(id='draft', source='desktop', title='Draft tweet', cwd='/social', message_count=1)]
+
+    inbox = store.Inbox(home=tmp_path, read_factory=RecordingSessions)
+    monkeypatch.setattr(inbox, 'exists', lambda: False)
+    monkeypatch.setattr(store.routing_module(), 'project_path', lambda *a: '/social')
+    rows = inbox.social_sessions()
+    assert [r['session_id'] for r in rows] == ['draft']
+    assert captured['compact_rows'] is True
+    assert captured['include_children'] is False
+    assert captured['include_subagents'] is False
+    assert 'cron' in captured['exclude_sources']
+    assert set(captured['exclude_sources']) == set(store._NON_INTERACTIVE_SOCIAL_SOURCES)

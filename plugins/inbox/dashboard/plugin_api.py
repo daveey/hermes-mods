@@ -337,9 +337,9 @@ class _Watch:
         with self.lock:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
-        # Unrelated global CP events are frequent. Keep the last bounded-age
-        # display snapshot for SWR; explicit refresh still waits for canonical data.
-        _invalidate_items_cache(clear=False, stale=True)
+        # Worker/lane telemetry events never mutate inbox items, asks, or social sessions.
+        if not (_event and _event[0] in ("workers", "lanes")):
+            _invalidate_items_cache(clear=False, stale=True)
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
         ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()

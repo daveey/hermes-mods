@@ -49,17 +49,21 @@ class CPSessions:
         return self._store.messages.append(sid, NewMessage.from_live({"role": role, "content": content}))
 
     def list_sessions_rich(self, *, cwd_prefix, limit, order_by_last_active, include_archived,
-                           include_hidden, include_pinned):
+                           include_hidden, include_pinned, exclude_sources=None,
+                           include_children=False, include_subagents=False, compact_rows=False):
         from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 
         query = SessionQuery(
+            exclude_sources=tuple(exclude_sources or ()),
             cwd_prefix=cwd_prefix,
+            include_children=include_children,
             order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT,
             include_archived=include_archived,
             include_hidden=include_hidden,
             include_pinned=include_pinned,
+            include_subagents=include_subagents,
         )
-        rows = self._store.sessions.list_sessions(query, SessionWindow(limit=limit), compact_rows=False)
+        rows = self._store.sessions.list_sessions(query, SessionWindow(limit=limit), compact_rows=compact_rows)
         return [row.as_list_row() for row in rows]
 
     def set_session_title(self, sid, title):
