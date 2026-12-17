@@ -1405,13 +1405,13 @@ async def list_loops(profile: Optional[str] = None, window: Optional[str] = None
     if window is not None:
         kwargs["window"] = window
     kwargs.update({"revalidate": True} if refresh or revalidate else {})  # Bounded-age SWR, never force a rebuild.
-    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _cache_support().json_response(("loops", str(inbox.home), str(window or "7d")), _repopt().list_loops_and_repos(inbox.home, **kwargs)))
+    return await _in_pool("inbox-loops-http", 4, lambda: _cache_support().json_response(("loops", str(inbox.home), str(window or "7d")), _run_loop_op(lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs))))
 
 
 @router.get("/loops/view")
 async def loop_view(lane: str, campaign: Optional[str] = None, profile: Optional[str] = None, compact: bool = True, refresh: bool = False) -> Response:
     home = _inbox(profile).home
-    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _cache_support().json_response(("loop_view", str(home), str(lane or "").strip(), str(campaign or ""), bool(compact)), _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh)))
+    return await _in_pool("inbox-loops-http", 4, lambda: _cache_support().json_response(("loop_view", str(home), str(lane or "").strip(), str(campaign or ""), bool(compact)), _run_loop_op(lambda: _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh))))
 
 
 @router.put("/lanes/{lane}/role-frequency")

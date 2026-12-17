@@ -326,6 +326,11 @@ class FastApiLoopRoutesTests(unittest.TestCase):
                     v2 = client.get("/loops/view?lane=alpha&refresh=1")
                     self.assertEqual(v2.content, v1.content)
                     self.assertEqual(spy_dumps.call_count, 3)
+
+                    # Serialization ValueError (e.g. NaN) must not be mis-mapped to HTTP 400 by _run_loop_op.
+                    client_no_raise = TestClient(app, raise_server_exceptions=False)
+                    current_loops[0] = {"available": True, "bad": float("nan")}
+                    self.assertEqual(client_no_raise.get("/loops").status_code, 500)
         finally:
             sys.modules.pop("_test_inbox_plugin_api_json_memo", None)
 
