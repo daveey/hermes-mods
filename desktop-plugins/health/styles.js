@@ -2,6 +2,15 @@ export const TITLEBAR_SPAN = 5
 export const STYLE_ATTR = 'data-hermes-health-style'
 
 export const HEALTH_CSS = [
+  `.hh-attrition{border:1px solid var(--border);border-radius:9px;background:var(--card);overflow:hidden}`,
+  `.hh-attrition[data-status="healthy"]{--hh-attr-tone:var(--hh-ok)}.hh-attrition[data-status="degraded"]{--hh-attr-tone:var(--hh-warn)}.hh-attrition[data-status="critical"]{--hh-attr-tone:var(--hh-crit)}.hh-attrition[data-status="unknown"]{--hh-attr-tone:var(--hh-unk)}`,
+  `.hh-attrition[data-status]{border-color:color-mix(in srgb,var(--hh-attr-tone) 45%,var(--border));background:color-mix(in srgb,var(--hh-attr-tone) 6%,var(--card))}`,
+  `.hh-attrition-summary{display:flex;align-items:center;gap:8px;padding:8px 12px}.hh-attrition-text{flex:1;min-width:0;font-size:11.5px;overflow-wrap:anywhere}.hh-attrition-summary .hh-disclosure{flex-shrink:0}`,
+  `.hh-attrition-details{padding:12px;border-top:1px solid var(--border);display:grid;gap:10px}.hh-attrition-bar{display:flex;height:16px;border-radius:4px;overflow:hidden;background:var(--border)}.hh-attrition-bar span{height:100%}`,
+  `.hh-attrition [data-kind="waste"]{--segment:var(--hh-crit)}.hh-attrition [data-kind="in_flight"]{--segment:var(--hh-warn)}.hh-attrition [data-kind="interactive"]{--segment:var(--primary,#58a6ff)}.hh-attrition [data-kind="shipped"]{--segment:var(--hh-ok)}.hh-attrition-bar span{background:var(--segment)}`,
+  `.hh-attrition-legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11px}.hh-attrition-legend span:before{content:'';display:inline-block;width:7px;height:7px;margin-right:5px;background:var(--segment);border-radius:2px}`,
+  `.hh-waterfall{width:100%;border-collapse:collapse;text-align:right;font-size:11.5px;white-space:nowrap}.hh-waterfall caption{text-align:left;font-weight:600;padding-bottom:8px}.hh-waterfall th,.hh-waterfall td{padding:6px 8px;border-bottom:1px solid var(--border)}.hh-waterfall th:first-child{text-align:left}.hh-waterfall thead,.hh-attrition-tax{color:var(--muted-foreground)}.hh-attrition-tax{font-size:11.5px;overflow-wrap:anywhere}`,
+
   `.hh-sla-table{width:100%;border-collapse:collapse;font-size:12px;margin:8px 0;text-align:left}`,
   `.hh-sla-table th,.hh-sla-table td{padding:6px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}`,
   `.hh-sla-table caption{text-align:left;font-weight:600;padding:6px}`,
