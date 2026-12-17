@@ -30,6 +30,12 @@ api._ci_section = lambda: dict(state='unavailable', reason='fixture_no_ci', mach
 
 def cp_get(_url, _token, path, **kwargs):
     state['calls'].append(path)
+    # Native scaler reads are independent of fleet-view faults, just like the
+    # legacy CLI fixture below. Exercise the real adapter, not its fallback.
+    if path == '/v1/workers/scaler/status':
+        return dict(config=dict(mode='on', min_workers=state['min'],
+                                max_workers=state['max'], slots_per_worker=4),
+                    slots=[dict(slot='worker-a1', step='ACTIVE')])
     time.sleep(0.08)
     if state['mode'] == 'degraded':
         raise OSError('fixture_cp_down')
