@@ -45,7 +45,7 @@ from types import SimpleNamespace
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
 _REPOPT = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
@@ -1399,19 +1399,19 @@ def _run_loop_op(fn):
 
 
 @router.get("/loops")
-async def list_loops(profile: Optional[str] = None, window: Optional[str] = None, refresh: bool = False, revalidate: bool = False) -> Dict[str, Any]:
+async def list_loops(profile: Optional[str] = None, window: Optional[str] = None, refresh: bool = False, revalidate: bool = False) -> Response:
     inbox = _inbox(profile)
     kwargs: Dict[str, Any] = {}
     if window is not None:
         kwargs["window"] = window
     kwargs.update({"revalidate": True} if refresh or revalidate else {})  # Bounded-age SWR, never force a rebuild.
-    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs))
+    return await _in_pool("inbox-loops-http", 4, lambda: _cache_support().json_response(("loops", str(inbox.home), str(window or "7d")), _run_loop_op(lambda: _repopt().list_loops_and_repos(inbox.home, **kwargs))))
 
 
 @router.get("/loops/view")
-async def loop_view(lane: str, campaign: Optional[str] = None, profile: Optional[str] = None, compact: bool = True, refresh: bool = False) -> Dict[str, Any]:
+async def loop_view(lane: str, campaign: Optional[str] = None, profile: Optional[str] = None, compact: bool = True, refresh: bool = False) -> Response:
     home = _inbox(profile).home
-    return await _in_pool("inbox-loops-http", 4, _run_loop_op, lambda: _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh))
+    return await _in_pool("inbox-loops-http", 4, lambda: _cache_support().json_response(("loop_view", str(home), str(lane or "").strip(), str(campaign or ""), bool(compact)), _run_loop_op(lambda: _repopt().read_loop_view(home, lane, campaign, compact=compact, refresh=refresh))))
 
 
 @router.put("/lanes/{lane}/role-frequency")
