@@ -116,8 +116,13 @@ export function buildSidebarLaneRows({ loopsData, attention = [], matchLoopForEn
     ln => isActiveUnlinked(ln, extraByLane.get(ln)) || isActiveUnlinked(ln, projMixByLane.get(ln))
   )
 
+  const hideMissingLanes = ld.cp_available !== false
+  const visibleLoops = hideMissingLanes
+    ? loops.filter(l => (l?.status || l?.lane_status) !== 'missing_lane')
+    : loops
+
   const laneOrder = [...new Set([
-    ...loops.map(l => str(l.lane)),
+    ...visibleLoops.map(l => str(l.lane)),
     ...activeUnlinkedNames
   ].filter(Boolean))]
 
