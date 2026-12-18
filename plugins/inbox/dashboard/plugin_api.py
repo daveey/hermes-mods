@@ -256,9 +256,9 @@ def _stream_config():
 
 
 def _event_stream(config, callback):
-    ns = _load_helper_vars(_AURORA_ASKS.with_name("aurora_events.py"))
-    ns["TOPICS"] = (*ns["TOPICS"], "inbox")
-    return ns["EventStream"](*config, callback)
+    mod = _load_mtime_module(_AURORA_ASKS.with_name("aurora_events.py"), "_hermes_inbox_events")
+    if "inbox" not in mod.TOPICS: mod.TOPICS = (*mod.TOPICS, "inbox")
+    return mod.EventStream(*config, callback)
 
 
 def _signature(paths, *, cached=False) -> tuple:
