@@ -304,7 +304,7 @@ def test_cards_sse_refresh_reuses_profile_snapshot_until_sessions_or_write_inval
     assert first["items"][0]["session_id"] == "item-1"
     assert first["asks"][0]["id"] == "ask-1"
 
-    # Kanban cards SSE event marks items cache dirty without clearing profile cache:
+    # Kanban cards SSE event marks a one-shot cards-only token:
     # forced ?refresh=1 re-fetches Aurora asks immediately while reusing cached profile payload.
     watch.notify("cards", "t_1")
     second = api._get_items_cached(refresh=True)
@@ -313,15 +313,34 @@ def test_cards_sse_refresh_reuses_profile_snapshot_until_sessions_or_write_inval
     assert second["items"][0]["session_id"] == "item-1"
     assert second["asks"][0]["id"] == "ask-2"
 
+    # An explicit/safety ?refresh=1 WITHOUT a preceding cards SSE event must always read canonical profiles fresh.
+    manual = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 2
+    assert len(ask_calls) == 3
+    assert manual["items"][0]["session_id"] == "item-2"
+
+    # An inbox sidecar SSE event (topic="inbox") invalidates any pending cards-only token and forces a fresh read.
+    watch.notify("cards", "t_2")
+    watch.notify("inbox", "inbox")
+    sidecar = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 3
+    assert sidecar["items"][0]["session_id"] == "item-3"
+
+    # _event_stream subscribes to topic="inbox" in addition to session-panel's default topics.
+    stream = api._event_stream(("http://127.0.0.1:1", "fixture-token"), watch.notify)
+    import io
+    stream.consume(io.BytesIO(b'event: change\nid: 42\ndata: {"topic":"inbox","entity_id":"inbox"}\n\n'))
+    assert stream.cursor == "42"
+
     # A sessions SSE event invalidates the profile cache so the next forced refresh re-reads profiles.
     watch.notify("sessions", "sess-1")
     third = api._get_items_cached(refresh=True)
-    assert len(profile_calls) == 2
-    assert len(ask_calls) == 3
-    assert third["items"][0]["session_id"] == "item-2"
+    assert len(profile_calls) == 4
+    assert third["items"][0]["session_id"] == "item-4"
 
-    # When the CP SSE stream is disconnected/unhealthy, forced refresh never trusts cached profiles.
+    # When the CP SSE stream is disconnected/unhealthy, even a cards-notified refresh reads profiles fresh.
     watch.stream.healthy = False
+    watch.notify("cards", "t_3")
     fourth = api._get_items_cached(refresh=True)
-    assert len(profile_calls) == 3
-    assert fourth["items"][0]["session_id"] == "item-3"
+    assert len(profile_calls) == 5
+    assert fourth["items"][0]["session_id"] == "item-5"

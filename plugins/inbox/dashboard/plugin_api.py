@@ -256,8 +256,9 @@ def _stream_config():
 
 
 def _event_stream(config, callback):
-    path = _AURORA_ASKS.with_name("aurora_events.py")
-    return _load_mtime_module(path, "_hermes_inbox_events").EventStream(*config, callback)
+    ns = _load_helper_vars(_AURORA_ASKS.with_name("aurora_events.py"))
+    ns["TOPICS"] = (*ns["TOPICS"], "inbox")
+    return ns["EventStream"](*config, callback)
 
 
 def _signature(paths, *, cached=False) -> tuple:
@@ -338,11 +339,11 @@ class _Watch:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
         # Worker/lane telemetry events never mutate inbox items, asks, or social sessions.
+        ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
         if not (_event and _event[0] in ("workers", "lanes")):
-            _invalidate_items_cache(clear=False, stale=True, cards_only=bool(_event and _event[0] == "cards"))
+            ctx.copy().run(_invalidate_items_cache, False, stale=True, cards_only=bool(_event and _event[0] == "cards"))
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
-        ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
         ctx.run(self._emit or _emit, payload)
         return True
 
@@ -438,7 +439,12 @@ _ITEMS_EVENT_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
 _ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
 _ITEMS_DIRTY: set[ItemsCacheKey] = set()
-_ITEMS_PENDING: dict[ItemsCacheKey, tuple[int, concurrent.futures.Future]] = {}
+_ITEMS_PENDING: dict[ItemsCacheKey, tuple[int, concurrent.futures.Future]] = {}; _PROFILE_CACHE = None
+
+def _profile_cache():
+    global _PROFILE_CACHE
+    if _PROFILE_CACHE is None: _PROFILE_CACHE = _cache_support().ProfileSnapshotCache()
+    return _PROFILE_CACHE
 
 
 def _items_swr_enabled() -> bool:
@@ -449,7 +455,8 @@ def _items_swr_enabled() -> bool:
 
 def _invalidate_items_cache(clear: bool = True, *, stale: bool = False, cards_only: bool = False) -> None:
     global _ITEMS_GEN, _ITEMS_EVENT_GEN
-    if clear or (stale and not cards_only): _cache_support().profile_cache().invalidate()
+    if clear or (stale and not cards_only): _profile_cache().invalidate()
+    elif stale and cards_only: _profile_cache().mark_cards_only(_items_cache_key())
     with _ITEMS_CACHE_LOCK:
         if stale:
             _ITEMS_EVENT_GEN += 1
@@ -493,9 +500,10 @@ def _all_profile_payload(prof: str) -> dict:
     return result
 
 
-def _gather_items_payload(*, include_asks: bool = True, cards_only: bool = False) -> Dict[str, Any]:
+def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
     prof = _profile()
-    read_profiles = lambda: _cache_support().profile_cache().read((str(_store()._home().resolve()), prof), enabled=_items_swr_enabled(), cards_only=cards_only, compute=lambda: _all_profile_payload(prof), log=log)
+    healthy = bool(getattr(getattr(_watch(), "stream", None), "healthy", False))
+    read_profiles = lambda: _profile_cache().read(_items_cache_key(), enabled=_items_swr_enabled(), stream_healthy=healthy, compute=lambda: _all_profile_payload(prof))
     f_profiles = _pool("inbox-items", 4).submit(contextvars.copy_context().run, read_profiles)
     f_asks = _pool("inbox-items", 4).submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
     data = f_profiles.result()
@@ -524,9 +532,7 @@ def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str,
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
         start_event_gen = _ITEMS_EVENT_GEN
-        cards_only = len(key) == 2 and bool(getattr(getattr(_watch(), "stream", None), "healthy", False))
-    kw = {"cards_only": True} if cards_only and _gather_items_payload is _ORIG_GATHER_ITEMS else {}
-    payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload(**kw)
+    payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload()
     stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
@@ -590,7 +596,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
     return _cache_support().cold((key, generation), lambda: _refresh_items_cache(key))
 
 
-_DEFAULT_GET_ITEMS_CACHED = _get_items_cached; _ORIG_GATHER_ITEMS = _gather_items_payload
+_DEFAULT_GET_ITEMS_CACHED = _get_items_cached
 
 
 @router.get("/items")
@@ -1027,15 +1033,8 @@ async def vetting_summary(range: str = "6h", profile: Optional[str] = None) -> D
 
 
 @router.get("/vetting/history")
-async def vetting_history(
-    filter: Optional[str] = None,
-    card_id: Optional[str] = None,
-    range: Optional[str] = None,
-    limit: int = 50,
-    offset: Optional[int] = None,
-    include_failed: Optional[bool] = None,
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def vetting_history(filter: Optional[str] = None, card_id: Optional[str] = None, range: Optional[str] = None,
+                          limit: int = 50, offset: Optional[int] = None, include_failed: Optional[bool] = None, profile: Optional[str] = None) -> Dict[str, Any]:
     """Proxy GET /v1/vetting/history to Aurora Control Plane."""
     inbox = _inbox(profile)
     query: Dict[str, Any] = {"limit": max(1, min(int(limit or 50), 200))}
@@ -1296,6 +1295,7 @@ async def ensure_discuss(payload: Dict[str, Any] = Body(...), profile: Optional[
         )
 
     res = await _run(_ensure)
+    _profile_cache().invalidate()
     if res.get("created"):
         await _changed()
 
