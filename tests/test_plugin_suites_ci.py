@@ -574,9 +574,9 @@ class SuiteSelection(unittest.TestCase):
         self.assertEqual(self.pick("README.md", "core/README.md"), [])
 
     def test_importers_of_a_changed_plugin_are_selected(self):
-        picked = self.pick("plugins/inbox/__init__.py")
-        self.assertIn("plugins/inbox", picked)
-        self.assertIn("plugins/slack-workspace", picked)  # slack-workspace imports inbox
+        picked = self.pick("plugins/runners/__init__.py")
+        self.assertIn("plugins/runners", picked)
+        self.assertIn("plugins/merge-queues", picked)  # merge-queues references plugins/runners
         self.assertNotIn("tests", picked)  # repo-guards.yml runs tests/ on every push
 
     def test_skill_and_desktop_paths_map_to_their_suites(self):

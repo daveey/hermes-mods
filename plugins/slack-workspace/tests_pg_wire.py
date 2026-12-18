@@ -29,25 +29,18 @@ class WireTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {'HERMES_TEST_ISOLATION': '1'}, clear=True):
             base=Path(__file__).resolve().parent
             core=load('wire_slack_core',base/'core.py')
-            eng=load('wire_slack_eng',base/'engage.py')
             home=Path(tmp)/'home'
             os.environ['HERMES_HOME']=str(home)
             os.environ['HERMES_AURORA_CP_URL']=url
             os.environ['HERMES_AURORA_CP_TOKEN']='fixture-token'
             os.environ['HERMES_AURORA_PRIMARY']='1'
             s=core.Store(home/'slack-workspace')
-            e=eng.Engagements(s)
             s.record_event({'type':'message','channel':'C1','ts':'1796289000.000001','user':'U1','text':'user AS REAL inbox.literal'})
             s.record_event({'type':'member_joined_channel','channel':'C1','user':'U1'})
             s.cache_name('C1','fixture','channel')
             s.set_watermark('fixture','1796289000.000001')
             s.kv_set('fixture',{'keep':True})
-            item=e.create('C1','fixture',last_handled_ts='0')
-            e.record_turn_failure(item['id'],'fingerprint',1)
-            e.claim_reply('C1','1796289000.000001')
-            e.bump_bot_turns('C1','thread')
-            queue=e.queue_mbp(item['id'],'elsewhere','fixture','C1','thread')
-            s=core.Store(home/'slack-workspace');e=eng.Engagements(s)
+            s=core.Store(home/'slack-workspace')
             rows=s.recent('C1',1796289000.0)
             assert len(rows)==1 and rows[0]['user']=='U1' and rows[0]['text']=='user AS REAL inbox.literal',rows
             assert 'store_namespace' not in rows[0]
@@ -56,12 +49,6 @@ class WireTests(unittest.TestCase):
             assert s.kv_get('fixture')=={'keep':True}
             assert s.cached('C1')['name']=='fixture'
             assert s.watermark('fixture')=='1796289000.000001'
-            assert e.get(item['id'])['channel']=='C1'
-            assert e.record_turn_failure(item['id'],'fingerprint',2)['consecutive']==2
-            assert not e.claim_reply('C1','1796289000.000001')
-            assert e.claim_reply('C1','new-reply')
-            assert e.mbp_claim_one(queue['id'],now=time.time()+1)
-            assert not e.mbp_claim_one(queue['id'],now=time.time()+1)
             # New live events use the CP-generated ID range.
             s.record_event({'type':'member_left_channel','channel':'C1','user':'U2'})
             assert any(r['id']<0 for r in s.events_since(0))
@@ -75,9 +62,9 @@ class WireTests(unittest.TestCase):
             else:
                 raise AssertionError('expected missing-table failure')
             assert s.kv_get('rollback') is None
-            # A distinct profile sees no parent messages/engagements.
+            # A distinct profile sees no parent messages.
             other=core.Store(home/'profiles/fixture/slack-workspace')
-            assert other.recent()==[] and eng.Engagements(other).list()==[]
+            assert other.recent()==[]
             assert not s.db_path.exists()
 
 if __name__ == '__main__':

@@ -93,12 +93,11 @@ def owner_refusal(session_id: str | None, *, local_card_worker: bool = False) ->
         return None
     where = ", ".join(others) or "an unknown surface"
     if _ut._owner_slack_dm():
-        return (f"run_in_user_terminal is refused on Slack, even in the owner's own DM: it needs a healthy Hermes on "
-                f"the owner's Mac. This IS the owner's DM, so do not tell them it needs the owner. If they want a "
-                f"machine looked at or repaired (display, mouse, frozen app, reboot), call mac_ops_handoff with their "
-                f"request now: the owner-only machine agent diagnoses, repairs and posts a screenshot in this thread. "
-                f"Say in one line that you handed it over. Never hand over commands to paste, keyboard shortcuts or "
-                f"other do-it-yourself steps. Any other command: say it needs their Desktop/CLI chat.")
+        return ("run_in_user_terminal is refused on Slack, even in the owner's own DM: it opens a confirm window on "
+                "the owner's Mac and requires a local Desktop/CLI chat. This IS the owner's DM, so do not tell them "
+                "it needs the owner. Use tailnet_exec if remote machine diagnostics apply and are available, or say "
+                "it needs their Desktop/CLI chat. Never hand over commands to paste, keyboard shortcuts or other "
+                "do-it-yourself steps.")
     return (f"run_in_user_terminal is refused here: it opens a confirm window on the owner's Mac and is only "
             f"available in the owner's own chats (Desktop, CLI, TUI, API). This session is on {where}, so the "
             f"person asking may not be the owner. Do not run the command another way and do not hand it over "
