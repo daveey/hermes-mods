@@ -273,3 +273,74 @@ def test_worker_and_lane_events_broadcast_without_dirtying_items_cache(api, cano
     assert key not in api._ITEMS_DIRTY
     assert api._get_items_cached() is cached
     assert reads == [True] and scheduled == []
+
+
+def test_cards_sse_refresh_reuses_profile_snapshot_until_sessions_or_write_invalidation(api, monkeypatch):
+    profile_calls = []
+    ask_calls = []
+
+    def fake_profiles(prof):
+        profile_calls.append(prof)
+        return {
+            "items": [{"session_id": f"item-{len(profile_calls)}", "state": "open"}],
+            "social_sessions": [],
+            "discussions": {},
+        }
+
+    def fake_asks(prof):
+        ask_calls.append(prof)
+        return ([{"id": f"ask-{len(ask_calls)}", "card_id": "t_1", "status": "open"}], True)
+
+    monkeypatch.setattr(api, "_all_profile_payload", fake_profiles)
+    monkeypatch.setattr(api, "_all_asks", fake_asks)
+    monkeypatch.setattr(api, "_asks_configured", lambda: True)
+    watch = api._Watch(emit=lambda _: None)
+    watch.stream = SimpleNamespace(healthy=True)
+    monkeypatch.setattr(api, "_watch", lambda: watch)
+
+    # Initial cold read fetches both profiles and asks.
+    first = api._get_items_cached()
+    assert len(profile_calls) == 1 and len(ask_calls) == 1
+    assert first["items"][0]["session_id"] == "item-1"
+    assert first["asks"][0]["id"] == "ask-1"
+
+    # Kanban cards SSE event marks a one-shot cards-only token:
+    # forced ?refresh=1 re-fetches Aurora asks immediately while reusing cached profile payload.
+    watch.notify("cards", "t_1")
+    second = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 1
+    assert len(ask_calls) == 2
+    assert second["items"][0]["session_id"] == "item-1"
+    assert second["asks"][0]["id"] == "ask-2"
+
+    # An explicit/safety ?refresh=1 WITHOUT a preceding cards SSE event must always read canonical profiles fresh.
+    manual = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 2
+    assert len(ask_calls) == 3
+    assert manual["items"][0]["session_id"] == "item-2"
+
+    # An inbox sidecar SSE event (topic="inbox") invalidates any pending cards-only token and forces a fresh read.
+    watch.notify("cards", "t_2")
+    watch.notify("inbox", "inbox")
+    sidecar = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 3
+    assert sidecar["items"][0]["session_id"] == "item-3"
+
+    # _event_stream subscribes to topic="inbox" in addition to session-panel's default topics.
+    stream = api._event_stream(("http://127.0.0.1:1", "fixture-token"), watch.notify)
+    import io
+    stream.consume(io.BytesIO(b'event: change\nid: 42\ndata: {"topic":"inbox","entity_id":"inbox"}\n\n'))
+    assert stream.cursor == "42"
+
+    # A sessions SSE event invalidates the profile cache so the next forced refresh re-reads profiles.
+    watch.notify("sessions", "sess-1")
+    third = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 4
+    assert third["items"][0]["session_id"] == "item-4"
+
+    # When the CP SSE stream is disconnected/unhealthy, even a cards-notified refresh reads profiles fresh.
+    watch.stream.healthy = False
+    watch.notify("cards", "t_3")
+    fourth = api._get_items_cached(refresh=True)
+    assert len(profile_calls) == 5
+    assert fourth["items"][0]["session_id"] == "item-5"

@@ -256,8 +256,9 @@ def _stream_config():
 
 
 def _event_stream(config, callback):
-    path = _AURORA_ASKS.with_name("aurora_events.py")
-    return _load_mtime_module(path, "_hermes_inbox_events").EventStream(*config, callback)
+    mod = _load_mtime_module(_AURORA_ASKS.with_name("aurora_events.py"), "_hermes_inbox_events")
+    if "inbox" not in mod.TOPICS: mod.TOPICS = (*mod.TOPICS, "inbox")
+    return mod.EventStream(*config, callback)
 
 
 def _signature(paths, *, cached=False) -> tuple:
@@ -338,11 +339,11 @@ class _Watch:
             self.seq += 1
             payload = {"feed": FEED_ID, "seq": self.seq}
         # Worker/lane telemetry events never mutate inbox items, asks, or social sessions.
+        ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
         if not (_event and _event[0] in ("workers", "lanes")):
-            _invalidate_items_cache(clear=False, stale=True)
+            ctx.copy().run(_invalidate_items_cache, False, stale=True, cards_only=bool(_event and _event[0] == "cards"))
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
-        ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
         ctx.run(self._emit or _emit, payload)
         return True
 
@@ -438,7 +439,12 @@ _ITEMS_EVENT_GEN = 0
 ItemsCacheKey = Union[tuple[str, str], tuple[str, str, bool]]
 _ITEMS_CACHE: dict[ItemsCacheKey, tuple[float, Dict[str, Any]]] = {}; _ITEMS_REFRESHING: set[ItemsCacheKey] = set()
 _ITEMS_DIRTY: set[ItemsCacheKey] = set()
-_ITEMS_PENDING: dict[ItemsCacheKey, tuple[int, concurrent.futures.Future]] = {}
+_ITEMS_PENDING: dict[ItemsCacheKey, tuple[int, concurrent.futures.Future]] = {}; _PROFILE_CACHE = None
+
+def _profile_cache():
+    global _PROFILE_CACHE
+    if _PROFILE_CACHE is None: _PROFILE_CACHE = _cache_support().ProfileSnapshotCache()
+    return _PROFILE_CACHE
 
 
 def _items_swr_enabled() -> bool:
@@ -447,8 +453,10 @@ def _items_swr_enabled() -> bool:
     return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-def _invalidate_items_cache(clear: bool = True, *, stale: bool = False) -> None:
+def _invalidate_items_cache(clear: bool = True, *, stale: bool = False, cards_only: bool = False) -> None:
     global _ITEMS_GEN, _ITEMS_EVENT_GEN
+    if clear or (stale and not cards_only): _profile_cache().invalidate()
+    elif stale and cards_only: _profile_cache().mark_cards_only(_items_cache_key())
     with _ITEMS_CACHE_LOCK:
         if stale:
             _ITEMS_EVENT_GEN += 1
@@ -494,7 +502,9 @@ def _all_profile_payload(prof: str) -> dict:
 
 def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
     prof = _profile()
-    f_profiles = _pool("inbox-items", 4).submit(contextvars.copy_context().run, _all_profile_payload, prof)
+    healthy = bool(getattr(getattr(_watch(), "stream", None), "healthy", False))
+    read_profiles = lambda: _profile_cache().read(_items_cache_key(), enabled=_items_swr_enabled(), stream_healthy=healthy, compute=lambda: _all_profile_payload(prof))
+    f_profiles = _pool("inbox-items", 4).submit(contextvars.copy_context().run, read_profiles)
     f_asks = _pool("inbox-items", 4).submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
     data = f_profiles.result()
     asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
@@ -987,16 +997,12 @@ def _schedule_vetting_summary_refresh(key: tuple[str, str], home: Path, rng: str
         if key in _VETTING_SUMMARY_REFRESHING:
             return
         _VETTING_SUMMARY_REFRESHING.add(key)
-
     def _worker() -> None:
         try:
             _refresh_vetting_summary_cache(key, home, rng)
-        except Exception:
-            log.debug("inbox: background vetting summary refresh failed", exc_info=True)
+        except Exception: log.debug("inbox: background vetting summary refresh failed", exc_info=True)
         finally:
-            with _VETTING_SUMMARY_CACHE_LOCK:
-                _VETTING_SUMMARY_REFRESHING.discard(key)
-
+            with _VETTING_SUMMARY_CACHE_LOCK: _VETTING_SUMMARY_REFRESHING.discard(key)
     threading.Thread(target=_worker, name="inbox-vetting-summary-refresh", daemon=True).start()
 
 
@@ -1027,15 +1033,8 @@ async def vetting_summary(range: str = "6h", profile: Optional[str] = None) -> D
 
 
 @router.get("/vetting/history")
-async def vetting_history(
-    filter: Optional[str] = None,
-    card_id: Optional[str] = None,
-    range: Optional[str] = None,
-    limit: int = 50,
-    offset: Optional[int] = None,
-    include_failed: Optional[bool] = None,
-    profile: Optional[str] = None,
-) -> Dict[str, Any]:
+async def vetting_history(filter: Optional[str] = None, card_id: Optional[str] = None, range: Optional[str] = None,
+                          limit: int = 50, offset: Optional[int] = None, include_failed: Optional[bool] = None, profile: Optional[str] = None) -> Dict[str, Any]:
     """Proxy GET /v1/vetting/history to Aurora Control Plane."""
     inbox = _inbox(profile)
     query: Dict[str, Any] = {"limit": max(1, min(int(limit or 50), 200))}
@@ -1296,6 +1295,7 @@ async def ensure_discuss(payload: Dict[str, Any] = Body(...), profile: Optional[
         )
 
     res = await _run(_ensure)
+    _profile_cache().invalidate()
     if res.get("created"):
         await _changed()
 

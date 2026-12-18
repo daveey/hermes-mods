@@ -142,3 +142,50 @@ def json_response(slot_key: tuple, payload: object):
     from fastapi.encoders import jsonable_encoder
 
     return Response(content=encode_json_bytes(slot_key, payload, jsonable_encoder), media_type="application/json")
+
+
+class ProfileSnapshotCache:
+    """Bounded warm cache for sidecar/session profile payloads across card-only SSE bursts.
+
+    Aurora Kanban ``cards`` SSE events only mutate Attention Inbox ``asks`` (never ``inbox.items``,
+    ``inbox.discussions``, or ``pr`` ``social_sessions``). Reusing a recently computed profile
+    snapshot across a ``cards``-only refresh token eliminates ~300 ms of redundant CP session and
+    sidecar reads per burst while guaranteeing canonical fresh reads on ordinary ``?refresh=1``
+    calls, ``sessions``/``inbox``/resync SSE events, or local writes.
+    """
+
+    def __init__(self, *, ttl_s: float = 12.0, max_entries: int = 32) -> None:
+        self.ttl_s = ttl_s
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._cards_tokens: set[tuple[str, str]] = set()
+        self._cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._gen += 1
+            self._cards_tokens.clear()
+            self._cache.clear()
+
+    def mark_cards_only(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            self._cards_tokens.add(key)
+
+    def read(self, key: tuple[str, str], *, enabled: bool, stream_healthy: bool, compute) -> dict:
+        if not enabled:
+            return compute()
+        with self._lock:
+            cards_only = key in self._cards_tokens
+            self._cards_tokens.discard(key)
+            if cards_only and stream_healthy:
+                hit = self._cache.get(key)
+                if hit is not None and (time.monotonic() - hit[0]) < self.ttl_s:
+                    return hit[1]
+            start_gen = self._gen
+        data = compute()
+        with self._lock:
+            if self._gen == start_gen:
+                self._cache[key] = (time.monotonic(), data)
+                evict_oldest(self._cache, self.max_entries)
+        return data

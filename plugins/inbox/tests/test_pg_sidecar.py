@@ -227,7 +227,7 @@ def test_sse_reconnect_replays_cursor_and_resync_in_captured_scope(live, monkeyp
     assert ('home', 'named') in api._ITEMS_DIRTY
     assert requests[1].get_header('Last-event-id') == '19'
     params = urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1].full_url).query)
-    assert params == {'cursor': ['19'], 'topics': ['cards,lanes,workers,sessions']}
+    assert params == {'cursor': ['19'], 'topics': ['cards,lanes,workers,sessions,inbox']}
 
 
 def test_postwrite_push_failure_preserves_completed_write(live, monkeypatch):

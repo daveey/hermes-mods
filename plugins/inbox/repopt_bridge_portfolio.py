@@ -90,7 +90,7 @@ def _ask_lane(ask: dict[str, Any]) -> str:
 
 
 _LIST_DIRTY: set[str] = set()
-_REVALIDATE_MIN_AGE_S = 5.0
+_REVALIDATE_MIN_AGE_S = 12.0
 _BG_REFRESH = threading.local()
 
 
