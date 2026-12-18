@@ -23,10 +23,9 @@ Invariants (each has a test in `tests/test_remote_*.py` or `../session-mentions/
    command, reason, cwd and origin are shown as `^[`-style text, so a relayed command cannot redraw the window.
    The refusal is by surface, not by person, and stays for the owner's own Slack DM too (arbitrary shell still needs
    the y-window). For that one case, detected from Slack-verified session fields (`owner.slack_user_ids` +
-   DM), the refusal text changes: it tells the agent to call `mac_ops_handoff`, which passes a machine problem to
-   the owner-only `mac-ops` profile (plugins `slack-workspace` `ownerops.py` + `mac-ops`), and never to hand over
-   commands, paste-it steps or keyboard shortcuts. Channels and other users get the old text. Test:
-   `test_owner_dm_refusal_routes_to_ops_not_paste_it`.
+   DM), the refusal text acknowledges it is the owner's DM, points to `tailnet_exec` (if available) or a local
+   Desktop/CLI chat, and forbids handing over commands, paste-it steps or keyboard shortcuts. Channels and other
+   users get the general refusal text. Test: `test_owner_dm_refusal_routes_to_ops_not_paste_it`.
 4. No Desktop courier for that Mac online -> the tool errors at once (no outbox write). A live courier that does
    not claim the request within 15 s -> error and the request is withdrawn.
 5. A loaded Mac must not read as "no Desktop connected" or fail the run on one stall
@@ -128,7 +127,6 @@ remote agent polls results/<id>.json; one start request, then status requests of
 
 ```
 cd plugins/user-terminal && uv run --with pytest --with fastapi --with httpx python -m pytest -q -p no:cacheprovider tests/test_remote_relay.py tests/test_remote_withdrawal.py
-cd plugins/slack-workspace && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_ownerops.py
 cd plugins/mac-ops && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_mac_ops.py
 cd plugins/session-mentions && node --test --test-reporter=tap tests/user-terminal.test.mjs tests/courier-liveness.test.mjs
 ```

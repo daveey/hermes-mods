@@ -16,9 +16,10 @@ turn uses the auto-tier scope and runs now. Any other turn (channel thread, anot
 approval-tier broker request (grant=once) that DMs the owner host + command + requester; the command runs only
 when the model calls the tool again with that request_id after the owner approved, and it runs the command
 stored with the request, not new model text. Only the same Slack user + channel (or the owner's DM) can collect
-it. MAC_OPS_* identity is honoured only outside a gateway process. This plugin never approves anything. The one
+it. This plugin never approves anything. The one
 exception to the request is a profile's own ``auto_hosts`` opt-in: its local turns (no remote chat user) run on the auto
-scope on those hosts, audited with ``approval: auto_hosts``.
+scope on those hosts, audited with ``approval: auto_hosts``. Setting ``tailnet.slack_owner_dm_only: true`` hides and
+refuses all tailnet tools on Slack outside the owner's verified 1:1 DM.
 
 Approval text (shown in full, never cut; refused if over the broker's 1000-char limit): gateway-bound requester,
 host and a sha256 of the exact job first, then the model-written reason/command JSON-quoted so they can't fake a
@@ -31,6 +32,7 @@ Config (profile config.yaml)::
       hosts_file: ~/.hermes/tailnet/hosts.yaml     # default: <hermes home>/tailnet/hosts.yaml
       broker: ~/.local/bin/token-broker
       auto_hosts: [mini]     # local CLI, Desktop and automation turns; never Slack
+      slack_owner_dm_only: false  # when true, hide + refuse all tailnet tools on Slack outside owner's 1:1 DM
 
 hosts.yaml::
 
@@ -173,36 +175,70 @@ def _session(name: str) -> str:
         return os.environ.get("HERMES_SESSION_" + name, "")
 
 
-def _gateway_session_bound() -> bool:
-    """True in a gateway process (it binds per-message session vars) or when this turn has a session platform."""
+def _turn_authority() -> tuple[Any, bool, bool]:
+    """Return (authority_or_None, engaged, shared_session) from gateway.session_context when bound."""
     try:
-        from gateway.session_context import session_context_engaged  # type: ignore
-        if session_context_engaged():
-            return True
+        import gateway.session_context as _sc  # type: ignore
     except Exception:
-        pass
-    return bool(_session("PLATFORM"))
+        return None, False, False
+    ev = _sc._SESSION_TURN_EVENT.get()
+    shared = bool(getattr(getattr(ev, "source", None), "shared_session", False)) if ev is not None else False
+    if _sc._SENDER_AUTHORITY.get() is not None:
+        return _sc.current_sender_authority(), True, shared
+    if getattr(_sc.current_sender_authority, "__module__", "") != "gateway.session_context":
+        return _sc.current_sender_authority(), True, shared
+    if ev is not None and hasattr(ev, "sender_id") and not ev.sender_id():
+        return _sc.current_sender_authority(), True, shared
+    return None, False, shared
 
 
 def requester(inv: Inventory, extra_owners: frozenset = frozenset()) -> dict:
-    """Who this turn is, from gateway-bound identity. owner=True only for the owner's own Slack DM."""
+    """Who this turn is, from gateway-bound identity. owner=True only for the owner's own 1:1 Slack DM."""
     owners = inv.owners | extra_owners
-    # The owner-only mac-ops profile gets its turn from the gateway via MAC_OPS_* (a Slack-verified owner DM),
-    # set on the `hermes chat` subprocess it spawns. Never honour it inside a gateway process that binds
-    # per-message sessions: there os.environ is shared by every concurrent turn, so a stray MAC_OPS_* would make
-    # a stranger's channel turn an owner turn.
-    ch, th, ow = (os.environ.get("MAC_OPS_CHANNEL", ""), os.environ.get("MAC_OPS_THREAD", ""),
-                  os.environ.get("MAC_OPS_OWNER", ""))
-    if ch.startswith("D") and th and ow and ow in owners and not _gateway_session_bound():
-        return {"owner": True, "user": ow, "channel": ch, "thread": th, "via": "mac-ops",
-                "bot_home": os.environ.get("MAC_OPS_BOT_HOME", "")}
-    platform, ctype = _session("PLATFORM"), _session("CHAT_TYPE")
-    user, chat, thread = _session("USER_ID"), _session("CHAT_ID"), _session("THREAD_ID")
+    auth, auth_engaged, shared_session = _turn_authority()
+    platform = ((str(getattr(auth, "platform", "") or "")) if auth_engaged else "") or _session("PLATFORM")
+    ctype = _session("CHAT_TYPE")
+    chat, thread = _session("CHAT_ID"), _session("THREAD_ID")
     name = _session("USER_NAME")
-    is_owner = (platform.lower() == "slack" and ctype.lower() in ("dm", "im") and user in owners
-                and chat.startswith("D"))
+    if auth_engaged:
+        user = str(getattr(auth, "user_id", "") or "")
+        verified_owner = (
+            str(getattr(auth, "platform", "") or "").lower() == "slack"
+            and getattr(auth, "role", "") == "owner"
+            and bool(user)
+            and user in owners
+        )
+    else:
+        user = _session("ACTOR_ID") or _session("USER_ID")
+        verified_owner = (
+            platform.lower() == "slack"
+            and ctype.lower() in ("dm", "im")
+            and bool(user)
+            and user in owners
+        )
+    is_owner = (
+        verified_owner
+        and chat.startswith("D")
+        and not shared_session
+        and (not ctype or ctype.lower() in ("dm", "im"))
+    )
     return {"owner": bool(is_owner), "user": user or "", "channel": chat, "thread": thread, "name": name,
             "platform": platform, "via": "session", "bot_home": ""}
+
+
+def _is_slack_session(req: Optional[dict] = None) -> bool:
+    if req is not None and (req.get("platform") or "").strip().lower() == "slack":
+        return True
+    auth, auth_engaged, _ = _turn_authority()
+    if auth_engaged and str(getattr(auth, "platform", "") or "").strip().lower() == "slack":
+        return True
+    return _session("PLATFORM").strip().lower() == "slack"
+
+
+def _slack_owner_dm_refusal(req: dict) -> str:
+    if settings().get("slack_owner_dm_only") and _is_slack_session(req) and not req.get("owner"):
+        return _jerr("tailnet tools are restricted to the owner's 1:1 Slack DM on this profile", ran=False)
+    return ""
 
 
 def local_auto(req: dict, host: str) -> bool:
@@ -621,6 +657,10 @@ def _common(args: dict) -> tuple:
         inv = load_inventory()
     except Exception as exc:
         return None, None, "", _jerr(f"tailnet inventory unavailable: {type(exc).__name__}")
+    req = requester(inv)
+    refusal = _slack_owner_dm_refusal(req)
+    if refusal:
+        return None, None, "", refusal
     host = str(args.get("host") or "").strip().lower()
     entry = inv.get(host)
     if not entry:
@@ -631,7 +671,7 @@ def _common(args: dict) -> tuple:
             f"use your host's dedicated SSH slot key or Aurora CP API instead.",
             ran=False,
         )
-    return inv, requester(inv), host, ""
+    return inv, req, host, ""
 
 
 def tool_hosts(args: dict, **_: Any) -> str:
@@ -639,6 +679,9 @@ def tool_hosts(args: dict, **_: Any) -> str:
         inv = load_inventory()
     except Exception as exc:
         return _jerr(f"tailnet inventory unavailable: {type(exc).__name__}")
+    refusal = _slack_owner_dm_refusal(requester(inv))
+    if refusal:
+        return refusal
     rows = [{"host": n, "os": h["os"], "via": h["via"], "exec": h["exec"], "notes": h["notes"]}
             for n, h in sorted(inv.hosts.items()) if h["via"] != "!invalid"]
     return json.dumps({"ok": True, "hosts": rows})
@@ -833,12 +876,46 @@ def pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[d
     return {"action": "block", "message": msg}
 
 
+def _expire_tool_defs_verdict() -> None:
+    """Prevent tools.schemas._tool_defs_cache from memoizing per-turn owner-DM visibility across turns."""
+    try:
+        from tools import registry as _treg  # type: ignore
+        note = getattr(_treg, "_note_verdict_expiry", None)
+        if callable(note):
+            note(0.0)
+    except Exception:
+        pass
+
+
+def _tool_available() -> bool:
+    if not hosts_file().is_file():
+        return False
+    if settings().get("slack_owner_dm_only"):
+        _expire_tool_defs_verdict()
+        if _is_slack_session():
+            try:
+                inv = load_inventory()
+            except Exception:
+                return False
+            return bool(requester(inv).get("owner"))
+    return True
+
+
+def _wrap_no_cache_check(fn: Callable) -> Callable:
+    try:
+        from tools.registry import no_cache_check_fn  # type: ignore
+        return no_cache_check_fn(fn)
+    except Exception:
+        return fn
+
+
 def register(ctx) -> None:
     # The workload policy is machine-wide: guard the terminal path even where the tailnet tools are off.
     if hasattr(ctx, "register_hook"):
         ctx.register_hook("pre_tool_call", pre_tool_call)
     if not enabled():
         return
+    check_fn = _wrap_no_cache_check(_tool_available)
     for name, (desc, props, required, fn) in SCHEMAS.items():
         def handler(args, _fn=fn, **kw):
             try:
@@ -849,4 +926,4 @@ def register(ctx) -> None:
         schema = {"name": name, "description": desc,
                   "parameters": {"type": "object", "properties": props, "required": required}}
         ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handler, description=desc,
-                          check_fn=lambda: hosts_file().is_file())
+                          check_fn=check_fn)

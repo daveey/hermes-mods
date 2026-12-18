@@ -61,24 +61,39 @@ class FakeSlack:
             {"id": "C2", "name": "proj-x", "is_member": False},
             {"id": "C3", "name": "random", "is_member": False},
         ]
-        self.users = {"UADMIN": "david", "UBOB": "bob", "UBOT": "alpha"}
+        self.users = {"UADMIN": "admin", "UBOB": "bob", "UBOT": "bot"}
+        self.user_meta = {}
+        self.team_id = "T1"
 
     def __call__(self, token, method, params=None, **_):
         params = params or {}
         self.calls.append((method, params))
+        if method == "auth.test":
+            return {"ok": True, "user_id": "UBOT", "team_id": self.team_id}
         if method == "conversations.list":
             return {"ok": True, "channels": [dict(c) for c in self.channels]}
         if method == "conversations.info":
             cid = params["channel"]
-            if cid.startswith("G"):
-                return {"ok": True, "channel": {"id": cid, "name": "secret", "is_private": True}}
             for c in self.channels:
                 if c["id"] == cid:
                     return {"ok": True, "channel": c}
+            if cid.startswith("G"):
+                return {"ok": True, "channel": {"id": cid, "name": "secret", "is_private": True}}
+            if cid.startswith("D"):
+                return {"ok": True, "channel": {"id": cid, "is_im": True, "user": cid[1:]}}
             raise core.SlackError(method, "channel_not_found")
         if method == "users.info":
-            return {"ok": True, "user": {"id": params["user"], "name": self.users.get(params["user"], "x"),
-                                         "profile": {"display_name": self.users.get(params["user"], "")}}}
+            uid = params["user"]
+            meta = self.user_meta.get(uid, {})
+            if meta.get("raise"):
+                raise core.SlackError(method, str(meta["raise"]))
+            return {"ok": True, "user": {
+                "id": uid,
+                "name": self.users.get(uid, "x"),
+                "team_id": meta.get("team_id", self.team_id),
+                "profile": {"display_name": self.users.get(uid, "")},
+                **{k: v for k, v in meta.items() if k not in ("team_id", "raise")},
+            }}
         if method == "conversations.join":
             for c in self.channels:
                 if c["id"] == params["channel"]:
@@ -195,9 +210,16 @@ def test_join_always_sets_auto_join(env):
     assert out["joined"] == ["#random"] and "approval" not in out
 
 
-def test_admin_requester_joins_directly(env):
+def test_admin_requester_joins_directly_only_in_1to1_dm(env):
     st, fake, session = env
     session["USER_ID"] = "UADMIN"
+    # Speaking in a shared channel C1 does NOT grant trusted=True
+    assert st.requester()["trusted"] is False
+    pending = json.loads(sw.tool_join(st, {"channels": ["proj-x"]}))
+    assert pending["joined"] == [] and pending["approval"]["status"] == "pending_approval"
+    # Speaking in verified 1:1 DM DUADMIN grants trusted=True
+    session["CHAT_ID"] = "DUADMIN"
+    assert st.requester()["trusted"] is True
     out = json.loads(sw.tool_join(st, {"channels": ["*"]}))
     assert sorted(out["joined"]) == ["#proj-x", "#random"]
 
@@ -206,7 +228,12 @@ def test_private_read_guard(env):
     st, fake, session = env
     out = json.loads(sw.tool_api(st, {"method": "conversations.history", "params": {"channel": "G9"}}))
     assert "private" in out["error"]
+    # Owner/admin in #general (C1) still cannot read another private conversation G9
     session["USER_ID"] = "UADMIN"
+    out = json.loads(sw.tool_api(st, {"method": "conversations.history", "params": {"channel": "G9"}}))
+    assert "private" in out["error"]
+    # Owner/admin in verified 1:1 DM can read G9
+    session["CHAT_ID"] = "DUADMIN"
     out = json.loads(sw.tool_api(st, {"method": "conversations.history", "params": {"channel": "G9"}}))
     assert out.get("ok") is True
 
@@ -276,63 +303,290 @@ def test_observer_middleware_records_and_continues(env):
     assert called == [1] and st.store.recent("C1")[0]["text"] == "yo"
 
 
-def test_middleware_swallows_engaged_channel_and_kicks_follower_once(env):
+def test_admins_unions_owner_admin_group_admin_and_policy(env):
+    st, _, _ = env
+    st.adapter.config.extra = {
+        "allow_owner_from": ["U0OWNER01"],
+        "allow_admin_from": "U0ADMIN01, U0ADMIN02",
+        "group_allow_admin_from": ["U0GRP0001"],
+    }
+    st.store.update_policy(admins=["U0POL0001"])
+    assert st.admins() == {"U0OWNER01", "U0ADMIN01", "U0ADMIN02", "U0GRP0001", "U0POL0001"}
+
+
+def test_sender_authority_mixed_sender_downgrade_and_shared_session_reject_trust(env, monkeypatch):
+    from contextvars import ContextVar
+
+    st, fake, session = env
+    st.adapter.config.extra = {"allow_owner_from": ["U0OWNER01"]}
+    fake.users["U0OWNER01"] = "owner"
+    session["USER_ID"] = "U0OWNER01"
+    session["CHAT_ID"] = "D0OWNERDM1"
+
+    auth_var = ContextVar("test_sender_authority", default=None)
+    ev_var = ContextVar("test_turn_event", default=None)
+
+    def current_auth():
+        a = auth_var.get()
+        ev = ev_var.get()
+        if a is not None and ev is not None and ev.sender_id() != a.user_id:
+            return types.SimpleNamespace(role="member", platform=a.platform, user_id="")
+        return a
+
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc._SENDER_AUTHORITY = auth_var
+    fake_sc._SESSION_TURN_EVENT = ev_var
+    fake_sc.current_sender_authority = current_auth
+    fake_sc.get_session_env = lambda k, d="": session.get(k[len("HERMES_SESSION_"):], d)
+    monkeypatch.setitem(sys.modules, "gateway", types.ModuleType("gateway"))
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+
+    # 1:1 owner DM with matching turn event -> trusted=True, external=False
+    auth_var.set(types.SimpleNamespace(role="owner", platform="slack", user_id="U0OWNER01"))
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: "U0OWNER01",
+        source=types.SimpleNamespace(shared_session=False),
+    ))
+    who = st.requester()
+    assert who["trusted"] is True and who["external"] is False and who["user"] == "U0OWNER01"
+
+    # MPIM / shared_session=True -> trusted=False even if chat starts with D and user is owner
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: "U0OWNER01",
+        source=types.SimpleNamespace(shared_session=True),
+    ))
+    who = st.requester()
+    assert who["trusted"] is False
+
+    # Mixed-sender steer downgraded current_sender_authority() to user_id="" while
+    # HERMES_SESSION_USER_ID still holds U0OWNER01 -> NEVER falls back to HERMES_SESSION_USER_ID!
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: "",
+        source=types.SimpleNamespace(shared_session=False),
+    ))
+    who = st.requester()
+    assert who["user"] == "" and who["trusted"] is False and who["external"] is True
+
+
+def test_public_channels_preserves_ext_shared_in_cache(env):
     st, fake, _ = env
-    import asyncio
-
-    class App:
-        def use(self, fn):
-            self.mw = fn
-
-    class Runner:
-        kicked = []
-
-        def kick(self, eid):
-            self.kicked.append(eid)
-
-    app = App()
-    sw._make_factory(st)(app, st.adapter)
-    st.runner = Runner()
-    e = st.engs.create("C1", "follow")
-    called = []
-
-    async def nxt():
-        called.append(1)
-
-    ts = f"{time.time() + 1:.6f}"
-    text = f"<@{st.bot_user_id()}> help"
-    for ev in ({"type": "message", "channel": "C1", "ts": ts, "user": "UBOB", "text": text},
-               {"type": "app_mention", "channel": "C1", "ts": ts, "user": "UBOB", "text": text},
-               {"type": "message", "channel": "C2", "ts": ts, "user": "UBOB", "text": "elsewhere"}):
-        out = asyncio.run(app.mw({"type": "event_callback", "team_id": "T1", "event": ev}, nxt))
-        if ev["channel"] == "C1":  # bolt does not inject `resp`; the swallow must still ack with a 200
-            assert getattr(out, "status", None) == 200
-    assert called == [1]  # only the unengaged channel reaches the ambient bot
-    assert Runner.kicked == [e["id"]]
+    fake.channels.append({"id": "C0EXT0001", "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    fake.channels.append({"id": "C0ORG0001", "name": "org-shared", "is_member": True, "is_org_shared": True})
+    st.public_channels(max_age=0)
+    assert st.channel_info("C0EXT0001")["ext_shared"] is True
+    assert st.channel_info("C0ORG0001")["ext_shared"] is True
+    assert st.channel_info("C1")["ext_shared"] is False
+    # channel_shared / channel_unshared invalidates cached channel entry
+    st.store.record_event({"type": "channel_shared", "channel": "C1"})
+    assert st.store.cached("C1") is None
 
 
-# ---- typed inbox cards fall back to plain ones ------------------------------------------------------
-def test_post_typed_falls_back_when_the_inbox_has_no_such_type_or_no_card_types():
-    calls = []
+@pytest.mark.parametrize("case", [
+    "ext_shared",
+    "org_shared",
+    "pending_ext_shared",
+    "channel_unknown",
+    "restricted_guest",
+    "ultra_restricted_guest",
+    "stranger",
+    "foreign_team",
+    "missing_user_team",
+    "missing_bot_team",
+    "user_lookup_error",
+])
+def test_requester_external_fails_closed(env, case):
+    st, fake, session = env
+    fake.team_id = "T0TEAM001"
+    if case == "missing_bot_team":
+        # Multi-workspace adapter with unbound SCOPE_ID -> bot_team_id() is "" -> must fail closed!
+        st.adapter._team_clients = {
+            "T0TEAM001": types.SimpleNamespace(token="xoxb-test"),
+            "T0TEAM002": types.SimpleNamespace(token="xoxb-test-2"),
+        }
+    else:
+        st.adapter._team_clients = {"T0TEAM001": types.SimpleNamespace(token="xoxb-test")}
+    cid = "C0EXT0001"
+    uid = "U0ACTOR01"
+    fake.users[uid] = "actor"
+    chan = {"id": cid, "name": "room", "is_member": True}
+    if case == "ext_shared":
+        chan["is_ext_shared"] = True
+    elif case == "org_shared":
+        chan["is_org_shared"] = True
+    elif case == "pending_ext_shared":
+        chan["is_pending_ext_shared"] = True
+    if case != "channel_unknown":
+        fake.channels.append(chan)
+    if case == "restricted_guest":
+        fake.user_meta[uid] = {"is_restricted": True}
+    elif case == "ultra_restricted_guest":
+        fake.user_meta[uid] = {"is_ultra_restricted": True}
+    elif case == "stranger":
+        fake.user_meta[uid] = {"is_stranger": True}
+    elif case == "foreign_team":
+        fake.user_meta[uid] = {"team_id": "T0FOREIGN1"}
+    elif case == "missing_user_team":
+        fake.user_meta[uid] = {"team_id": ""}
+    elif case == "user_lookup_error":
+        fake.user_meta[uid] = {"raise": "user_not_found"}
 
-    class Old:  # an inbox store from before card types
-        def post(self, title, body, accept_prompt, key=None, poster=None):
-            calls.append(("old", key)); return {"session_id": "s"}
+    session["CHAT_ID"] = cid
+    session["USER_ID"] = uid
+    who = st.requester()
+    assert who["trusted"] is False
+    assert who["external"] is True
 
-    class NoType:  # a host whose skills dir lacks the type
-        def post(self, title, body, accept_prompt, key=None, poster=None, type=None, fields=None):
-            if type:
-                raise ValueError("unknown card type 'slack-reply'")
-            calls.append(("plain", key)); return {"session_id": "s"}
 
-    class Bad:
-        def post(self, *a, **k):
-            raise ValueError("title is required")
-    assert sw._post_typed(Old(), "t", "b", "a", key="k", type="slack-reply", fields={})["session_id"] == "s"
-    assert sw._post_typed(NoType(), "t", "b", "a", key="k", type="slack-reply", fields={})["session_id"] == "s"
-    assert calls == [("old", "k"), ("plain", "k")]
-    with pytest.raises(ValueError):
-        sw._post_typed(Bad(), "", "b", "a", type="slack-reply")
+def test_legacy_unversioned_names_cache_rows_are_revalidated_and_standalone_bot_team_id_fetches_auth_test(env, tmp_path, monkeypatch):
+    st, fake, session = env
+    cid = "C0EXT0001"
+    uid = "U0STRANGER"
+    fake.channels.append({"id": cid, "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    fake.users[uid] = "stranger"
+    fake.user_meta[uid] = {"is_stranger": True, "team_id": "T0FOREIGN1"}
+
+    # Simulate pre-deploy <72h Aurora names cache rows lacking v=2 security fields:
+    # pre-deploy public_channels() wrote extra="{}" and pre-deploy user_name() lacked "stranger".
+    st.store.cache_name(cid, "ext-partner", "channel", False, {})
+    st.store.cache_name(uid, "stranger", "user", False, {"bot": False, "team": "T1", "guest": False})
+
+    session["CHAT_ID"] = cid
+    session["USER_ID"] = "UBOB"
+    assert st.channel_info(cid)["ext_shared"] is True
+    assert st.requester()["external"] is True
+
+    session["CHAT_ID"] = "C1"
+    session["USER_ID"] = uid
+    assert st.user_info(uid)["stranger"] is True
+    assert st.requester()["external"] is True
+
+    # Standalone State (adapter=None) populates _standalone_team_id on demand inside bot_team_id()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-standalone")
+    standalone = sw.State(tmp_path / "standalone" / "slack-workspace")
+    assert standalone.bot_team_id() == "T1"
+
+
+def test_render_text_blocks_private_channel_and_external_user_name_oracles(env):
+    st, fake, session = env
+    ext_cid = "C0EXT0001"
+    fake.channels.append({"id": ext_cid, "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    now = time.time()
+
+    # 1. Internal non-admin public channel (#general / C1):
+    #    <#C2> (public) and <@UADMIN> resolve, while <#G9> (private #secret) MUST NOT leak "#secret"!
+    session["CHAT_ID"] = "C1"
+    session["USER_ID"] = "UBOB"
+    st.store.record_event({
+        "type": "message",
+        "channel": "C1",
+        "ts": f"{now - 20:.6f}",
+        "user": "UBOB",
+        "text": "probe <#G9> and <#C2> for <@UADMIN>",
+    })
+    internal_recent = json.loads(sw.tool_recent(st, {"channel": "C1"}))
+    joined_internal = "\n".join(internal_recent["messages"])
+    assert "#secret" not in joined_internal
+    assert "<#G9>" in joined_internal
+    assert "#proj-x" in joined_internal
+    assert "@admin" in joined_internal
+
+    # 2. External Slack Connect channel (C0EXT0001):
+    #    Neither tool_recent nor pre_llm_call may resolve <#G9>, <#C2>, or <@UADMIN> (zero users.info or
+    #    cross-channel conversations.info calls!), while <#C0EXT0001> and <@UEXT01|Pat> render safely.
+    session["CHAT_ID"] = ext_cid
+    session["USER_ID"] = "UBOB"
+    session["MESSAGE_ID"] = f"{now:.6f}"
+    st.store.record_event({
+        "type": "message",
+        "channel": ext_cid,
+        "ts": f"{now - 10:.6f}",
+        "user": "UBOB",
+        "text": "ext probe <#G9> <#C2> <#C0EXT0001> <@U0UNSEEN1> <@U0UNSEEN2|Pat>",
+    })
+    # Prime current channel + requester check, then clear fake.calls to prove rendering makes 0 oracle calls.
+    assert st.requester()["external"] is True
+    fake.calls.clear()
+
+    ext_recent = json.loads(sw.tool_recent(st, {"channel": ext_cid}))
+    ext_msg = "\n".join(ext_recent["messages"])
+    assert "#secret" not in ext_msg and "<#G9>" in ext_msg
+    assert "#proj-x" not in ext_msg and "<#C2>" in ext_msg
+    assert "#ext-partner" in ext_msg
+    assert "<@U0UNSEEN1>" in ext_msg
+    assert "@Pat" in ext_msg
+    assert fake.calls == []
+
+    hook_out = sw._make_context_hook(st)(platform="slack", session_id="s-ext")["context"]
+    assert "#secret" not in hook_out and "<#G9>" in hook_out
+    assert "#proj-x" not in hook_out and "<#C2>" in hook_out
+    assert "<@U0UNSEEN1>" in hook_out and "@Pat" in hook_out
+    assert fake.calls == []
+
+
+def test_external_fence_enforces_default_deny_across_all_four_tools(env):
+    st, fake, session = env
+    cid = "C0EXT0001"
+    fake.channels.append({"id": cid, "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    session["CHAT_ID"] = cid
+    session["USER_ID"] = "UBOB"
+    now = time.time()
+    st.store.record_event({"type": "message", "channel": cid, "ts": f"{now - 10:.6f}", "user": "UBOB", "text": "hello ext"})
+    st.store.record_event({"type": "message", "channel": "C1", "ts": f"{now - 5:.6f}", "user": "UBOB", "text": "internal"})
+    fake.calls.clear()
+
+    # 1. slack_join and slack_request: hard-refused immediately without listing channels or leaking admins
+    join_out = json.loads(sw.tool_join(st, {"channels": ["proj-x"], "reason": "sneak"}))
+    assert "error" in join_out
+    req_out = json.loads(sw.tool_request(st, {}))
+    assert "error" in req_out and "admins" not in req_out
+    assert not any(m in ("conversations.list", "conversations.open") for m, _ in fake.calls)
+
+    # 2. slack_recent: summary and cross-channel refused without conversations.list; same-channel ID allowed
+    assert "error" in json.loads(sw.tool_recent(st, {}))
+    assert "error" in json.loads(sw.tool_recent(st, {"channel": "C1"}))
+    assert "error" in json.loads(sw.tool_recent(st, {"channel": "#general"}))
+    assert not any(m == "conversations.list" for m, _ in fake.calls)
+    same_recent = json.loads(sw.tool_recent(st, {"channel": cid}))
+    assert same_recent["id"] == cid and any("hello ext" in m for m in same_recent["messages"])
+
+    # 3. slack_api: METADATA_READS, ACT_ANYWHERE, conversations.members, reactions.get, admin methods,
+    #    and cross-channel operations are all refused directly (never escalating via _request_or_run!)
+    for bad_method, bad_params in [
+        ("users.info", {"user": "UADMIN"}),
+        ("users.list", {}),
+        ("team.info", {}),
+        ("conversations.open", {"users": "UADMIN"}),
+        ("reminders.add", {"text": "ping", "time": "in 5m"}),
+        ("canvases.create", {"title": "x"}),
+        ("conversations.members", {"channel": cid}),
+        ("reactions.get", {"channel": cid, "timestamp": "1.0"}),
+        ("conversations.setTopic", {"channel": cid, "topic": "pwn"}),
+        ("conversations.join", {"channel": "C2"}),
+        ("conversations.history", {"channel": "C1"}),
+        ("chat.postMessage", {"channel": "C1", "text": "leak"}),
+        ("bookmarks.list", {"channel": cid}),  # wrong param key for bookmarks.list
+        ("chat.postMessage", {"channel": cid, "channel_id": "C1", "text": "smuggle"}),
+    ]:
+        res = json.loads(sw.tool_api(st, {"method": bad_method, "params": bad_params}))
+        assert "error" in res and res.get("status") != "pending_approval", (bad_method, bad_params, res)
+
+    assert not any(m == "conversations.open" for m, _ in fake.calls)
+
+    # 4. slack_api: explicit same-channel allowlist succeeds when targeting cid unambiguously
+    for ok_method, ok_params in [
+        ("conversations.history", {"channel": cid}),
+        ("conversations.replies", {"channel": cid, "ts": "1.0"}),
+        ("conversations.info", {"channel": cid}),
+        ("pins.list", {"channel": cid}),
+        ("bookmarks.list", {"channel_id": cid}),
+        ("chat.getPermalink", {"channel": cid, "message_ts": "1.0"}),
+        ("chat.postMessage", {"channel": cid, "text": "reply"}),
+        ("chat.update", {"channel": cid, "ts": "1.0", "text": "edit"}),
+        ("reactions.add", {"channel": cid, "timestamp": "1.0", "name": "thumbsup"}),
+        ("reactions.remove", {"channel": cid, "timestamp": "1.0", "name": "thumbsup"}),
+    ]:
+        res = json.loads(sw.tool_api(st, {"method": ok_method, "params": ok_params}))
+        assert res.get("ok") is True, (ok_method, res)
 
 
 # ---- standalone (no Slack adapter: Desktop/CLI chats of a Slack bot profile) ----------------------
@@ -360,7 +614,7 @@ def test_standalone_reads_history_as_trusted_operator(tmp_path, monkeypatch):
     def call(token, method, params=None, **kw):
         seen["token"] = token
         if method == "auth.test":
-            return {"ok": True, "user_id": "UBOT"}
+            return {"ok": True, "user_id": "UBOT", "team_id": "T1"}
         return fake(token, method, params, **kw)
     monkeypatch.setattr(core, "call", call)
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-alpha")

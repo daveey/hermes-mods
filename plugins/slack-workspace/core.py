@@ -186,6 +186,16 @@ def read_policy(path: Path) -> dict:
     return p
 
 
+def read_env_value(path: Path, key: str) -> str:
+    try:
+        for line in Path(path).read_text().splitlines():
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
 class Store:
     def __init__(self, root: Path, *, connection_factory=None):
         self._connection_factory = connection_factory
@@ -292,8 +302,8 @@ class Store:
                     detail["name"] = event["channel"].get("name")
                 c.execute("INSERT INTO events(at,type,channel,user,detail) VALUES (?,?,?,?,?)",
                           (now, et, ch or "", user or "", json.dumps(detail)))
-                if et in ("channel_rename", "group_rename", "channel_created"):
-                    # Lifecycle payloads do not attest privacy. Invalidate by stable id;
+                if et in ("channel_rename", "group_rename", "channel_created", "channel_shared", "channel_unshared"):
+                    # Lifecycle payloads do not attest privacy or external-share state. Invalidate by stable id;
                     # the next authorization must fetch conversations.info again.
                     c.execute("DELETE FROM names WHERE id=?", (ch,))
 

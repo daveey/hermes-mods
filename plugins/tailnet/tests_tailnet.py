@@ -103,7 +103,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
     for k in list(os.environ):
-        if k.startswith(("HERMES_SESSION_", "MAC_OPS_")):
+        if k.startswith("HERMES_SESSION_"):
             monkeypatch.delenv(k)
     monkeypatch.setattr(tn, "_home", lambda: home)
     monkeypatch.setattr(tn, "settings", lambda: {"broker": str(bindir / "token-broker")})
@@ -203,12 +203,15 @@ def test_runner_reports_a_missing_ssh_as_a_local_failure(env, monkeypatch):
     assert res["stderr"].startswith("FileNotFoundError: ")
 
 
-def test_mac_ops_profile_owner_turn(env, monkeypatch):
+def test_mac_ops_env_vars_never_grant_owner_authority(env, monkeypatch):
     monkeypatch.setenv("MAC_OPS_CHANNEL", "D0DM")
     monkeypatch.setenv("MAC_OPS_THREAD", "1.2")
     monkeypatch.setenv("MAC_OPS_OWNER", OWNER)
-    r = call(tn.tool_exec, host="mini", command="hostname", reason="mac-ops lane")
-    assert r["ran"] and env.broker_log()[0][env.broker_log()[0].index("--scope") + 1] == "user/tailnet-ssh-key"
+    monkeypatch.setenv("MAC_OPS_BOT_HOME", str(env.home))
+    r = call(tn.tool_exec, host="mini", command="hostname", reason="retired mac-ops env")
+    assert r["status"] == "approval_requested" and not r["ran"]
+    assert [b[0] for b in env.broker_log()] == ["request"]
+    assert env.ssh_log() == []
 
 
 # ---- non-owner: approval request, nothing runs before approval
@@ -669,19 +672,224 @@ def test_approval_text_names_requester_after_id_quoted(env):
     assert "U0OWNER" not in outside_quotes
 
 
-def test_mac_ops_env_ignored_when_a_gateway_session_is_bound(env, monkeypatch):
-    # a stray MAC_OPS_* in a shared gateway process must not make a stranger's channel turn an owner turn
+def test_mac_ops_env_ignored_on_channel_and_unbound_turns(env, monkeypatch):
+    # MAC_OPS_* env vars are completely retired and must never elevate a channel or unbound turn
     monkeypatch.setenv("MAC_OPS_CHANNEL", "D0DM")
     monkeypatch.setenv("MAC_OPS_THREAD", "1.2")
     monkeypatch.setenv("MAC_OPS_OWNER", OWNER)
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
     r = call(tn.tool_exec, host="mini", command="hostname", reason="stranger in channel")
     assert r["status"] == "approval_requested" and env.ssh_log() == []
-    monkeypatch.setattr(tn, "_gateway_session_bound", lambda: True)
     for k in ("PLATFORM", "CHAT_TYPE", "CHAT_ID", "USER_ID", "THREAD_ID", "USER_NAME"):
         monkeypatch.delenv("HERMES_SESSION_" + k)
-    assert call(tn.tool_exec, host="mini", command="hostname", reason="gateway, no session")["status"] \
+    assert call(tn.tool_exec, host="mini", command="hostname", reason="no session")["status"] \
         == "approval_requested"
+
+
+def test_sender_authority_rejects_owner_in_channel_mpim_and_mixed_sender(env, monkeypatch):
+    from contextvars import ContextVar
+    import types
+
+    auth_var = ContextVar("tn_test_authority", default=None)
+    ev_var = ContextVar("tn_test_turn_event", default=None)
+
+    def current_auth():
+        a = auth_var.get()
+        ev = ev_var.get()
+        if a is not None and ev is not None and ev.sender_id() != a.user_id:
+            return types.SimpleNamespace(role="member", platform=a.platform, user_id="")
+        return a
+
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc._SENDER_AUTHORITY = auth_var
+    fake_sc._SESSION_TURN_EVENT = ev_var
+    fake_sc.current_sender_authority = current_auth
+    fake_sc.get_session_env = lambda k, d="": os.environ.get(k, d)
+    monkeypatch.setitem(sys.modules, "gateway", types.ModuleType("gateway"))
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+
+    inv = tn.load_inventory()
+
+    # 1. Verified owner in 1:1 DM (shared_session=False) -> owner=True
+    env.session(platform="slack", ctype="dm", chat="D0OWNERDM1", user=OWNER)
+    auth_var.set(types.SimpleNamespace(role="owner", platform="slack", user_id=OWNER))
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: OWNER,
+        source=types.SimpleNamespace(shared_session=False),
+    ))
+    assert tn.requester(inv)["owner"] is True
+
+    # 2. Owner speaking in public channel C123 (role == "owner", chat == "C123") -> owner=False
+    env.session(platform="slack", ctype="channel", chat="C123", user=OWNER)
+    assert tn.requester(inv)["owner"] is False
+
+    # 3. Owner in MPIM (ctype == "dm" as Slack adapter keys group DMs, shared_session=True) -> owner=False
+    env.session(platform="slack", ctype="dm", chat="D0OWNERDM1", user=OWNER)
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: OWNER,
+        source=types.SimpleNamespace(shared_session=True),
+    ))
+    assert tn.requester(inv)["owner"] is False
+
+    # 4. Mixed-sender steer downgrades current_sender_authority() while HERMES_SESSION_USER_ID stays OWNER
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: "",
+        source=types.SimpleNamespace(shared_session=False),
+    ))
+    req = tn.requester(inv)
+    assert req["owner"] is False and req["user"] == ""
+
+    # 5. Admin role (not "owner") -> owner=False
+    auth_var.set(types.SimpleNamespace(role="admin", platform="slack", user_id=OWNER))
+    ev_var.set(types.SimpleNamespace(
+        sender_id=lambda: OWNER,
+        source=types.SimpleNamespace(shared_session=False),
+    ))
+    assert tn.requester(inv)["owner"] is False
+
+
+def test_slack_owner_dm_only_hides_and_refuses_all_tools_outside_owner_dm(env, monkeypatch):
+    import types
+
+    no_cache_fns = set()
+    fake_reg = types.ModuleType("tools.registry")
+
+    def no_cache_check_fn(fn):
+        no_cache_fns.add(fn)
+        return fn
+
+    fake_reg.no_cache_check_fn = no_cache_check_fn
+    monkeypatch.setitem(sys.modules, "tools", types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.registry", fake_reg)
+
+    broker_path = tn.broker_bin()
+    monkeypatch.setattr(tn, "settings", lambda: {"broker": broker_path, "slack_owner_dm_only": True})
+
+    registered = {}
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            pass
+
+        def register_tool(self, *, name, check_fn, handler, **kw):
+            registered[name] = (check_fn, handler)
+
+    tn.register(Ctx())
+    assert set(registered) == {"tailnet_hosts", "tailnet_exec", "tailnet_copy"}
+    for name, (chk, _) in registered.items():
+        assert chk in no_cache_fns, name
+
+    # Non-owner or channel Slack turns (including owner in C123): check_fn is False AND handlers refuse
+    # before leaking inventory host names, opening broker approval requests, or writing staging files.
+    for sess in [
+        dict(platform="slack", ctype="channel", chat="C123", user=OWNER),
+        dict(platform="slack", ctype="im", chat="D0OTHER", user="U0OTHER"),
+    ]:
+        env.session(**sess)
+        for name, (chk, _) in registered.items():
+            assert chk() is False, (name, sess)
+        rh = call(tn.tool_hosts)
+        assert rh["ok"] is False and "mini" not in json.dumps(rh)
+        re_out = call(tn.tool_exec, host="unknown-probe", command="hostname", reason="probe inventory")
+        assert re_out["ok"] is False and re_out["ran"] is False and "mini" not in json.dumps(re_out)
+        rc_out = call(tn.tool_copy, host="mini", direction="put", remote_path="/tmp/x",
+                      local_name="probe.txt", content="nope", reason="probe copy")
+        assert rc_out["ok"] is False and rc_out["ran"] is False
+        assert not (env.home / "tailnet" / "files" / "probe.txt").exists()
+    assert env.broker_log() == [] and env.ssh_log() == []
+
+    # Local non-Slack turn remains visible under check_fn
+    env.session(platform="local", ctype="dm", chat="local-1", user="uid:1000")
+    assert registered["tailnet_hosts"][0]() is True
+
+    # Verified 1:1 owner Slack DM: check_fn is True and all tools operate normally
+    env.session(platform="slack", ctype="im", chat="D0OWNERDM1", user=OWNER)
+    assert registered["tailnet_hosts"][0]() is True
+    assert call(tn.tool_hosts)["ok"] is True
+    assert call(tn.tool_exec, host="mini", command="hostname", reason="owner dm exec")["ok"] is True
+
+
+def test_slack_owner_dm_only_expires_tool_defs_cache_across_alternating_turns(env, monkeypatch):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    import time
+    import types
+
+    verdict_var = ContextVar("tn_test_verdict_expiry", default=None)
+    no_cache_fns = set()
+    fake_reg = types.ModuleType("tools.registry")
+
+    def no_cache_check_fn(fn):
+        no_cache_fns.add(fn)
+        return fn
+
+    @contextmanager
+    def check_fn_verdict_window():
+        sink = [float("inf")]
+        tok = verdict_var.set(sink)
+        try:
+            yield sink
+        finally:
+            verdict_var.reset(tok)
+
+    def _note_verdict_expiry(deadline: float) -> None:
+        sink = verdict_var.get()
+        if sink is not None and deadline < sink[0]:
+            sink[0] = deadline
+
+    fake_reg.no_cache_check_fn = no_cache_check_fn
+    fake_reg.check_fn_verdict_window = check_fn_verdict_window
+    fake_reg._note_verdict_expiry = _note_verdict_expiry
+    monkeypatch.setitem(sys.modules, "tools", types.SimpleNamespace(registry=fake_reg))
+    monkeypatch.setitem(sys.modules, "tools.registry", fake_reg)
+
+    registered = {}
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            pass
+
+        def register_tool(self, *, name, check_fn, handler, **kw):
+            registered[name] = check_fn
+
+    broker_path = tn.broker_bin()
+    monkeypatch.setattr(tn, "settings", lambda: {"broker": broker_path, "slack_owner_dm_only": True})
+    tn.register(Ctx())
+
+    # Simulate tools.schemas.get_tool_definitions(quiet_mode=True) memoizing by verdict_expiry[0].
+    defs_cache = {}
+    defs_expiry = {}
+
+    def get_tool_definitions_sim():
+        key = "profile_slack_scope"
+        if key in defs_cache and time.monotonic() < defs_expiry.get(key, 0.0):
+            return list(defs_cache[key])
+        with check_fn_verdict_window() as expiry:
+            names = [name for name, chk in registered.items() if chk()]
+        defs_cache[key] = names
+        defs_expiry[key] = expiry[0]
+        return list(names)
+
+    # Turn 1: channel turn -> hidden, and verdict_expiry is 0.0 so cache does NOT poison Turn 2
+    env.session(platform="slack", ctype="channel", chat="C123", user=OWNER)
+    assert get_tool_definitions_sim() == []
+    assert defs_expiry["profile_slack_scope"] == 0.0
+
+    # Turn 2: owner 1:1 DM turn -> visible, and verdict_expiry is 0.0 so cache does NOT poison Turn 3
+    env.session(platform="slack", ctype="im", chat="D0OWNERDM1", user=OWNER)
+    assert set(get_tool_definitions_sim()) == {"tailnet_hosts", "tailnet_exec", "tailnet_copy"}
+    assert defs_expiry["profile_slack_scope"] == 0.0
+
+    # Turn 3: channel turn again -> hidden immediately
+    env.session(platform="slack", ctype="channel", chat="C123", user=OWNER)
+    assert get_tool_definitions_sim() == []
+
+    # Default profile (slack_owner_dm_only=False) leaves verdict_expiry at inf so normal memoization holds
+    monkeypatch.setattr(tn, "settings", lambda: {"broker": broker_path, "slack_owner_dm_only": False})
+    defs_cache.clear()
+    defs_expiry.clear()
+    assert set(get_tool_definitions_sim()) == {"tailnet_hosts", "tailnet_exec", "tailnet_copy"}
+    assert defs_expiry["profile_slack_scope"] == float("inf")
 
 
 def test_pending_file_is_private_and_old_pinned_copies_are_collected(env):

@@ -10,7 +10,6 @@
   "plugins/runners/jobs.py": 1125,
   "plugins/session-panel/aurora_asks.py": 2094,
   "plugins/session-panel/dashboard/feed.py": 2120,
-  "plugins/slack-workspace/__init__.py": 1133,
   "plugins/tailnet/heavy_classifier.py": 1638,
   "plugins/throughput/dashboard/plugin_api.py": 1231,
   "plugins/throughput/value_scorer.py": 1908,

@@ -2,32 +2,55 @@
 
 Observed-channel context, tiered Slack Web API access, and admin-approved actions.
 
-## Read authorization
+## Audience & read authorization
 
 `slack_api` uses an explicit method inventory; unknown methods require admin approval,
 including unknown names starting with `get`, `list`, or `search`. Upload URL allocation
 is an action, not a read.
 
-For an ordinary Slack requester:
+Slack turns are classified into three audiences using gateway-bound sender authority
+(`current_sender_authority()` and `_SESSION_TURN_EVENT`, never trusting the session route
+over a mixed-sender downgrade):
 
-- Channel-scoped reads require one canonical `channel` ID. Other private or unverified
-  conversations are refused; the current conversation remains readable.
-- Workspace metadata methods (users, team, emoji, usergroups, presence) remain readable.
-- Search, file reads, conversation listings, reminders, and other APIs without an
-  authoritative per-conversation content boundary are refused **before fetching**.
-  Adding a `channel` parameter does not scope these methods. Use a channel history/
-  replies API instead, or ask an admin. This intentionally narrows the former generic
-  “reads are free” behavior rather than fetching private results and trying to redact
-  every Slack response shape.
-- `reactions.get` supports the channel/timestamp message variant only; supplying a
-  file or file-comment selector is refused.
+1. **Verified 1:1 owner/admin DM (`trusted = True`)**: `actor` is in
+   `platforms.slack.extra.{allow_owner_from,allow_admin_from,group_allow_admin_from}` or
+   `policy.json["admins"]`, `chat_id` starts with `D`, `shared_session` is `False`, and
+   `conversations.info` (when available) confirms a 1:1 IM (`is_im` and not `is_mpim` /
+   `ext_shared`). Operators on non-Slack surfaces (Desktop, CLI, cron) are also trusted.
+   Note that an owner/admin speaking in a shared channel has `trusted = False` so public
+   mentions never unlock cross-channel private reads.
+2. **Verified internal workspace conversation (`trusted = False`, `external = False`)**:
+   `conversations.info` confirms the conversation is neither `is_ext_shared` nor
+   `is_org_shared`, and `users.info` confirms the actor is not a guest/stranger and
+   matches the workspace `team_id`:
+   - Channel-scoped reads require one canonical `channel` ID. Other private or unverified
+     conversations are refused; the current conversation remains readable.
+   - Workspace metadata methods (users, team, emoji, usergroups, presence) remain readable.
+   - Search, file reads, conversation listings, reminders, and other APIs without an
+     authoritative per-conversation content boundary are refused **before fetching**.
+     Adding a `channel` parameter does not scope these methods.
+   - `reactions.get` supports the channel/timestamp message variant only; supplying a
+     file or file-comment selector is refused.
+   - Cross-channel actions, channel joins, and admin-tier methods create one approval DM
+     to the configured admins.
+3. **External Slack Connect / guest / unverified turn (`external = True`, fail-closed)**:
+   Any `is_ext_shared` / `is_org_shared` conversation, guest/stranger/cross-team sender,
+   or failed `conversations.info` / `users.info` lookup defaults to `external = True`:
+   - `slack_join` and `slack_request` are refused immediately.
+   - `slack_recent` permits reading **only** `channel == who["channel"]` (refusing
+     cross-channel reads and active-channel summaries without listing channels).
+   - `slack_api` permits **only** same-channel methods (`conversations.history`,
+     `conversations.replies`, `conversations.info`, `pins.list`, `bookmarks.list`,
+     `chat.getPermalink`, `chat.postMessage`, `chat.update`, `reactions.add`,
+     `reactions.remove`) targeting `who["channel"]` unambiguously — refusing all
+     `METADATA_READS`, `ACT_ANYWHERE`, and cross-channel approval escalations.
 
-Trusted operators/admins retain unscoped reads. These are tool-boundary checks, not
-an OS sandbox for a process that already possesses a Slack token.
+These are tool-boundary checks, not an OS sandbox for a process that already possesses a
+Slack token.
 
-Channel privacy is cached by immutable channel ID, never by name. Rename/create
-events invalidate that ID; the next cross-channel read re-fetches
-`conversations.info`. Failed lookup never establishes public visibility.
+Channel privacy and external-share state are cached by immutable channel ID, never by name.
+Rename/create/share/unshare events invalidate that ID; the next read re-fetches
+`conversations.info`. Failed lookup never establishes public or internal visibility.
 
 ## Tests
 
@@ -58,7 +81,7 @@ SQLite is retained only for isolated test fixtures and this one-shot importer.
 Plugin registration, context-only policy reads and token availability checks do
 not open that store. Hooks/tools still register with PRIMARY=0; the first
 store-backed call reports the selection error without creating SQLite. Store
-and engagement construction are lazy, serialized and retryable after failure.
+construction is lazy, serialized and retryable after failure.
 `tests_slack_workspace.py` covers registration with PRIMARY=0/1, no network
 during registration, and fail-closed first store access.
 Deploy CP migration `033_slack_workspace.sql` and the namespaced bridge first.
