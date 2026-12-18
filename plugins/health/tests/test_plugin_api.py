@@ -268,7 +268,7 @@ def test_snapshot_swr_warm_stale_and_unreachable_expiry(monkeypatch):
                 time.sleep(0.02)
             assert client.get("/api/plugins/health/snapshot", params={"window": "24h"}).json()["seq"] == 2
 
-            # 4. Past _CACHE_STALE_TTL_S, unreachable bridge surfaces TelemetryBridgeUnreachable
+            # 4. Past _CACHE_STALE_TTL_S (or >=90s sustained bridge error), unreachable bridge surfaces TelemetryBridgeUnreachable
             healthy = False
             ts2, cached_payload2 = api._PROXY_CACHE[key]
             api._PROXY_CACHE[key] = (ts2 - (api._CACHE_STALE_TTL_S + 1.0), cached_payload2)
@@ -276,6 +276,16 @@ def test_snapshot_swr_warm_stale_and_unreachable_expiry(monkeypatch):
             assert r4.status_code == 200
             assert r4.json()["status"] == "critical"
             assert r4.json()["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
+
+            # 5. Sustained bridge failure >= _BRIDGE_DEAD_AFTER_S bypasses unexpired stale cache
+            healthy = True
+            r5 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            assert r5.json()["status"] == "healthy"
+            healthy = False
+            api._BRIDGE_ERR_SINCE[bridge.url] = (time.monotonic() - (api._BRIDGE_DEAD_AFTER_S + 1.0), "HTTP 503")
+            r6 = client.get("/api/plugins/health/snapshot", params={"window": "24h"})
+            assert r6.json()["status"] == "critical"
+            assert r6.json()["incidents"][0]["component"] == "TelemetryBridgeUnreachable"
     finally:
         bridge.close()
 

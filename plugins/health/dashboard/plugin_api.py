@@ -26,16 +26,22 @@ VALID_WINDOWS = ("1h", "24h", "7d")
 DOMAIN_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 
 _CACHE_TTL_S = 5.0
-# Span Desktop's 15s foreground poll plus Chromium's 60s background-tab timer coalescing
-# so backgrounded windows still get <5ms SWR hits while surfacing a dead bridge within 90s.
-_CACHE_STALE_TTL_S = 90.0
+# Span Desktop's 15s foreground poll plus Chromium's 60s background-tab timer coalescing,
+# plus idle-tab suspension (>90s between polls), while surfacing a dead bridge within 90s
+# via an explicit consecutive-failure circuit rather than synchronous cold-miss fetches.
+_CACHE_STALE_TTL_S = 300.0
+_BRIDGE_DEAD_AFTER_S = 90.0
+_PREWARM_IDLE_S = 180.0
 _CACHE_MAX = 32
 _SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 CacheKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
 _PROXY_CACHE: Dict[CacheKey, Tuple[float, Dict[str, Any]]] = {}
+_CACHE_LAST_ACCESS: Dict[CacheKey, float] = {}
+_BRIDGE_ERR_SINCE: Dict[str, Tuple[float, str]] = {}
 InflightTask = "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]"
 _LOOP_INFLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[CacheKey, InflightTask]]" = weakref.WeakKeyDictionary()
 _LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_LOOP_WARMERS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Task[None]]" = weakref.WeakKeyDictionary()
 
 CANONICAL_DOMAINS = (
     ("aurora-cp", "Aurora CP & Postgres RDS"),
@@ -269,10 +275,20 @@ def _get_loop_client() -> httpx.AsyncClient:
 
 
 def _store_cache_entry(key: CacheKey, data: Dict[str, Any]) -> None:
-    _PROXY_CACHE[key] = (time.monotonic(), data)
+    now = time.monotonic()
+    _PROXY_CACHE[key] = (now, data)
+    _BRIDGE_ERR_SINCE.pop(key[0], None)
     while len(_PROXY_CACHE) > _CACHE_MAX:
         oldest = min(_PROXY_CACHE, key=lambda k: _PROXY_CACHE[k][0])
         _PROXY_CACHE.pop(oldest, None)
+        _CACHE_LAST_ACCESS.pop(oldest, None)
+
+
+def _record_bridge_error(base_url: str, err: Optional[str]) -> None:
+    now = time.monotonic()
+    reason = err or "unreachable"
+    prev = _BRIDGE_ERR_SINCE.get(base_url)
+    _BRIDGE_ERR_SINCE[base_url] = (prev[0] if prev is not None else now, reason)
 
 
 async def _fetch_bridge_once(
@@ -321,6 +337,8 @@ def _start_inflight_refresh(
             data, err, resolved_base = await _fetch_bridge_once(base_url, path, clean_params, timeout)
             if data is not None:
                 _store_cache_entry(key, data)
+            else:
+                _record_bridge_error(resolved_base, err)
             return data, err, resolved_base
         finally:
             if cur is not None and loop_inflight.get(key) is cur:
@@ -332,6 +350,30 @@ def _start_inflight_refresh(
     return task
 
 
+def _ensure_prewarm_loop() -> None:
+    loop = asyncio.get_running_loop()
+    existing = _LOOP_WARMERS.get(loop)
+    if existing is not None and not existing.done():
+        return
+
+    async def _warm() -> None:
+        while True:
+            await asyncio.sleep(_CACHE_TTL_S)
+            if not _swr_enabled() or not _PROXY_CACHE:
+                continue
+            now = time.monotonic()
+            timeout = _bridge_timeout()
+            for key, (ts, _payload) in list(_PROXY_CACHE.items()):
+                last_access = _CACHE_LAST_ACCESS.get(key, ts)
+                if (now - last_access) > _PREWARM_IDLE_S:
+                    continue
+                if (now - ts) >= (_CACHE_TTL_S * 0.8):
+                    base_url, path, param_pairs = key
+                    _start_inflight_refresh(key, base_url, path, dict(param_pairs), timeout)
+
+    _LOOP_WARMERS[loop] = asyncio.create_task(_warm())
+
+
 async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
     base_url = _bridge_base_url()
     timeout = _bridge_timeout()
@@ -339,14 +381,18 @@ async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[s
     if not _swr_enabled():
         return await _fetch_bridge_once(base_url, path, clean_params, timeout)
 
+    _ensure_prewarm_loop()
     key: CacheKey = (
         base_url,
         path,
         tuple(sorted((str(k), str(v)) for k, v in clean_params.items())),
     )
     now = time.monotonic()
+    _CACHE_LAST_ACCESS[key] = now
+    err_entry = _BRIDGE_ERR_SINCE.get(base_url)
+    bridge_dead = err_entry is not None and (now - err_entry[0]) >= _BRIDGE_DEAD_AFTER_S
     hit = _PROXY_CACHE.get(key)
-    if hit is not None:
+    if hit is not None and not bridge_dead:
         age = now - hit[0]
         if age < _CACHE_TTL_S:
             return hit[1], None, base_url
