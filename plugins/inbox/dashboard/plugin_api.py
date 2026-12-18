@@ -339,7 +339,7 @@ class _Watch:
             payload = {"feed": FEED_ID, "seq": self.seq}
         # Worker/lane telemetry events never mutate inbox items, asks, or social sessions.
         if not (_event and _event[0] in ("workers", "lanes")):
-            _invalidate_items_cache(clear=False, stale=True)
+            _invalidate_items_cache(clear=False, stale=True, cards_only=bool(_event and _event[0] == "cards"))
         # EventStream advances its cursor only after successful delivery. Let a
         # failed broadcast reconnect/replay instead of silently losing the push.
         ctx = self.ctx.copy() if self.ctx is not None else contextvars.copy_context()
@@ -447,8 +447,9 @@ def _items_swr_enabled() -> bool:
     return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-def _invalidate_items_cache(clear: bool = True, *, stale: bool = False) -> None:
+def _invalidate_items_cache(clear: bool = True, *, stale: bool = False, cards_only: bool = False) -> None:
     global _ITEMS_GEN, _ITEMS_EVENT_GEN
+    if clear or (stale and not cards_only): _cache_support().profile_cache().invalidate()
     with _ITEMS_CACHE_LOCK:
         if stale:
             _ITEMS_EVENT_GEN += 1
@@ -492,9 +493,10 @@ def _all_profile_payload(prof: str) -> dict:
     return result
 
 
-def _gather_items_payload(*, include_asks: bool = True) -> Dict[str, Any]:
+def _gather_items_payload(*, include_asks: bool = True, cards_only: bool = False) -> Dict[str, Any]:
     prof = _profile()
-    f_profiles = _pool("inbox-items", 4).submit(contextvars.copy_context().run, _all_profile_payload, prof)
+    read_profiles = lambda: _cache_support().profile_cache().read((str(_store()._home().resolve()), prof), enabled=_items_swr_enabled(), cards_only=cards_only, compute=lambda: _all_profile_payload(prof), log=log)
+    f_profiles = _pool("inbox-items", 4).submit(contextvars.copy_context().run, read_profiles)
     f_asks = _pool("inbox-items", 4).submit(contextvars.copy_context().run, _all_asks, prof) if include_asks else None
     data = f_profiles.result()
     asks_rows, asks_ok = f_asks.result() if f_asks is not None else ([], True)
@@ -522,7 +524,9 @@ def _refresh_items_cache(key: ItemsCacheKey, *, prev_payload: Optional[Dict[str,
     with _ITEMS_CACHE_LOCK:
         start_gen = _ITEMS_GEN
         start_event_gen = _ITEMS_EVENT_GEN
-    payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload()
+        cards_only = len(key) == 2 and bool(getattr(getattr(_watch(), "stream", None), "healthy", False))
+    kw = {"cards_only": True} if cards_only and _gather_items_payload is _ORIG_GATHER_ITEMS else {}
+    payload = _gather_items_payload(include_asks=False) if len(key) == 3 else _gather_items_payload(**kw)
     stored = False
     with _ITEMS_CACHE_LOCK:
         if _ITEMS_GEN == start_gen:
@@ -586,7 +590,7 @@ def _get_items_cached(*, include_asks: bool = True, refresh: bool = False, snaps
     return _cache_support().cold((key, generation), lambda: _refresh_items_cache(key))
 
 
-_DEFAULT_GET_ITEMS_CACHED = _get_items_cached
+_DEFAULT_GET_ITEMS_CACHED = _get_items_cached; _ORIG_GATHER_ITEMS = _gather_items_payload
 
 
 @router.get("/items")
@@ -987,16 +991,12 @@ def _schedule_vetting_summary_refresh(key: tuple[str, str], home: Path, rng: str
         if key in _VETTING_SUMMARY_REFRESHING:
             return
         _VETTING_SUMMARY_REFRESHING.add(key)
-
     def _worker() -> None:
         try:
             _refresh_vetting_summary_cache(key, home, rng)
-        except Exception:
-            log.debug("inbox: background vetting summary refresh failed", exc_info=True)
+        except Exception: log.debug("inbox: background vetting summary refresh failed", exc_info=True)
         finally:
-            with _VETTING_SUMMARY_CACHE_LOCK:
-                _VETTING_SUMMARY_REFRESHING.discard(key)
-
+            with _VETTING_SUMMARY_CACHE_LOCK: _VETTING_SUMMARY_REFRESHING.discard(key)
     threading.Thread(target=_worker, name="inbox-vetting-summary-refresh", daemon=True).start()
 
 
