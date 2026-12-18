@@ -764,9 +764,10 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
     globalThis.window.location.hash = '#/'
     coalesceStore.setOnLoopsRoute(false)
     assert.equal(coalesceStore.$currentRoutePath.get(), '/', 'clears stale /loops route path on unmount when pushState skipped hashchange')
-    // (c) Idle 7d-historical unlinked project_role_mixes rows (askeve 0/—/—/—) stay hidden while configured loops & uncapped running split cleanly
+    // (c) Idle 7d-historical unlinked rows and missing_lane discovery ghosts stay hidden when CP is available; CP outage (cp_available: false) retains discovered loops
     const filteredRows = m.buildSidebarLaneRows({
       loopsData: {
+        cp_available: true,
         loops: [
           { lane: 'babybear', title: 'babybear', running: 8, max_concurrent_runs: 12, blocked: 5, tokens_per_min: 3200 },
           { lane: 'repoptimizer', title: 'repoptimizer', status: 'missing_lane', running: 0, max_concurrent_runs: null, blocked: 0, tokens_per_min: 0 }
@@ -780,7 +781,16 @@ test('ensureSingleLeftSidebarPanel, LanesSidebarSection velocity/asks/detail nav
         ]
       }
     })
-    assert.deepEqual(filteredRows.map(r => r.lane), ['default', 'babybear', 'repoptimizer'], 'omits idle unconfigured askeve row while keeping configured repoptimizer loop')
+    assert.deepEqual(filteredRows.map(r => r.lane), ['default', 'babybear'], 'omits idle unconfigured askeve row and missing_lane discovery ghost when CP is available')
+    const outageRows = m.buildSidebarLaneRows({
+      loopsData: {
+        cp_available: false,
+        loops: [
+          { lane: 'repoptimizer', title: 'repoptimizer', status: 'missing_lane', running: 0, max_concurrent_runs: null, blocked: 0, tokens_per_min: 0 }
+        ]
+      }
+    })
+    assert.deepEqual(outageRows.map(r => r.lane), ['repoptimizer'], 'retains discovered loops in sidebar during CP outage (cp_available: false)')
     coalesceStore.$loopsData.set({
       loops: [{ lane: 'babybear', title: 'babybear', running: 8, max_concurrent_runs: 12, blocked: 5, tokens_per_min: 3200 }],
       lanes_without_loop: [{ lane: 'default', running: 10, max_concurrent_runs: null, blocked: 27, tokens_per_min: 380 }]
