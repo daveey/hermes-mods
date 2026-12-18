@@ -36,7 +36,9 @@ class CoreReaders(_CardDetailReaders):
                 raise RuntimeError('Aurora panel reader is retired')
             owner = self._pool_owner
             if owner is not self:
-                return owner._read_pool()
+                if self._aurora_io is None:
+                    self._aurora_io = owner._read_pool().borrow()
+                return self._aurora_io
             if self._aurora_io is None:
                 self._aurora_io = _AuroraReadPool()
             return self._aurora_io

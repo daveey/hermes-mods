@@ -70,8 +70,61 @@ def test_lane_batches_reuse_all_executor_threads(api, tmp_path, monkeypatch):
         late.retire()
 
 
+def test_retired_batch_rejects_transport_after_waiting_for_admission(api, tmp_path):
+    class Readers(api.CoreReaders):
+        def __init__(self):
+            super().__init__(state_db=tmp_path / 'state.db')
+
+    factory = Readers.board_reader_factory()
+    reader = factory()
+    io = reader._read_pool()
+    acquired, resume, called = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+    original = io.slots
+
+    class PausedSlots:
+        def acquire(self, **kwargs):
+            result = original.acquire(**kwargs)
+            acquired.set()
+            assert resume.wait(5)
+            return result
+
+        def release(self):
+            original.release()
+
+    io.slots = PausedSlots()
+
+    def submit():
+        try:
+            io.submit(called.set, time.monotonic() + 5).result(timeout=5)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=submit)
+    worker.start()
+    try:
+        assert acquired.wait(5)
+        reader.retire()
+        resume.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert errors == ['Aurora panel reader is retired']
+        assert not called.is_set()
+        # Retirement released its reservation without shutting down the owner.
+        assert factory.owner._read_pool().submit(lambda: 42, time.monotonic() + 5).result() == 42
+    finally:
+        resume.set()
+        worker.join(5)
+        reader.retire()
+        factory.close()
+
+
 def test_retiring_batch_keeps_outstanding_io_bounded(api, tmp_path):
-    factory = api.CoreReaders.board_reader_factory()
+    class Readers(api.CoreReaders):
+        def __init__(self):
+            super().__init__(state_db=tmp_path / 'state.db')
+
+    factory = Readers.board_reader_factory()
     release = threading.Event()
     readers = [factory(), factory()]
     io = readers[0]._read_pool()
@@ -80,7 +133,7 @@ def test_retiring_batch_keeps_outstanding_io_bounded(api, tmp_path):
         for _ in range(api._AURORA_READ_WORKERS):
             futures.append(io.submit(lambda: release.wait(5), time.monotonic() + 5))
         readers[0].retire()
-        assert readers[1]._read_pool() is io
+        assert readers[1]._read_pool().pool is io.pool
         with pytest.raises(TimeoutError):
             readers[1]._read_pool().submit(lambda: None, time.monotonic() + 0.02)
     finally:
