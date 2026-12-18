@@ -29,6 +29,7 @@ WORKER = "@session:default@hub/20261028_035724_f6cfc3"
 def _no_live_subscriptions(monkeypatch):
     """Keep route identity independent of the executing host; refusal is read-only."""
     monkeypatch.setattr(sm.rf, "_this_gateway", lambda: "")
+    sm.rf._SOURCE_CACHE.clear()
 
 
 @pytest.fixture
@@ -243,3 +244,46 @@ def test_rest_nonworker_to_user_chat_is_allowed(tmp_path, monkeypatch):
     body = _post(client, "human", "@session:default/desk").json()
     assert body["ok"] is True, body
     assert (home / "session_mentions" / "outbox" / "human.json").is_file()
+
+
+def test_session_source_is_bounded_when_control_plane_stalls(monkeypatch):
+    """A CP restart must not hold POST /enqueue for the CP client's whole retry budget."""
+    import threading
+    import time
+    import types
+
+    release = threading.Event()
+
+    def slow_get(sid, **kw):
+        release.wait(10)
+        return {"id": sid, "source": "kanban"}
+
+    sessions = types.ModuleType("hermes_cli.aurora_sessions")
+    sessions.get_session = slow_get
+    pkg = types.ModuleType("hermes_cli")
+    pkg.aurora_sessions = sessions
+    monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", sessions)
+    monkeypatch.setattr(sm.rf, "SESSION_SOURCE_TIMEOUT_S", 0.2)
+    sm.rf._SOURCE_CACHE.clear()
+    started = time.monotonic()
+    try:
+        assert sm.rf.session_source("@session:default/stalled") is None
+        assert time.monotonic() - started < 2
+        # Unconfirmed source still fails closed for a worker.
+        assert "could not be confirmed" in sm.rf.worker_send_refusal(
+            "@session:default/stalled", kanban_task="t_fixture")
+    finally:
+        release.set()
+
+
+def test_session_source_confirmed_answer_is_cached(monkeypatch):
+    calls = []
+    _cp_sources(monkeypatch, {"sess-a": "kanban"})
+    import hermes_cli.aurora_sessions as sessions
+    real = sessions.get_session
+    sessions.get_session = lambda sid, **kw: (calls.append(sid), real(sid, **kw))[1]
+    sm.rf._SOURCE_CACHE.clear()
+    assert sm.rf.session_source("@session:default/sess-a") == "kanban"
+    assert sm.rf.session_source("@session:default/sess-a") == "kanban"
+    assert calls == ["sess-a"]
