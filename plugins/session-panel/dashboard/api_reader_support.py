@@ -52,6 +52,21 @@ _AURORA_FULL_BOARDS = set()
 _AURORA_FULL_BOARDS_LOCK = threading.Lock()
 
 
+class _BoardReaderFactory:
+    """Lane-owned execution capacity, never shared reader snapshots or thread locals."""
+    def __init__(self, reader_type):
+        self.reader_type = reader_type
+        self.owner = reader_type()
+
+    def __call__(self):
+        reader = self.reader_type()
+        reader._pool_owner = self.owner
+        return reader
+
+    def close(self):
+        self.owner.retire()
+
+
 class _AuroraReadPool:
     """Reader-lifetime I/O capacity: hung transports cannot grow subsequent passes."""
     def __init__(self):
@@ -72,13 +87,25 @@ class _AuroraReadPool:
         self.open_board_full = False
         self._admission_lock = threading.Lock()
         self._closed = threading.Event()
+        self._owner_closed = self._closed
         self._resolve_poller_reads()
+
+    def borrow(self):
+        # Share capacity, not the retirement fence. Admission and shutdown use
+        # the same lock so a retired batch cannot enqueue work on the live owner.
+        view = object.__new__(type(self))
+        view.__dict__ = self.__dict__.copy()
+        view._closed = threading.Event()
+        view._owner_closed = self._closed
+        return view
 
     def shutdown(self):
         # Serialize final executor admission with retirement, not network work.
         # A retained pass must not submit to an executor already shut down.
         with self._admission_lock:
             self._closed.set()
+            if self._owner_closed is not self._closed:
+                return
             for pool in (self.coordinators, self.translators, self.pool):
                 pool.shutdown(wait=False, cancel_futures=True)
 
@@ -93,7 +120,7 @@ class _AuroraReadPool:
         self.poller_reads = poller_reads
 
     def submit(self, fetch, deadline):
-        if self._closed.is_set():
+        if self._closed.is_set() or self._owner_closed.is_set():
             raise RuntimeError('Aurora panel reader is retired')
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
@@ -104,7 +131,7 @@ class _AuroraReadPool:
         # Future completion owns the reservation, including cancellation before
         # run() starts. A finally inside run leaks slots on queued cancellation.
         def run():
-            if self._closed.is_set():
+            if self._closed.is_set() or self._owner_closed.is_set():
                 raise RuntimeError('Aurora panel reader is retired')
             if time.monotonic() >= deadline:
                 raise TimeoutError('Aurora panel pass deadline exceeded')
@@ -112,7 +139,7 @@ class _AuroraReadPool:
                 return fetch()
         try:
             with self._admission_lock:
-                if self._closed.is_set():
+                if self._closed.is_set() or self._owner_closed.is_set():
                     raise RuntimeError('Aurora panel reader is retired')
                 future = pool.submit(run)
         except BaseException:
@@ -123,12 +150,12 @@ class _AuroraReadPool:
 
     def coordinate(self, fn, *args):
         with self._admission_lock:
-            if self._closed.is_set():
+            if self._closed.is_set() or self._owner_closed.is_set():
                 raise RuntimeError('Aurora panel reader is retired')
             return self.coordinators.submit(fn, *args)
 
     def translate(self, fetch, deadline):
-        if self._closed.is_set():
+        if self._closed.is_set() or self._owner_closed.is_set():
             raise RuntimeError('Aurora panel reader is retired')
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.translation_slot.acquire(timeout=remaining):

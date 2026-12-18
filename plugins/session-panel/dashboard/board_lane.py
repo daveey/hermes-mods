@@ -34,7 +34,10 @@ BATCH_MAX = 16
 
 class BoardLane:
     def __init__(self, feed, reader_factory, *, capacity=None):
-        self.feed, self.reader_factory = feed, reader_factory
+        self.feed = feed
+        shared_factory = getattr(reader_factory, 'board_reader_factory', None)
+        self._reader_owner = shared_factory() if callable(shared_factory) else None
+        self.reader_factory = self._reader_owner if self._reader_owner is not None else reader_factory
         self.cooldown = 0.0 if os.environ.get(
             'HERMES_PANEL_BOARD_COALESCE', '1').lower() in ('0', 'false', 'off', 'no') else 3.0
         self.capacity = (1 if self.cooldown else 4) if capacity is None else capacity
@@ -111,6 +114,8 @@ class BoardLane:
             workers = set(self.active.values())  # a batch worker holds one entry per chat: join it once
         for worker in workers:
             worker.join(2)
+        if self._reader_owner is not None:
+            self._reader_owner.close()
 
     def retry_at(self):
         with self.feed.lock:
