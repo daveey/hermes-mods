@@ -52,6 +52,21 @@ _AURORA_FULL_BOARDS = set()
 _AURORA_FULL_BOARDS_LOCK = threading.Lock()
 
 
+class _BoardReaderFactory:
+    """Lane-owned execution capacity, never shared reader snapshots or thread locals."""
+    def __init__(self, reader_type):
+        self.reader_type = reader_type
+        self.owner = reader_type()
+
+    def __call__(self):
+        reader = self.reader_type()
+        reader._pool_owner = self.owner
+        return reader
+
+    def close(self):
+        self.owner.retire()
+
+
 class _AuroraReadPool:
     """Reader-lifetime I/O capacity: hung transports cannot grow subsequent passes."""
     def __init__(self):

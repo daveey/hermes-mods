@@ -12,6 +12,7 @@ class CoreReaders(_CardDetailReaders):
         self._aurora_io_lock = threading.Lock()
         self._aurora_io = None
         self._retired = False
+        self._pool_owner = self
         self._card_pool = None
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
@@ -23,6 +24,36 @@ class CoreReaders(_CardDetailReaders):
             from hermes_constants import get_hermes_home
             state_db = Path(get_hermes_home()) / 'state.db'
         self._state_db = Path(state_db)
+
+    @classmethod
+    def board_reader_factory(cls):
+        """Fresh per-batch snapshots borrowing one lane's bounded executors."""
+        return _BoardReaderFactory(cls)
+
+    def _read_pool(self):
+        with self._aurora_io_lock:
+            if self._retired:
+                raise RuntimeError('Aurora panel reader is retired')
+            owner = self._pool_owner
+            if owner is not self:
+                return owner._read_pool()
+            if self._aurora_io is None:
+                self._aurora_io = _AuroraReadPool()
+            return self._aurora_io
+
+    def _card_read_pool(self):
+        import concurrent.futures
+
+        with self._aurora_io_lock:
+            if self._retired:
+                raise RuntimeError('Aurora panel reader is retired')
+            owner = self._pool_owner
+            if owner is not self:
+                return owner._card_read_pool()
+            if self._card_pool is None:
+                self._card_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_AURORA_READ_WORKERS, thread_name_prefix='panel-card-read')
+            return self._card_pool
 
     def cache_identity(self):
         return ('legacy', str(self._state_db))
@@ -250,12 +281,7 @@ class CoreReaders(_CardDetailReaders):
             client = ak.AuroraKanbanClient()
         # Keep I/O capacity across passes: timed-out calls still occupy their
         # slots until transport completion, instead of spawning replacement pools.
-        with self._aurora_io_lock:
-            if self._retired:
-                raise RuntimeError('Aurora panel reader is retired')
-            if self._aurora_io is None:
-                self._aurora_io = _AuroraReadPool()
-            io_pool = self._aurora_io
+        io_pool = self._read_pool()
         held['aurora_client'] = _AuroraPassReads(
             client, implicit_client=bound[0] is None, io_pool=io_pool,
             deadline=held.get('deadline'))
@@ -676,12 +702,7 @@ class CoreReaders(_CardDetailReaders):
                     except BaseException as exc:
                         transport.set_exception(exc)
                 else:
-                    with self._aurora_io_lock:
-                        if self._retired:
-                            raise RuntimeError('Aurora panel reader is retired')
-                        if self._aurora_io is None:
-                            self._aurora_io = _AuroraReadPool()
-                        io_pool = self._aurora_io
+                    io_pool = self._read_pool()
                     transport = io_pool.submit(fetch, deadline)
             except BaseException as exc:
                 transport = Future()
@@ -847,13 +868,7 @@ class CoreReaders(_CardDetailReaders):
             # Keep allocation-heavy translators on stable threads. A fresh pool
             # per BFS frontier leaves glibc arenas fragmented after every sweep.
             # Separate from prefetch and raw I/O: these workers may wait on both.
-            with self._aurora_io_lock:
-                if self._retired:
-                    raise RuntimeError('Aurora panel reader is retired')
-                if self._card_pool is None:
-                    self._card_pool = concurrent.futures.ThreadPoolExecutor(
-                        max_workers=_AURORA_READ_WORKERS, thread_name_prefix='panel-card-read')
-                pool = self._card_pool
+            pool = self._card_read_pool()
             for key, value in pool.map(_fetch, misses):
                 if value is None:
                     continue
