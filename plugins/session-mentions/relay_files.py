@@ -552,17 +552,41 @@ def replica_db() -> Path:
 
 
 
-def session_source(target: Any) -> str | None:
-    """Authoritative CP source; no state.db or replica fallback."""
-    sid = session_id_of(target)
-    if not sid:
-        return None
+# A session's source never changes, so a confirmed answer is cached. A control-plane restart (hourly
+# deploy) makes the lookup block for the CP client's whole read timeout and retries (~30 s), which held
+# POST /enqueue open and tripped AlwaysOnDesktopRPCInteractiveCritical; bound the lookup instead.
+SESSION_SOURCE_TIMEOUT_S = 3.0
+_SOURCE_CACHE: dict[str, str] = {}
+_SOURCE_CACHE_MAX = 2048
+
+
+def _lookup_session_source(sid: str) -> str | None:
     try:
         from hermes_cli import aurora_sessions as sessions
         row = sessions.get_session(sid, profile_name='all')
         return str(row.get('source') or '').strip().lower() or None if row else None
     except Exception:
         return None
+
+
+def session_source(target: Any) -> str | None:
+    """Authoritative CP source (no state.db or replica fallback); None when unknown or CP is slow."""
+    sid = session_id_of(target)
+    if not sid:
+        return None
+    cached = _SOURCE_CACHE.get(sid)
+    if cached:
+        return cached
+    box: list[str | None] = []
+    t = threading.Thread(target=lambda: box.append(_lookup_session_source(sid)), daemon=True)
+    t.start()
+    t.join(SESSION_SOURCE_TIMEOUT_S)
+    source = box[0] if box else None
+    if source:
+        if len(_SOURCE_CACHE) >= _SOURCE_CACHE_MAX:
+            _SOURCE_CACHE.clear()
+        _SOURCE_CACHE[sid] = source
+    return source
 
 
 def worker_task_from_env() -> str:
