@@ -28,11 +28,12 @@ def test_lane_batches_reuse_all_executor_threads(api, tmp_path, monkeypatch):
             readers.append(reader)
             io = reader._read_pool()
             deadline = time.monotonic() + 5
-            threads.append((
-                io.submit(threading.get_ident, deadline).result(),
-                io.translate(threading.get_ident, deadline),
-                io.coordinate(threading.get_ident).result(),
-                reader._card_read_pool().submit(threading.get_ident).result()))
+            io.submit(threading.get_ident, deadline).result(timeout=5)
+            io.translate(threading.get_ident, deadline)
+            io.coordinate(threading.get_ident).result(timeout=5)
+            cards = reader._card_read_pool()
+            cards.submit(threading.get_ident).result(timeout=5)
+            threads.append((id(io.pool), id(io.translators), id(io.coordinators), id(cards)))
             try:
                 yield
             finally:
@@ -111,7 +112,12 @@ def test_retired_batch_rejects_transport_after_waiting_for_admission(api, tmp_pa
         assert errors == ['Aurora panel reader is retired']
         assert not called.is_set()
         # Retirement released its reservation without shutting down the owner.
-        assert factory.owner._read_pool().submit(lambda: 42, time.monotonic() + 5).result() == 42
+        owner_io = factory.owner._read_pool()
+        for _ in range(api._AURORA_READ_WORKERS):
+            assert owner_io.slots.acquire(timeout=1)
+        for _ in range(api._AURORA_READ_WORKERS):
+            owner_io.slots.release()
+        assert owner_io.submit(lambda: 42, time.monotonic() + 5).result() == 42
     finally:
         resume.set()
         worker.join(5)
@@ -129,9 +135,15 @@ def test_retiring_batch_keeps_outstanding_io_bounded(api, tmp_path):
     readers = [factory(), factory()]
     io = readers[0]._read_pool()
     futures = []
+    started = threading.Barrier(api._AURORA_READ_WORKERS + 1)
+
+    def blocked():
+        started.wait(5)
+        return release.wait(5)
     try:
         for _ in range(api._AURORA_READ_WORKERS):
-            futures.append(io.submit(lambda: release.wait(5), time.monotonic() + 5))
+            futures.append(io.submit(blocked, time.monotonic() + 5))
+        started.wait(5)  # every worker is running before retirement
         readers[0].retire()
         assert readers[1]._read_pool().pool is io.pool
         with pytest.raises(TimeoutError):
