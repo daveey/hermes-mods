@@ -10,16 +10,18 @@ import { SweeperChart, hasAgySweeper } from './sweeper-chart.js'
 import { BreakdownsView, ConcurrencyGuidance } from './breakdowns.js'
 import { ForecastSection, TokenTiles } from './throttle-controls.js'
 import { BurnRateTable } from './burn-rate.js'
+import { TokenWasteStrip } from './waste.js'
 const PANEL_TABS = [['overview', 'Overview'], ['breakdowns', 'Breakdowns'], ['controls', 'Controls']]
 
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ spend = null, burnTokens = null, payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sinkPayload = null, sinkStatus = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
+export function Panel({ spend = null, burnTokens = null, attrition = null, payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, sinkPayload = null, sinkStatus = null, sweeperPayload = null, onOverride = null, onCalibrationCandidates = null, overrideBusy = false, overrideError = null, activeTab, setActiveTab, grafanaLink = null }) {
   const [localTab, setLocalTab] = useState('overview')
   const rawTab = activeTab ?? localTab
   const pickTab = setActiveTab ?? setLocalTab
   const [syncIdx, setSyncIdx] = useState(null)
+  const [wasteOpen, setWasteOpen] = useState(false)
   useEffect(() => { setSyncIdx(null) }, [view.range, rawTab])
 
   const colors = useMemo(() => colorFor(frame.gateways), [frame.gateways])
@@ -74,6 +76,7 @@ export function Panel({ spend = null, burnTokens = null, payload, frame = payloa
     h('div', { role: 'tabpanel', id: `hermes-tp-panel-${tab}`, 'aria-labelledby': `hermes-tp-tab-${tab}` },
     tab === 'overview' ? [
       payload && scorecard ? h(Scorecard, { key: 'scorecard', scorecard }) : null,
+      h(TokenWasteStrip, { key: 'token-waste', attrition, range: view.range, expanded: wasteOpen, onToggle: () => setWasteOpen((v) => !v) }),
       h('div', { key: 'gw-legend', className: 'hermes-tp-legend' },
         h('button', { type: 'button', 'data-gw': 'all', className: !filter.solo && !filter.hidden.length ? 'is-solo' : '', onClick: () => setFilter(legendClick(filter, 'all')) }, 'All gateways'),
         frame.gateways.map((g) => h('button', {

@@ -10,6 +10,7 @@ import { Spark } from './charts.js'
 import { Panel } from './panel.js'
 import { GrafanaLink } from './grafana.js'
 import { burnTokenRates, freshSpend } from './burn-rate.js'
+import { attritionWindowForRange, fetchHealthAttrition, hasAttritionMetrics, validAttrition } from './waste.js'
 function useVisible() {
   const [visible, setVisible] = useState(() => globalThis.document?.visibilityState !== 'hidden')
   useEffect(() => {
@@ -159,6 +160,19 @@ export function Throughput({ ctx, placement = 'bar' }) {
     refetchOnWindowFocus: false, retry: false, staleTime: 10000
   })
   const burnTokens = burnTokenRates(tokenQuery.isError ? null : freshSpend(tokenQuery.data, clock))
+  const attritionWin = attritionWindowForRange(view.range)
+  const attritionQuery = useQuery({
+    queryKey: ['throughput', 'attrition', attritionWin],
+    queryFn: () => fetchHealthAttrition(ctx, attritionWin),
+    refetchInterval: visible ? POLL_MS : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 10000
+  })
+  const attritionPayload = !attritionQuery.isError && validAttrition(attritionQuery.data) && attritionQuery.data.window === attritionWin
+    ? attritionQuery.data
+    : null
   const hasValueApi = !!query.data?.value_summary
   const hasSweeperApi = !!query.data?.sweeper_api
   const prefetch = (range) => {
@@ -362,7 +376,9 @@ export function Throughput({ ctx, placement = 'bar' }) {
     : 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise'
   const chipTitle = (n?.ceremonyRatioPct != null
     ? `Net value/Mtok · product / platform / ceremony: ${n.productCardsTotal ?? '\u2013'} / ${n.platformCardsTotal ?? '\u2013'} / ${n.ceremonyCardsTotal ?? '\u2013'} cards · ceremony ${Math.round(n.ceremonyRatioPct)}% · right-click: limit and raise`
-    : legacyChipTitle) + ` · classified run share ${n?.wasteTokenSharePct == null ? '\u2013' : `${Math.round(n.wasteTokenSharePct)}%`} (CP whole runs intersecting 1h; includes support roles, not avoidable waste)`
+    : legacyChipTitle) +
+    ` · classified run share ${n?.wasteTokenSharePct == null ? '\u2013' : `${Math.round(n.wasteTokenSharePct)}%`} (CP whole runs intersecting 1h; includes support roles, not avoidable waste)` +
+    (hasAttritionMetrics(attritionPayload) ? ` · direct waste ${attritionPayload.direct_waste_pct.toFixed(1)}% (${attritionPayload.window})` : '')
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
   const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
@@ -423,6 +439,6 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(740px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
     }, frame
-      ? h(Panel, { spend: spendPayload, burnTokens, payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, onHoverRange: prefetch, view, setView, filter, setFilter, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sinkPayload, sinkStatus, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
+      ? h(Panel, { spend: spendPayload, burnTokens, attrition: attritionPayload, payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, onHoverRange: prefetch, view, setView, filter, setFilter, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, sinkPayload, sinkStatus, sweeperPayload, onOverride, onCalibrationCandidates, overrideBusy, overrideError, activeTab, setActiveTab, grafanaLink: h(GrafanaLink) })
       : [h(GrafanaLink, { key: 'grafana' }), h('div', { key: 'note', className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')]))
 }
