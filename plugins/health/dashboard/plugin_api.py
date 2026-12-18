@@ -27,15 +27,21 @@ DOMAIN_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 
 _CACHE_TTL_S = 5.0
 # Span Desktop's 15s foreground poll plus Chromium's 60s background-tab timer coalescing
-# so backgrounded windows still get <5ms SWR hits while surfacing a dead bridge within 90s.
+# while surfacing a dead bridge within <=90s of the last successful upstream refresh.
+# Active keys (accessed within _PREWARM_IDLE_S) are prewarmed every _CACHE_TTL_S via a
+# zero-pending-task call_later timer so backgrounded/resumed tabs never hit a synchronous
+# ~750ms cold fetch while open.
 _CACHE_STALE_TTL_S = 90.0
+_PREWARM_IDLE_S = 900.0
 _CACHE_MAX = 32
 _SWR_ENABLED: Optional[bool] = None  # None = auto (enabled outside pytest)
 CacheKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
 _PROXY_CACHE: Dict[CacheKey, Tuple[float, Dict[str, Any]]] = {}
+_CACHE_LAST_ACCESS: Dict[CacheKey, float] = {}
 InflightTask = "asyncio.Task[tuple[Optional[Dict[str, Any]], Optional[str], str]]"
 _LOOP_INFLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[CacheKey, InflightTask]]" = weakref.WeakKeyDictionary()
 _LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_WARMED_LOOPS: "weakref.WeakSet[asyncio.AbstractEventLoop]" = weakref.WeakSet()
 
 CANONICAL_DOMAINS = (
     ("aurora-cp", "Aurora CP & Postgres RDS"),
@@ -269,10 +275,25 @@ def _get_loop_client() -> httpx.AsyncClient:
 
 
 def _store_cache_entry(key: CacheKey, data: Dict[str, Any]) -> None:
-    _PROXY_CACHE[key] = (time.monotonic(), data)
+    now = time.monotonic()
+    _PROXY_CACHE[key] = (now, data)
+    _CACHE_LAST_ACCESS.setdefault(key, now)
     while len(_PROXY_CACHE) > _CACHE_MAX:
         oldest = min(_PROXY_CACHE, key=lambda k: _PROXY_CACHE[k][0])
         _PROXY_CACHE.pop(oldest, None)
+        _CACHE_LAST_ACCESS.pop(oldest, None)
+    if len(_CACHE_LAST_ACCESS) > len(_PROXY_CACHE):
+        for stale_key in [k for k in _CACHE_LAST_ACCESS if k not in _PROXY_CACHE]:
+            _CACHE_LAST_ACCESS.pop(stale_key, None)
+
+
+def _consume_task_exc(task: "asyncio.Task[Any]") -> None:
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
 
 
 async def _fetch_bridge_once(
@@ -327,9 +348,42 @@ def _start_inflight_refresh(
                 loop_inflight.pop(key, None)
 
     task = asyncio.create_task(_runner())
+    task.add_done_callback(_consume_task_exc)
     if not task.done():
         loop_inflight[key] = task
     return task
+
+
+def _ensure_prewarm_loop() -> None:
+    loop = asyncio.get_running_loop()
+    if loop in _WARMED_LOOPS or loop.is_closed():
+        return
+    _WARMED_LOOPS.add(loop)
+    loop_ref = weakref.ref(loop)
+
+    def _tick() -> None:
+        lp = loop_ref()
+        if lp is None or lp.is_closed() or not _swr_enabled():
+            if lp is not None:
+                _WARMED_LOOPS.discard(lp)
+            return
+        now = time.monotonic()
+        timeout = _bridge_timeout()
+        has_active = False
+        for key, (ts, _payload) in list(_PROXY_CACHE.items()):
+            last_access = _CACHE_LAST_ACCESS.get(key)
+            if last_access is None or (now - last_access) > _PREWARM_IDLE_S:
+                continue
+            has_active = True
+            if (now - ts) >= (_CACHE_TTL_S * 0.8):
+                base_url, path, param_pairs = key
+                _start_inflight_refresh(key, base_url, path, dict(param_pairs), timeout)
+        if has_active:
+            lp.call_later(_CACHE_TTL_S, _tick)
+        else:
+            _WARMED_LOOPS.discard(lp)
+
+    loop.call_later(_CACHE_TTL_S, _tick)
 
 
 async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], Optional[str], str]:
@@ -347,6 +401,8 @@ async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[s
     now = time.monotonic()
     hit = _PROXY_CACHE.get(key)
     if hit is not None:
+        _CACHE_LAST_ACCESS[key] = now
+        _ensure_prewarm_loop()
         age = now - hit[0]
         if age < _CACHE_TTL_S:
             return hit[1], None, base_url
@@ -355,7 +411,11 @@ async def _proxy_get(path: str, params: Dict[str, Any]) -> tuple[Optional[Dict[s
             return hit[1], None, base_url
 
     task = _start_inflight_refresh(key, base_url, path, clean_params, timeout)
-    return await asyncio.shield(task)
+    data, err, resolved_base = await asyncio.shield(task)
+    if data is not None:
+        _CACHE_LAST_ACCESS[key] = time.monotonic()
+        _ensure_prewarm_loop()
+    return data, err, resolved_base
 
 
 @router.get("/ping")
