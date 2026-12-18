@@ -127,7 +127,6 @@ remote agent polls results/<id>.json; one start request, then status requests of
 
 ```
 cd plugins/user-terminal && uv run --with pytest --with fastapi --with httpx python -m pytest -q -p no:cacheprovider tests/test_remote_relay.py tests/test_remote_withdrawal.py
-cd plugins/slack-workspace && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_ownerops.py
 cd plugins/mac-ops && uv run --with pytest python -m pytest -q -p no:cacheprovider tests_mac_ops.py
 cd plugins/session-mentions && node --test --test-reporter=tap tests/user-terminal.test.mjs tests/courier-liveness.test.mjs
 ```

@@ -809,6 +809,89 @@ def test_slack_owner_dm_only_hides_and_refuses_all_tools_outside_owner_dm(env, m
     assert call(tn.tool_exec, host="mini", command="hostname", reason="owner dm exec")["ok"] is True
 
 
+def test_slack_owner_dm_only_expires_tool_defs_cache_across_alternating_turns(env, monkeypatch):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    import time
+    import types
+
+    verdict_var = ContextVar("tn_test_verdict_expiry", default=None)
+    no_cache_fns = set()
+    fake_reg = types.ModuleType("tools.registry")
+
+    def no_cache_check_fn(fn):
+        no_cache_fns.add(fn)
+        return fn
+
+    @contextmanager
+    def check_fn_verdict_window():
+        sink = [float("inf")]
+        tok = verdict_var.set(sink)
+        try:
+            yield sink
+        finally:
+            verdict_var.reset(tok)
+
+    def _note_verdict_expiry(deadline: float) -> None:
+        sink = verdict_var.get()
+        if sink is not None and deadline < sink[0]:
+            sink[0] = deadline
+
+    fake_reg.no_cache_check_fn = no_cache_check_fn
+    fake_reg.check_fn_verdict_window = check_fn_verdict_window
+    fake_reg._note_verdict_expiry = _note_verdict_expiry
+    monkeypatch.setitem(sys.modules, "tools", types.SimpleNamespace(registry=fake_reg))
+    monkeypatch.setitem(sys.modules, "tools.registry", fake_reg)
+
+    registered = {}
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            pass
+
+        def register_tool(self, *, name, check_fn, handler, **kw):
+            registered[name] = check_fn
+
+    broker_path = tn.broker_bin()
+    monkeypatch.setattr(tn, "settings", lambda: {"broker": broker_path, "slack_owner_dm_only": True})
+    tn.register(Ctx())
+
+    # Simulate tools.schemas.get_tool_definitions(quiet_mode=True) memoizing by verdict_expiry[0].
+    defs_cache = {}
+    defs_expiry = {}
+
+    def get_tool_definitions_sim():
+        key = "profile_slack_scope"
+        if key in defs_cache and time.monotonic() < defs_expiry.get(key, 0.0):
+            return list(defs_cache[key])
+        with check_fn_verdict_window() as expiry:
+            names = [name for name, chk in registered.items() if chk()]
+        defs_cache[key] = names
+        defs_expiry[key] = expiry[0]
+        return list(names)
+
+    # Turn 1: channel turn -> hidden, and verdict_expiry is 0.0 so cache does NOT poison Turn 2
+    env.session(platform="slack", ctype="channel", chat="C123", user=OWNER)
+    assert get_tool_definitions_sim() == []
+    assert defs_expiry["profile_slack_scope"] == 0.0
+
+    # Turn 2: owner 1:1 DM turn -> visible, and verdict_expiry is 0.0 so cache does NOT poison Turn 3
+    env.session(platform="slack", ctype="im", chat="D0OWNERDM1", user=OWNER)
+    assert set(get_tool_definitions_sim()) == {"tailnet_hosts", "tailnet_exec", "tailnet_copy"}
+    assert defs_expiry["profile_slack_scope"] == 0.0
+
+    # Turn 3: channel turn again -> hidden immediately
+    env.session(platform="slack", ctype="channel", chat="C123", user=OWNER)
+    assert get_tool_definitions_sim() == []
+
+    # Default profile (slack_owner_dm_only=False) leaves verdict_expiry at inf so normal memoization holds
+    monkeypatch.setattr(tn, "settings", lambda: {"broker": broker_path, "slack_owner_dm_only": False})
+    defs_cache.clear()
+    defs_expiry.clear()
+    assert set(get_tool_definitions_sim()) == {"tailnet_hosts", "tailnet_exec", "tailnet_copy"}
+    assert defs_expiry["profile_slack_scope"] == float("inf")
+
+
 def test_pending_file_is_private_and_old_pinned_copies_are_collected(env):
     env.session(ctype="channel", chat="C0CHAN", user="U0OTHER")
     call(tn.tool_copy, host="mini", direction="put", remote_path="/tmp/q", local_name="q", content="one",

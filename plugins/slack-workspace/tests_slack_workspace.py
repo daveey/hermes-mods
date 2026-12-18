@@ -68,6 +68,8 @@ class FakeSlack:
     def __call__(self, token, method, params=None, **_):
         params = params or {}
         self.calls.append((method, params))
+        if method == "auth.test":
+            return {"ok": True, "user_id": "UBOT", "team_id": self.team_id}
         if method == "conversations.list":
             return {"ok": True, "channels": [dict(c) for c in self.channels]}
         if method == "conversations.info":
@@ -382,17 +384,27 @@ def test_public_channels_preserves_ext_shared_in_cache(env):
 @pytest.mark.parametrize("case", [
     "ext_shared",
     "org_shared",
+    "pending_ext_shared",
     "channel_unknown",
     "restricted_guest",
     "ultra_restricted_guest",
     "stranger",
     "foreign_team",
+    "missing_user_team",
+    "missing_bot_team",
     "user_lookup_error",
 ])
 def test_requester_external_fails_closed(env, case):
     st, fake, session = env
     fake.team_id = "T0TEAM001"
-    st.adapter._team_clients = {"T0TEAM001": types.SimpleNamespace(token="xoxb-test")}
+    if case == "missing_bot_team":
+        # Multi-workspace adapter with unbound SCOPE_ID -> bot_team_id() is "" -> must fail closed!
+        st.adapter._team_clients = {
+            "T0TEAM001": types.SimpleNamespace(token="xoxb-test"),
+            "T0TEAM002": types.SimpleNamespace(token="xoxb-test-2"),
+        }
+    else:
+        st.adapter._team_clients = {"T0TEAM001": types.SimpleNamespace(token="xoxb-test")}
     cid = "C0EXT0001"
     uid = "U0ACTOR01"
     fake.users[uid] = "actor"
@@ -401,6 +413,8 @@ def test_requester_external_fails_closed(env, case):
         chan["is_ext_shared"] = True
     elif case == "org_shared":
         chan["is_org_shared"] = True
+    elif case == "pending_ext_shared":
+        chan["is_pending_ext_shared"] = True
     if case != "channel_unknown":
         fake.channels.append(chan)
     if case == "restricted_guest":
@@ -411,6 +425,8 @@ def test_requester_external_fails_closed(env, case):
         fake.user_meta[uid] = {"is_stranger": True}
     elif case == "foreign_team":
         fake.user_meta[uid] = {"team_id": "T0FOREIGN1"}
+    elif case == "missing_user_team":
+        fake.user_meta[uid] = {"team_id": ""}
     elif case == "user_lookup_error":
         fake.user_meta[uid] = {"raise": "user_not_found"}
 
@@ -419,6 +435,92 @@ def test_requester_external_fails_closed(env, case):
     who = st.requester()
     assert who["trusted"] is False
     assert who["external"] is True
+
+
+def test_legacy_unversioned_names_cache_rows_are_revalidated_and_standalone_bot_team_id_fetches_auth_test(env, tmp_path, monkeypatch):
+    st, fake, session = env
+    cid = "C0EXT0001"
+    uid = "U0STRANGER"
+    fake.channels.append({"id": cid, "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    fake.users[uid] = "stranger"
+    fake.user_meta[uid] = {"is_stranger": True, "team_id": "T0FOREIGN1"}
+
+    # Simulate pre-deploy <72h Aurora names cache rows lacking v=2 security fields:
+    # pre-deploy public_channels() wrote extra="{}" and pre-deploy user_name() lacked "stranger".
+    st.store.cache_name(cid, "ext-partner", "channel", False, {})
+    st.store.cache_name(uid, "stranger", "user", False, {"bot": False, "team": "T1", "guest": False})
+
+    session["CHAT_ID"] = cid
+    session["USER_ID"] = "UBOB"
+    assert st.channel_info(cid)["ext_shared"] is True
+    assert st.requester()["external"] is True
+
+    session["CHAT_ID"] = "C1"
+    session["USER_ID"] = uid
+    assert st.user_info(uid)["stranger"] is True
+    assert st.requester()["external"] is True
+
+    # Standalone State (adapter=None) populates _standalone_team_id on demand inside bot_team_id()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-standalone")
+    standalone = sw.State(tmp_path / "standalone" / "slack-workspace")
+    assert standalone.bot_team_id() == "T1"
+
+
+def test_render_text_blocks_private_channel_and_external_user_name_oracles(env):
+    st, fake, session = env
+    ext_cid = "C0EXT0001"
+    fake.channels.append({"id": ext_cid, "name": "ext-partner", "is_member": True, "is_ext_shared": True})
+    now = time.time()
+
+    # 1. Internal non-admin public channel (#general / C1):
+    #    <#C2> (public) and <@UADMIN> resolve, while <#G9> (private #secret) MUST NOT leak "#secret"!
+    session["CHAT_ID"] = "C1"
+    session["USER_ID"] = "UBOB"
+    st.store.record_event({
+        "type": "message",
+        "channel": "C1",
+        "ts": f"{now - 20:.6f}",
+        "user": "UBOB",
+        "text": "probe <#G9> and <#C2> for <@UADMIN>",
+    })
+    internal_recent = json.loads(sw.tool_recent(st, {"channel": "C1"}))
+    joined_internal = "\n".join(internal_recent["messages"])
+    assert "#secret" not in joined_internal
+    assert "<#G9>" in joined_internal
+    assert "#proj-x" in joined_internal
+    assert "@admin" in joined_internal
+
+    # 2. External Slack Connect channel (C0EXT0001):
+    #    Neither tool_recent nor pre_llm_call may resolve <#G9>, <#C2>, or <@UADMIN> (zero users.info or
+    #    cross-channel conversations.info calls!), while <#C0EXT0001> and <@UEXT01|Pat> render safely.
+    session["CHAT_ID"] = ext_cid
+    session["USER_ID"] = "UBOB"
+    session["MESSAGE_ID"] = f"{now:.6f}"
+    st.store.record_event({
+        "type": "message",
+        "channel": ext_cid,
+        "ts": f"{now - 10:.6f}",
+        "user": "UBOB",
+        "text": "ext probe <#G9> <#C2> <#C0EXT0001> <@U0UNSEEN1> <@U0UNSEEN2|Pat>",
+    })
+    # Prime current channel + requester check, then clear fake.calls to prove rendering makes 0 oracle calls.
+    assert st.requester()["external"] is True
+    fake.calls.clear()
+
+    ext_recent = json.loads(sw.tool_recent(st, {"channel": ext_cid}))
+    ext_msg = "\n".join(ext_recent["messages"])
+    assert "#secret" not in ext_msg and "<#G9>" in ext_msg
+    assert "#proj-x" not in ext_msg and "<#C2>" in ext_msg
+    assert "#ext-partner" in ext_msg
+    assert "<@U0UNSEEN1>" in ext_msg
+    assert "@Pat" in ext_msg
+    assert fake.calls == []
+
+    hook_out = sw._make_context_hook(st)(platform="slack", session_id="s-ext")["context"]
+    assert "#secret" not in hook_out and "<#G9>" in hook_out
+    assert "#proj-x" not in hook_out and "<#C2>" in hook_out
+    assert "<@U0UNSEEN1>" in hook_out and "@Pat" in hook_out
+    assert fake.calls == []
 
 
 def test_external_fence_enforces_default_deny_across_all_four_tools(env):
@@ -512,7 +614,7 @@ def test_standalone_reads_history_as_trusted_operator(tmp_path, monkeypatch):
     def call(token, method, params=None, **kw):
         seen["token"] = token
         if method == "auth.test":
-            return {"ok": True, "user_id": "UBOT"}
+            return {"ok": True, "user_id": "UBOT", "team_id": "T1"}
         return fake(token, method, params, **kw)
     monkeypatch.setattr(core, "call", call)
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-alpha")

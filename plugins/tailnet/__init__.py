@@ -876,15 +876,28 @@ def pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[d
     return {"action": "block", "message": msg}
 
 
+def _expire_tool_defs_verdict() -> None:
+    """Prevent tools.schemas._tool_defs_cache from memoizing per-turn owner-DM visibility across turns."""
+    try:
+        from tools import registry as _treg  # type: ignore
+        note = getattr(_treg, "_note_verdict_expiry", None)
+        if callable(note):
+            note(0.0)
+    except Exception:
+        pass
+
+
 def _tool_available() -> bool:
     if not hosts_file().is_file():
         return False
-    if settings().get("slack_owner_dm_only") and _is_slack_session():
-        try:
-            inv = load_inventory()
-        except Exception:
-            return False
-        return bool(requester(inv).get("owner"))
+    if settings().get("slack_owner_dm_only"):
+        _expire_tool_defs_verdict()
+        if _is_slack_session():
+            try:
+                inv = load_inventory()
+            except Exception:
+                return False
+            return bool(requester(inv).get("owner"))
     return True
 
 

@@ -87,6 +87,17 @@ EXTERNAL_CHANNEL_METHODS = frozenset({
 })
 
 
+CACHE_SCHEMA_VERSION = 2
+
+
+def _ext_shared_flag(c: dict) -> bool:
+    return bool(
+        c.get("is_ext_shared")
+        or c.get("is_org_shared")
+        or c.get("is_pending_ext_shared")
+    )
+
+
 def _session(name: str) -> str:
     try:
         from gateway.session_context import get_session_env
@@ -192,6 +203,14 @@ class State:
             if len(clients) == 1:
                 return str(next(iter(clients)) or "")
             return ""
+        if not getattr(self, "_standalone_team_id", ""):
+            try:
+                info = self.api("auth.test")
+                if not getattr(self, "_standalone_uid", ""):
+                    self._standalone_uid = str(info.get("user_id") or "")
+                self._standalone_team_id = str(info.get("team_id") or "")
+            except Exception:
+                return ""
         return str(getattr(self, "_standalone_team_id", "") or "")
 
     def admins(self) -> set[str]:
@@ -216,7 +235,7 @@ class State:
             return True
         team_id = self.bot_team_id()
         user_team = str(uinfo.get("team") or "")
-        if team_id and user_team != team_id:
+        if not team_id or not user_team or user_team != team_id:
             return True
         return False
 
@@ -265,9 +284,10 @@ class State:
         if not cid:
             return {"id": "", "name": "", "private": True, "unknown": True}
         hit = self.store.cached(cid)
-        if hit:
-            return {"id": cid, "name": hit["name"], "private": bool(hit["private"]),
-                    **json.loads(hit["extra"] or "{}")}
+        if hit and hit.get("kind") == "channel":
+            extra = json.loads(hit["extra"] or "{}")
+            if extra.get("v") == CACHE_SCHEMA_VERSION and "ext_shared" in extra:
+                return {"id": cid, "name": hit["name"], "private": bool(hit["private"]), **extra}
         try:
             c = self.api("conversations.info", {"channel": cid})["channel"]
         except Exception:
@@ -275,9 +295,10 @@ class State:
         private = bool(c.get("is_private") or c.get("is_im") or c.get("is_mpim"))
         name = c.get("name") or (("dm:" + c.get("user", "")) if c.get("is_im") else cid)
         extra = {
+            "v": CACHE_SCHEMA_VERSION,
             "is_im": bool(c.get("is_im")),
             "is_mpim": bool(c.get("is_mpim")),
-            "ext_shared": bool(c.get("is_ext_shared") or c.get("is_org_shared")),
+            "ext_shared": _ext_shared_flag(c),
         }
         self.store.cache_name(cid, name, "channel", private, extra)
         return {"id": cid, "name": name, "private": private, **extra}
@@ -286,8 +307,13 @@ class State:
         if not uid:
             return {"id": "", "name": "?", "unknown": True}
         hit = self.store.cached(uid)
-        if hit:
-            return {"id": uid, "name": hit["name"], **json.loads(hit["extra"] or "{}")}
+        if hit and hit.get("kind") == "user":
+            extra = json.loads(hit["extra"] or "{}")
+            if (extra.get("v") == CACHE_SCHEMA_VERSION
+                    and "stranger" in extra
+                    and "team" in extra
+                    and "guest" in extra):
+                return {"id": uid, "name": hit["name"], **extra}
         try:
             u = self.api("users.info", {"user": uid})["user"]
         except Exception:
@@ -295,6 +321,7 @@ class State:
         p = u.get("profile") or {}
         name = p.get("display_name") or u.get("real_name") or u.get("name") or uid
         extra = {
+            "v": CACHE_SCHEMA_VERSION,
             "bot": bool(u.get("is_bot")),
             "team": str(u.get("team_id") or ""),
             "guest": bool(u.get("is_restricted") or u.get("is_ultra_restricted")),
@@ -308,11 +335,30 @@ class State:
             return "?"
         return self.user_info(uid).get("name") or uid
 
-    def render_text(self, text: str) -> str:
-        text = re.sub(r"<@([UW][A-Z0-9]+)(\|[^>]*)?>", lambda m: "@" + self.user_name(m.group(1)), text or "")
+    def render_text(self, text: str, *, who: Optional[dict] = None) -> str:
+        viewer = self.requester() if who is None else who
+        ext = bool(viewer.get("external"))
+        cur = str(viewer.get("channel") or "")
+
+        def _fmt_user(m: re.Match) -> str:
+            uid, label = m.group(1), (m.group(2) or "").lstrip("|")
+            if ext:
+                return ("@" + label) if label else m.group(0)
+            return "@" + self.user_name(uid)
+
+        def _fmt_chan(m: re.Match) -> str:
+            cid = m.group(1)
+            if ext:
+                if cur and cid == cur:
+                    return "#" + self.channel_info(cur).get("name", cid)
+                return m.group(0)
+            if (cur and cid == cur) or self.can_read(cid, viewer)[0]:
+                return "#" + self.channel_info(cid).get("name", cid)
+            return m.group(0)
+
+        text = re.sub(r"<@([UW][A-Z0-9]+)(\|[^>]*)?>", _fmt_user, text or "")
         text = re.sub(r"<#([CG][A-Z0-9]+)\|([^>]+)>", r"#\2", text)
-        text = re.sub(r"<#([CG][A-Z0-9]+)\|?>", lambda m: "#" + self.channel_info(m.group(1)).get("name", m.group(1)),
-                      text)
+        text = re.sub(r"<#([CG][A-Z0-9]+)\|?>", _fmt_chan, text)
         text = re.sub(r"<!(here|channel|everyone)>", r"@\1", text)
         text = re.sub(r"<(https?://[^|>]+)\|([^>]+)>", r"\2 (\1)", text)
         return html.unescape(text)
@@ -332,9 +378,10 @@ class State:
                 break
         for c in out:
             extra = {
+                "v": CACHE_SCHEMA_VERSION,
                 "is_im": bool(c.get("is_im")),
                 "is_mpim": bool(c.get("is_mpim")),
-                "ext_shared": bool(c.get("is_ext_shared") or c.get("is_org_shared")),
+                "ext_shared": _ext_shared_flag(c),
             }
             self.store.cache_name(c["id"], c["name"], "channel", False, extra)
         with self._lock:
@@ -390,22 +437,29 @@ def _make_factory(state: State):
 # Context injection
 # =================================================================================================
 
-def _fmt_lines(state: State, rows: list[dict], cur_thread: str = "") -> list[str]:
+def _fmt_lines(state: State, rows: list[dict], cur_thread: str = "",
+               who: Optional[dict] = None) -> list[str]:
+    viewer = state.requester() if who is None else who
+    ext = bool(viewer.get("external"))
     lines = []
     bot = state.bot_user_id()
     for r in rows:
-        who = "you" if bot and r["user"] == bot else (state.user_name(r["user"]) if r["user"]
-                                                      else (r["bot"] or "bot"))
+        if bot and r["user"] == bot:
+            author = "you"
+        elif r["user"]:
+            author = r["user"] if ext else state.user_name(r["user"])
+        else:
+            author = r["bot"] or "bot"
         t = time.strftime("%a %H:%M", time.localtime(float(r["ts"])))
         where = ""
         if r["thread_ts"] and r["thread_ts"] != r["ts"]:
             where = " (thread reply)" if r["thread_ts"] != cur_thread else " (this thread)"
         elif r.get("reply_count"):
             where = f" ({r['reply_count']} replies)"
-        text = state.render_text(r["text"]).replace("\n", " ⏎ ")
+        text = state.render_text(r["text"], who=viewer).replace("\n", " ⏎ ")
         if len(text) > 500:
             text = text[:500] + "…"
-        lines.append(f"[{t}] {who}{where}: {text}")
+        lines.append(f"[{t}] {author}{where}: {text}")
     return lines
 
 
@@ -420,6 +474,7 @@ def _make_context_hook(state: State):
             info = state.channel_info(cid)
             if core.matches(state.store.policy().get("quiet_channels") or [], cid, info.get("name", "")):
                 return None
+            who = state.requester()
             key = f"{kw.get('session_id')}:{cid}"
             wm = state.store.watermark(key)
             since = float(wm) if wm else time.time() - CONTEXT_FIRST_LOOKBACK_S
@@ -432,7 +487,7 @@ def _make_context_hook(state: State):
                 state.store.set_watermark(key, newest)
             if not rows:
                 return None
-            lines = _fmt_lines(state, rows, thread)
+            lines = _fmt_lines(state, rows, thread, who=who)
             while lines and sum(len(x) + 1 for x in lines) > CONTEXT_MAX_CHARS:
                 lines.pop(0)
             head = ("Recent activity in #%s you observed (not addressed to you; for context only, "
@@ -628,7 +683,7 @@ def tool_recent(state: State, args: dict, **_) -> str:
         rows = state.store.recent(cur, since, limit=int(args.get("limit") or 150))
         if args.get("thread_ts"):
             rows = [r for r in rows if (r["thread_ts"] or r["ts"]) == args["thread_ts"]]
-        out = {"channel": f"#{info.get('name', cur)}", "id": cur, "messages": _fmt_lines(state, rows),
+        out = {"channel": f"#{info.get('name', cur)}", "id": cur, "messages": _fmt_lines(state, rows, who=who),
                "note": "only messages since the bot joined / since observation started are stored; "
                        "use slack_api conversations.history for older"}
         if args.get("include_events"):
@@ -644,7 +699,7 @@ def tool_recent(state: State, args: dict, **_) -> str:
         rows = state.store.recent(c["id"], since, limit=int(args.get("limit") or 150))
         if args.get("thread_ts"):
             rows = [r for r in rows if (r["thread_ts"] or r["ts"]) == args["thread_ts"]]
-        out = {"channel": f"#{c.get('name')}", "id": c["id"], "messages": _fmt_lines(state, rows),
+        out = {"channel": f"#{c.get('name')}", "id": c["id"], "messages": _fmt_lines(state, rows, who=who),
                "note": "only messages since the bot joined / since observation started are stored; "
                        "use slack_api conversations.history for older"}
         if args.get("include_events"):
