@@ -250,4 +250,28 @@ export const CSS = `
 .hermes-tp-swkpi{display:flex;flex-direction:column;gap:1px;padding:5px 7px;border-radius:6px;background:var(--ui-surface-secondary,rgba(127,127,127,.06));border:1px solid var(--ui-stroke-secondary,rgba(255,255,255,.05));min-width:0}
 .hermes-tp-swkpi-val{font-size:13.5px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hermes-tp-swkpi-val.is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-waste{margin:2px 0 4px;border-radius:8px;background:var(--ui-surface-secondary,rgba(127,127,127,.06));border:1px solid var(--ui-stroke-secondary,rgba(255,255,255,.07));font-size:11.5px;font-variant-numeric:tabular-nums}
+.hermes-tp-waste.is-unavailable{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;color:var(--ui-text-tertiary)}
+.hermes-tp-waste-toggle{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.hermes-tp-waste-toggle:hover{background:var(--chrome-action-hover,rgba(255,255,255,.04))}
+.hermes-tp-waste-lbl{font-weight:600;color:var(--ui-text-secondary);white-space:nowrap}
+.hermes-tp-waste-stats{flex:1 1 auto;min-width:0;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hermes-tp-waste-pct{font-weight:650}
+.hermes-tp-waste-pct.is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-waste-pct.is-warn{color:var(--ui-orange,#f59e0b)}
+.hermes-tp-waste-pct.is-neg{color:var(--ui-red,#ef4444)}
+.hermes-tp-waste-caret{color:var(--ui-text-tertiary);flex-shrink:0}
+.hermes-tp-waste-detail{padding:0 10px 8px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--ui-stroke-secondary,rgba(255,255,255,.07))}
+.hermes-tp-waste-bar{display:flex;height:7px;border-radius:999px;overflow:hidden;margin-top:8px;background:rgba(128,138,156,.2)}
+.hermes-tp-waste-bar [data-kind=waste]{background:var(--ui-red,#ef4444)}
+.hermes-tp-waste-bar [data-kind=in_flight]{background:var(--ui-orange,#f59e0b)}
+.hermes-tp-waste-bar [data-kind=interactive]{background:var(--ui-blue,#7aa2ff)}
+.hermes-tp-waste-bar [data-kind=shipped]{background:var(--ui-green,#3ddc97)}
+.hermes-tp-waste-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:10.5px;color:var(--ui-text-secondary)}
+.hermes-tp-waste-legend [data-kind=waste]{color:var(--ui-red,#ef4444)}
+.hermes-tp-waste-legend [data-kind=in_flight]{color:var(--ui-orange,#f59e0b)}
+.hermes-tp-waste-legend [data-kind=interactive]{color:var(--ui-blue,#7aa2ff)}
+.hermes-tp-waste-legend [data-kind=shipped]{color:var(--ui-green,#3ddc97)}
+.hermes-tp-waste-table tbody tr{cursor:default}
+.hermes-tp-waste-tax{font-size:10.5px;color:var(--ui-text-tertiary)}
 `
