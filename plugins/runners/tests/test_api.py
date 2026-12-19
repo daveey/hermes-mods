@@ -989,7 +989,7 @@ def test_fleet_negative_refresh_is_single_flight_and_generation_fenced(api, monk
     assert len(calls) == 3
 
 
-PROFILES = 'default alpha alpha-askeve alpha-follow askeve-builder bb-tuner ci-sweeper coach goal-disposition-check mac-ops'.split()
+PROFILES = 'default alpha-askeve askeve-builder bb-tuner ci-sweeper coach goal-disposition-check mac-ops'.split()
 
 
 def test_fleet_profiles_do_not_evict_each_other_or_serialize(api, monkeypatch):

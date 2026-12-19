@@ -94,7 +94,7 @@ def test_enqueue_rejects_bad_ids_and_actions(tmp_path):
 def test_named_profile_shares_the_gateway_root_outbox(tmp_path, monkeypatch):
     """The Desktop courier drains only the gateway's root dashboard, so a request from a named
     profile (HERMES_HOME=<root>/profiles/<name>) must land in the root outbox."""
-    prof = tmp_path / "profiles" / "alpha-follow"
+    prof = tmp_path / "profiles" / "coach"
     prof.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(prof))
     import sys

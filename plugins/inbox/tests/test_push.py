@@ -58,7 +58,7 @@ def test_root_dashboard_watches_profile_sidecars(api):
     mod, sent, root = api
     from ask_fixtures import ASK, register_test_posters
     st = mod._store()
-    prof = root / "profiles" / "alpha"
+    prof = root / "profiles" / "coach"
     prof.mkdir(parents=True)
     register_test_posters(prof)
     st.Inbox.for_home(prof).post("seed", "b", "do", poster="t", ask=ASK)  # the profile now has an inbox
@@ -123,8 +123,8 @@ def test_ticks_and_requests_resolve_paths_in_the_start_context(api, monkeypatch,
     a.write_text("x")
     b.write_text("yy")
     monkeypatch.setattr(mod, "WATCH_TICK_S", 0.05)
-    w = mod._Watch(paths=lambda: [a if profile.get() == "alpha" else b])
-    token = profile.set("alpha")
+    w = mod._Watch(paths=lambda: [a if profile.get() == "coach" else b])
+    token = profile.set("coach")
     try:
         w.start()
     finally:

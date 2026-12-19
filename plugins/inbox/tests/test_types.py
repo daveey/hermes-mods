@@ -716,7 +716,7 @@ def test_task_act_on_another_profile(tmp_path, monkeypatch):
     st = api._store()
     kb = FakeKanban()
     monkeypatch.setattr(st, "kanban_task_creator", kb)
-    prof = tmp_path / "profiles" / "alpha"
+    prof = tmp_path / "profiles" / "coach"
     prof.mkdir(parents=True)
     reg = st.types_module().Registry(prof, skill_dirs=[])
     reg.define("chore", TASKY)
@@ -729,9 +729,9 @@ def test_task_act_on_another_profile(tmp_path, monkeypatch):
     app = fastapi.FastAPI()
     app.include_router(api.router)
     c = TestClient(app)
-    r = c.post(f"/items/{sid}/act?profile=alpha", json={"action": "plain"})
+    r = c.post(f"/items/{sid}/act?profile=coach", json={"action": "plain"})
     assert r.status_code == 200 and r.json()["outcome_task"] == "t_fake1", r.text
-    assert c.get("/outcome", params={"key": "chore:P1", "profile": "alpha"}).json()["task"] == "t_fake1"
+    assert c.get("/outcome", params={"key": "chore:P1", "profile": "coach"}).json()["task"] == "t_fake1"
     assert len(kb.created) == 1 and kb.created[0]["assignee"] == "default"
 
 
@@ -794,16 +794,16 @@ def test_rest_prompt_action_and_accept_alias(client):
 def test_rest_act_and_outcome_by_profile(client):
     c, api, root, reg_cls = client
     st = api._store()
-    prof = root / "profiles" / "alpha"
+    prof = root / "profiles" / "coach"
     prof.mkdir(parents=True)
     from ask_fixtures import register_test_posters
     register_test_posters(prof)
     sid = st.Inbox.for_home(prof).post("x", "", type="x-post", key="x-post:P1", poster="t", ask=__import__("ask_fixtures").ASK,
                                        fields={"id": "P1", "text": "t"})["session_id"]
     assert c.post(f"/items/{sid}/act", json={"action": "approve"}).status_code == 404  # wrong profile
-    r = c.post(f"/items/{sid}/act?profile=alpha", json={"action": "approve"})
+    r = c.post(f"/items/{sid}/act?profile=coach", json={"action": "approve"})
     assert r.status_code == 200 and r.json()["state"] == "resolved"
-    assert c.get("/outcome", params={"key": "x-post:P1", "profile": "alpha"}).json()["outcome"] == "approve"
+    assert c.get("/outcome", params={"key": "x-post:P1", "profile": "coach"}).json()["outcome"] == "approve"
     assert c.get("/outcome", params={"key": "x-post:P1"}).json()["found"] is False
     assert c.post(f"/items/{sid}/act?profile=../etc", json={"action": "approve"}).status_code == 400
 

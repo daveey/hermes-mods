@@ -197,12 +197,12 @@ def test_tool_handler(env, monkeypatch):
 
 
 def test_profile_homes_lists_root_then_profiles_with_an_inbox(tmp_path):
-    (tmp_path / "profiles" / "alpha-follow" / "inbox").mkdir(parents=True)
-    (tmp_path / "profiles" / "alpha-follow" / "inbox" / "inbox.db").write_text("")
+    (tmp_path / "profiles" / "coach" / "inbox").mkdir(parents=True)
+    (tmp_path / "profiles" / "coach" / "inbox" / "inbox.db").write_text("")
     (tmp_path / "profiles" / "no-inbox").mkdir(parents=True)
     homes = store.profile_homes(tmp_path)
-    assert homes == [("default", tmp_path), ("alpha-follow", tmp_path / "profiles" / "alpha-follow")]
-    assert store.profile_home(tmp_path, "alpha-follow") == tmp_path / "profiles" / "alpha-follow"
+    assert homes == [("default", tmp_path), ("coach", tmp_path / "profiles" / "coach")]
+    assert store.profile_home(tmp_path, "coach") == tmp_path / "profiles" / "coach"
     assert store.profile_home(tmp_path, "default") == tmp_path
     assert store.profile_home(tmp_path, "") == tmp_path
     with pytest.raises(ValueError):

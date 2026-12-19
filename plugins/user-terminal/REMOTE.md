@@ -134,7 +134,7 @@ cd plugins/session-mentions && node --test --test-reporter=tap tests/user-termin
 ## Why (five whys)
 
 ```
-Problem: a team bot (profile alpha on a cloud gateway) told the owner to run `token_broker_client.py revoke`
+Problem: a team bot (profile mac-ops on a cloud gateway) told the owner to run `token_broker_client.py revoke`
   himself and to put a Slack token into AWS Secrets Manager by hand, because its sandbox has no AWS.
 Why 1: the bot had no way to run a command on the owner's Mac (AWS SSO, gh, keychain live there).
 Why 2: run_in_user_terminal, the confirm-gated way to do exactly that, was not registered on the gateway

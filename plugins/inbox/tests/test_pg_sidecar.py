@@ -64,7 +64,7 @@ def test_explicit_disposable_path_stays_sqlite(live, monkeypatch, tmp_path):
 
 def test_configured_profiles_route_without_legacy_file(live, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    other = live / 'profiles' / 'alpha'
+    other = live / 'profiles' / 'coach'
     other.mkdir(parents=True)
     inbox = store.Inbox.for_home(other)
     con = inbox._side()
@@ -104,8 +104,8 @@ def test_atomic_sends_one_stateless_batch_without_sqlite(live, monkeypatch):
 
 def test_remote_profiles_discovered_without_sqlite(live, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    (live / 'profiles' / 'alpha').mkdir(parents=True)
-    assert ('alpha', live / 'profiles' / 'alpha') in store.profile_homes(live)
+    (live / 'profiles' / 'coach').mkdir(parents=True)
+    assert ('coach', live / 'profiles' / 'coach') in store.profile_homes(live)
 
 
 def test_watch_uses_sse_not_cp_watermarks(live, monkeypatch):
