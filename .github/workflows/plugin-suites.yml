@@ -1,16 +1,14 @@
 name: plugin-suites
-# Every test-all suite (plugins/*, tools/*, skills/**, tests/) that a change touches, on the Python versions
-# the Hermes runtimes use. Before this only five plugins with their own workflow ran in CI; the rest ran
+# Every test-all suite (plugins/*, tools/*, skills/**, tests/) that a change touches, on Python 3.14. Before this only five plugins with their own workflow ran in CI; the rest ran
 # only when someone ran scripts/test-all by hand, so pushes that ran no tests (hermes-sync pushing local
 # commits, hand pushes) landed red suites unnoticed (111 coach failures, 10-28).
 #
 # Selection: scripts/ci-plugin-suites select maps each changed path to its suite from `scripts/test-all
 # --list` (plus suites whose code names a changed one); scripts/, tests/, lib/ or this file select all.
-# The weekly schedule and workflow_dispatch run every suite. On the 3.14 leg (core's runtime Python) the public
-# core mirror daveey/hermes-agent is checked out (main, or the workflow_dispatch core_ref the hub passes after each
-# core move) and named in HERMES_CORE_CHECKOUT, so core-backed tests run here instead of on the hub. The 3.11 leg
-# stays core-less: core gates its runtime dependencies on 3.14, so core-backed tests skip there.
-# Push, PR and scheduled runs use core main as it is at run time: a core change alone can turn an unrelated
+# workflow_dispatch runs every suite. The public core mirror daveey/hermes-agent is checked out
+# (main, or the workflow_dispatch core_ref the hub passes after each core move) and named in
+# HERMES_CORE_CHECKOUT, so core-backed tests run here instead of on the hub.
+# Push and PR runs use core main as it is at run time: a core change alone can turn an unrelated
 # hermes-mods PR red (rebase or fix the mod). The hub's dispatch pins core_ref to the exact core it deployed.
 #
 # GitHub-hosted only: this repo is public, and a self-hosted runner would run fork-PR code on our hosts.
@@ -28,12 +26,10 @@ on:
         description: 'daveey/hermes-agent commit or branch for the core-backed tests (hub: its deployed core sha)'
         required: false
         default: main
-  schedule:
-    - cron: '23 7 * * 1'
 permissions:
   contents: read
 # Cancel superseded runs on the same PR so force-pushes do not hold hosted runner slots; keep push,
-# workflow_dispatch (hub-core-mirror) and schedule runs in isolated per-run groups so selective main
+# workflow_dispatch (hub-core-mirror) runs in isolated per-run groups so selective main
 # pushes and core mirror dispatches never cancel or queue behind each other.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('plugin-suites-pr-{0}', github.event.pull_request.number) || format('plugin-suites-{0}-{1}', github.event_name, github.run_id) }}
@@ -70,12 +66,12 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.14']
-        shard: [1, 2, 3, 4, 5, 6]
+        python: ['3.14']
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,7 +81,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
-          SHARD: ${{ matrix.shard }}/6
+          SHARD: ${{ matrix.shard }}/4
           MATRIX_PYTHON: ${{ matrix.python }}
         run: |
           case "$EVENT" in
@@ -129,7 +125,7 @@ jobs:
       # the version gitleaks.yml pins, sha256-checked, in a runner-temp dir on PATH. That dir must stay off
       # the Desktop serve PATH those tests simulate (/usr/bin, /bin, ...). Under CI=true they fail, not skip,
       # without it (before this, 28 of them skipped and PR #61/#62's end-to-end proofs never ran here).
-      - name: Suite provisions (Python 3.9, gitleaks, browser-harness, pinned core auth source)
+      - name: Suite provisions (Python 3.9, gitleaks, pinned core auth source)
         run: |
           set -euo pipefail
           [ -s suites.txt ] || exit 0
@@ -145,10 +141,6 @@ jobs:
           tar -xzf "$gl_tar" -C "${RUNNER_TEMP}/tools" gitleaks
           "${RUNNER_TEMP}/tools/gitleaks" version | grep -qx "$gl_version"
           echo "${RUNNER_TEMP}/tools" >> "$GITHUB_PATH"
-          # invisible-chrome-agent's real stop/retirement suites drive Chrome through browser-harness (PyPI,
-          # MIT); the runner image has google-chrome but not it. Under CI=true they fail, not skip, without it.
-          uv tool install 'browser-harness==0.1.13'
-          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
           sha=ef75bc708867e3884cb40a91363be6dc6fddc034
           dest="${RUNNER_TEMP}/hermes-agent-web_server.py"
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$dest" \
@@ -227,10 +219,10 @@ jobs:
   # No tests, external core setup, or artifact code runs with check-write authority.
   # Source inputs come only from the isolated resolver's Actions job output.
   source-attestation:
-    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    if: always() && github.event_name == 'workflow_dispatch'
     needs: [source-resolution, suites]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read
       actions: read

@@ -4,7 +4,7 @@ const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const SHA = /^[0-9a-f]{40}$/;
-const MATRIX = ['3.11', '3.14'].flatMap(py => [1,2,3,4,5,6].map(n => `suites (${py}, ${n})`));
+const MATRIX = ['3.14'].flatMap(py => [1,2,3,4].map(n => `suites (${py}, ${n})`));
 const NAMES = ['source-resolution', ...MATRIX, 'source-attestation'];
 const CORE_STEP = 'Check out public core (3.14 leg)';
 
@@ -36,7 +36,7 @@ function resolve({context, env = process.env, git = execFileSync, temp = fs.mkdt
 
 async function publish({github, context, core, env = process.env,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms))}) {
-  if (!['workflow_dispatch', 'schedule'].includes(context.eventName)) throw new Error('unsupported event');
+  if (context.eventName !== 'workflow_dispatch') throw new Error('unsupported event');
   const source = JSON.parse(env.SOURCE_RESOLUTION);
   validate(source, context, env);
   const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {

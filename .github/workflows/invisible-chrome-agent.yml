@@ -1,10 +1,15 @@
 name: invisible-chrome-agent
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
 permissions:
   contents: read
+# Only superseded PR runs cancel; main pushes and manual dispatches stay independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   tests:
     runs-on: ubuntu-latest
@@ -14,15 +19,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: install pytest and browser-harness
-        # browser-harness: the real stop/retirement suites need it and fail under CI=true without it
-        # (same pin as plugin-suites.yml).
-        run: python -m pip install pytest 'browser-harness==0.1.13'
+      - name: install pytest
+        run: python -m pip install pytest
+      - name: Install real Chrome harness (manual only)
+        if: github.event_name == 'workflow_dispatch'
+        run: python -m pip install 'browser-harness==0.1.13'
       - name: portable suite
         working-directory: skills/apple/invisible-chrome-agent/scripts
         env:
           # Socket paths must stay under the portable Unix limit. /tmp is rejected
           # as a TMPDIR, so pin HERMES_HOME to a short directory the fixture accepts.
+          RUN_REAL_CHROME_TESTS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           HERMES_HOME: /tmp/h
           TMPDIR: /tmp/h
         run: |

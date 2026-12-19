@@ -27,8 +27,8 @@ const git = (cmd, args) => {
     source = resolve({context, env, git, temp: () => '/runner/core-source-random'});
     if (!cfg.resolveOnly) {
       env.SOURCE_RESOLUTION = cfg.rawSource || JSON.stringify({...source, ...cfg.badSource});
-      const names = ['source-resolution', ...['3.11','3.14'].flatMap(py =>
-        [1,2,3,4,5,6].map(n => `suites (${py}, ${n})`)), 'source-attestation'];
+      const names = ['source-resolution', ...['3.14'].flatMap(py =>
+        [1,2,3,4].map(n => `suites (${py}, ${n})`)), 'source-attestation'];
       let jobs = names.map((name, i) => ({name, run_id: 123, head_sha: sha,
         check_run_url: `https://api.github.com/repos/example/mods/check-runs/${456+i}`,
         status: name === 'source-attestation' ? 'in_progress' : 'completed',
@@ -84,13 +84,13 @@ class SourceAttestation(unittest.TestCase):
             ['-C', '/runner/core-source-random', 'rev-parse', '--verify', 'FETCH_HEAD^{commit}']])
 
     def test_resolved_sources_and_attempt_bound_output_only(self):
-        for event in ('workflow_dispatch', 'schedule'):
+        for event in ('workflow_dispatch',):
             for failed in (False, True):
                 with self.subTest(event=event, failed=failed):
                     result = self.run_producer(context={'eventName': event}, failed=failed)
                     self.assertNotIn('error', result)
-                    self.assertEqual(len(result['updates']), 14)
-                    self.assertEqual(result['reads'], 28)
+                    self.assertEqual(len(result['updates']), 6)
+                    self.assertEqual(result['reads'], 12)
                     for update, state in zip(result['updates'], result['states']):
                         proof = json.loads(update['output']['summary'])
                         self.assertEqual(proof['source_sha'], 'a' * 40)
@@ -119,7 +119,7 @@ class SourceAttestation(unittest.TestCase):
 
     def test_refuses_unbound_inputs_and_jobs_before_any_write(self):
         cases = [
-            {'context': {'eventName': 'push'}}, {'source': 'c' * 40}, {'source': 'main'},
+            {'context': {'eventName': 'push'}}, {'context': {'eventName': 'schedule'}}, {'source': 'c' * 40}, {'source': 'main'},
             {'coreSha': 'main'}, {'env': {'GITHUB_RUN_ID': '124'}}, {'env': {'GITHUB_RUN_ATTEMPT': '0'}},
             {'rawSource': 'process.exit(0)'}, {'rawSource': '{}'},
             {'badSource': {'source_sha': 'c' * 40}}, {'badSource': {'run_attempt': 1}},
@@ -133,7 +133,7 @@ class SourceAttestation(unittest.TestCase):
             {'job': {'check_run_url': 'https://api.github.com/repos/example/mods/check-runs/456?q=1'}},
             {'check': {'head_sha': 'c' * 40}}, {'check': {'name': 'other'}},
             {'check': {'app': {'slug': 'github-actions', 'id': 1}}},
-            {'checkIndex': 13, 'check': {'name': 'other'}},
+            {'checkIndex': 5, 'check': {'name': 'other'}},
         ]
         for config in cases:
             with self.subTest(config=config):
@@ -144,11 +144,11 @@ class SourceAttestation(unittest.TestCase):
     def test_read_lag_is_bounded_without_rewriting(self):
         result = self.run_producer(staleReads=3)
         self.assertNotIn('error', result)
-        self.assertEqual(len(result['updates']), 14)
+        self.assertEqual(len(result['updates']), 6)
         self.assertEqual(result['sleeps'], [1000, 2000, 4000])
         result = self.run_producer(badReadback=True)
         self.assertIn('error', result)
-        self.assertEqual(result['reads'], 19)
+        self.assertEqual(result['reads'], 11)
         self.assertEqual(len(result['updates']), 1)
         self.assertEqual(result['sleeps'], [1000, 2000, 4000, 8000])
         self.assertIn('error', self.run_producer(apiError=True))
@@ -160,7 +160,7 @@ class SourceAttestation(unittest.TestCase):
         for segment in (resolver, suites):
             self.assertNotIn('checks: write', segment)
         self.assertIn('checks: write', publisher)
-        self.assertIn("if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')", publisher)
+        self.assertIn("if: always() && github.event_name == 'workflow_dispatch'", publisher)
         for segment in (resolver, publisher):
             self.assertIn('persist-credentials: false', segment)
             self.assertNotIn('uv sync', segment)

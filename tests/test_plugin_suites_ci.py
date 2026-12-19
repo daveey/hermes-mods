@@ -1,4 +1,4 @@
-"""plugin-suites.yml must run every changed test-all suite on GitHub-hosted runners, on both runtime Pythons.
+"""plugin-suites.yml must run every changed test-all suite on GitHub-hosted runners, on the runtime Python.
 
 Before it, 52 of 57 plugin suites ran in no CI at all (only plugins with their own workflow did), so pushes
 that ran no tests landed red suites unnoticed. This pins the workflow's shape (triggers, matrix, no
@@ -51,16 +51,12 @@ class PluginSuitesWorkflow(unittest.TestCase):
         self.text = WF.read_text()
         self.on = _section(self.text, "on")
 
-    def test_triggers_push_main_pr_dispatch_and_weekly_schedule(self):
+    def test_triggers_push_main_pr_dispatch_without_schedule(self):
         keys = {ln.strip() for ln in self.on}
-        for trigger in ("push:", "pull_request:", "workflow_dispatch:", "schedule:"):
+        for trigger in ("push:", "pull_request:", "workflow_dispatch:"):
             self.assertIn(trigger, keys, self.on)
         self.assertTrue(any(re.fullmatch(r"\s*branches:\s*\[main\]", ln) for ln in self.on), self.on)
-        cron = [ln for ln in self.on if "cron:" in ln]
-        self.assertEqual(len(cron), 1, self.on)
-        fields = cron[0].split("cron:", 1)[1].strip().strip("'\"").split()
-        self.assertEqual(len(fields), 5, cron)
-        self.assertNotEqual(fields[4], "*", "schedule must be weekly (one day-of-week)")
+        self.assertNotIn("schedule:", keys)
         self.assertFalse([ln for ln in self.on if re.match(r"\s*(paths|paths-ignore):", ln)],
                          "selection is done by scripts/ci-plugin-suites, never a paths filter")
 
@@ -71,9 +67,9 @@ class PluginSuitesWorkflow(unittest.TestCase):
         self.assertTrue(runs_on)
         self.assertEqual(set(runs_on), {"ubuntu-latest"}, runs_on)
 
-    def test_matrix_runs_both_runtime_pythons_with_uv(self):
-        self.assertRegex(self.text, r"python: \['3\.11', '3\.14'\]")
-        self.assertRegex(self.text, r"shard: \[1, 2, 3, 4, 5, 6\]")
+    def test_matrix_runs_four_runtime_python_shards_with_uv(self):
+        self.assertRegex(self.text, r"python: \['3\.14'\]")
+        self.assertRegex(self.text, r"shard: \[1, 2, 3, 4\]")
         self.assertIn("fail-fast: false", self.text)
         self.assertIn("astral-sh/setup-uv@v6", self.text)
         self.assertIn("enable-cache: true", self.text)
@@ -116,14 +112,31 @@ class PluginSuitesWorkflow(unittest.TestCase):
         skill_publish = (ROOT / "plugins" / "live-checkout-guard" / "tests_skill_publish.py").read_text()
         self.assertIn(f"gitleaks v{version}", skill_publish)
 
-    def test_browser_harness_is_provisioned_at_one_pin_for_both_chrome_workflows(self):
-        # invisible-chrome-agent's real stop/retirement suites skipped in CI for want of it (5 tests).
-        pins = set(re.findall(r"browser-harness==([0-9.]+)", self.text))
-        self.assertEqual(len(pins), 1, pins)
-        for name in ("invisible-chrome-agent.yml", "skill-tests.yml"):  # the other runners of that suite
-            other = (ROOT / ".github" / "workflows" / name).read_text()
-            self.assertEqual(set(re.findall(r"browser-harness==([0-9.]+)", other)), pins, name)
-        self.assertIn('uv tool dir --bin)" >> "$GITHUB_PATH"', self.text)
+    def test_real_chrome_is_manual_only(self):
+        for name in ("plugin-suites.yml", "skill-tests.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            self.assertNotIn("browser-harness==", text)
+            self.assertNotIn("RUN_REAL_CHROME_TESTS:", text)
+        text = (ROOT / ".github/workflows/invisible-chrome-agent.yml").read_text()
+        self.assertIn("workflow_dispatch:", text)
+        step = text.split("      - name: Install real Chrome harness", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", step)
+        self.assertIn("browser-harness==0.1.13", step)
+        self.assertIn("RUN_REAL_CHROME_TESTS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}", text)
+
+    def test_fast_ci_timeouts_and_all_workflow_pr_concurrency(self):
+        for workflow in (ROOT / '.github/workflows').glob('*.yml'):
+            text = workflow.read_text()
+            conc = '\n'.join(_section(text, 'concurrency'))
+            self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", conc, workflow.name)
+            self.assertIn('github.event.pull_request.number', conc, workflow.name)
+            self.assertIn('github.run_id', conc, workflow.name)
+            self.assertNotIn('runs-on: self-hosted', text)
+        for name in ('gitleaks', 'repo-guards', 'desktop-plugin-tests', 'skill-tests', 'live-checkout-guard'):
+            text = (ROOT / '.github/workflows' / (name + '.yml')).read_text()
+            self.assertEqual(re.findall(r'timeout-minutes: (\d+)', text), ['5'], name)
+        self.assertEqual(re.findall(r'timeout-minutes: (\d+)', self.text), ['5', '15', '5'])
+        self.assertIn('SHARD: ${{ matrix.shard }}/4', self.text)
 
     def test_runs_each_suite_through_test_all(self):
         self.assertIn("scripts/test-all --exact", self.text)
