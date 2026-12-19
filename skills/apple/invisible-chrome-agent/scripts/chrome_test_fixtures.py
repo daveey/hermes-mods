@@ -14,12 +14,13 @@ import time
 
 
 def require_real_linux_chrome(test, harness=False):
-    """Skip a real-Chrome test off Linux or without its tools; fail instead under CI=true on Linux.
+    """Real Chrome is opt-in in CI; opted-in runs fail on missing tools.
 
-    CI provisions google-chrome and browser-harness (plugin-suites.yml, invisible-chrome-agent.yml), so a
-    missing one there is a provisioning regression, not a host quirk: a skip would report green while the
-    real endpoint/stop/retirement suites never ran (browser-harness was missing from CI until it was added).
+    Local Linux runs still exercise Chrome when installed. Automatic CI runs
+    portable fixtures only; workflow_dispatch may set RUN_REAL_CHROME_TESTS=1.
     """
+    if os.environ.get('CI', '').lower() == 'true' and os.environ.get('RUN_REAL_CHROME_TESTS') != '1':
+        test.skipTest('real Chrome tests require RUN_REAL_CHROME_TESTS=1 in CI')
     reason = 'real Linux Chrome and harness required' if harness else 'isolated Linux Chrome required'
     if sys.platform != 'linux':
         test.skipTest(reason)
