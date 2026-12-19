@@ -43,17 +43,17 @@ def client(tmp_path, monkeypatch, no_inbox_watcher_leaks):
 def test_root_lists_profile_items_and_accepts_them_by_profile(client):
     c, api, root = client
     st = api._store()
-    prof = root / "profiles" / "alpha-follow"
+    prof = root / "profiles" / "coach"
     prof.mkdir(parents=True)
     from ask_fixtures import ASK, register_test_posters
     register_test_posters(prof)
     a = st.Inbox.for_home(prof).post("Reply in thread?", "who asked what", "post it", key="slack:C1:1.0:x", poster="t", ask=ASK)
     b = st.Inbox().post("Root item", "b", "do", poster="t", ask=ASK)
     items = {i["session_id"]: i for i in c.get("/items").json()["items"]}
-    assert items[a["session_id"]]["profile"] == "alpha-follow"
+    assert items[a["session_id"]]["profile"] == "coach"
     assert items[b["session_id"]]["profile"] == "default"
     assert c.post(f"/items/{a['session_id']}/accept").status_code == 404  # wrong profile
-    r = c.post(f"/items/{a['session_id']}/accept?profile=alpha-follow")
+    r = c.post(f"/items/{a['session_id']}/accept?profile=coach")
     assert r.status_code == 200 and r.json()["accept_prompt"] == "post it"
     assert a["session_id"] not in {i["session_id"] for i in c.get("/items").json()["items"]}
     assert c.post(f"/items/{b['session_id']}/archive").json() == {"ok": True}

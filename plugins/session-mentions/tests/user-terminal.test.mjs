@@ -19,7 +19,7 @@ const conns = [
   { id: 'cloud-1', label: 'nous-1', key: 'nous-1', kind: 'cloud', primary: false }
 ]
 const state = { connectionId: { get: () => 'local' }, profile: { get: () => 'default' } }
-const sender = { session_id: '20261021_000505_e1e78133', title: 'Revoke token', profile: 'alpha', platform: 'desktop' }
+const sender = { session_id: '20261021_000505_e1e78133', title: 'Revoke token', profile: 'mac-ops', platform: 'desktop' }
 
 test('start: runs on THIS Mac\'s backend, origin gateway named by the courier, not the request', async () => {
   const calls = []
@@ -40,7 +40,7 @@ test('start: runs on THIS Mac\'s backend, origin gateway named by the courier, n
   assert.equal(calls[0].path, '/api/plugins/user-terminal/start')
   assert.equal(calls[0].method, 'POST')
   // request_id lets the gateway find the job again by its own request id if the job_id answer is lost
-  assert.deepEqual(calls[0].body.origin, { gateway: 'nous-1', gateway_label: 'nous-1', profile: 'alpha', session_id: sender.session_id, title: 'Revoke token', request_id: '684589fa119b473585210034b1f63b93' })
+  assert.deepEqual(calls[0].body.origin, { gateway: 'nous-1', gateway_label: 'nous-1', profile: 'mac-ops', session_id: sender.session_id, title: 'Revoke token', request_id: '684589fa119b473585210034b1f63b93' })
   assert.equal(calls[0].body.command, 'echo ok')
 })
 

@@ -100,7 +100,7 @@ here" applies.
 
 ## Named profiles on a cloud gateway, and naming a Mac (fix: wrong profile; ambiguous `this-device`)
 
-Bug 1, wrong profile. `cross_session send @session:alpha-follow@nous-1/<id>` from the MacBook answered `delivered: true`,
+Bug 1, wrong profile. `cross_session send @session:coach@nous-1/<id>` from the MacBook answered `delivered: true`,
 but the turn ran in nous-1's DEFAULT profile: `session.resume` found nothing in `/opt/data/state.db`, opened a stray
 root session there, and the reply said the session had no `slack_post` tool. A cloud gateway serves every profile
 from one backend (app-global remote mode), and an RPC that names no `profile` runs in the backend's launch profile.
@@ -138,8 +138,8 @@ dead-owner and legacy claims; tool route stamp and fast-fail; routes end to end)
 and 17 of the pytest tests fail.
 
 Live results (2026-10-19 PDT):
-- Profile. From a MacBook session: `cross_session send @session:alpha-follow@nous-1/<throwaway alpha-follow session>`
-  with wait 120 returned `replied`, `user_row_id: 151`. Rows 151–152 landed in `/opt/data/profiles/alpha-follow/state.db`.
+- Profile. From a MacBook session: `cross_session send @session:coach@nous-1/<throwaway coach session>`
+  with wait 120 returned `replied`, `user_row_id: 151`. Rows 151–152 landed in `/opt/data/profiles/coach/state.db`.
   `/opt/data/state.db` stayed at max id 658 with no session of that id. The throwaway session was deleted afterwards.
 - Targeting. nous-1's dashboard was restarted onto the new routes (`s6-svc -r /run/service/dashboard`, no turns in the
   previous 10 min). Both Desktops then drained nous-1 as couriers `laptop-1` and `daveey-mini`. Their backends still

@@ -90,7 +90,7 @@ _rspec = importlib.util.spec_from_file_location(
 rf = importlib.util.module_from_spec(_rspec)
 _rspec.loader.exec_module(rf)
 
-ORIGIN = {"gateway": "nous-1", "profile": "alpha", "session_id": "20261021_000505_e1e78133", "title": "Token revoke"}
+ORIGIN = {"gateway": "nous-1", "profile": "mac-ops", "session_id": "20261021_000505_e1e78133", "title": "Token revoke"}
 
 
 @pytest.fixture

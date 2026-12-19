@@ -130,9 +130,9 @@ def test_window_shows_origin_and_neutralises_escapes(remote, monkeypatch, tmp_pa
     job = ut.jobs_dir() / res["job_id"]
     screen = _drive(job, ["n\n"]).decode(errors="replace")
     assert "From another machine" in screen
-    assert "Gateway nous-1 · profile alpha · session 20261021_000505_e1e78133" in screen
+    assert "Gateway nous-1 · profile mac-ops · session 20261021_000505_e1e78133" in screen
     assert "^[[2K^Mhidden" in screen and "^[]0;x^G" in screen and "evil^[[31m" in screen
-    assert "Hermes (nous-1/alpha) wants to run a command" in screen  # window title
+    assert "Hermes (nous-1/mac-ops) wants to run a command" in screen  # window title
     assert (job / "cmd.sh").read_bytes() == b"echo visible\x1b[2K\rhidden\n"  # runs verbatim, shown visibly
 
 

@@ -43,7 +43,7 @@ MINI = dict(courier="mac-mini", aliases="mac-mini,daveey-mini", reach="macbook,n
 
 @pytest.mark.parametrize("target,route", [
     ("@session:default@macbook/20261019_132933_0b8012", "macbook"),
-    ("`@session:alpha-follow@nous-1/20261019_210732_7010b2`", "nous-1"),
+    ("`@session:coach@nous-1/20261019_210732_7010b2`", "nous-1"),
     ("@session:@session:default@mac-mini@mac-mini/x", "mac-mini"),
     ("@session:default/x", ""),
     ("nous-1:20261019_210732_7010b2", "nous-1"),

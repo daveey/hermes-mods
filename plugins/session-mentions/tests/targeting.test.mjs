@@ -1,5 +1,5 @@
 // Regression tests for two courier bugs found by the Slack follower (Oct 2026):
-// 1. cross_session send to `@session:alpha-follow@nous-1/<id>` ran in nous-1's DEFAULT profile: the
+// 1. cross_session send to `@session:coach@nous-1/<id>` ran in nous-1's DEFAULT profile: the
 //    routed RPCs carried no `profile`, and a cloud gateway serves every profile from one backend.
 // 2. `@this-device` refs are ambiguous on a gateway several Desktops drain; each Desktop now keys its
 //    own Mac by device name and drains with courier/reach so the gateway can target requests.
@@ -18,7 +18,7 @@ const state = { connectionId: { get: () => 'local' }, profile: { get: () => 'def
 
 test('send to a named profile on a cloud gateway scopes every routed RPC to that profile', async () => {
   const calls = []
-  const route = { connectionId: 'skint-polycentrism', profile: 'alpha-follow', targetProfile: 'alpha-follow' }
+  const route = { connectionId: 'skint-polycentrism', profile: 'coach', targetProfile: 'coach' }
   const m = await load({
     state,
     profileRoutes: async () => [{ connectionId: 'skint-polycentrism', profile: 'default', targetProfile: 'default' }, route],
@@ -30,12 +30,12 @@ test('send to a named profile on a cloud gateway scopes every routed RPC to that
       throw Error('primary socket must not be used for another gateway')
     }
   })
-  const res = await m.deliver({ connectionId: 'skint-polycentrism', profile: 'alpha-follow', sessionId: '20261019_210732_7010b2' }, 'hi')
+  const res = await m.deliver({ connectionId: 'skint-polycentrism', profile: 'coach', sessionId: '20261019_210732_7010b2' }, 'hi')
   assert.equal(res.ok, true)
   assert.deepEqual(calls.map(c => c.method), ['session.resume', 'prompt.submit'])
   for (const c of calls) {
     assert.equal(c.r, route)
-    assert.equal(c.params.profile, 'alpha-follow', `${c.method} must name the profile`)
+    assert.equal(c.params.profile, 'coach', `${c.method} must name the profile`)
   }
 })
 
