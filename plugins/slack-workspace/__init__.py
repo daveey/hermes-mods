@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 if __package__:
-    from . import awareness, core
+    from . import awareness, core, file_read
 else:  # imported outside a package (e.g. pytest collecting this dir)
     import importlib.util as _ilu
     import sys as _sys
@@ -65,6 +65,7 @@ else:  # imported outside a package (e.g. pytest collecting this dir)
         return mod
     core = _sib("slack_workspace_core", "core.py")
     awareness = _sib("slack_workspace_awareness", "awareness.py")
+    file_read = _sib("slack_workspace_file_read", "file_read.py")
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,9 @@ class State:
 
     def api(self, method: str, params: Optional[dict] = None) -> dict:
         return core.call(self.token(_session("SCOPE_ID")), method, params)
+
+    def download(self, url: str, max_bytes: int) -> tuple[bytes, str]:
+        return core.download(self.token(_session("SCOPE_ID")), url, max_bytes)
 
     def bot_user_id(self) -> str:
         if self.adapter is None:
@@ -815,6 +819,8 @@ def tool_api(state: State, args: dict, **_) -> str:
         return _out({"tier": tier, **out})
     if method == "conversations.join":
         return tool_join(state, {"channels": [core.target_channel(params)], "reason": args.get("reason")})
+    if method == "files.info" and not who["trusted"]:
+        return _api_file_info(state, who, params)
     tier = core.method_tier(method)
     ch = core.target_channel(params)
     pol = state.store.policy()
@@ -861,6 +867,19 @@ def tool_api(state: State, args: dict, **_) -> str:
     return _out({"tier": tier, **out})
 
 
+# ---- file reads: implemented in file_read.py (kept out of this module for the LOC ratchet) ----------
+
+FILE_READ_MAX_BYTES = file_read.FILE_READ_MAX_BYTES
+
+
+def tool_file_read(state: State, args: dict, **_) -> str:
+    return file_read.tool_file_read(state, args, core=core, out=_out, max_chars=MAX_RESULT_CHARS)
+
+
+def _api_file_info(state: State, who: dict, params: dict) -> str:
+    return file_read.api_file_info(state, who, params, core=core, out=_out)
+
+
 def tool_request(state: State, args: dict, **_) -> str:
     who = state.requester()
     if who.get("external"):
@@ -898,19 +917,27 @@ SCHEMAS = {
                   "canvases.create, conversations.setTopic). Metadata and channel-scoped reads are "
                   "allowed in internal workspace channels except other private conversations. External "
                   "Slack Connect / guest turns are restricted to same-channel read/reply/react methods. "
-                  "Search, files and unscoped content reads require a trusted operator; adding a channel "
-                  "does not authorize them. Posting/reacting is free in the current conversation; anything "
+                  "files.info is allowed when the file is shared into a conversation you may read (checked "
+                  "from the file's own share list; see slack_file_read). Search and other unscoped content "
+                  "reads require a trusted operator; adding a channel does not authorize them. Posting/reacting is free in the current conversation; anything "
                   "else or admin-type methods (topic/rename/archive/invite/kick/usergroups/profile) needs "
                   "an admin's approval, requested automatically.", {
         "method": {"type": "string"},
         "params": {"type": "object", "description": "method arguments as JSON"},
         "reason": {"type": "string", "description": "why — shown to the admins if approval is needed"}},
         ["method"]),
+    "slack_file_read": ("Read the text of a Slack file/snippet/transcript by file id (F…) or Slack file "
+                       "permalink, paginated by lines. Allowed when the file is shared into the current "
+                       "conversation or (internal turns) any non-private internal channel; otherwise refused. "
+                       "Binary files return metadata only. Use next_offset to continue.", {
+        "file": {"type": "string", "description": "file id (F…) or Slack file permalink"},
+        "offset": {"type": "integer", "description": "first line to return (1-based), default 1"},
+        "limit": {"type": "integer", "description": "max lines, default 400"}}, ["file"]),
     "slack_request": ("Check an approval request by id, or (no id) show the standing policy and admins.", {
         "request_id": {"type": "string"}}, []),
 }
 HANDLERS = {"slack_recent": tool_recent, "slack_join": tool_join, "slack_api": tool_api,
-            "slack_request": tool_request}
+            "slack_file_read": tool_file_read, "slack_request": tool_request}
 
 
 def register(ctx):

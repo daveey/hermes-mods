@@ -45,6 +45,21 @@ over a mixed-sender downgrade):
      `reactions.remove`) targeting `who["channel"]` unambiguously — refusing all
      `METADATA_READS`, `ACT_ANYWHERE`, and cross-channel approval escalations.
 
+**Files.** `slack_file_read` (and `slack_api files.info`) never trust a caller-supplied
+`channel`. The host calls `files.info` and authorizes from Slack's own share list
+(`channels`, `groups`, `ims`, `shares.public`/`shares.private`): the file is readable iff
+ANY conversation it is shared into is readable by this turn: external turns, only the
+current channel; internal turns, the current conversation or any non-private,
+non-externally-shared channel (private channels, DMs and MPDMs other than the current
+one stay refused); trusted turns, any. An empty or unknown share list is refused, and a
+refusal returns none of the file's fields. Text-like files (text/*, markdown, snippets,
+json, csv, vtt/srt, posts) are downloaded from Slack-hosted URLs only (the token is never
+sent elsewhere; redirects off Slack are refused), capped at 5 MB, and paged by lines
+(`offset`/`limit`/`next_offset`) under the 14000-char result cap; binaries return metadata
+only. Requires the `files:read` bot scope; without it the tool says so and an admin must
+add the scope and reinstall the app. `files.list` and `search.*` remain refused.
+`slack_recent` shows `[file: name (F…)]` for attachments so the id is discoverable.
+
 These are tool-boundary checks, not an OS sandbox for a process that already possesses a
 Slack token.
 

@@ -21,8 +21,9 @@ def state(tmp_path):
     return st
 
 
+# files.info is no longer in this list: it is governed by the file's share list (tests/test_file_read.py).
 @pytest.mark.parametrize("method", ["search.messages", "search.all", "search.files",
-    "assistant.search.context", "files.info", "files.list", "reactions.list", "reactions.get",
+    "assistant.search.context", "files.list", "reactions.list", "reactions.get",
     "canvases.sections.lookup", "conversations.list", "users.conversations", "reminders.list"])
 @pytest.mark.parametrize("params", [{}, {"channel": "C1"}, {"channels": "C1,G9"}])
 def test_channel_less_content_denied_before_fetch(state, method, params):

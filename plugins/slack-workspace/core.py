@@ -77,6 +77,42 @@ def call(token: str, method: str, params: Optional[dict] = None, *, timeout: flo
     return out
 
 
+class _SlackOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward the bot token to a non-Slack host on redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not slack_file_url_ok(newurl):
+            raise SlackError("files.download", "redirect_off_slack")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def slack_file_url_ok(url: str) -> bool:
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and (host == "slack.com" or host.endswith(".slack.com"))
+
+
+def download(token: str, url: str, max_bytes: int, *, timeout: float = 30) -> tuple[bytes, str]:
+    """GET a Slack-hosted private file with the bot token. Returns (body, content_type).
+    Refuses non-Slack hosts (the token must never leave Slack) and bodies over ``max_bytes``."""
+    if not slack_file_url_ok(url):
+        raise SlackError("files.download", "bad_file_url")
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    opener = urllib.request.build_opener(_SlackOnlyRedirect)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = resp.headers.get("Content-Type") or ""
+            body = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as e:
+        raise SlackError("files.download", f"http_{e.code}") from e
+    if len(body) > max_bytes:
+        raise SlackError("files.download", "file_too_large")
+    return body, ctype
+
+
 # Read methods that Slack only accepts as GET/form params.
 FORM_ONLY_METHODS = {
     "conversations.history", "conversations.replies", "conversations.list", "conversations.info",
@@ -266,9 +302,9 @@ class Store:
                 if not (ch and ts):
                     return
                 text = event.get("text") or ""
-                files = [f.get("name") or f.get("title") for f in event.get("files") or []]
+                files = [((f.get("name") or f.get("title")), f.get("id")) for f in event.get("files") or []]
                 if files:
-                    text += "".join(f"\n[file: {n}]" for n in files if n)
+                    text += "".join(f"\n[file: {n}" + (f" ({i})" if i else "") + "]" for n, i in files if n)
                 c.execute(
                     "INSERT OR REPLACE INTO messages(team,channel,ts,thread_ts,user,bot,text,subtype,seen_at,edited,deleted,reply_count)"
                     " VALUES (?,?,?,?,?,?,?,?,?,0,0,0)",
