@@ -51,6 +51,7 @@ in, so you know what's going on without being pinged, and it gates what you can 
 | `slack_recent` | No args: which channels were active (last 24h by default). `channel=` reads one; `include_events` adds joins/reactions/pins. Only covers what was observed since the bot joined. |
 | `slack_join` | Bulk join public channels: `channels=["proj-x","#hub-infra"]` or `["*"]`, plus a `reason`. Standing policy joins now; the rest go to admins as ONE DM. Private channels: tell the person to `/invite` you. |
 | `slack_api` | Any Web API method + `params` JSON. Tiers: **read** (free; other *private* conversations only for admins), **act** (post/react/pin/bookmark/canvas — free in the current conversation), **admin** (topic, rename, archive, invite, kick, usergroups, profiles, unknown methods — needs an admin). |
+| `slack_file_read` | Read a text file/snippet/transcript by file id or permalink (paged by line; allowed when the file is shared into a conversation you may read). |
 | `slack_request` | Status of an approval request, or the current policy and admins. |
 
 Joining: when someone asks about a public channel you're not in, or you're asked to keep an eye
