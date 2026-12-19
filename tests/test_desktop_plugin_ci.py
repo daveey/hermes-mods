@@ -49,7 +49,7 @@ class DesktopPluginCI(unittest.TestCase):
         # ubuntu-latest can advance beyond its browser/dependency support matrix.
         self.assertEqual(re.findall(r'^\s*runs-on: (.+)$', code, re.M), ['ubuntu-24.04'])
         self.assertIn('contents: read', code)
-        self.assertIn('timeout-minutes: 10', code)
+        self.assertIn('timeout-minutes: 5', code)
         self.assertNotIn('continue-on-error', code)
 
     def test_push_and_pr_watch_plugins_and_producer_fixture(self):
