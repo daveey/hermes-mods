@@ -665,12 +665,16 @@ def _this_gateway() -> str:
         return ""
 
 
-def enqueue(req: Any, base: Path | None = None) -> bool:
-    """Queue a request forwarded by another Desktop's courier for this gateway's home courier."""
+def enqueue(req: Any, base: Path | None = None, *, send_checked: bool = False) -> bool:
+    """Queue a request forwarded by another Desktop's courier for this gateway's home courier.
+
+    ``send_checked`` means the caller already ran :func:`worker_send_refusal` for this request (the REST
+    route does, to return the refusal text); repeating it would pay the bounded CP source lookup twice.
+    """
     base = base or root()
     if not isinstance(req, dict):
         return False
-    if req.get("action") == "send":
+    if req.get("action") == "send" and not send_checked:
         sender = req.get("sender")
         args = req.get("args")
         sender_task = sender.get("kanban_task") if isinstance(sender, dict) else ""
