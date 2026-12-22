@@ -286,6 +286,7 @@ async def enqueue(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     def _run() -> Dict[str, Any]:
         rf = _rf()
         req = payload.get("request")
+        checked = False
         if isinstance(req, dict) and req.get("action") == "send" and hasattr(rf, "worker_send_refusal"):
             sender = req.get("sender")
             args = req.get("args")
@@ -294,7 +295,10 @@ async def enqueue(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
             err = rf.worker_send_refusal(target, kanban_task=str(sender_task or ""))
             if err:
                 return {"ok": False, "error": err}
-        return {"ok": bool(rf.enqueue(req))}
+            # The refusal (a bounded CP source lookup, up to SESSION_SOURCE_TIMEOUT_S) just ran; enqueue()
+            # must not repeat it or a slow CP doubles this POST's latency.
+            checked = True
+        return {"ok": bool(rf.enqueue(req, send_checked=True) if checked else rf.enqueue(req))}
 
     return await _offload(_run)
 

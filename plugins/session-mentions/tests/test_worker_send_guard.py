@@ -287,3 +287,35 @@ def test_session_source_confirmed_answer_is_cached(monkeypatch):
     assert sm.rf.session_source("@session:default/sess-a") == "kanban"
     assert sm.rf.session_source("@session:default/sess-a") == "kanban"
     assert calls == ["sess-a"]
+
+
+def test_rest_enqueue_pays_the_source_lookup_once(tmp_path, monkeypatch):
+    """POST /enqueue ran the bounded CP lookup in the route and again in rf.enqueue: an unconfirmed
+    (stalled CP) answer is never cached, so each worker send paid up to 2 x SESSION_SOURCE_TIMEOUT_S."""
+    client, home = _api(tmp_path, monkeypatch)
+    calls = []
+    import sys as _sys
+    sessions = _sys.modules["hermes_cli.aurora_sessions"]
+    sessions.get_session = lambda sid, **kw: (calls.append(sid), None)[1]  # CP cannot confirm
+    sm.rf._SOURCE_CACHE.clear()
+    body = _post(client, "w-unconfirmed", "@session:default/worker-sess", task="t_fixture").json()
+    assert body["ok"] is False and "could not be confirmed" in body["error"]
+    assert len(calls) == 1, calls
+    # Non-worker send and a confirmed worker send still enqueue (and the latter looks up once).
+    calls.clear()
+    sessions.get_session = lambda sid, **kw: (calls.append(sid), {"id": sid, "source": "kanban"})[1]
+    sm.rf._SOURCE_CACHE.clear()
+    assert _post(client, "w-ok2", "@session:default/worker-sess", task="t_fixture").json()["ok"] is True
+    assert len(calls) == 1, calls
+
+
+def test_enqueue_without_route_check_still_refuses_worker_to_human(tmp_path, monkeypatch):
+    """Direct callers (courier forwarding) keep the in-enqueue guard; only send_checked=True skips it."""
+    _cp_sources(monkeypatch, {"desk": "desktop"})
+    sm.rf._SOURCE_CACHE.clear()
+    for sub in ("outbox", "claimed", "results"):
+        (tmp_path / sub).mkdir()
+    req = {"id": "fwd-h", "action": "send", "sender": {"kanban_task": "t_fixture"},
+           "args": {"target": "@session:default/desk", "message": "x"}}
+    assert sm.rf.enqueue(req, tmp_path) is False
+    assert sm.rf.enqueue(req, tmp_path, send_checked=True) is True
