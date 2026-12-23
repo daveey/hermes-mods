@@ -556,6 +556,13 @@ def replica_db() -> Path:
 # deploy) makes the lookup block for the CP client's whole read timeout and retries (~30 s), which held
 # POST /enqueue open and tripped AlwaysOnDesktopRPCInteractiveCritical; bound the lookup instead.
 SESSION_SOURCE_TIMEOUT_S = 3.0
+# A lookup that timed out means the CP is stalled for everyone, not just this session. Every following
+# worker send would otherwise burn its own full timeout, and because the API executor has only four
+# threads those 3 s waits queue behind each other (and behind the courier's outbox polls): five worker
+# sends during a CP stall measured 30+ s on POST /enqueue and fired AlwaysOnDesktopRPCInteractiveCritical.
+# While the breaker is open an unconfirmed source fails closed immediately, without another lookup.
+SESSION_SOURCE_BREAKER_S = 10.0
+_SOURCE_BREAKER_UNTIL = [0.0]
 _SOURCE_CACHE: dict[str, str] = {}
 _SOURCE_CACHE_MAX = 2048
 
@@ -577,10 +584,14 @@ def session_source(target: Any) -> str | None:
     cached = _SOURCE_CACHE.get(sid)
     if cached:
         return cached
+    if time.monotonic() < _SOURCE_BREAKER_UNTIL[0]:
+        return None
     box: list[str | None] = []
     t = threading.Thread(target=lambda: box.append(_lookup_session_source(sid)), daemon=True)
     t.start()
     t.join(SESSION_SOURCE_TIMEOUT_S)
+    if not box:  # timed out: the CP is stalled, stop paying the timeout per request
+        _SOURCE_BREAKER_UNTIL[0] = time.monotonic() + SESSION_SOURCE_BREAKER_S
     source = box[0] if box else None
     if source:
         if len(_SOURCE_CACHE) >= _SOURCE_CACHE_MAX:
