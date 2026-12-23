@@ -30,6 +30,7 @@ def _no_live_subscriptions(monkeypatch):
     """Keep route identity independent of the executing host; refusal is read-only."""
     monkeypatch.setattr(sm.rf, "_this_gateway", lambda: "")
     sm.rf._SOURCE_CACHE.clear()
+    sm.rf._SOURCE_BREAKER_UNTIL[0] = 0.0
 
 
 @pytest.fixture
@@ -319,3 +320,43 @@ def test_enqueue_without_route_check_still_refuses_worker_to_human(tmp_path, mon
            "args": {"target": "@session:default/desk", "message": "x"}}
     assert sm.rf.enqueue(req, tmp_path) is False
     assert sm.rf.enqueue(req, tmp_path, send_checked=True) is True
+
+
+def test_stalled_cp_pays_the_timeout_once_not_per_send(monkeypatch):
+    """After one lookup times out the breaker fails later sends closed at once, so a CP stall cannot
+    queue N x SESSION_SOURCE_TIMEOUT_S of POST /enqueue behind the 4-thread API executor."""
+    import threading
+    import time
+    import types
+    release = threading.Event()
+    calls = []
+
+    def slow_get(sid, **kw):
+        calls.append(sid)
+        release.wait(10)
+        return {"id": sid, "source": "kanban"}
+
+    sessions = types.ModuleType("hermes_cli.aurora_sessions")
+    sessions.get_session = slow_get
+    pkg = types.ModuleType("hermes_cli")
+    pkg.aurora_sessions = sessions
+    monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", sessions)
+    monkeypatch.setattr(sm.rf, "SESSION_SOURCE_TIMEOUT_S", 0.2)
+    sm.rf._SOURCE_CACHE.clear()
+    sm.rf._SOURCE_BREAKER_UNTIL[0] = 0.0
+    try:
+        assert sm.rf.session_source("@session:default/a") is None
+        started = time.monotonic()
+        for sid in "bcde":
+            assert "could not be confirmed" in sm.rf.worker_send_refusal(
+                f"@session:default/{sid}", kanban_task="t_fixture")
+        assert time.monotonic() - started < 0.15
+        assert calls == ["a"]
+        # Breaker closes again: a recovered CP is consulted and its answer cached.
+        sm.rf._SOURCE_BREAKER_UNTIL[0] = 0.0
+        release.set()
+        assert sm.rf.session_source("@session:default/f") == "kanban"
+    finally:
+        release.set()
+        sm.rf._SOURCE_BREAKER_UNTIL[0] = 0.0
