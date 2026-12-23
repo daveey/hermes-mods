@@ -629,6 +629,15 @@ def worker_send_refusal(target: Any, *, kanban_task: str | None = None, source_l
     )
 
 
+def request_send_refusal(req: dict) -> str | None:
+    """:func:`worker_send_refusal` for a forwarded request (the sender's task, not this process's env)."""
+    if req.get("action") != "send":
+        return None
+    sender, args = req.get("sender"), req.get("args")
+    task = sender.get("kanban_task") if isinstance(sender, dict) else ""
+    return worker_send_refusal(args.get("target") if isinstance(args, dict) else None, kanban_task=str(task or ""))
+
+
 _REF = re.compile(
     r"^(?:@session:)+(?:(?P<profile>[A-Za-z0-9_.-]+)(?:@(?P<gw>[A-Za-z0-9_.-]+))?/)?(?P<sid>[A-Za-z0-9_.-]+)$"
 )
@@ -674,13 +683,8 @@ def enqueue(req: Any, base: Path | None = None, *, send_checked: bool = False) -
     base = base or root()
     if not isinstance(req, dict):
         return False
-    if req.get("action") == "send" and not send_checked:
-        sender = req.get("sender")
-        args = req.get("args")
-        sender_task = sender.get("kanban_task") if isinstance(sender, dict) else ""
-        target = args.get("target") if isinstance(args, dict) else None
-        if worker_send_refusal(target, kanban_task=str(sender_task or "")):
-            return False
+    if not send_checked and request_send_refusal(req):
+        return False
     rid = safe_id(req.get("id"))
     if not rid or rid == HOME_COURIER_ID or req.get("action") not in ACTIONS:
         return False
